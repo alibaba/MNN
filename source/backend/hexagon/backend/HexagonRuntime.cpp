@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -16,7 +17,9 @@
 #include <vector>
 #include <MNN/MNNDefine.h>
 #include "HexagonRuntime.hpp"
+#include "HexagonQuantization.hpp"
 #include "HexagonBackend.hpp"
+#include "core/TensorUtils.hpp"
 #include "dsprpc_interface.h"
 #include "dsp_op_name.h"
 #include "schema/current/Command_generated.h"
@@ -25,6 +28,7 @@ static const char * HTP_OPS_DL_PATH = "libMNN_htpops.so";
 static constexpr size_t MAX_MSG_SIZE = 65536;
 static constexpr int gCommandGroupCapacity = 4096;
 static constexpr int gCommandEntrySize = 3;
+static std::atomic<const HexagonRuntime*> gActiveHexagonRuntime{nullptr};
 
 static std::mutex& dspMappedBuffersMutex() {
     static std::mutex mutex;
@@ -1114,7 +1118,7 @@ bool HexagonRuntime::pushCommand(const MemChunk& cmdChunk, int cmdSize, bool nee
         // Latched from a failed submission: stop accepting new commands.
         return false;
     }
-    if (mCommandGroup == nullptr || cmdChunk.first == nullptr) {
+    if (mCommandStatus.peek() != 0 || mCommandGroup == nullptr || cmdChunk.first == nullptr) {
         return false;
     }
     MNN_ASSERT(cmdSize <= MAX_MSG_SIZE);
@@ -1234,6 +1238,7 @@ bool HexagonRuntime::pushCommand(const MemChunk& cmdChunk, int cmdSize, bool nee
 
 bool HexagonRuntime::flushCommand() const {
     if (mDspFailed) {
+        mCommandStatus.latch(-1);
         return false;
     }
     // Bound cross-group write-hazard tracking by folding into sync-out past threshold.
@@ -1241,10 +1246,11 @@ bool HexagonRuntime::flushCommand() const {
     const bool foldHexagonOutputs = mPendingHexagonOutputs.size() > kMaxPendingHexagonOutputs;
     if (mCommandGroupCount == 0 && mPendingHostOutputs.empty() && mPendingHostInputs.empty() &&
         !foldHexagonOutputs) {
-        return true;
+        return mCommandStatus.peek() == 0;
     }
     if (mCommandGroup == nullptr || mCommandGroupChunk.first == nullptr) {
         MNN_ERROR("[Hexagon] flushCommand: command group buffer is not allocated\n");
+        mCommandStatus.latch(-1);
         mDspFailed = true;
         pExecutionStatus = OUT_OF_MEMORY;
         return false;
@@ -1278,6 +1284,7 @@ bool HexagonRuntime::flushCommand() const {
         syncGroupChunk = mCommandAlloc->alloc(syncGroupSize);
         if (syncGroupChunk.first == nullptr) {
             MNN_ERROR("[Hexagon] flushCommand: failed to allocate sync group\n");
+            mCommandStatus.latch(-1);
             mDspFailed = true;
             pExecutionStatus = OUT_OF_MEMORY;
             for (const auto& chunk : mQueuedCommandChunks) {
@@ -1335,6 +1342,7 @@ bool HexagonRuntime::flushCommand() const {
         }
         if (ret != 0) {
             MNN_ERROR("[Hexagon] execute_command_group_profile failed with code %d\n", ret);
+            mCommandStatus.latch(ret);
         } else {
             executeOk = true;
         }
@@ -1358,15 +1366,18 @@ bool HexagonRuntime::flushCommand() const {
         }
         if (ret != 0) {
             MNN_ERROR("[Hexagon] execute_command_group failed with code %d\n", ret);
+            mCommandStatus.latch(ret);
         } else {
             executeOk = true;
         }
 #ifdef MNN_HEXAGON_ASAN
     } else if (!asanBeforeFlush) {
         MNN_ERROR("[MNN::Hexagon][ASAN] skip execute_command_group because guard is already corrupted\n");
+        mCommandStatus.latch(-1);
 #endif
     } else {
         MNN_ERROR("[Hexagon] execute_command_group function pointer is null! functions=%p\n", functions);
+        mCommandStatus.latch(-1);
     }
 #else
     if (
@@ -1389,15 +1400,18 @@ bool HexagonRuntime::flushCommand() const {
         }
         if (ret != 0) {
             MNN_ERROR("[Hexagon] execute_command_group failed with code %d\n", ret);
+            mCommandStatus.latch(ret);
         } else {
             executeOk = true;
         }
 #ifdef MNN_HEXAGON_ASAN
     } else if (!asanBeforeFlush) {
         MNN_ERROR("[MNN::Hexagon][ASAN] skip execute_command_group because guard is already corrupted\n");
+        mCommandStatus.latch(-1);
 #endif
     } else {
         MNN_ERROR("[Hexagon] execute_command_group function pointer is null! functions=%p\n", functions);
+        mCommandStatus.latch(-1);
     }
 #endif
 #ifdef MNN_HEXAGON_APP_POWER_HOLD
@@ -1410,7 +1424,10 @@ bool HexagonRuntime::flushCommand() const {
     }
 #endif
 #ifdef MNN_HEXAGON_ASAN
-    asanCheckAllBuffers("after flushCommand");
+    if (!asanCheckAllBuffers("after flushCommand")) {
+        mCommandStatus.latch(-1);
+        executeOk = false;
+    }
 #endif
     if (syncGroupChunk.first != nullptr) {
         mCommandAlloc->free(syncGroupChunk);
@@ -1443,7 +1460,15 @@ bool HexagonRuntime::flushCommand() const {
     if (mCommandSerial == 0) {
         mCommandSerial = 1;
     }
-    return true;
+    return mCommandStatus.peek() == 0;
+}
+
+int HexagonRuntime::consumeCommandStatus() const {
+    return mCommandStatus.consume();
+}
+
+void HexagonRuntime::latchCommandStatus(int status) const {
+    mCommandStatus.latch(status);
 }
 
 float HexagonRuntime::onGetMemoryInMB() {
@@ -1575,6 +1600,7 @@ HexagonRuntime::HexagonRuntime(const Backend::Info& info) {
 #endif
     MNN_PRINT("[MNN::Hexagon] vectorSize=%d, vtcmSize=%d, maxThreads=%d, hvxArch=%d\n",
               mInfo.vectorSize, mInfo.vtcmSize, mInfo.maxThreads, mInfo.hvxArch);
+    gActiveHexagonRuntime.store(this, std::memory_order_release);
 
     if (false) {
         int err = 0;
@@ -1693,6 +1719,8 @@ HexagonRuntime::~HexagonRuntime() {
     mPowerKeeper.reset();
 #endif
     releaseDspSession(getContext());
+    const HexagonRuntime* expected = this;
+    gActiveHexagonRuntime.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
 }
 
 Backend* HexagonRuntime::onCreate(const BackendConfig* config, Backend* origin) const {
@@ -1761,6 +1789,25 @@ bool HexagonRuntimeCreator::onValid(Backend::Info& info) const {
     if (info.type != MNN_FORWARD_HEXAGON) return false;
     info.mode = Backend::Info::DIRECT;
     return true;
+}
+
+bool HexagonRuntimeCreator::onSetQuantInfo(const Op* op, const std::vector<Tensor*>& inputs,
+                                           const std::vector<Tensor*>& outputs) const {
+    const auto* activeRuntime = gActiveHexagonRuntime.load(std::memory_order_acquire);
+    const bool runtimeSupportsW8A8 =
+        (activeRuntime == nullptr) ||
+        ((activeRuntime->info().capabilities & DSP_CAP_CONV1X1_W8A8) != 0 && activeRuntime->info().vectorSize > 0 &&
+         activeRuntime->info().vectorSize % 32 == 0);
+    if (op == nullptr) {
+        return runtimeSupportsW8A8;
+    }
+    const bool supported = runtimeSupportsW8A8 && supportsW8A8Conv1x1(op, inputs, outputs);
+    for (auto tensor : outputs) {
+        if (tensor != nullptr) {
+            TensorUtils::getDescribe(tensor)->applyQuant = supported;
+        }
+    }
+    return supported;
 }
 
 extern void registerHexagon() {
