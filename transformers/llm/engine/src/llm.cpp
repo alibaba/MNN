@@ -1228,7 +1228,11 @@ std::vector<VARP> Llm::forwardVec(const std::vector<int>& input_ids) {
         return {};
     }
     MNN::Express::ExecutorScope s(mExecutor);
-    return forwardVec(embedding(input_ids));
+    auto input_embeds = embedding(input_ids);
+    if (input_embeds == nullptr) {
+        return {};
+    }
+    return forwardVec(std::move(input_embeds));
 }
 
 std::vector<VARP> Llm::forwardVec(MNN::Express::VARP input_embeds) {
@@ -2376,7 +2380,8 @@ VARP Llm::tokenEmbedding(const std::vector<int>& input_ids) {
 
     VARP res = _Input({seq_len, 1, hidden_size}, NCHW);
     // disk embedding to save memory
-    if (!mDiskEmbedding->embedding(input_ids, res->writeMap<float>())) {
+    auto embeddingPtr = res->writeMap<float>();
+    if (embeddingPtr == nullptr || !mDiskEmbedding->embedding(input_ids, embeddingPtr)) {
         mContext->status = LlmStatus::INTERNAL_ERROR;
         return nullptr;
     }
@@ -2398,7 +2403,9 @@ VARP Llm::embedding(const std::vector<int>& input_ids) {
         int ple_dim = mConfig->ple_embed_dim();
         float ple_scale = mConfig->ple_embed_scale();
         mPleInput = _Input({1, seq_len, ple_dim}, NCHW);
-        if (!mPleEmbedding->embedding(input_ids, mPleInput->writeMap<float>())) {
+        auto plePtr = mPleInput->writeMap<float>();
+        if (plePtr == nullptr || !mPleEmbedding->embedding(input_ids, plePtr)) {
+            mPleInput = nullptr;
             mContext->status = LlmStatus::INTERNAL_ERROR;
             return nullptr;
         }

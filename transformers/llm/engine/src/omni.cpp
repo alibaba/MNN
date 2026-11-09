@@ -282,10 +282,11 @@ static std::vector<T> readTensorVector(VARP var) {
 
 static VARP makeEmbeddingInput(DiskEmbedding* embedding, const std::vector<int>& ids, int hiddenSize) {
     auto var = makeTensorInput<float>({1, static_cast<int>(ids.size()), hiddenSize});
-    if (!embedding || var.get() == nullptr || !var->writeMap<float>()) {
+    auto ptr = var.get() == nullptr ? nullptr : var->writeMap<float>();
+    if (!embedding || ptr == nullptr) {
         return nullptr;
     }
-    if (!embedding->embedding(ids, var->writeMap<float>())) {
+    if (!embedding->embedding(ids, ptr)) {
         return nullptr;
     }
     return var;
@@ -2730,7 +2731,8 @@ VARP Omni::embedding(const std::vector<int>& input_ids) {
             }
         }
         fullPle = _Input({1, seq_len, ple_dim}, NCHW);
-        if (!mPleEmbedding->embedding(ple_ids, fullPle->writeMap<float>())) {
+        auto plePtr = fullPle->writeMap<float>();
+        if (plePtr == nullptr || !mPleEmbedding->embedding(ple_ids, plePtr)) {
             mContext->status = LlmStatus::INTERNAL_ERROR;
             return nullptr;
         }
@@ -3701,6 +3703,10 @@ bool Talker::load() {
     mTextPad = mThinker->embedding({mTextPadToken});
     mCodecBos = embedding({mCodecBosToken});
     mCodecPad = embedding({mCodecPadToken});
+    if (mTextBos == nullptr || mTextEos == nullptr || mTextPad == nullptr || mCodecBos == nullptr ||
+        mCodecPad == nullptr) {
+        return false;
+    }
 
     Module::Config module_config;
     module_config.shapeMutable = false;
@@ -4338,7 +4344,11 @@ bool Talker::generateQwen3TTS(const std::string& prompt, int maxFrames, const st
                 return false;
             }
             auto cpPrefill = makeTensorInput<float>({1, 2, hiddenSize});
-            auto prefillPtr = cpPrefill->writeMap<float>();
+            auto prefillPtr = cpPrefill.get() == nullptr ? nullptr : cpPrefill->writeMap<float>();
+            if (prefillPtr == nullptr) {
+                mContext->status = LlmStatus::INTERNAL_ERROR;
+                return false;
+            }
             std::copy(talkerHidden.begin(), talkerHidden.end(), prefillPtr);
             if (!mDiskEmbedding->embedding({firstCode}, prefillPtr + hiddenSize)) {
                 mContext->status = LlmStatus::INTERNAL_ERROR;
@@ -4358,9 +4368,13 @@ bool Talker::generateQwen3TTS(const std::string& prompt, int maxFrames, const st
             frameCodes[1] = token < 0 ? 0 : token;
             for (int group = 2; group < codeGroups; ++group) {
                 auto cpStep    = makeTensorInput<float>({1, 1, hiddenSize});
-                auto stepPtr   = cpStep->writeMap<float>();
+                auto stepPtr = cpStep.get() == nullptr ? nullptr : cpStep->writeMap<float>();
+                if (stepPtr == nullptr) {
+                    mContext->status = LlmStatus::INTERNAL_ERROR;
+                    return false;
+                }
                 if (!mQwen3AudioCodePredictorEmbedding->embedding(
-                    {(group - 2) * mConfig->audio_code_predictor_vocab_size() + frameCodes[group - 1]}, stepPtr)) {
+                        {(group - 2) * mConfig->audio_code_predictor_vocab_size() + frameCodes[group - 1]}, stepPtr)) {
                     mContext->status = LlmStatus::INTERNAL_ERROR;
                     return false;
                 }
@@ -4413,6 +4427,7 @@ bool Talker::generateQwen3TTS(const std::string& prompt, int maxFrames, const st
             makeQwen3AudioCodePredictorCodecEmbeds(mDiskEmbedding.get(), mQwen3AudioCodePredictorEmbedding.get(), frameCodes,
                                               codeGroups + 1, mConfig->audio_code_predictor_vocab_size(), hiddenSize);
         if (codecFrameEmbeds.get() == nullptr) {
+            MNN_ERROR("[Error]: failed to build qwen3_tts codec frame embeddings at frame %d\n", step);
             mContext->status = LlmStatus::INTERNAL_ERROR;
             return false;
         }
@@ -4504,6 +4519,10 @@ void Talker::stepForward(int stepIdx) {
     }
 
     auto input_embeds = embedding({mContext->current_token});
+    if (input_embeds == nullptr) {
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return;
+    }
     if (stepIdx + 1 < mTalkerEmbeds.size()) {
         input_embeds = input_embeds + mTalkerEmbeds[stepIdx + 1];
     } else {

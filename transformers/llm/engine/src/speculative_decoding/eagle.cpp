@@ -97,6 +97,7 @@ EagleGeneration::DraftInfo EagleGeneration::topkGenerate(const std::vector<int>&
         inputEmbeds = draftEmbedding(inputIds);
         if(inputEmbeds == nullptr) {
             // Return empty DraftInfo - will cause generation to stop
+            mContext->status = LlmStatus::INTERNAL_ERROR;
             DraftInfo info;
             return info;
         }
@@ -141,6 +142,7 @@ EagleGeneration::DraftInfo EagleGeneration::topkGenerate(const std::vector<int>&
         inputEmbeds   = draftEmbedding(tokenTree.getIds());
         if(inputEmbeds == nullptr) {
             // Return empty DraftInfo - will cause generation to stop
+            mContext->status = LlmStatus::INTERNAL_ERROR;
             DraftInfo info;
             return info;
         }
@@ -242,6 +244,10 @@ VARPS EagleGeneration::treeDecoding(const EagleGeneration::DraftInfo& drafInfo, 
         return verifyDraft(drafInfo.draftTokens);
     }
     auto inputEmbeds   = mLlm->embedding(drafInfo.draftTokens);
+    if (inputEmbeds == nullptr) {
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return {};
+    }
     int inputLen = drafInfo.draftTokens.size();
     sequence.setAppend(inputLen);
     auto outputs = mLlm->forwardRaw(inputEmbeds, drafInfo.attentionMask, drafInfo.positionIds);
