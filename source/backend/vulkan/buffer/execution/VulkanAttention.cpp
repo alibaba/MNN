@@ -515,20 +515,13 @@ bool VulkanAttention::onClone(Backend* bn, const Op* op, VulkanBasicExecution** 
     return true;
 }
 
-ErrorCode VulkanAttention::onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
-                                    const VulkanCommandPool::Buffer* cmdBuffer) {
+ErrorCode VulkanAttention::onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
     if (!mKVCache) {
         if (mNeedKvCache) {
             return NOT_SUPPORT;
         }
         mKVCache = std::make_shared<VulkanKVCache>();
     }
-    mPrefillCmd = needsSeparateSegment(inputs) ? cmdBuffer : nullptr;
-    return encode(inputs, outputs, cmdBuffer, false);
-}
-
-ErrorCode VulkanAttention::encode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
-                                  const VulkanCommandPool::Buffer* cmdBuffer, bool reuseWorkspace) {
     MNN_ASSERT(!inputs.empty());
     MNN_ASSERT(!outputs.empty());
     auto query = inputs[0];
@@ -565,62 +558,10 @@ ErrorCode VulkanAttention::encode(const std::vector<Tensor*>& inputs, const std:
     }
 
     auto vkBn = static_cast<VulkanBackend*>(backend());
-    auto cmd = cmdBuffer->get();
-
-#ifdef ENABLE_VULKAN_TIME_PROFILE
-    auto dispatchWithProfile = [&](const char* name, const VulkanPipeline* pipeline,
-                                   const std::shared_ptr<VulkanLayout::DescriptorSet>& set, uint32_t x, uint32_t y,
-                                   uint32_t z) {
-        auto* profiler = vkBn->timeProfiler();
-        if (nullptr != profiler) {
-            VulkanTimeProfileScope scope(profiler, cmd, name, VulkanTimeProfiler::Kind::Shader);
-            pipeline->bind(cmd, set->get());
-            vkCmdDispatch(cmd, x, y, z);
-            return;
-        }
-        pipeline->bind(cmd, set->get());
-        vkCmdDispatch(cmd, x, y, z);
-    };
-#else
-    auto dispatchWithProfile = [&](const char*, const VulkanPipeline* pipeline,
-                                   const std::shared_ptr<VulkanLayout::DescriptorSet>& set, uint32_t x, uint32_t y,
-                                   uint32_t z) {
-        pipeline->bind(cmd, set->get());
-        vkCmdDispatch(cmd, x, y, z);
-    };
-#endif
-
-    if (mNeedKvCache && !mIsKVShared) {
-        MNN_ASSERT(nullptr != mUpdatePipeline);
-        MNN_ASSERT(nullptr != mUpdateSet);
-
-        // Dispatch: KV update (x=dim/4, y=keyLen, z=kvHeadNum).
-        dispatchWithProfile(mUseFP16 ? "glsl_attention_kvcache_update_FP16_comp" : "glsl_attention_kvcache_update_comp",
-                            mUpdatePipeline, mUpdateSet, UP_DIV(mHeadDim / 4, 8), mKeyLen, mKvHeadNum);
-        // NOTE: KV cache buffers may be reallocated in onBeforeExecute (descriptor set updated there), so we must not
-        // record a VkBufferMemoryBarrier with a stale VkBuffer handle here. Use a global memory barrier instead.
-        {
-            VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier,
-                                 0, nullptr, 0, nullptr);
-        }
-    }
-
-    if (mPrefillCmd) {
+    mUsePrefill = mNeedKvCache && mQueryLen > 1;
+    if (mUsePrefill) {
         constexpr int K_BLOCK = kAttentionPrefillKBlock;
-        int pastLenForPrefill = 0;
-        if (mNeedKvCache) {
-            ErrorCode code = mKVCache->peekLengths(backend()->getModuleContext().get(), pastLenForPrefill);
-            if (NO_ERROR != code) {
-                return code;
-            }
-        }
-        mPrefillTotalLen = pastLenForPrefill + mKeyLen;
         mQueryLen4 = UP_DIV(mQueryLen, 4) * 4;
-        MNN_ASSERT(mPrefillTotalLen > 0);
 
         const int64_t queryElementsI64 = (int64_t)mHeadNum * (int64_t)mHeadDim * (int64_t)mQueryLen4;
         MNN_ASSERT(queryElementsI64 > 0 && queryElementsI64 <= (int64_t)INT_MAX);
@@ -652,8 +593,8 @@ ErrorCode VulkanAttention::encode(const std::vector<Tensor*>& inputs, const std:
         const int oaccElements = (int)oaccElementsI64;
 
         // Workspace depends on the query shape and fixed K block size, not the cached prefix.
-        // Keep the recorded buffer offsets across replays. Integer tensors force FP32-sized storage.
-        if (!reuseWorkspace) {
+        // Integer tensors force FP32-sized storage even when the backend uses FP16.
+        {
             auto acquireTemp = [&](std::shared_ptr<Tensor>& t, Tensor* dev) -> bool {
                 t.reset(dev);
                 return vkBn->onAcquireBuffer(t.get(), Backend::DYNAMIC);
@@ -699,8 +640,7 @@ ErrorCode VulkanAttention::encode(const std::vector<Tensor*>& inputs, const std:
         MNN_ASSERT(nullptr != mFinalizeSet);
 
         // Bind workspace + uniform descriptor slots here (their (VkBuffer, offset) is stable across executes).
-        // Cache (cacheKey/cacheValue) and external I/O (query/mask/output) are bound in onBeforeExecute because
-        // KV cache may be reallocated by ensureCapacity().
+        // Bind external buffers in onBeforeExecute after possible KV cache growth.
         auto tqBuf = vkBn->getTensorBuffer(mTempQuery.get());
         auto qkBuf = vkBn->getTensorBuffer(mTempQKBlock.get());
         auto wBuf = vkBn->getTensorBuffer(mTempWBlock.get());
@@ -717,9 +657,6 @@ ErrorCode VulkanAttention::encode(const std::vector<Tensor*>& inputs, const std:
         mInitStateSet->writeBuffer(aBuf.first->buffer(), 2, vkBn->getTensorSize(mTempAlpha.get()), aBuf.second);
         mInitStateSet->writeBuffer(oBuf.first->buffer(), 3, vkBn->getTensorSize(mTempOAcc.get()), oBuf.second);
         mInitStateSet->writeBuffer(mParam->buffer(), 4, mParam->size());
-        auto sinks = inputs.size() > 4 ? inputs[4] : inputs[0];
-        auto sinkBuffer = vkBn->getTensorBuffer(sinks);
-        mInitStateSet->writeBuffer(sinkBuffer.first->buffer(), 5, vkBn->getTensorSize(sinks), sinkBuffer.second);
 
         mQKBlockSet->writeBuffer(qkBuf.first->buffer(), 0, vkBn->getTensorSize(mTempQKBlock.get()), qkBuf.second);
         mQKBlockSet->writeBuffer(tqBuf.first->buffer(), 1, vkBn->getTensorSize(mTempQuery.get()), tqBuf.second);
@@ -775,6 +712,70 @@ ErrorCode VulkanAttention::encode(const std::vector<Tensor*>& inputs, const std:
             mCoopQKVSet->writeBuffer(aBuf.first->buffer(), 4, vkBn->getTensorSize(mTempAlpha.get()), aBuf.second);
         }
 
+        // Release the pool allocations but keep the tensor views for execute-time barriers.
+        for (auto t : {mTempQuery.get(), mTempQKBlock.get(), mTempWBlock.get(), mTempM.get(),
+                       mTempL.get(), mTempAlpha.get(), mTempOAcc.get()}) {
+            vkBn->onReleaseBuffer(t, Backend::DYNAMIC);
+        }
+    }
+    return NO_ERROR;
+}
+
+ErrorCode VulkanAttention::onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                                    const VulkanCommandPool::Buffer* cmdBuffer) {
+    auto vkBn = static_cast<VulkanBackend*>(backend());
+    auto cmd = cmdBuffer->get();
+
+#ifdef ENABLE_VULKAN_TIME_PROFILE
+    auto dispatchWithProfile = [&](const char* name, const VulkanPipeline* pipeline,
+                                   const std::shared_ptr<VulkanLayout::DescriptorSet>& set, uint32_t x, uint32_t y,
+                                   uint32_t z) {
+        auto* profiler = vkBn->timeProfiler();
+        if (nullptr != profiler) {
+            VulkanTimeProfileScope scope(profiler, cmd, name, VulkanTimeProfiler::Kind::Shader);
+            pipeline->bind(cmd, set->get());
+            vkCmdDispatch(cmd, x, y, z);
+            return;
+        }
+        pipeline->bind(cmd, set->get());
+        vkCmdDispatch(cmd, x, y, z);
+    };
+#else
+    auto dispatchWithProfile = [&](const char*, const VulkanPipeline* pipeline,
+                                   const std::shared_ptr<VulkanLayout::DescriptorSet>& set, uint32_t x, uint32_t y,
+                                   uint32_t z) {
+        pipeline->bind(cmd, set->get());
+        vkCmdDispatch(cmd, x, y, z);
+    };
+#endif
+
+    if (mNeedKvCache && !mIsKVShared) {
+        MNN_ASSERT(nullptr != mUpdatePipeline);
+        MNN_ASSERT(nullptr != mUpdateSet);
+
+        // Dispatch: KV update (x=dim/4, y=keyLen, z=kvHeadNum).
+        dispatchWithProfile(mUseFP16 ? "glsl_attention_kvcache_update_FP16_comp" : "glsl_attention_kvcache_update_comp",
+                            mUpdatePipeline, mUpdateSet, UP_DIV(mHeadDim / 4, 8), mKeyLen, mKvHeadNum);
+        {
+            VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier,
+                                 0, nullptr, 0, nullptr);
+        }
+    }
+
+    if (mUsePrefill) {
+        constexpr int K_BLOCK = kAttentionPrefillKBlock;
+        auto tqBuf = vkBn->getTensorBuffer(mTempQuery.get());
+        auto qkBuf = vkBn->getTensorBuffer(mTempQKBlock.get());
+        auto wBuf = vkBn->getTensorBuffer(mTempWBlock.get());
+        auto mBuf = vkBn->getTensorBuffer(mTempM.get());
+        auto lBuf = vkBn->getTensorBuffer(mTempL.get());
+        auto aBuf = vkBn->getTensorBuffer(mTempAlpha.get());
+        auto oBuf = vkBn->getTensorBuffer(mTempOAcc.get());
+
         // 1) Rearrange Q to packed-D Qtmp: (x=qLen4, y=headDim/4, z=headNum)
         dispatchWithProfile(mUseFP16 ? "glsl_attention_prefill_rearrange_q_FP16_comp" : "glsl_attention_prefill_rearrange_q_comp",
                             mRearrangeQPipeline, mRearrangeQSet, UP_DIV(mQueryLen4, 8), UP_DIV(mHeadDim / 4, 8), mHeadNum);
@@ -805,13 +806,13 @@ ErrorCode VulkanAttention::encode(const std::vector<Tensor*>& inputs, const std:
             if (nullptr != profiler) {
                 VulkanTimeProfileScope scope(profiler, cmd, name, VulkanTimeProfiler::Kind::Shader);
                 pipeline->bind(cmd, set->get());
-                vkCmdPushConstants(cmd, pipeline->layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, pcSize, pcData);
+                vkCmdPushConstants(cmd, pipeline->layout(), VK_SHADER_STAGE_ALL, 0, pcSize, pcData);
                 vkCmdDispatch(cmd, x, y, z);
                 return;
             }
 #endif
             pipeline->bind(cmd, set->get());
-            vkCmdPushConstants(cmd, pipeline->layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, pcSize, pcData);
+            vkCmdPushConstants(cmd, pipeline->layout(), VK_SHADER_STAGE_ALL, 0, pcSize, pcData);
             vkCmdDispatch(cmd, x, y, z);
         };
 
@@ -927,20 +928,10 @@ ErrorCode VulkanAttention::encode(const std::vector<Tensor*>& inputs, const std:
         dispatchWithProfile(mUseFP16 ? "glsl_attention_prefill_kblock_finalize_FP16_comp" : "glsl_attention_prefill_kblock_finalize_comp",
                             mFinalizePipeline, mFinalizeSet, UP_DIV((uint32_t)(mHeadDim / 4), 8),
                             UP_DIV((uint32_t)UP_DIV(mQueryLen, 2), 8), (uint32_t)mHeadNum);
-
-        if (!reuseWorkspace) {
-            for (auto t : {mTempQuery.get(), mTempQKBlock.get(), mTempWBlock.get(), mTempM.get(),
-                           mTempL.get(), mTempAlpha.get(), mTempOAcc.get()}) {
-                vkBn->onReleaseBuffer(t, Backend::DYNAMIC);
-            }
-        }
         return NO_ERROR;
     }
 
     // Decode (or kv_cache disabled): keep fused shader.
-    mQueryLen4 = 0;
-    mPrefillTotalLen = 0;
-
     if (mNeedKvCache) {
         const bool useDecodeQ1Subgroup =
             inputs.size() < 5 && (mQueryLen == 1) && (nullptr != mDecodeQ1SubgroupPipeline) &&
@@ -1100,17 +1091,9 @@ ErrorCode VulkanAttention::onBeforeExecute(const std::vector<Tensor*>& inputs, c
         mUpdateSet->writeBuffer(mParam->buffer(), 4, mParam->size());
     }
 
-    if (mPrefillCmd) {
-        // K-block lengths are push constants. Equal input shapes can still have different KV lengths.
-        if (totalLenForCompute != mPrefillTotalLen) {
-            mPrefillCmd->begin(0);
-            barrierInputs(inputs, mPrefillCmd);
-            auto code = encode(inputs, outputs, mPrefillCmd, true);
-            mPrefillCmd->end();
-            if (code != NO_ERROR) {
-                return code;
-            }
-        }
+    if (mUsePrefill) {
+        // K-block lengths can change even when the input shapes stay the same.
+        mPrefillTotalLen = totalLenForCompute;
         MNN_ASSERT(mQueryLen4 == UP_DIV(mQueryLen, 4) * 4);
         auto sinks = inputs.size() > 4 ? inputs[4] : inputs[0];
         auto sinkBuffer = vkBn->getTensorBuffer(sinks);
@@ -1138,7 +1121,7 @@ ErrorCode VulkanAttention::onBeforeExecute(const std::vector<Tensor*>& inputs, c
         mFinalizeSet->writeBuffer(outBuf.first->buffer(), 0, vkBn->getTensorSize(output), outBuf.second);
 
         // Bind coop matrix external buffers that may change between executes (cacheKey, cacheValue, mask).
-        // Workspace buffers (qk, query, w, oAcc, alpha) were already bound in onEncode.
+        // Workspace buffers (qk, query, w, oAcc, alpha) were already bound during resize.
         if (mUseCoopMat && mCoopQKSet && mCoopQKVSet) {
             // Coop QK set: binding 2=cacheKey, 3=mask
             mCoopQKSet->writeBuffer(cacheKeyBuf->buffer(), 2, cacheKeySize, cacheKeyOffset);
