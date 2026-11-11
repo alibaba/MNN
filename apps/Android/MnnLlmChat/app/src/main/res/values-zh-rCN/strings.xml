@@ -701,4 +701,10 @@
     <string name="benchmark_energy_whole_device_energy">整机能耗</string>
     <string name="benchmark_energy_whole_device_power">整机功率</string>
     <string name="benchmark_energy_detail_input_tokens">配置输入 token</string>
+    <string name="add_local_models_pick_folder">选择文件夹导入</string>
+    <string name="add_local_models_drop_in_hint">也可以用任意文件管理器把模型文件夹复制到 %1$s，启动时会自动扫描，无需 adb，应用也不会再复制一份。</string>
+    <string name="import_local_model_progress">正在导入 %1$s：%2$s</string>
+    <string name="import_local_model_done">已导入 %1$d 个模型</string>
+    <string name="import_local_model_failed">导入失败：%1$s</string>
+    <string name="import_local_model_none">没有找到模型文件夹。模型文件夹内必须包含 config.json。</string>
 </resources>
