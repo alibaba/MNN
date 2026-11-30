@@ -5,6 +5,14 @@ plugins {
 }
 
 def enableFirebase = (project.findProperty("ENABLE_FIREBASE")?.toString()?.toBoolean() ?: false)
+// Comma-separated SOC_MODEL whitelist for the Hexagon backend. Empty means "every SoC with a
+// packaged DSP skeleton", i.e. the normal release behaviour. Set it for a test build that should
+// only offer the Hexagon backend on specific chips, e.g. -PHEXAGON_ALLOWED_SOCS=SM8850.
+def hexagonAllowedSocs = (project.findProperty("HEXAGON_ALLOWED_SOCS")?.toString() ?: "")
+        .split(",").collect { it.trim() }.findAll { it }.join(",")
+// Optional extra applicationId suffix for a side-by-side test build, e.g.
+// -PAPP_ID_SUFFIX=.hexsoc. Empty for normal builds, so published artifacts are unaffected.
+def appIdSuffix = (project.findProperty("APP_ID_SUFFIX")?.toString() ?: "").trim()
 def hasGoogleServicesConfig = [
         file("$projectDir/google-services.json"),
         file("$projectDir/src/googleplay/google-services.json"),
@@ -69,9 +77,10 @@ android {
         applicationId "com.alibaba.mnnllm.android"
         minSdk 26
         targetSdk 36
-        versionCode 850
+        versionCode 851
         versionName "0.8.5"
         buildConfigField "boolean", "ENABLE_FIREBASE", enableFirebase ? "true" : "false"
+        buildConfigField "String", "HEXAGON_ALLOWED_SOCS", "\"${hexagonAllowedSocs}\""
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild {
             cmake {
@@ -123,7 +132,7 @@ android {
                 if (System.getenv("KEYSTORE_FILE")) {
                     signingConfig signingConfigs.release
                 }
-                applicationIdSuffix ".release"
+                applicationIdSuffix ".release" + appIdSuffix
             }
         }
     }

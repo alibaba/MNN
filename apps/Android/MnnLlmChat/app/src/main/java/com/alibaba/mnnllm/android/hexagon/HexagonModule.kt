@@ -6,6 +6,7 @@ import android.content.Context
 import android.os.Build
 import android.system.Os
 import android.util.Log
+import com.alibaba.mnnllm.android.BuildConfig
 import java.io.File
 
 /**
@@ -19,6 +20,38 @@ import java.io.File
  * DSP skeleton (libMNN_htpops_skelV*.so). Both are packaged into the app native library dir, so we
  * only need to point ADSP_LIBRARY_PATH / LD_LIBRARY_PATH at it before a DSP session is opened.
  */
+/**
+ * Pure parsing/host checks for the Hexagon backend's SoC gating, kept out of the Android-dependent
+ * parts so it can be unit tested without a device or a packaged native library.
+ */
+internal object HexagonSocPolicy {
+
+    /** SOC_MODEL -> Hexagon arch. The HTP backend needs FP16 HMX, i.e. Hexagon v73+ (8 Gen2+). */
+    private val sSupportedSoc = hashMapOf<String, String>().apply {
+        put("SM8850", "V81")
+        put("SM8750", "V79")
+        put("SM8650", "V75")
+        put("SM8550", "V73")
+    }
+
+    /** Hexagon arch for a SOC_MODEL, or null when the chip has no supported HTP target. */
+    fun archFor(soc: String?): String? = soc?.let { sSupportedSoc[it] }
+
+    /**
+     * Parses the HEXAGON_ALLOWED_SOCS build property. An empty result means "no extra restriction",
+     * which is the normal release behaviour.
+     */
+    fun parseAllowedSocs(raw: String): Set<String> =
+        raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+
+    /**
+     * Whether a build with the given whitelist may offer Hexagon on [soc]. An empty whitelist allows
+     * every supported chip; a non-empty one restricts the backend to exactly those chips.
+     */
+    fun isAllowedByBuild(soc: String, allowed: Set<String>): Boolean =
+        allowed.isEmpty() || soc in allowed
+}
+
 object HexagonModule {
     private const val TAG = "HexagonModule"
     private const val STUB_LIB = "libMNN_htpops.so"
@@ -32,11 +65,18 @@ object HexagonModule {
     private var prepared = false
 
     // SOC_MODEL -> Hexagon arch. The HTP backend needs FP16 HMX, i.e. Hexagon v73+ (8 Gen2+).
-    private val sSupportedSoc = hashMapOf<String, String>().apply {
-        put("SM8850", "V81")
-        put("SM8750", "V79")
-        put("SM8650", "V75")
-        put("SM8550", "V73")
+    private val sAllowedSocs: Set<String> = HexagonSocPolicy.parseAllowedSocs(BuildConfig.HEXAGON_ALLOWED_SOCS)
+
+    private fun isAllowedByBuild(soc: String): Boolean =
+        HexagonSocPolicy.isAllowedByBuild(soc, sAllowedSocs)
+
+    /** Hexagon arch for the current SoC, or null when this build/device cannot use Hexagon. */
+    private fun currentArch(): String? {
+        val soc = getSocModel() ?: return null
+        if (!isAllowedByBuild(soc)) {
+            return null
+        }
+        return HexagonSocPolicy.archFor(soc)
     }
 
     private fun getSocModel(): String? {
@@ -56,9 +96,10 @@ object HexagonModule {
      * every arch's skel, and offering "hexagon" without the matching skel would fail at dlopen time.
      */
     fun deviceSupported(context: Context): Boolean {
-        val soc = getSocModel()
-        val arch = soc?.let { sSupportedSoc[it] }
-        if (soc == null || arch == null) {
+        val soc = getSocModel() ?: return false
+        val arch = currentArch()
+        if (arch == null) {
+            Log.i(TAG, "SoC $soc not eligible for Hexagon in this build ($sAllowedSocs), disabled")
             return false
         }
         val libDir = nativeLibDir(context)
