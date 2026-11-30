@@ -36,6 +36,9 @@ import {
 import { MediaService } from '../../services/MediaService';
 import { AudioPlaybackService } from '../../services/AudioPlaybackService';
 import { ReasoningParser } from '../../services/ReasoningParser';
+import { AgentRunner } from '../../services/agent/AgentRunner';
+import { AgentStore } from '../../services/agent/AgentStore';
+import { ToolStep } from '../../services/agent/AgentTypes';
 import { SplitFileMerger } from '../../services/SplitFileMerger';
 import { VideoFrameExtractor } from '../../services/VideoFrameExtractor';
 import { VoiceRecorderService } from '../../services/VoiceRecorderService';
@@ -44,6 +47,7 @@ import { VoiceChatCallbacks, VoiceChatService } from '../../services/VoiceChatSe
 import { TtsService } from '../../services/TtsService';
 import {
   ACTIVE_MODEL_ID_KEY,
+  APP_AGENT_MODE_KEY,
   APP_AUDIO_REPLY_KEY,
   APP_LIVE_AUDIO_KEY,
   APP_SHOW_METRICS_KEY,
@@ -93,6 +97,7 @@ export struct ChatPage {
   @State private voiceRecognizing: boolean = false;
   @StorageLink('showMetrics') private showMetrics: boolean = true;
   @StorageLink('audioReply') private audioReply: boolean = false;
+  @StorageLink('agentMode') private agentMode: boolean = false;
   @StorageLink('liveAudio') private liveAudio: boolean = true;
   @State private voiceChatOn: boolean = false;
   @State private voiceChatState: string = '';
@@ -207,6 +212,7 @@ export struct ChatPage {
     AppInitializer.initialize(context).then(async () => {
       this.showMetrics = await SettingsStore.getInstance().getBoolean(APP_SHOW_METRICS_KEY, true);
       this.audioReply = await SettingsStore.getInstance().getBoolean(APP_AUDIO_REPLY_KEY, false);
+      this.agentMode = await SettingsStore.getInstance().getBoolean(APP_AGENT_MODE_KEY, false);
       this.liveAudio = await SettingsStore.getInstance().getBoolean(APP_LIVE_AUDIO_KEY, true);
       this.initialized = true;
       await this.restoreInitialSession();
@@ -260,6 +266,7 @@ export struct ChatPage {
       message.reasoning = record.reasoningContent;
       message.metrics = record.metrics;
       message.attachments = await AttachmentRepository.getInstance().getForMessage(record.id);
+      message.toolSteps = await AgentStore.getInstance().loadToolSteps(record.id);
       for (let ai = 0; ai < message.attachments.length; ai++) {
         const attachment = message.attachments[ai];
         if (attachment.mediaType === 'image') {
@@ -727,6 +734,142 @@ export struct ChatPage {
     }
   }
 
+  // Agent mode: multi-pass tool-calling loop (iOS PR#5132). Mirrors runInference
+  // setup but delegates the pass loop to AgentRunner.
+  private async runAgentInference(input: string, attachments: AttachmentRecord[],
+    onDone?: (answer: string) => void): Promise<void> {
+    if ((!input && attachments.length === 0) || !this.isModelReady || this.isGenerating || !this.currentSessionId) {
+      return;
+    }
+    this.isGenerating = true;
+    this.error = '';
+    this.metrics = '';
+    this.stopRequested = false;
+    this.streamingAnswer = '';
+    const requestId = GenerationCoordinator.getInstance().createRequestId('agent');
+    this.activeRequestId = requestId;
+    const displayInput = input || tr('已发送附件');
+    const nativeInput = MediaService.getInstance().buildPrompt(attachments, input);
+    let assistantRecord = new ChatMessageRecord();
+    let assistantMessage: ChatMessageView | undefined;
+    try {
+      const userRecord = await ChatRepository.getInstance().addMessage(
+        this.currentSessionId, MessageRole.USER, displayInput
+      );
+      userRecord.rawContent = nativeInput;
+      userRecord.displayContent = displayInput;
+      await ChatRepository.getInstance().updateMessage(userRecord);
+      await AttachmentRepository.getInstance().save(userRecord.id, attachments);
+      const userMessage = new ChatMessageView(
+        this.nextMessageId++, userRecord.id, userRecord.role, userRecord.displayContent, userRecord.state
+      );
+      userMessage.rawContent = nativeInput;
+      userMessage.attachments = attachments;
+      this.messages.push(userMessage);
+      const historyRecords = await ChatRepository.getInstance().getMessages(this.currentSessionId);
+      assistantRecord = await ChatRepository.getInstance().addMessage(
+        this.currentSessionId, MessageRole.ASSISTANT, '', GenerationState.GENERATING
+      );
+      assistantMessage = new ChatMessageView(
+        this.nextMessageId++, assistantRecord.id, assistantRecord.role, '', assistantRecord.state
+      );
+      this.messages.push(assistantMessage);
+      this.messages = this.messages.slice();
+      this.prompt = '';
+      this.pendingAttachments = [];
+      this.scrollToBottom();
+      if (!this.nativeTarget) {
+        throw new Error(tr('模型尚未准备完成'));
+      }
+      const target = this.nativeTarget;
+      // Prior turns only (drop the just-added user record); system prompt is per-pass.
+      const priorRecords = historyRecords.slice(0, historyRecords.length - 1);
+      const history: NativeChatMessage[] = this.buildNativeHistory(priorRecords).slice(1);
+      const outcome = await AgentRunner.run(input, history, {
+        generate: (messages: NativeChatMessage[], onChunk: (chunk: string) => void): Promise<NativeGenerateResult> => {
+          const req: NativeGenerateRequest = {
+            requestId: requestId,
+            messages: messages,
+            maxTokens: this.runtimeSettings.maxTokens
+          };
+          return GenerationCoordinator.getInstance().generate(target, req, onChunk);
+        },
+        isCurrent: (): boolean => requestId === this.activeRequestId && !this.stopRequested,
+        show: (answer: string, thinking: string, steps: ToolStep[]): void => {
+          if (requestId !== this.activeRequestId || !assistantMessage) {
+            return;
+          }
+          assistantMessage.content = answer;
+          assistantMessage.reasoning = thinking;
+          assistantMessage.toolSteps = steps.slice();
+          assistantMessage.isThinking = false;
+          this.messages = this.messages.slice();
+          if (this.followsLatest) {
+            this.scrollToBottom();
+          }
+        }
+      });
+      if (requestId !== this.activeRequestId) {
+        if (onDone) {
+          onDone('');
+        }
+        return;
+      }
+      const am = assistantMessage;
+      am.rawContent = outcome.answer;
+      am.content = outcome.answer || (outcome.stopped ? tr('已停止生成') : tr('模型未生成文本'));
+      am.reasoning = outcome.thinking;
+      am.toolSteps = outcome.steps;
+      am.isThinking = false;
+      am.state = outcome.stopped ? GenerationState.CANCELED : GenerationState.COMPLETE;
+      if (outcome.lastResult) {
+        am.metrics.firstTokenMs = outcome.lastResult.firstTokenMs;
+        am.metrics.promptTokens = outcome.lastResult.promptTokens;
+        am.metrics.generatedTokens = outcome.lastResult.generatedTokens;
+        am.metrics.prefillMs = outcome.lastResult.prefillMs;
+        am.metrics.decodeMs = outcome.lastResult.decodeMs;
+        am.metrics.totalMs = outcome.lastResult.totalMs;
+      }
+      assistantRecord.rawContent = am.rawContent;
+      assistantRecord.displayContent = am.content;
+      assistantRecord.reasoningContent = am.reasoning;
+      assistantRecord.state = am.state;
+      assistantRecord.metrics = am.metrics;
+      await ChatRepository.getInstance().updateMessage(assistantRecord);
+      await AgentStore.getInstance().saveToolSteps(assistantRecord.id, outcome.steps);
+      this.messages = this.messages.slice();
+      setTimeout(() => {
+        if (this.followsLatest) {
+          this.scrollToBottom();
+        }
+      }, 0);
+      if (onDone) {
+        onDone(am.content);
+      }
+    } catch (error) {
+      if (onDone) {
+        onDone('');
+      }
+      if (requestId !== this.activeRequestId) {
+        return;
+      }
+      this.error = (error as Error).message;
+      if (assistantMessage) {
+        assistantMessage.content = tr('生成失败');
+        assistantMessage.state = GenerationState.FAILED;
+        this.messages = this.messages.slice();
+      }
+      if (assistantRecord.id) {
+        assistantRecord.displayContent = tr('生成失败');
+        assistantRecord.state = GenerationState.FAILED;
+        await ChatRepository.getInstance().updateMessage(assistantRecord);
+      }
+    } finally {
+      this.isGenerating = false;
+      this.streamingAnswer = '';
+    }
+  }
+
   private async runInference(onDone?: (answer: string) => void): Promise<void> {
     const input = this.prompt.trim();
     const attachments = this.pendingAttachments.slice();
@@ -735,6 +878,10 @@ export struct ChatPage {
     }
     if (this.modelCapabilities.diffusion) {
       await this.runDiffusion(input);
+      return;
+    }
+    if (this.agentMode) {
+      await this.runAgentInference(input, attachments, onDone);
       return;
     }
     // Set before the (slow) video frame extraction so the send button cannot double-fire.
@@ -1157,6 +1304,13 @@ export struct ChatPage {
   private toggleAudioReply(): void {
     this.audioReply = !this.audioReply;
     SettingsStore.getInstance().putBoolean(APP_AUDIO_REPLY_KEY, this.audioReply).catch((error: Error) => {
+      this.error = error.message;
+    });
+  }
+
+  private toggleAgentMode(): void {
+    this.agentMode = !this.agentMode;
+    SettingsStore.getInstance().putBoolean(APP_AGENT_MODE_KEY, this.agentMode).catch((error: Error) => {
       this.error = error.message;
     });
   }
@@ -1632,6 +1786,26 @@ export struct ChatPage {
               })
               .enabled(this.isModelReady && !this.isGenerating)
               .onClick(() => this.toggleAudioReply())
+            }
+            if (!this.modelCapabilities.diffusion) {
+              // Agent-mode quick toggle (tool-calling loop), mirroring iOS PR#5132.
+              Row({ space: 6 }) {
+                Text('🤖')
+                  .fontSize(13)
+                Text(tr('智能体'))
+                  .fontSize(13)
+                  .fontColor(this.agentMode ? $r('app.color.chip_text') : $r('app.color.text_secondary'))
+              }
+              .height(36)
+              .padding({ left: 12, right: 12 })
+              .borderRadius(18)
+              .backgroundColor(this.agentMode ? $r('app.color.brand_tint') : Color.Transparent)
+              .border({
+                width: 1,
+                color: this.agentMode ? $r('app.color.brand') : $r('app.color.divider')
+              })
+              .enabled(this.isModelReady && !this.isGenerating)
+              .onClick(() => this.toggleAgentMode())
             }
             if (!this.modelCapabilities.diffusion) {
               // Thinking-mode quick toggle, mirroring Android's btn_toggle_thinking pill.

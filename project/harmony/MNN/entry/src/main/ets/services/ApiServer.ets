@@ -14,6 +14,16 @@ import {
 } from './GenerationCoordinator';
 import { SettingsStore } from './SettingsStore';
 import { BackgroundTaskKeeper } from './BackgroundTaskKeeper';
+import { AgentRunner } from './agent/AgentRunner';
+import { ToolStep } from './agent/AgentTypes';
+
+interface AgentStepDoc {
+  kind: string;
+  title: string;
+  detail: string;
+  status: string;
+  result: string;
+}
 
 const API_TOKEN_KEY: string = 'local_api_token';
 export const API_BIND_ALL_KEY: string = 'local_api_bind_all';
@@ -391,6 +401,60 @@ export class ApiServer {
         await this.sendAndClose(client, this.httpResponse(200, 'OK', body, client.origin));
       } catch (error) {
         const message = error instanceof Error ? error.message : 'native benchmark failed';
+        await this.sendAndClose(client, this.errorResponse(409, message, client.origin));
+      }
+      return;
+    }
+    if (request.method === 'POST' && request.path === '/v1/agent-test') {
+      // Deterministic agent-loop test channel (bypasses chat UI). Runs AgentRunner
+      // against the loaded model and returns the outcome + tool steps as JSON.
+      let doc: Record<string, Object>;
+      try {
+        doc = JSON.parse(request.body) as Record<string, Object>;
+      } catch (error) {
+        await this.sendAndClose(client, this.errorResponse(400, 'body must be valid JSON', client.origin));
+        return;
+      }
+      const prompt = typeof doc['prompt'] === 'string' ? doc['prompt'] as string : '';
+      if (!prompt || !this.target) {
+        await this.sendAndClose(client, this.errorResponse(400, 'prompt and loaded model required', client.origin));
+        return;
+      }
+      try {
+        const target = this.target;
+        const maxTokens = this.maxTokens;
+        const outcome = await AgentRunner.run(prompt, [], {
+          generate: (messages: NativeChatMessage[], onChunk: (chunk: string) => void): Promise<NativeGenerateResult> => {
+            const req: NativeGenerateRequest = {
+              requestId: GenerationCoordinator.getInstance().createRequestId('agent-test'),
+              messages: messages,
+              maxTokens: maxTokens
+            };
+            console.info('[agent-test] generate start msgs=' + messages.length);
+            return GenerationCoordinator.getInstance().generate(target, req, onChunk).then((r: NativeGenerateResult) => {
+              console.info('[agent-test] generate done len=' + r.text.length + ' canceled=' + r.canceled);
+              return r;
+            }, (e: Error) => {
+              console.info('[agent-test] generate ERROR ' + e.message);
+              throw e;
+            });
+          },
+          isCurrent: (): boolean => true,
+          show: (): void => {}
+        });
+        const body = JSON.stringify({
+          answer: outcome.answer,
+          thinking: outcome.thinking,
+          stopped: outcome.stopped,
+          failure: outcome.failure,
+          steps: outcome.steps.map((s: ToolStep): AgentStepDoc => {
+            const d: AgentStepDoc = { kind: s.kind, title: s.title, detail: s.detail, status: s.status, result: s.result };
+            return d;
+          })
+        });
+        await this.sendAndClose(client, this.httpResponse(200, 'OK', body, client.origin));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'agent test failed';
         await this.sendAndClose(client, this.errorResponse(409, message, client.origin));
       }
       return;

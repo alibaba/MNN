@@ -7,6 +7,8 @@ import { ImagePreviewDialog } from './ImagePreviewDialog';
 import { MetricsPanel } from './MetricsPanel';
 import { ReasoningPanel } from './ReasoningPanel';
 import { RichMessage } from './RichMessage';
+import { ToolStepsPanel } from './ToolStepsPanel';
+import { ToolStep } from '../services/agent/AgentTypes';
 
 @Observed
 export class ChatMessageView {
@@ -21,6 +23,7 @@ export class ChatMessageView {
   metrics: GenerationMetrics;
   attachments: AttachmentRecord[];
   timeLabel: string = '';
+  toolSteps: ToolStep[] = [];
 
   constructor(id: number, recordId: string, role: MessageRole, content: string,
     state: GenerationState = GenerationState.COMPLETE) {
@@ -201,6 +204,9 @@ export struct MessageBubble {
               reasoning: this.message.reasoning,
               isThinking: this.message.isThinking
             })
+          }
+          if (this.message.toolSteps.length > 0) {
+            ToolStepsPanel({ steps: this.message.toolSteps })
           }
           if (this.message.content) {
             RichMessage({ content: this.message.content })
