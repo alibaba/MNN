@@ -23,6 +23,7 @@ public:
     HiaiHclV600Runtime(const HiaiHclV600Runtime&) = delete;
     HiaiHclV600Runtime& operator=(const HiaiHclV600Runtime&) = delete;
 
+    bool loadCachedModel(const std::string& cacheFile);
     bool buildAndLoad(const void* irData, size_t irSize, const std::string& modelName, bool preferFp16,
                       const std::string& cacheFile);
     bool resetModel();
