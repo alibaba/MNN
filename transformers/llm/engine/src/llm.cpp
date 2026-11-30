@@ -578,10 +578,8 @@ Llm* Llm::create_lora(const std::string& lora_path) {
     }
     auto llm = new Llm(std::make_shared<LlmConfig>(*mConfig));
     std::shared_ptr<LlmResources> adapter;
-    const bool absolute = !lora_path.empty() &&
-                          (lora_path[0] == '/' || lora_path[0] == '\\' ||
-                           (lora_path.size() > 1 && lora_path[1] == ':'));
-    const auto adapterPath = !absolute && !mConfig->resources_ ? mConfig->base_dir_ + lora_path : lora_path;
+    const bool qualified = LlmConfig::isQualifiedPath(lora_path);
+    const auto adapterPath = !qualified && !mConfig->resources_ ? mConfig->base_dir_ + lora_path : lora_path;
     if (tryOpenLlmFile(adapterPath, adapter)) {
         if (!adapter || !adapter->resource("lora.mnn").valid()) {
             MNN_ERROR("Invalid LoRA package.\n");
@@ -613,7 +611,11 @@ Llm* Llm::create_lora(const std::string& lora_path) {
         llm->mConfig->resources_ = std::move(resources);
         llm->set_config("{\"use_mmap\": false, \"use_cached_mmap\": false}");
     } else {
-        llm->set_config("{\"llm_model\": \"" + lora_path + "\", \"use_mmap\": false, \"use_cached_mmap\": false}");
+        ujson::json patch = ujson::json::object();
+        patch["llm_model"] = lora_path;
+        patch["use_mmap"] = false;
+        patch["use_cached_mmap"] = false;
+        llm->set_config(patch.dump());
     }
     llm->mBaseModule = mModule;
     auto res = llm->load();

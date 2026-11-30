@@ -23,6 +23,7 @@ public:
     ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     bool onClone(Backend* backend, const Op* op, Execution** dst) override;
+    bool cloneDenseGateUp(Backend* backend, bool rawOutputs, Execution** dst);
 
 private:
     struct Resource;
@@ -37,6 +38,7 @@ private:
     int mInputMode = 0;
     bool mFuseSwiGLU = false;
     bool mDenseGateUp = false;
+    bool mDenseRawOutputs = false;
     int mRouteWeight = 0;
     float mRouteEps = 0.0f;
     float mRouteScale = 1.0f;

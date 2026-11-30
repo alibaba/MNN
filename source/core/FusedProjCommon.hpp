@@ -202,6 +202,45 @@ inline bool compositeEnvelopeOk(const Op* op, size_t numInputs, size_t numOutput
     return nativeEnvelopeOk(op, numInputs, numOutputs) && allMembersAre1x1(op) && membersIntQuantOk(op);
 }
 
+inline bool convChannelsCompatible(const Convolution2DCommon* t, const Convolution2DCommon* s) {
+    return t->inputCount() == s->inputCount() && t->outputCount() == s->outputCount() && t->group() == s->group();
+}
+
+inline bool convGeometryCompatible(const Convolution2DCommon* t, const Convolution2DCommon* s) {
+    return t->kernelX() == s->kernelX() && t->kernelY() == s->kernelY() &&
+           t->strideX() == s->strideX() && t->strideY() == s->strideY() &&
+           t->dilateX() == s->dilateX() && t->dilateY() == s->dilateY() &&
+           t->padX() == s->padX() && t->padY() == s->padY();
+}
+
+inline bool convActivationCompatible(const Convolution2DCommon* t, const Convolution2DCommon* s) {
+    return t->relu() == s->relu() && t->relu6() == s->relu6() && t->hasOutputShape() == s->hasOutputShape();
+}
+
+inline bool convQuantCompatible(const Convolution2D* t, const Convolution2D* s) {
+    auto qt = t->quanParameter();
+    auto qs = s->quanParameter();
+    if ((nullptr == qt) != (nullptr == qs)) {
+        return false;
+    }
+    if (nullptr == qt) {
+        return true;
+    }
+    return qt->type() == qs->type() && qt->aMaxOrBits() == qs->aMaxOrBits() && qt->aMin() == qs->aMin() &&
+           qt->readType() == qs->readType() && qt->shapeInt32() == qs->shapeInt32() &&
+           qt->has_scaleInt() == qs->has_scaleInt() && qt->scaleStorage() == qs->scaleStorage();
+}
+
+inline bool convCloneCompatible(const Convolution2D* target, const Convolution2D* source) {
+    auto ct = target ? target->common() : nullptr;
+    auto cs = source ? source->common() : nullptr;
+    if (nullptr == ct || nullptr == cs) {
+        return false;
+    }
+    return convChannelsCompatible(ct, cs) && convGeometryCompatible(ct, cs) &&
+           convActivationCompatible(ct, cs) && convQuantCompatible(target, source);
+}
+
 } // namespace FusedProjCommon
 } // namespace MNN
 

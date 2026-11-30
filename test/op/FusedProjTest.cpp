@@ -299,6 +299,92 @@ public:
 };
 MNNTestSuiteRegister(FusedProjCPUBaseCloneTest, "op/fused_proj_cpu_base_clone");
 
+// Dense gate/up (CPUIndexedLinear) base shared by a split-LoRA unfold: the
+// adapter keeps the same two convs but clears act_silu_mul and reads raw
+// gate/up on two outputs. The clone must share the packed bank and emit the
+// raw projections, not fold SwiGLU into the gate slot.
+static std::vector<int8_t> makeDenseGateUpModel(int seed, bool fused) {
+    const int ic = 128;
+    auto x = _Input({2, ic, 1, 1}, NC4HW4);
+    x->setName("x");
+    std::unique_ptr<OpT> op(new OpT);
+    op->type = OpType_FusedLinear;
+    op->name = "dense_gateup";
+    op->main.type = OpParameter_FusedLinearParam;
+    op->main.value = new FusedLinearParamT;
+    op->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
+    auto param = op->main.AsFusedLinearParam();
+    param->act_silu_mul = fused;
+    param->convs.push_back(makeConv(ic, 64, seed));
+    param->convs.push_back(makeConv(ic, 64, seed + 1));
+    auto expr = Expr::create(std::move(op), {x}, fused ? 1 : 2);
+    auto y0 = Variable::create(expr, 0);
+    y0->setName("y0");
+    if (fused) {
+        return Variable::save({y0});
+    }
+    auto y1 = Variable::create(expr, 1);
+    y1->setName("y1");
+    return Variable::save({y0, y1});
+}
+
+class FusedDenseGateUpRawCloneTest : public MNNTestCase {
+public:
+    virtual bool run(int precision) {
+        const int ic = 128, oc = 64;
+        auto baseBuffer = makeDenseGateUpModel(1, true);
+        auto adapterBuffer = makeDenseGateUpModel(1, false);
+        BackendConfig backendConfig;
+        backendConfig.precision = static_cast<BackendConfig::PrecisionMode>(precision);
+        backendConfig.memory = BackendConfig::Memory_Low;
+        ScheduleConfig scheduleConfig;
+        scheduleConfig.type = MNN_FORWARD_CPU;
+        scheduleConfig.backendConfig = &backendConfig;
+        scheduleConfig.numThread = 1;
+        std::shared_ptr<Executor::RuntimeManager> runtime(
+            Executor::RuntimeManager::createRuntimeManager(scheduleConfig), Executor::RuntimeManager::destroy);
+        Module::Config baseConfig;
+        baseConfig.rearrange = true;
+        std::shared_ptr<Module> base(Module::load({"x"}, {"y0"}, (const uint8_t*)baseBuffer.data(),
+                                                  baseBuffer.size(), runtime, &baseConfig));
+        if (!base) {
+            return false;
+        }
+        Module::Config adapterConfig;
+        adapterConfig.rearrange = true;
+        adapterConfig.base = base.get();
+        std::shared_ptr<Module> adapter(Module::load({"x"}, {"y0", "y1"}, (const uint8_t*)adapterBuffer.data(),
+                                                     adapterBuffer.size(), runtime, &adapterConfig));
+        if (!adapter) {
+            return false;
+        }
+        auto gateConv = makeConv(ic, oc, 1);
+        auto upConv = makeConv(ic, oc, 2);
+        bool ok = true;
+        for (int seq : {1, 5}) {
+            std::vector<float> xData(seq * ic);
+            for (int i = 0; i < seq * ic; ++i) {
+                xData[i] = (float)((i % 11) - 5) * 0.13f;
+            }
+            auto x = _Input({seq, ic, 1, 1}, NC4HW4);
+            auto xC4 = packC4(xData, seq, ic);
+            ::memcpy(x->writeMap<float>(), xC4.data(), xC4.size() * sizeof(float));
+            x->unMap();
+            auto outputs = adapter->onForward({x});
+            if (outputs.size() != 2) {
+                return false;
+            }
+            std::vector<float> gate, up;
+            convRef(xData, gateConv->weight, gateConv->bias, gate, seq, ic, oc);
+            convRef(xData, upConv->weight, upConv->bias, up, seq, ic, oc);
+            ok = ok && checkOut(outputs[0], gate, seq, oc, "dense_raw_gate");
+            ok = ok && checkOut(outputs[1], up, seq, oc, "dense_raw_up");
+        }
+        return ok;
+    }
+};
+MNNTestSuiteRegister(FusedDenseGateUpRawCloneTest, "op/fused_dense_gateup_raw_clone");
+
 // Folded LN with external gamma/beta under a reused mmap weight cache: the
 // second load creates from the original op (gamma empty) and rearrange clones
 // the composite onto the repacked op, so the clone must not rebuild its LN.

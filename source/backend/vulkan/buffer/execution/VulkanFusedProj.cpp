@@ -54,6 +54,67 @@ VulkanFusedProj::VulkanFusedProj(const Op* op, Backend* backend) : VulkanBasicEx
     }
 }
 
+VulkanFusedProj::VulkanFusedProj(const Op* op, Backend* backend,
+                                 std::vector<std::shared_ptr<BufferStorage>> convOps,
+                                 std::shared_ptr<BufferStorage> mulSiluOp,
+                                 std::shared_ptr<BufferStorage> layerNormOp)
+    : VulkanBasicExecution(backend) {
+    mParam      = op->main_as_FusedLinearParam();
+    mIsGateUp   = mParam->act_silu_mul();
+    mHasLn      = mParam->has_ln() && mParam->ln() != nullptr;
+    mNumConvs   = (int)mParam->convs()->size();
+    mNumProjOut = mIsGateUp ? 1 : mNumConvs;
+    mConvOps    = std::move(convOps);
+    mMulSiluOp  = std::move(mulSiluOp);
+    mLayerNormOp = std::move(layerNormOp);
+}
+
+bool VulkanFusedProj::onClone(Backend* bn, const Op* op, VulkanBasicExecution** dst) {
+    if (!mValid || (int)mConvs.size() != mNumConvs) {
+        return false;
+    }
+    auto param = op->main_as_FusedLinearParam();
+    if (param == nullptr || param->convs() == nullptr || (int)param->convs()->size() != mNumConvs) {
+        return false;
+    }
+    const bool gateUp = param->act_silu_mul();
+    const bool hasLn = param->has_ln() && param->ln() != nullptr;
+    if ((gateUp && mMulSiluOp == nullptr) || (hasLn && mLayerNormOp == nullptr)) {
+        return false;
+    }
+    for (int i = 0; i < mNumConvs; ++i) {
+        auto target = param->convs()->GetAs<Convolution2D>(i);
+        auto source = FusedProjCommon::opOf(mConvOps[i])->main_as_Convolution2D();
+        if (!FusedProjCommon::convCloneCompatible(target, source)) {
+            return false;
+        }
+    }
+    if (dst == nullptr) {
+        for (int i = 0; i < mNumConvs; ++i) {
+            if (!mConvs[i]->onClone(bn, FusedProjCommon::opOf(mConvOps[i]), nullptr)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (bn == nullptr || bn->type() != MNN_FORWARD_VULKAN ||
+        &static_cast<VulkanBackend*>(bn)->getDevice() != &static_cast<VulkanBackend*>(backend())->getDevice()) {
+        return false;
+    }
+    std::unique_ptr<VulkanFusedProj> clone(
+        new VulkanFusedProj(op, bn, mConvOps, gateUp ? mMulSiluOp : nullptr, hasLn ? mLayerNormOp : nullptr));
+    clone->mConvs.resize(mNumConvs);
+    for (int i = 0; i < mNumConvs; ++i) {
+        VulkanBasicExecution* child = nullptr;
+        if (!mConvs[i]->onClone(bn, FusedProjCommon::opOf(mConvOps[i]), &child) || child == nullptr) {
+            return false;
+        }
+        clone->mConvs[i].reset(child);
+    }
+    *dst = clone.release();
+    return true;
+}
+
 // Create the member convs — and thus load the folded weights — up front, so the
 // weights are uploaded exactly once per session.
 bool VulkanFusedProj::_createConvs(Backend* backend) {
