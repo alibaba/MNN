@@ -61,6 +61,7 @@ include_directories(${NATIVERENDER_ROOT_PATH}
                     ${NATIVERENDER_ROOT_PATH}/include
                     ${MNN_ROOT}/include
                     ${MNN_ROOT}/source
+                    ${MNN_ROOT}/express
                     ${MNN_ROOT}/schema/current
                     ${MNN_ROOT}/3rd_party
                     ${MNN_ROOT}/3rd_party/flatbuffers/include
@@ -80,5 +81,5 @@ set_source_files_properties(gemvbw_roofline.cpp PROPERTIES COMPILE_FLAGS "-O2 -m
 # standalone binaries from /data, so the app process is the CLI test channel.
 add_library(entry SHARED test.cpp llm_session.cpp llm_napi.cpp diffusion_session.cpp
             gemvbw_roofline.cpp
-            ${MNN_ROOT}/transformers/llm/engine/tools/llm_bench.cpp)
+            llm_bench_embed.cpp)
 target_link_libraries(entry PUBLIC MNN libace_napi.z.so libhilog_ndk.z.so)

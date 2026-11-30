@@ -49,8 +49,6 @@ static long curFreqKHz(int c) {
     fclose(f);
     return v;
 }
-extern "C" void MNNSetOHOSUclamp(int on);
-extern "C" void MNNSetOHOSPinMode(int m);
 static void applyUclampMaster() {
     struct sched_attr {
         uint32_t size; uint32_t sched_policy; uint64_t sched_flags;
@@ -1183,8 +1181,6 @@ extern "C" int runGemmRoofline(int M, int oc, int ic, int threads, int precision
         setQoS4();
         std::printf("master tid=%d pin cpu4\n", (int)syscall(SYS_gettid));
     }
-    MNNSetOHOSUclamp(pinMode == 4 ? 1 : 0);
-    MNNSetOHOSPinMode(pinMode == 5 ? 1 : 0);
     if (pinMode == 5) {
         pinCore(4);
         setQoS4();
