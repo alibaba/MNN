@@ -183,6 +183,19 @@ static QnnContext gContext;
 static std::mutex gQnnContextMutex;
 static std::atomic<uint32_t> gIndependentContextCount{0};
 
+static bool reportQnnBackendInitFailure(const QnnBackendOptions& options) {
+    Qnn_ErrorHandle_t status = QNN_SUCCESS;
+    if (!getQnnBackendInitFailure(&status)) {
+        return false;
+    }
+    char message[256];
+    std::snprintf(message, sizeof(message),
+                  "QNN DSP backendCreate failed (status=%llu%s); retry disabled until process exit",
+                  static_cast<unsigned long long>(status), status == QNN_SUCCESS ? ", null backend handle" : "");
+    options.report(MNN_QNN_STAGE_RUNTIME, NO_EXECUTION, message, static_cast<int64_t>(status));
+    return true;
+}
+
 static void releaseQnnContext(QnnContext& context) {
     if (context.deviceHandle != nullptr &&
         context.QnnInterface.deviceFree != nullptr) {
@@ -265,6 +278,9 @@ static bool createQnnContextForLoadedBackend(const std::string& runtimeManifestP
         return false;
     }
     *createdContext = {};
+    if (getQnnBackendInitFailure()) {
+        return false;
+    }
     if (resolvedOpPackageName != nullptr) {
         resolvedOpPackageName->clear();
     }
@@ -356,12 +372,14 @@ static bool createQnnContextForLoadedBackend(const std::string& runtimeManifestP
     // Create Backend.
     {
         const QnnBackend_Config_t** backendConfig = nullptr;
-        if ((QNN_GET_ERROR_CODE(qnnInterface.backendCreate(
-                 context.logHandle, backendConfig, &context.backendHandle)) !=
-             QNN_SUCCESS) ||
-            (context.backendHandle == nullptr)) {
-            MNN_PRINT("MNN_QNN: Failed to create the %s backend.\n",
-                      QNN::getLoadedQNNBackendName());
+        const auto status = qnnInterface.backendCreate(context.logHandle, backendConfig, &context.backendHandle);
+        if (QNN_GET_ERROR_CODE(status) != QNN_SUCCESS || context.backendHandle == nullptr) {
+            MNN_PRINT("MNN_QNN: Failed to create the %s backend, error:%llu.\n", QNN::getLoadedQNNBackendName(),
+                      static_cast<unsigned long long>(status));
+            if (QNN::getLoadedQNNBackend() == QnnBackendKind::Dsp) {
+                retainFailedQnnBackend(status, context.logHandle, context.backendHandle);
+                return false;
+            }
             releaseQnnContext(context);
             return false;
         }
@@ -494,6 +512,9 @@ static bool createQnnContext(const std::string& runtimeManifestPath = {},
     if (resolvedOpPackageName != nullptr) {
         resolvedOpPackageName->clear();
     }
+    if (getQnnBackendInitFailure()) {
+        return false;
+    }
     if (gContext.backendHandle != nullptr) {
         return true;
     }
@@ -502,6 +523,9 @@ static bool createQnnContext(const std::string& runtimeManifestPath = {},
                                          opPackageName, false, &context, resolvedOpPackageName)) {
         gContext = context;
         return true;
+    }
+    if (getQnnBackendInitFailure()) {
+        return false;
     }
     if (!allowFallback) {
         MNN_PRINT(
@@ -4089,6 +4113,9 @@ QnnRuntime* QnnRuntime::create(const Backend::Info& info) {
         return nullptr;
     }
     options->report(MNN_QNN_STAGE_RUNTIME, NO_EXECUTION, "QNN runtime initialization failed");
+    if (reportQnnBackendInitFailure(*options)) {
+        return nullptr;
+    }
     const auto* qnnOptions = options.get();
     const bool qnnOfflineContextModel = tblive && (options->flags & MNN_QNN_CONFIG_OFFLINE_CONTEXT) != 0;
     const bool explicitQnn = tblive && qnnOptions != nullptr && qnnOptions->explicitConfig;
@@ -4156,12 +4183,14 @@ QnnRuntime* QnnRuntime::create(const Backend::Info& info) {
         independentContext = QNN::createIndependentQnnContext(
             manifestPath, resourceDirectory, opPackageInterfaceProvider, opPackageName, &resolvedOpPackageName);
         if (independentContext == nullptr) {
+            reportQnnBackendInitFailure(*options);
             return nullptr;
         }
         selectedContext = &independentContext->context;
     } else if (!QNN::createQnnContext(manifestPath, resourceDirectory, opPackageInterfaceProvider, opPackageName,
                                       requestedBackend == QnnBackendKind::None && !hasLiveBackendHandles,
                                       &resolvedOpPackageName)) {
+        reportQnnBackendInitFailure(*options);
         return nullptr;
     }
     if (qnnOfflineContextModel &&
