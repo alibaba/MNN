@@ -11,8 +11,10 @@
 
 #include "QNNUtils.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -60,6 +62,39 @@ static LibHandle gQnnLibHandle = nullptr;
 static LibHandle gQnnSystemHandle = nullptr;
 #endif
 static QnnBackendKind gLoadedQnnBackend = QnnBackendKind::None;
+static std::atomic<bool> gQnnBackendInitFailed{false};
+static Qnn_ErrorHandle_t gQnnBackendInitError = QNN_SUCCESS;
+static Qnn_LogHandle_t gFailedQnnLogger = nullptr;
+static Qnn_BackendHandle_t gFailedQnnBackend = nullptr;
+
+static std::mutex& qnnLibraryMutex() {
+    static auto* mutex = new std::mutex;
+    return *mutex;
+}
+
+bool getQnnBackendInitFailure(Qnn_ErrorHandle_t* status) {
+    if (!gQnnBackendInitFailed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (status != nullptr) {
+        *status = gQnnBackendInitError;
+    }
+    return true;
+}
+
+void retainFailedQnnBackend(Qnn_ErrorHandle_t status, Qnn_LogHandle_t logger, Qnn_BackendHandle_t backend) {
+    std::lock_guard<std::mutex> lock(qnnLibraryMutex());
+    if (getQnnBackendInitFailure()) {
+        return;
+    }
+    // Do not free partial vendor state, its logger, or unload its library:
+    // QNN DSP can call an uninitialized RPC cleanup function in backendFree.
+    // Retrying would accumulate more partial allocations. Keep the first error.
+    gQnnBackendInitError = status;
+    gFailedQnnLogger = logger;
+    gFailedQnnBackend = backend;
+    gQnnBackendInitFailed.store(true, std::memory_order_release);
+}
 
 static std::string& loadedQnnLibraryPath() {
     static auto* path = new std::string;
@@ -85,15 +120,16 @@ static std::string libraryPath(const std::string& directory,
 }
 
 QnnBackendKind getLoadedQNNBackend() {
+    std::lock_guard<std::mutex> lock(qnnLibraryMutex());
     return gLoadedQnnBackend;
 }
 
 const char* getLoadedQNNBackendName() {
+    std::lock_guard<std::mutex> lock(qnnLibraryMutex());
     return backendName(gLoadedQnnBackend);
 }
 
-bool isLoadedQNNLibraryCompatible(QnnBackendKind backend,
-                                  const std::string& libraryDirectory) {
+static bool isLoadedQNNLibraryCompatibleLocked(QnnBackendKind backend, const std::string& libraryDirectory) {
     if (gQnnLibHandle == nullptr) {
         return true;
     }
@@ -107,6 +143,11 @@ bool isLoadedQNNLibraryCompatible(QnnBackendKind backend,
                                ? "libQnnDsp.so"
                                : "libQnnHtp.so";
     return loadedQnnLibraryPath() == libraryPath(libraryDirectory, basename);
+}
+
+bool isLoadedQNNLibraryCompatible(QnnBackendKind backend, const std::string& libraryDirectory) {
+    std::lock_guard<std::mutex> lock(qnnLibraryMutex());
+    return isLoadedQNNLibraryCompatibleLocked(backend, libraryDirectory);
 }
 
 static void closeQnnBackendLibrary() {
@@ -124,8 +165,10 @@ static void closeQnnBackendLibrary() {
     gQnnLibHandle = nullptr;
 }
 
-bool loadQNNSymbol(QnnBackendKind backend,
-                   const std::string& libraryDirectory) {
+static bool loadQNNSymbolLocked(QnnBackendKind backend, const std::string& libraryDirectory) {
+    if (getQnnBackendInitFailure()) {
+        return false;
+    }
     if (backend == QnnBackendKind::None) {
         return false;
     }
@@ -134,9 +177,8 @@ bool loadQNNSymbol(QnnBackendKind backend,
         return false;
     }
 #endif
-    if (gQnnLibHandle != nullptr && gLoadedQnnBackend == backend &&
-        QnnInterface_getProviders != nullptr &&
-        isLoadedQNNLibraryCompatible(backend, libraryDirectory)) {
+    if (gQnnLibHandle != nullptr && gLoadedQnnBackend == backend && QnnInterface_getProviders != nullptr &&
+        isLoadedQNNLibraryCompatibleLocked(backend, libraryDirectory)) {
         return true;
     }
     closeQnnBackendLibrary();
@@ -197,7 +239,16 @@ bool loadQNNSymbol(QnnBackendKind backend,
     return true;
 }
 
+bool loadQNNSymbol(QnnBackendKind backend, const std::string& libraryDirectory) {
+    std::lock_guard<std::mutex> lock(qnnLibraryMutex());
+    return loadQNNSymbolLocked(backend, libraryDirectory);
+}
+
 bool loadQNNSystemSymbol(const std::string& libraryDirectory) {
+    std::lock_guard<std::mutex> lock(qnnLibraryMutex());
+    if (getQnnBackendInitFailure()) {
+        return false;
+    }
 #if defined(MNN_WITH_PLUGIN) || defined(MNN_QNN_OFFLINE_CONTEXT)
     if (gQnnSystemHandle != nullptr &&
         QnnSystemInterface_getProviders != nullptr) {
@@ -256,6 +307,10 @@ bool loadQNNSystemSymbol(const std::string& libraryDirectory) {
 }
 
 bool loadQNNSymbol() {
+    std::lock_guard<std::mutex> lock(qnnLibraryMutex());
+    if (getQnnBackendInitFailure()) {
+        return false;
+    }
     // Automatic selection is process-scoped. Reuse the backend that already
     // owns live QNN handles instead of unloading it merely to probe the other
     // candidate again on a later Runtime registration.
@@ -264,11 +319,11 @@ bool loadQNNSymbol() {
         QnnInterface_getProviders != nullptr) {
         return true;
     }
-    if (loadQNNSymbol(QnnBackendKind::Htp)) {
+    if (loadQNNSymbolLocked(QnnBackendKind::Htp, {})) {
         return true;
     }
 #ifdef MNN_QNN_DSP_RUNTIME
-    return loadQNNSymbol(QnnBackendKind::Dsp);
+    return loadQNNSymbolLocked(QnnBackendKind::Dsp, {});
 #else
     return false;
 #endif
@@ -299,6 +354,10 @@ static bool probeQNNBackendLibrary(QnnBackendKind backend) {
 }
 
 bool isDefaultQNNRuntimeAvailable() {
+    std::lock_guard<std::mutex> lock(qnnLibraryMutex());
+    if (getQnnBackendInitFailure()) {
+        return false;
+    }
     if (gQnnLibHandle != nullptr && QnnInterface_getProviders != nullptr) {
         return gLoadedQnnBackend == QnnBackendKind::Htp;
     }

@@ -83,6 +83,17 @@ inline std::shared_ptr<BufferStorage> makeMulSiluOp(MNN_DATA_FORMAT fmt) {
     return finish(builder, opB.Finish());
 }
 
+inline std::shared_ptr<BufferStorage> makeMulOp(MNN_DATA_FORMAT fmt) {
+    flatbuffers::FlatBufferBuilder builder(256);
+    auto binary = CreateBinaryOp(builder, BinaryOpOperation_MUL);
+    OpBuilder op(builder);
+    op.add_type(OpType_BinaryOp);
+    op.add_main_type(OpParameter_BinaryOp);
+    op.add_main(binary.Union());
+    op.add_defaultDimentionFormat(fmt);
+    return finish(builder, op.Finish());
+}
+
 // Binary RMSNorm: in [residual, hidden], out [residual_out, normalized].
 inline std::shared_ptr<BufferStorage> makeLayerNormOp(const LayerNorm* ln, MNN_DATA_FORMAT fmt) {
     flatbuffers::FlatBufferBuilder builder(1024);
@@ -100,12 +111,16 @@ inline std::shared_ptr<BufferStorage> makeLayerNormOp(const LayerNorm* ln, MNN_D
 // gate and every creator must ask the same question: an op the geometry keeps
 // whole but a creator then refuses fails session creation outright, with
 // StaticModule::preRearrangeWeights having already stripped the member weights.
-inline bool nativeEnvelopeOk(const Op* op, size_t numInputs, size_t numOutputs) {
+inline bool nativeEnvelopeOk(const Op* op, size_t numInputs, size_t numOutputs, bool allowRowMul = false) {
     auto param = op->main_as_FusedLinearParam();
     if (nullptr == param || nullptr == param->convs()) {
         return false;
     }
     const int numConvs = (int)param->convs()->size();
+    if (param->row_mul()) {
+        return allowRowMul && numConvs == 1 && numInputs == 2 && numOutputs == 1 &&
+            !param->act_silu_mul() && !param->has_ln();
+    }
     // 2 members without act_silu_mul is the split-LoRA gate/up unfold; the
     // native executions drive members in a loop and only branch on
     // act_silu_mul for the SiLU-mul extra, so it needs no special casing.
@@ -185,6 +200,45 @@ inline bool membersIntQuantOk(const Op* op) {
 // geometry gate and the Vulkan / CUDA / Hexagon creators must all ask exactly this.
 inline bool compositeEnvelopeOk(const Op* op, size_t numInputs, size_t numOutputs) {
     return nativeEnvelopeOk(op, numInputs, numOutputs) && allMembersAre1x1(op) && membersIntQuantOk(op);
+}
+
+inline bool convChannelsCompatible(const Convolution2DCommon* t, const Convolution2DCommon* s) {
+    return t->inputCount() == s->inputCount() && t->outputCount() == s->outputCount() && t->group() == s->group();
+}
+
+inline bool convGeometryCompatible(const Convolution2DCommon* t, const Convolution2DCommon* s) {
+    return t->kernelX() == s->kernelX() && t->kernelY() == s->kernelY() &&
+           t->strideX() == s->strideX() && t->strideY() == s->strideY() &&
+           t->dilateX() == s->dilateX() && t->dilateY() == s->dilateY() &&
+           t->padX() == s->padX() && t->padY() == s->padY();
+}
+
+inline bool convActivationCompatible(const Convolution2DCommon* t, const Convolution2DCommon* s) {
+    return t->relu() == s->relu() && t->relu6() == s->relu6() && t->hasOutputShape() == s->hasOutputShape();
+}
+
+inline bool convQuantCompatible(const Convolution2D* t, const Convolution2D* s) {
+    auto qt = t->quanParameter();
+    auto qs = s->quanParameter();
+    if ((nullptr == qt) != (nullptr == qs)) {
+        return false;
+    }
+    if (nullptr == qt) {
+        return true;
+    }
+    return qt->type() == qs->type() && qt->aMaxOrBits() == qs->aMaxOrBits() && qt->aMin() == qs->aMin() &&
+           qt->readType() == qs->readType() && qt->shapeInt32() == qs->shapeInt32() &&
+           qt->has_scaleInt() == qs->has_scaleInt() && qt->scaleStorage() == qs->scaleStorage();
+}
+
+inline bool convCloneCompatible(const Convolution2D* target, const Convolution2D* source) {
+    auto ct = target ? target->common() : nullptr;
+    auto cs = source ? source->common() : nullptr;
+    if (nullptr == ct || nullptr == cs) {
+        return false;
+    }
+    return convChannelsCompatible(ct, cs) && convGeometryCompatible(ct, cs) &&
+           convActivationCompatible(ct, cs) && convQuantCompatible(target, source);
 }
 
 } // namespace FusedProjCommon

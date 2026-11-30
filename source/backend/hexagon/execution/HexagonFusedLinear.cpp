@@ -113,24 +113,48 @@ bool HexagonFusedLinear::onClone(Backend* bn, const Op* op, Execution** dst) {
         }
         return true;
     }
-    std::unique_ptr<HexagonFusedLinear> exe(new HexagonFusedLinear(bn, mShared));
+    auto param = op->main_as_FusedLinearParam();
+    if (param == nullptr || param->convs() == nullptr || (int)param->convs()->size() != (int)mConvs.size()) {
+        return false;
+    }
+    const bool gateUp = param->act_silu_mul();
+    const bool hasLn = param->has_ln() && param->ln() != nullptr;
+    if ((gateUp && mShared->mulSiluOp == nullptr) || (hasLn && mShared->layerNormOp == nullptr)) {
+        return false;
+    }
+    for (int i = 0; i < (int)mConvs.size(); ++i) {
+        auto target = param->convs()->GetAs<Convolution2D>(i);
+        auto source = FusedProjCommon::opOf(mShared->convOps[i])->main_as_Convolution2D();
+        if (!FusedProjCommon::convCloneCompatible(target, source)) {
+            return false;
+        }
+    }
+    std::shared_ptr<Shared> shared(new Shared);
+    shared->convOps = mShared->convOps;
+    shared->convResources = mShared->convResources;
+    shared->inputCount = mShared->inputCount;
+    shared->gateUp = gateUp;
+    shared->hasLn = hasLn;
+    shared->mulSiluOp = gateUp ? mShared->mulSiluOp : nullptr;
+    shared->layerNormOp = hasLn ? mShared->layerNormOp : nullptr;
+    std::unique_ptr<HexagonFusedLinear> exe(new HexagonFusedLinear(bn, shared));
     for (size_t i = 0; i < mConvs.size(); ++i) {
         Execution* child = nullptr;
-        if (!mConvs[i]->onClone(bn, FusedProjCommon::opOf(mShared->convOps[i]), &child) || child == nullptr) {
+        if (!mConvs[i]->onClone(bn, FusedProjCommon::opOf(shared->convOps[i]), &child) || child == nullptr) {
             return false;
         }
         exe->mConvs.emplace_back(child);
     }
-    if (mMulSilu) {
+    if (gateUp) {
         Execution* child = nullptr;
-        if (!mMulSilu->onClone(bn, FusedProjCommon::opOf(mShared->mulSiluOp), &child) || child == nullptr) {
+        if (!mMulSilu->onClone(bn, FusedProjCommon::opOf(shared->mulSiluOp), &child) || child == nullptr) {
             return false;
         }
         exe->mMulSilu.reset(child);
     }
-    if (mLn) {
+    if (hasLn) {
         Execution* child = nullptr;
-        if (!mLn->onClone(bn, FusedProjCommon::opOf(mShared->layerNormOp), &child) || child == nullptr) {
+        if (!mLn->onClone(bn, FusedProjCommon::opOf(shared->layerNormOp), &child) || child == nullptr) {
             return false;
         }
         exe->mLn.reset(child);

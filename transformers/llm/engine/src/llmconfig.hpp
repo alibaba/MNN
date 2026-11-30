@@ -209,12 +209,35 @@ public:
     }
 
     // < model file config start
+    static bool isQualifiedPath(const std::string& path) {
+        if (path.empty()) {
+            return false;
+        }
+        if (path[0] == '/') {
+            return true;
+        }
+#ifdef _WIN32
+        if (path[0] == '\\') {
+            return true;
+        }
+        if (path.size() >= 2 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+            path[1] == ':') {
+            return true;
+        }
+#endif
+        return false;
+    }
+
+    std::string joinBaseDir(const std::string& path) const {
+        return isQualifiedPath(path) ? path : base_dir_ + path;
+    }
+
     std::string llm_config() const {
         return base_dir_ + config_.value("llm_config", "llm_config.json");
     }
 
     std::string llm_model() const {
-        return base_dir_ + config_.value("llm_model", "llm.mnn");
+        return joinBaseDir(config_.value("llm_model", "llm.mnn"));
     }
 
     std::string llm_weight() const {

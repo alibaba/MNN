@@ -30,8 +30,11 @@ public:
     }
     ErrorCode onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                        const VulkanCommandPool::Buffer* cmdBuffer) override;
+    bool onClone(Backend* bn, const Op* op, VulkanBasicExecution** dst) override;
 
 private:
+    VulkanFusedProj(const Op* op, Backend* backend, std::vector<std::shared_ptr<BufferStorage>> convOps,
+                    std::shared_ptr<BufferStorage> mulSiluOp, std::shared_ptr<BufferStorage> layerNormOp);
     bool _createConvs(Backend* backend);
     bool _createRest(Backend* backend, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
 
