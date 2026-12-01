@@ -10,11 +10,11 @@
 #import "backend/metal/MNNMetalContext.h"
 #import "core/Macro.h"
 #import "backend/metal/MetalBackend.hpp"
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 namespace MNN {
-static const char* gCastTemplate =
-        R"glsl(
+static inline MNN_METAL_SHADER(gCastTemplate, R"glsl(
     #include <metal_stdlib>
     using namespace metal;
     kernel void cast(const device T0 *in [[buffer(0)]],
@@ -33,7 +33,7 @@ static const char* gCastTemplate =
             out[off] = y;
         }
     }
-    )glsl";
+    )glsl");
 
 MetalCast::MetalCast(Backend *backend, id<MTLComputePipelineState> pipeline)
     : MetalExecution(backend) {
@@ -206,7 +206,7 @@ public:
                 @"T1" : T1,
                 @"TRANSOFRM" : TRANSOFRM
             };
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gCastTemplate, "cast", compileOptions);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gCastTemplate(), "cast", compileOptions);
             mtbn->runtime()->insertPipeline(keys, pipeline);
         }
         if (nil == pipeline) {
@@ -219,7 +219,7 @@ public:
 REGISTER_METAL_OP_CREATOR(MetalCastCreator, OpType_Cast);
 
 
-static const char* gSelectTemplate = R"metal(
+static inline MNN_METAL_SHADER(gSelectTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -235,7 +235,7 @@ kernel void select(device T* uOutput [[buffer(0)]], const device int* uSelect [[
         }
     }
 }
-)metal";
+)metal");
 
 
 class MetalSelect : public MetalCast {
@@ -288,7 +288,7 @@ public:
             compileOptions.preprocessorMacros = @{
                 @"T" : T,
             };
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gSelectTemplate, "select", compileOptions);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gSelectTemplate(), "select", compileOptions);
             mtbn->runtime()->insertPipeline(keys, pipeline);
         }
         if (nil == pipeline) {
@@ -321,7 +321,7 @@ public:
 };
 
 
-static const char* gRangeTemplate = R"metal(
+static inline MNN_METAL_SHADER(gRangeTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -332,7 +332,7 @@ kernel void range(device T* uOutput [[buffer(0)]], const device T* uStart [[buff
         uOutput[i] = (T)(i) * uDelta[0] + uStart[0];
     }
 }
-)metal";
+)metal");
 class MetalRangeCreator : public MetalBackend::Creator {
 public:
     virtual Execution *onCreate(const std::vector<Tensor *> &inputs, const MNN::Op *op, Backend *backend, const std::vector<Tensor *>& outputs) const {
@@ -348,7 +348,7 @@ public:
             compileOptions.preprocessorMacros = @{
                 @"T" : T,
             };
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gRangeTemplate, "range", compileOptions);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gRangeTemplate(), "range", compileOptions);
             mtbn->runtime()->insertPipeline(keys, pipeline);
         }
         if (nil == pipeline) {

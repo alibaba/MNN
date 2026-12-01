@@ -14,6 +14,13 @@ namespace OpenCL {
 #define PACK_COUT 8
 #define PACK_CIN 4
 
+static int storageBits(int bits) {
+#ifndef MNN_SUPPORT_SUB4BIT_WEIGHT
+    if (bits == 2 || bits == 3) return 8;
+#endif
+    return bits;
+}
+
 static const char* lowMemoryGemmProgram(int quantBit, int batchTile) {
     if (quantBit == 8) {
         return "gemm_conv1x1_int8_b4_buf";
@@ -325,6 +332,7 @@ void ConvBufLowMemoryExecution::set1x1WeightLowMemory() {
             // support old model for external weight file with int4/int8 quant
             mResource->mNumQuantBit = ConvolutionCommon::getQuantBitFromExternalFile(mOp);
         }
+        mResource->mNumQuantBit = storageBits(mResource->mNumQuantBit);
     } else {
         getInfoFromOpLowMemory(nullptr);
         if (mValid == false) {
@@ -468,6 +476,7 @@ void ConvBufLowMemoryExecution::setGeneralWeightLowMemory() {
             // support old model for external weight file with int4/int8 quant
             mResource->mNumQuantBit = ConvolutionCommon::getQuantBitFromExternalFile(mOp);
         }
+        mResource->mNumQuantBit = storageBits(mResource->mNumQuantBit);
     } else {
         getInfoFromOpLowMemory(nullptr);
         if (mValid == false) {

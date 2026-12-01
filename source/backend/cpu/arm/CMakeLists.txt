@@ -13,6 +13,14 @@ endif()
 
 if (MNN_LOW_MEMORY)
     FILE(GLOB MNN_AArch64_SRC ${MNN_AArch64_SRC} ${CMAKE_CURRENT_LIST_DIR}/arm64/low_memory/*.[sS])
+    if (NOT MNN_SUPPORT_SUB4BIT_WEIGHT)
+        list(REMOVE_ITEM MNN_AArch64_SRC
+            ${CMAKE_CURRENT_LIST_DIR}/arm64/low_memory/MNNGemmInt8AddBiasScale_ARMV82_w2_Unit.S
+            ${CMAKE_CURRENT_LIST_DIR}/arm64/low_memory/MNNGemmInt8AddBiasScale_ARMV82_w3_Unit.S
+            ${CMAKE_CURRENT_LIST_DIR}/arm64/low_memory/MNNGemmInt8AddBiasScale_ARMV86_w2_Unit.S
+            ${CMAKE_CURRENT_LIST_DIR}/arm64/low_memory/MNNGemmInt8AddBiasScale_ARMV86_w3_Unit.S
+        )
+    endif()
 endif()
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^armv7" OR ARCHS MATCHES "^armv7(;armv7s)?")

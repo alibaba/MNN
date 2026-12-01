@@ -9,8 +9,9 @@
 #if MNN_METAL_ENABLED
 
 #include "MetalConv1x1Kernels.hpp"
+#include "MetalShaderSource.hpp"
 
-static const char* gBasicConvPrefix = R"metal(
+static inline MNN_METAL_SHADER(gBasicConvPrefix, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -225,9 +226,9 @@ typedef half4x4 FLOAT4x4;
     for(int i=0; i<d; i++) {\
         simdgroup_store(sgd[i], ptr + 64*i, 8);\
     }
-)metal";
+)metal");
 
-static const char* gConv1x1WqSgMatrix = R"metal(
+static inline MNN_METAL_SHADER(gConv1x1WqSgMatrix, R"metal(
 // Single-pass in-TG split-K simdgroup_matrix GEMM for non-Tensor short prefill (area 6..8).
 // Supports W2/W3/W4/W8 and FP16/FP32; each SG accumulates a disjoint K slice, then aliases smem to reduce once.
 #if defined(W_QUANT_2) || defined(W_QUANT_3) || defined(W_QUANT_4) || defined(W_QUANT_8)
@@ -1027,9 +1028,9 @@ kernel void conv1x1_gemm_32x64_wquant_split_k_sg(const device ftype4 *in        
 
 
 #endif // !defined(W_QUANT_2) && !defined(W_QUANT_3)
-)metal";
+)metal");
 
-static const char* gConv1x1WfpSgMatrix = R"metal(
+static inline MNN_METAL_SHADER(gConv1x1WfpSgMatrix, R"metal(
 #ifdef USE_METAL_TENSOR_OPS
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -1957,7 +1958,7 @@ kernel void conv1x1_fused_q4_ksplit_reduce(
     out[gid] = activate(ftype4(FLOAT4(s) + FLOAT4(biasTerms[n4])), cst.activation);
 }
 
-)metal";
+)metal");
 
 //======================================================================
 // conv1x1_fused_q4_gemm_stage_m64 — M=64 tile variant
@@ -1983,7 +1984,7 @@ kernel void conv1x1_fused_q4_ksplit_reduce(
 //   Epilogue:    mlc = tiitg/4 (0..31), nlc = tiitg%4 (0..3)
 //                mm iter 0..1 → m_idx = mm*32+mlc covers M=0..63.
 //======================================================================
-static const char* gConv1x1WfpSgMatrixM64 = R"metal(
+static inline MNN_METAL_SHADER(gConv1x1WfpSgMatrixM64, R"metal(
 #if defined(W_QUANT_2) || defined(W_QUANT_3) || defined(W_QUANT_4) || defined(W_QUANT_8)
 #ifndef FQ_TILE_M
 #define FQ_TILE_M 64
@@ -2994,9 +2995,9 @@ kernel void conv1x1_gemm_64x64_split_k_sg(const device ftype4 *in            [[b
         }
     }
 }
-)metal";
+)metal");
 
-static const char* gConv1x1WfpSgReduce = R"metal(
+static inline MNN_METAL_SHADER(gConv1x1WfpSgReduce, R"metal(
 kernel void conv1x1_z4_sg(const device ftype4 *in            [[buffer(0)]],
                          device ftype4 *out                 [[buffer(1)]],
                          constant conv1x1_constants& cst    [[buffer(2)]],
@@ -3031,9 +3032,9 @@ kernel void conv1x1_z4_sg(const device ftype4 *in            [[buffer(0)]],
     CONV_ROW_SCALE(value, (int)gid.z * cst.outputSize + rx);
     *xy_out = value;
 }
-)metal";
+)metal");
 
-static const char* gConv1x1WqSgReduce = R"metal(
+static inline MNN_METAL_SHADER(gConv1x1WqSgReduce, R"metal(
 
 
 template <int AREA_THREAD>
@@ -4694,7 +4695,8 @@ kernel void conv1x1_gemv_g16_wquant_sg(const device ftype4 *in            [[buff
         xy_out[area_size] = activate(ftype4(res1 + biasValue1), cst.activation);
     }
 }
-)metal";
+)metal");
+
 
 namespace MNN {
 
@@ -4702,11 +4704,11 @@ namespace MNN {
 static inline std::string conv1x1ShaderSource(PrefillSource source) {
     switch (source) {
         case PrefillSource::WfpMatrix:
-            return std::string(gBasicConvPrefix) + gConv1x1WfpSgMatrix + gConv1x1WfpSgMatrixM64;
+            return std::string(gBasicConvPrefix()) + gConv1x1WfpSgMatrix() + gConv1x1WfpSgMatrixM64();
         case PrefillSource::WqMatrix:
-            return std::string(gBasicConvPrefix) + gConv1x1WqSgMatrix;
+            return std::string(gBasicConvPrefix()) + gConv1x1WqSgMatrix();
         case PrefillSource::WqReduce:
-            return std::string(gBasicConvPrefix) + gConv1x1WqSgReduce;
+            return std::string(gBasicConvPrefix()) + gConv1x1WqSgReduce();
         case PrefillSource::None:
         case PrefillSource::Precompiled:
             break;

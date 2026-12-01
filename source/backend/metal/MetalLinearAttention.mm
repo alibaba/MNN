@@ -142,7 +142,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             keys.insert(keys.begin(), kernel);
             id<MTLComputePipelineState> pipeline = rt->findPipeline(keys);
             if (nil == pipeline) {
-                pipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnShortConv, kernel, option);
+                pipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnShortConv(), kernel, option);
                 rt->insertPipeline(keys, pipeline);
             }
             return pipeline;
@@ -159,7 +159,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
         mConvSiluPipeline = rt->findPipeline(keys);
         if (nil == mConvSiluPipeline) {
-            mConvSiluPipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu, "linear_attn_conv_silu", option);
+            mConvSiluPipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu(), "linear_attn_conv_silu", option);
             rt->insertPipeline(keys, mConvSiluPipeline);
         }
     }
@@ -169,7 +169,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         mConvSiluRow4Pipeline = rt->findPipeline(keys);
         if (nil == mConvSiluRow4Pipeline) {
             mConvSiluRow4Pipeline = mtbn->makeComputePipelineWithSourceOption(
-                gLinearAttnConvSilu, "linear_attn_conv_silu_row4", option, true);
+                gLinearAttnConvSilu(), "linear_attn_conv_silu_row4", option, true);
                 if (!pipelineReady(mConvSiluRow4Pipeline, 1)) mConvSiluRow4Pipeline = nil;
             if (nil != mConvSiluRow4Pipeline) {
                 rt->insertPipeline(keys, mConvSiluRow4Pipeline);
@@ -182,7 +182,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         mConvSiluStateDecodePipeline = rt->findPipeline(keys);
         if (nil == mConvSiluStateDecodePipeline) {
             mConvSiluStateDecodePipeline = mtbn->makeComputePipelineWithSourceOption(
-                gLinearAttnConvSilu, "linear_attn_conv_silu_state_decode", option, true);
+                gLinearAttnConvSilu(), "linear_attn_conv_silu_state_decode", option, true);
                 if (!pipelineReady(mConvSiluStateDecodePipeline, 1)) mConvSiluStateDecodePipeline = nil;
             if (nil != mConvSiluStateDecodePipeline) {
                 rt->insertPipeline(keys, mConvSiluStateDecodePipeline);
@@ -194,7 +194,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
         mConvStateUpdatePipeline = rt->findPipeline(keys);
         if (nil == mConvStateUpdatePipeline) {
-            mConvStateUpdatePipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu, "linear_attn_conv_state_update", option);
+            mConvStateUpdatePipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu(), "linear_attn_conv_state_update", option);
             rt->insertPipeline(keys, mConvStateUpdatePipeline);
         }
     }
@@ -203,7 +203,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
         mConvCommitPipeline = rt->findPipeline(keys);
         if (nil == mConvCommitPipeline) {
-            mConvCommitPipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu, "linear_attn_conv_state_commit", option);
+            mConvCommitPipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu(), "linear_attn_conv_state_commit", option);
             rt->insertPipeline(keys, mConvCommitPipeline);
         }
     }
@@ -212,7 +212,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
         mQKVRawSavePipeline = rt->findPipeline(keys);
         if (nil == mQKVRawSavePipeline) {
-            mQKVRawSavePipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu, "linear_attn_qkvraw_save", option);
+            mQKVRawSavePipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu(), "linear_attn_qkvraw_save", option);
             rt->insertPipeline(keys, mQKVRawSavePipeline);
         }
     }
@@ -222,7 +222,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
         mQKVPrepPipeline = rt->findPipeline(keys);
         if (nil == mQKVPrepPipeline) {
-            mQKVPrepPipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedDeltaRule, "linear_attn_qkv_prep", option);
+            mQKVPrepPipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedDeltaRule(), "linear_attn_qkv_prep", option);
             rt->insertPipeline(keys, mQKVPrepPipeline);
         }
     }
@@ -250,7 +250,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             mQKVPrepSGPipeline = rt->findPipeline(keys);
             if (nil == mQKVPrepSGPipeline) {
                 mQKVPrepSGPipeline = mtbn->makeComputePipelineWithSourceOption(
-                    gLinearAttnQKVPrepSG, "linear_attn_qkv_prep_sg", qkvOpt, true);
+                    gLinearAttnQKVPrepSG(), "linear_attn_qkv_prep_sg", qkvOpt, true);
                 if (!pipelineReady(mQKVPrepSGPipeline, 128)) mQKVPrepSGPipeline = nil;
                 if (nil != mQKVPrepSGPipeline) rt->insertPipeline(keys, mQKVPrepSGPipeline);
             }
@@ -276,7 +276,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             mGatedDeltaRuleSGPipeline = rt->findPipeline(keys);
             if (nil == mGatedDeltaRuleSGPipeline) {
                 mGatedDeltaRuleSGPipeline = mtbn->makeComputePipelineWithSourceOption(
-                    gLinearAttnGatedDeltaRuleSG, "linear_attn_gated_delta_rule_sg", sgOption, true);
+                    gLinearAttnGatedDeltaRuleSG(), "linear_attn_gated_delta_rule_sg", sgOption, true);
                 if (!pipelineReady(mGatedDeltaRuleSGPipeline, 128)) mGatedDeltaRuleSGPipeline = nil;
                 if (nil != mGatedDeltaRuleSGPipeline) rt->insertPipeline(keys, mGatedDeltaRuleSGPipeline);
             }
@@ -287,7 +287,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             mVerifyFusedSGPipeline = rt->findPipeline(keys);
             if (nil == mVerifyFusedSGPipeline) {
                 mVerifyFusedSGPipeline = mtbn->makeComputePipelineWithSourceOption(
-                    gLinearAttnGatedDeltaRuleSG, "linear_attn_verify_fused_sg", sgOption, true);
+                    gLinearAttnGatedDeltaRuleSG(), "linear_attn_verify_fused_sg", sgOption, true);
                 if (!pipelineReady(mVerifyFusedSGPipeline, 128)) mVerifyFusedSGPipeline = nil;
                 if (nil != mVerifyFusedSGPipeline) rt->insertPipeline(keys, mVerifyFusedSGPipeline);
             }
@@ -299,7 +299,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             mGatedDeltaRuleSGV4Pipeline = rt->findPipeline(keys);
             if (nil == mGatedDeltaRuleSGV4Pipeline) {
                 mGatedDeltaRuleSGV4Pipeline = mtbn->makeComputePipelineWithSourceOption(
-                    gLinearAttnGatedDeltaRuleSG, "linear_attn_gated_delta_rule_sg_v4", sgOption, true);
+                    gLinearAttnGatedDeltaRuleSG(), "linear_attn_gated_delta_rule_sg_v4", sgOption, true);
                 if (!pipelineReady(mGatedDeltaRuleSGV4Pipeline, 128)) mGatedDeltaRuleSGV4Pipeline = nil;
                 if (nil != mGatedDeltaRuleSGV4Pipeline) {
                     rt->insertPipeline(keys, mGatedDeltaRuleSGV4Pipeline);
@@ -313,7 +313,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             mGatedDeltaRuleSGV2Pipeline = rt->findPipeline(keys);
             if (nil == mGatedDeltaRuleSGV2Pipeline) {
                 mGatedDeltaRuleSGV2Pipeline = mtbn->makeComputePipelineWithSourceOption(
-                    gLinearAttnGatedDeltaRuleSG, "linear_attn_gated_delta_rule_sg_v2", sgOption, true);
+                    gLinearAttnGatedDeltaRuleSG(), "linear_attn_gated_delta_rule_sg_v2", sgOption, true);
                 if (!pipelineReady(mGatedDeltaRuleSGV2Pipeline, 128)) mGatedDeltaRuleSGV2Pipeline = nil;
                 if (nil != mGatedDeltaRuleSGV2Pipeline) {
                     rt->insertPipeline(keys, mGatedDeltaRuleSGV2Pipeline);
@@ -327,7 +327,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             mGatedDeltaRuleFusedSGPipeline = rt->findPipeline(keys);
             if (nil == mGatedDeltaRuleFusedSGPipeline) {
                 mGatedDeltaRuleFusedSGPipeline = mtbn->makeComputePipelineWithSourceOption(
-                    gLinearAttnFusedSG, "linear_attn_fused_sg", sgOption, true);
+                    gLinearAttnFusedSG(), "linear_attn_fused_sg", sgOption, true);
                 if (!pipelineReady(mGatedDeltaRuleFusedSGPipeline, 128)) mGatedDeltaRuleFusedSGPipeline = nil;
                 if (nil != mGatedDeltaRuleFusedSGPipeline) rt->insertPipeline(keys, mGatedDeltaRuleFusedSGPipeline);
             }
@@ -358,7 +358,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             mFusedSGAlignPipeline = rt->findPipeline(keys);
             if (nil == mFusedSGAlignPipeline) {
                 mFusedSGAlignPipeline = mtbn->makeComputePipelineWithSourceOption(
-                    gLinearAttnFusedSGAlign, "linear_attn_fused_sg_align", alignOpt, true);
+                    gLinearAttnFusedSGAlign(), "linear_attn_fused_sg_align", alignOpt, true);
                 if (!pipelineReady(mFusedSGAlignPipeline, mFusedSGAlignSimds * 32)) mFusedSGAlignPipeline = nil;
                 if (nil != mFusedSGAlignPipeline) rt->insertPipeline(keys, mFusedSGAlignPipeline);
             }
@@ -385,7 +385,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             mFusedSGTGPipeline = rt->findPipeline(keys);
             if (nil == mFusedSGTGPipeline) {
                 mFusedSGTGPipeline = mtbn->makeComputePipelineWithSourceOption(
-                    gLinearAttnFusedSGTG, "linear_attn_fused_sg_tg", tgOpt, true);
+                    gLinearAttnFusedSGTG(), "linear_attn_fused_sg_tg", tgOpt, true);
                 if (!pipelineReady(mFusedSGTGPipeline, mFusedSGTGSimds * 32)) mFusedSGTGPipeline = nil;
                 if (nil != mFusedSGTGPipeline) rt->insertPipeline(keys, mFusedSGTGPipeline);
             }
@@ -422,7 +422,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
                 mFlashChunkPrepPipeline = rt->findPipeline(keys);
                 if (nil == mFlashChunkPrepPipeline) {
                     mFlashChunkPrepPipeline = mtbn->makeComputePipelineWithSourceOption(
-                        gLinearAttnChunk64Inplace, "linear_attn_chunk64_prep_inplace", flashOption, true);
+                        gLinearAttnChunk64Inplace(), "linear_attn_chunk64_prep_inplace", flashOption, true);
                     if (!pipelineReady(mFlashChunkPrepPipeline, requiredThreads)) mFlashChunkPrepPipeline = nil;
                     if (nil != mFlashChunkPrepPipeline) {
                         rt->insertPipeline(keys, mFlashChunkPrepPipeline);
@@ -435,7 +435,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
                 mFlashChunkScanPipeline = rt->findPipeline(keys);
                 if (nil == mFlashChunkScanPipeline) {
                     mFlashChunkScanPipeline = mtbn->makeComputePipelineWithSourceOption(
-                        gLinearAttnChunk64Inplace, "linear_attn_chunk64_recurrent_inplace", flashOption, true);
+                        gLinearAttnChunk64Inplace(), "linear_attn_chunk64_recurrent_inplace", flashOption, true);
                     if (!pipelineReady(mFlashChunkScanPipeline, requiredThreads)) mFlashChunkScanPipeline = nil;
                     if (nil != mFlashChunkScanPipeline) {
                         rt->insertPipeline(keys, mFlashChunkScanPipeline);
@@ -478,7 +478,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             mFlashChunkSGMMPipeline = rt->findPipeline(keys);
             if (nil == mFlashChunkSGMMPipeline) {
                 mFlashChunkSGMMPipeline = mtbn->makeComputePipelineWithSourceOption(
-                    gLinearAttnFlashChunkSGMM, "linear_attn_flash_chunk_sgmm", sgmmOption, true);
+                    gLinearAttnFlashChunkSGMM(), "linear_attn_flash_chunk_sgmm", sgmmOption, true);
                 if (!pipelineReady(mFlashChunkSGMMPipeline, mSgmmSimdsPerTG * 32)) mFlashChunkSGMMPipeline = nil;
                 if (nil != mFlashChunkSGMMPipeline) {
                     rt->insertPipeline(keys, mFlashChunkSGMMPipeline);
@@ -512,7 +512,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             mFusedChunkSGPipeline = rt->findPipeline(keys);
             if (nil == mFusedChunkSGPipeline) {
                 mFusedChunkSGPipeline = mtbn->makeComputePipelineWithSourceOption(
-                    gLinearAttnFusedChunkSG, "linear_attn_fused_chunk_sg", chunkOption, true);
+                    gLinearAttnFusedChunkSG(), "linear_attn_fused_chunk_sg", chunkOption, true);
                 if (!pipelineReady(mFusedChunkSGPipeline, mChunkTGThreads)) mFusedChunkSGPipeline = nil;
                 if (nil != mFusedChunkSGPipeline) rt->insertPipeline(keys, mFusedChunkSGPipeline);
             }
@@ -529,7 +529,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
         mGatedDeltaRulePipeline = rt->findPipeline(keys);
         if (nil == mGatedDeltaRulePipeline) {
-            mGatedDeltaRulePipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedDeltaRule, "linear_attn_gated_delta_rule", option);
+            mGatedDeltaRulePipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedDeltaRule(), "linear_attn_gated_delta_rule", option);
             rt->insertPipeline(keys, mGatedDeltaRulePipeline);
         }
     }

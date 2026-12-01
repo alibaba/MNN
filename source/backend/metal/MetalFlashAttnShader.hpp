@@ -14,7 +14,8 @@
 //  skills/metal-optimize/kernel-dev-and-optimize.md for the coop-tensor lane
 //  layout. Macros: ftype, HEAD_DIM, GROUP_SIZE, ATTENTION_C4, HAS_MASK,
 //  FATC_QK_K32. Tiles: 64 queries/threadgroup over 4 simdgroups, 32 kv/step.
-const char* gPrefillFlashAttnTc = R"metal(
+#include "MetalShaderSource.hpp"
+static inline MNN_METAL_SHADER(gPrefillFlashAttnTc, R"metal(
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -608,11 +609,11 @@ kernel void prefill_flash_attn_tc(
         }
     }
 }
-)metal";
+)metal");
 
 // prefill_flash_attn_sg -- fused prefill without tensor cooperative inputs.
 // Macros: ftype, HEAD_DIM (64/128), HAS_MASK, ATTENTION_C4, FASG_LOADBATCH/FASG_VB.
-const char* gPrefillFlashAttnSg = R"metal(
+static inline MNN_METAL_SHADER(gPrefillFlashAttnSg, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -919,7 +920,7 @@ kernel void prefill_flash_attn_sg(
         O[o1] = ftype(op.y * inv_S);
     }
 }
-)metal";
+)metal");
 
 #endif /* MNN_SUPPORT_TRANSFORMER_FUSE */
 #endif /* MNN_METAL_ENABLED */

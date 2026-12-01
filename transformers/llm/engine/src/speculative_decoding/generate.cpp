@@ -9,7 +9,9 @@
 #include "llm/llm.hpp"
 #include "../llmconfig.hpp"
 #include "../kvmeta.hpp"
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
 #include "lookahead.hpp"
+#endif
 
 using namespace MNN::Express;
 
@@ -18,6 +20,7 @@ namespace Transformer {
 
 std::shared_ptr<Generation> GenerationStrategyFactory::create(Llm* llm, std::shared_ptr<LlmContext> context, std::shared_ptr<LlmConfig> config, bool canSpec) {
     std::shared_ptr<Generation> res;
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
     if(canSpec) {
         if(config->speculative_type() == "lookahead") {
             res.reset(new LookaheadGeneration(llm, context, config));
@@ -35,6 +38,10 @@ std::shared_ptr<Generation> GenerationStrategyFactory::create(Llm* llm, std::sha
         // autoregressive generation
         res.reset(new ArGeneration(llm, context, config));
     }
+#else
+    (void)canSpec;
+    res.reset(new ArGeneration(llm, context, config));
+#endif
     return res;
 }
 
@@ -127,6 +134,7 @@ void ArGeneration::generate(GenerationParams& param) {
 #endif
 }
 
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
 int Generation::draftVerify(VARP logits, const std::vector<int> &drafts, bool& stop) {
     // verify draft token whether be accepted
     int i_dft = 1;
@@ -170,6 +178,7 @@ int Generation::draftVerify(VARP logits, const std::vector<int> &drafts, bool& s
 
     return i_dft;
 }
+#endif
 
 
 

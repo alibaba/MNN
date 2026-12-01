@@ -13,11 +13,12 @@
 #import "backend/metal/MetalConvolutionWinograd.hpp"
 #import "core/TensorUtils.hpp"
 #include "core/OpCommonUtils.hpp"
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 namespace MNN {
-    
-static const char* gWeightTrans = R"metal(
+
+static inline MNN_METAL_SHADER(gWeightTrans, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -77,7 +78,7 @@ kernel void weight_transform_common(const device IType* src [[buffer(0)]],
         dst[dx] = (OType)src[sx];
     }
 }
-)metal";
+)metal");
     
 static std::shared_ptr<MNN::Tensor> biasForConv(Backend *bn, const Op* op, const Convolution2D *conv, bool fp16) {
     auto bias   = conv->bias();
@@ -197,7 +198,7 @@ template <typename FType, typename TType>
     ::memcpy(constBuffer.contents, constants, sizeof(constants));
     
     auto encoder = [backend->getCommandBufferForBufferCopy() computeCommandEncoder];
-    auto pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans, "weight_transform_common", option);
+    auto pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans(), "weight_transform_common", option);
     [encoder setComputePipelineState:pipeline];
     [encoder setBuffer:srcGpuBuffer offset:0 atIndex:0];
     MetalBackend::setTensor(dstTensor, encoder, 1);
@@ -371,8 +372,12 @@ void MetalConvolutionCommon::loadWeight(const MNN::Op *op, bool loadWeightInt8) 
     // convert
     if (loadWeightInt8) {
         auto backend = static_cast<MetalBackend *>(this->backend());
-        bool useInt2 = qnt->canUseInt2;
-        bool useInt3 = qnt->canUseInt3;
+        bool useInt2 = false;
+        bool useInt3 = false;
+#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
+        useInt2 = qnt->canUseInt2;
+        useInt3 = qnt->canUseInt3;
+#endif
         bool int4Path = qnt->canUseInt4 && !useInt2 && !useInt3;
         bool int8Path = !int4Path && !useInt2 && !useInt3;
         int subBits = useInt2 ? 2 : (useInt3 ? 3 : 0);
@@ -435,6 +440,7 @@ std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, 
     auto ori_len = group * goc * gic * kh * kw;
     bool needMemset = (goc % 4 != 0 || gic % 4 != 0);
 #ifdef MNN_LOW_MEMORY
+#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
     if (subBits == 3) {
         // 3-bit packed: 6 bytes / (4 OC, 4 IC) tile.
         size_t weight_bytes = (size_t)group * goc_4 * gic_4 * kh * kw * 6;
@@ -504,6 +510,7 @@ std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, 
         }
         return weightLow;
     }
+#endif
     if (int4Weight) {
         weight_len = UP_DIV(weight_len, 2);
         std::shared_ptr<MNN::Tensor> weightLow(MNN::Tensor::createDevice<int8_t>({weight_len}));
@@ -553,9 +560,9 @@ std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, 
             id<MTLComputePipelineState> pipeline;
             bool c4_fast = ic % 4 == 0;
             if(c4_fast) {
-                pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans, "int4_weight_transform_c4_fast", option);
+                pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans(), "int4_weight_transform_c4_fast", option);
             } else {
-                pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans, "int4_weight_transform_fast", option);
+                pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans(), "int4_weight_transform_fast", option);
             }
             [encoder setComputePipelineState:pipeline];
             [encoder setBuffer:srcGpuBuffer offset:0 atIndex:0];

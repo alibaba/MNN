@@ -8,7 +8,9 @@
 
 #if MNN_METAL_ENABLED
 
-const char* gLayerNormSgReduce = R"metal(
+#include "MetalShaderSource.hpp"
+
+static inline MNN_METAL_SHADER(gLayerNormSgReduce, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -767,6 +769,6 @@ kernel void binary_layernorm_c4_rms_row_sg(const device ftype4 *in0  [[buffer(0)
     }
 }
 
-)metal";
+)metal");
 
 #endif

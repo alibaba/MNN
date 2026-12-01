@@ -9,7 +9,9 @@
 #if MNN_METAL_ENABLED
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
-const char* gMatMulDivMask = R"metal(
+#include "MetalShaderSource.hpp"
+
+static inline MNN_METAL_SHADER(gMatMulDivMask, R"metal(
 #ifdef USE_METAL_TENSOR_OPS
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -1061,9 +1063,9 @@ kernel void decode_qk(const device ftype* input0 [[buffer(0)]],
 #endif
 }
 
-)metal";
+)metal");
 
-const char* gCopyPastKV = R"metal(
+static inline MNN_METAL_SHADER(gCopyPastKV, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 struct Param {
@@ -1387,9 +1389,9 @@ kernel void copy(const device ftype* input0 [[buffer(0)]],
 
 #undef KOUT_TYPE
 #undef VOUT_TYPE
-)metal";
+)metal");
 
-const char* gMatMulQKV = R"metal(
+static inline MNN_METAL_SHADER(gMatMulQKV, R"metal(
 #ifdef USE_METAL_TENSOR_OPS
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -2024,9 +2026,9 @@ kernel void decode_qkv_c2(const device ftype* input0 [[buffer(0)]],
     }
 }
 
-)metal";
+)metal");
 
-const char* gDecodeQkSoftmax = R"metal(
+static inline MNN_METAL_SHADER(gDecodeQkSoftmax, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -2536,13 +2538,13 @@ kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
     }
 }
 #endif // GROUP_SIZE == 2
-)metal";
+)metal");
 
 // Decode attention as per-token interleaved streaming (simdgroup s handles
 // tokens s, s+NSG, ...); each lane owns a HEAD_DIM/32 slice of q/k/v/o in
 // registers and online softmax updates O directly from the V row.
 // Macros: ftype, GROUP_SIZE, HEAD_DIM, SPLITKV_NSG, ATTENTION_C4, QUANT_K/V.
-const char* gDecodeSplitKV = R"metal(
+static inline MNN_METAL_SHADER(gDecodeSplitKV, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -3103,7 +3105,7 @@ kernel void decode_splitkv_reduce(device ftype* out_final [[buffer(1)]],
 #endif
     }
 }
-)metal";
+)metal");
 
 #endif /* MNN_SUPPORT_TRANSFORMER_FUSE */
 #endif

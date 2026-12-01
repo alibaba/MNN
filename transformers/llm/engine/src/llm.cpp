@@ -31,7 +31,9 @@
 #endif
 #include "diskembedding.hpp"
 #include "sampler.hpp"
+#if MNN_BUILD_LLM_OMNI
 #include "omni.hpp"
+#endif
 #include "speculative_decoding/generate.hpp"
 #include "core/MNNFileUtils.h"
 
@@ -78,7 +80,12 @@ Llm* Llm::createLLM(std::shared_ptr<LlmResources> resources) {
     }
 #endif
     if (config->is_visual() || config->is_audio() || config->has_talker()) {
+#if MNN_BUILD_LLM_OMNI
         return new Omni(config);
+#else
+        MNN_ERROR("Multimodal model requires MNN_BUILD_LLM_OMNI=ON.\n");
+        return nullptr;
+#endif
     }
     return new Llm(config);
 }
@@ -165,7 +172,11 @@ Llm* Llm::createLLM(const std::string& config_path) {
     }
 #endif
     if (config->is_visual() || config->is_audio() || config->has_talker()) {
+#if MNN_BUILD_LLM_OMNI
         llm = new Omni(config);
+#else
+        MNN_ERROR("Multimodal model requires MNN_BUILD_LLM_OMNI=ON.\n");
+#endif
     } else {
         llm = new Llm(config);
     }
@@ -358,6 +369,7 @@ void Llm::initRuntime() {
     }
 }
 
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
 static bool canSpecDecode(std::shared_ptr<Express::Module> module) {
     bool canSpec = false;
     auto info = module->getInfo();
@@ -372,7 +384,10 @@ static bool canSpecDecode(std::shared_ptr<Express::Module> module) {
     }
     return canSpec;
 }
+#endif
+
 void Llm::setSpeculativeConfig() {
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
     auto specultive_type = mConfig->speculative_type();
     if(!specultive_type.empty()) {
         if(!canSpecDecode(mModule)) {
@@ -394,6 +409,9 @@ void Llm::setSpeculativeConfig() {
         }
         mInSpec = true;
     }
+#else
+    mInSpec = false;
+#endif
 }
 
 bool Llm::checkFile(const std::string& path, const char* name) {
@@ -498,9 +516,11 @@ bool Llm::load() {
         outputNames.emplace_back("talker_embeds");
     }
     bool needHiddenState = mConfig->config_.value("hidden_states", false);
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
     if(mConfig->speculative_type() == "mtp") {
         needHiddenState = true;
     }
+#endif
     if (needHiddenState) {
         outputNames.emplace_back("hidden_states");
     }
@@ -527,6 +547,7 @@ bool Llm::load() {
 
     int decode_type_num = 1;
     int verify_length = 1;
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
     if(mInSpec) {
         // decode one token or mDraftLength token
         decode_type_num = 2;
@@ -534,6 +555,7 @@ bool Llm::load() {
         // speculative decode module
         mModulePool[std::make_pair(verify_length, true)].reset(Module::clone(mModule.get()));
     }
+#endif
 
     // autoregressive decode module
     mModulePool[std::make_pair(1, false)].reset(Module::clone(mModule.get()));

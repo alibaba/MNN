@@ -8,11 +8,12 @@
 
 #import "backend/metal/MetalGridSample.hpp"
 #import "backend/metal/MNNMetalContext.h"
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 namespace MNN {
 
-static const char* gGridSampler = R"metal(
+static inline MNN_METAL_SHADER(gGridSampler, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 #if GRID3D
@@ -201,7 +202,7 @@ kernel void main0(const device T *input [[buffer(0)]],
     }
 }
 
-)metal";
+)metal");
 
 static id<MTLComputePipelineState> _createPipeline(MetalBackend* mtbn, const GridSample *gridSample, Tensor* outputTensor) {
     int dims = outputTensor->dimensions();
@@ -233,7 +234,7 @@ static id<MTLComputePipelineState> _createPipeline(MetalBackend* mtbn, const Gri
             @"GRID3D": @(grid3d.c_str()),
             @"ftype":@(ftype.c_str()),
         };
-        pipeline = mtbn->makeComputePipelineWithSourceOption(gGridSampler, "main0", compileOptions);
+        pipeline = mtbn->makeComputePipelineWithSourceOption(gGridSampler(), "main0", compileOptions);
         mtbn->runtime()->insertPipeline(keys, pipeline);
     }
     return pipeline;

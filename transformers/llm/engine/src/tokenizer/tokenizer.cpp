@@ -9,6 +9,7 @@
 #define MNN_OPEN_TIME_TRACE 1
 #include <MNN/AutoTime.hpp>
 #include "tokenizer.hpp"
+#include "unicode.hpp"
 #include "core/FileLoader.hpp"
 #ifdef LLM_USE_JINJA
 #include "jinja.hpp"
@@ -20,7 +21,6 @@
 #include <functional>
 #include <random>
 #include <codecvt>
-#include <regex>
 #include <set>
 #include <climits>
 #include <cctype>
@@ -1004,20 +1004,13 @@ void HuggingfaceTokenizer::bpe(const std::wstring& token, const BPERanks& bpe_ra
 }
 
 void HuggingfaceTokenizer::encode(const std::string& str, std::vector<int>& ids) {
-    /* original regex from tokenizer.json
-        "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
-     //    std::regex re("('s|'t|'re|'ve|'m|'ll|'d| ?[[:alpha:]]+| ?[[:digit:]]+| ?[^\\s\\w]+|\\s+)");
-     */
-    static const std::regex re("('s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n[:alpha:][:digit:]]?[[:alpha:]]+|[[:digit:]]| ?[^\\s[:alpha:][:digit:]]+[\r\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+", std::regex_constants::icase);
-
     std::vector<std::string> result;
 
-    std::string token;
-    for (auto it = std::sregex_iterator(str.begin(), str.end(), re); it != std::sregex_iterator(); ++it) {
-        token = it->str(0);
+    for (size_t pos = 0; pos < str.size();) {
+        const size_t end = Unicode::legacyBpeTokenEnd(str, pos);
         std::wstring wtoken;
-        for (char c : token) {
-            wtoken.push_back(b2u_.at(uint8_t(c)));
+        while (pos < end) {
+            wtoken.push_back(b2u_.at(uint8_t(str[pos++])));
         }
 
         std::vector<std::wstring> bpe_tokens;
@@ -1120,8 +1113,6 @@ std::string Tokenizer::apply_chat_template(const std::string& user_content, cons
 
 } // namespace Transformer
 } // namespace MNN
-
-#include "unicode.hpp"
 
 namespace MNN {
 namespace Transformer {

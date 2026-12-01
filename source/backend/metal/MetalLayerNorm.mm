@@ -185,7 +185,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                             @"ftype4" : @(ftype4.c_str()),
                             @"LN_SIMDS" : @(simds),
                         };
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, fname, rmsOption);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), fname, rmsOption);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
@@ -199,7 +199,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("binary_layernorm_c4_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "binary_layernorm_c4_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "binary_layernorm_c4_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
@@ -244,7 +244,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                         @"ftype4" : @(ftype4.c_str()),
                         @"LN_SIMDS" : @(simds),
                     };
-                    pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, fname, rmsOption);
+                    pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), fname, rmsOption);
                     rt->insertPipeline(keys, pipeline);
                 }
                 mPipeline = pipeline;
@@ -258,7 +258,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                 keys.emplace_back("layernorm_c4_sg");
                 auto pipeline = rt->findPipeline(keys);
                 if (nil == pipeline) {
-                    pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_c4_sg", option);
+                    pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_c4_sg", option);
                     rt->insertPipeline(keys, pipeline);
                 }
                 mPipeline = pipeline;
@@ -297,7 +297,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("binary_layernorm_x4_rms_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "binary_layernorm_x4_rms_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "binary_layernorm_x4_rms_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
@@ -305,7 +305,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("binary_layernorm_x4_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "binary_layernorm_x4_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "binary_layernorm_x4_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
@@ -323,7 +323,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("layernorm_in_all_rms_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_in_all_rms_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_in_all_rms_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
@@ -334,7 +334,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                         keys.emplace_back("layernorm_x16_rms_sg");
                         auto pipeline = rt->findPipeline(keys);
                         if (nil == pipeline) {
-                            pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_x16_rms_sg", option);
+                            pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_x16_rms_sg", option);
                             rt->insertPipeline(keys, pipeline);
                         }
                         mPipeline = pipeline;
@@ -344,7 +344,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                         keys.emplace_back("layernorm_x4_rms_sg");
                         auto pipeline = rt->findPipeline(keys);
                         if (nil == pipeline) {
-                            pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_x4_rms_sg", option);
+                            pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_x4_rms_sg", option);
                             rt->insertPipeline(keys, pipeline);
                         }
                         mPipeline = pipeline;
@@ -355,7 +355,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("layernorm_x1_rms_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_x1_rms_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_x1_rms_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
@@ -367,7 +367,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("layernorm_in_all_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_in_all_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_in_all_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
@@ -377,7 +377,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("layernorm_x4_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_x4_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_x4_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
@@ -387,7 +387,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("layernorm_x1_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_x1_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_x1_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;

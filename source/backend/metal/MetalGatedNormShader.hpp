@@ -31,7 +31,8 @@
 // MetalBinary's half plane pipeline. In fp32 builds the result is bit-identical
 // to the unfused chain; under fp16 storage the RMSNorm half rounds differently
 // (see skills/metal-optimize/kernel-dev-and-optimize.md §2.4.4).
-static const char* gLinearAttnGatedNorm = R"metal(
+#include "MetalShaderSource.hpp"
+static inline MNN_METAL_SHADER(gLinearAttnGatedNorm, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -96,7 +97,7 @@ kernel void linear_attn_gated_norm(const device ftype4 *la     [[buffer(0)]],
         out[flat] = normed * gate;
     }
 }
-)metal";
+)metal");
 
 #endif /* MNN_SUPPORT_TRANSFORMER_FUSE */
 #endif /* MNN_METAL_ENABLED */

@@ -9,9 +9,11 @@
 #if MNN_METAL_ENABLED
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
+#include "MetalShaderSource.hpp"
+
 // Parameter struct shared between CPU and GPU
 // Must match the layout in MetalLinearAttention.mm
-static const char* gLinearAttnConvSilu = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnConvSilu, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -308,10 +310,10 @@ kernel void linear_attn_qkvraw_save(
     pending_raw[(b * D + d) * L + t] = qkv[qkv_offset(b, d, t, param)];
 }
 
-)metal";
+)metal");
 
 
-static const char* gLinearAttnQKVPrepSG = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnQKVPrepSG, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -439,10 +441,10 @@ kernel void linear_attn_qkv_prep_sg(
         }
     }
 }
-)metal";
+)metal");
 
 
-static const char* gLinearAttnGatedDeltaRule = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnGatedDeltaRule, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -650,12 +652,12 @@ kernel void linear_attn_gated_delta_rule(
         attn_out[output_offset(b, t, h, j, param)] = (ftype)o_t_j;
     }
 }
-)metal";
+)metal");
 
 // Non-fused simdgroup-optimized Gated Delta Rule (for prefill, reads pre-arranged Q/K/V)
 // Each simdgroup (32 threads) handles one (batch, head, j) element
 // State layout: [B, H, d_v, d_k] for coalesced simd access
-static const char* gLinearAttnGatedDeltaRuleSG = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnGatedDeltaRuleSG, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -1158,10 +1160,10 @@ kernel void linear_attn_verify_fused_sg(
     }
 }
 
-)metal";
+)metal");
 
 
-static const char* gLinearAttnFusedSG = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnFusedSG, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -1365,9 +1367,9 @@ kernel void linear_attn_fused_sg(
         if (i < d_k) state[i] = (ftype)st_reg[ii];
     }
 }
-)metal";
+)metal");
 
-static const char* gLinearAttnShortConv = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnShortConv, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -1503,10 +1505,10 @@ kernel void linear_attn_short_conv_output(
     float conv_value = (float)conv_out[(b * H + h) * L + l];
     attn_out[output_offset(b, l, h, param)] = (ftype)(c_value * conv_value);
 }
-)metal";
+)metal");
 
 
-static const char* gLinearAttnFusedSGAlign = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnFusedSGAlign, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -1758,10 +1760,10 @@ kernel void linear_attn_fused_sg_align(
 #endif
     }
 }
-)metal";
+)metal");
 
 
-static const char* gLinearAttnFusedSGTG = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnFusedSGTG, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -2020,9 +2022,9 @@ kernel void linear_attn_fused_sg_tg(
 #endif
     }
 }
-)metal";
+)metal");
 
-static const char* gLinearAttnFusedChunkSG = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnFusedChunkSG, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -2257,14 +2259,14 @@ kernel void linear_attn_fused_chunk_sg(
         if (i < d_k) state_gm[i] = (ftype)s_reg[ii];
     }
 }
-)metal";
+)metal");
 
 
 // Chunk-64 Gated Delta Rule prefill without sequence-sized scratch. A prep
 // kernel builds the two state-independent chunk matrices (T = (I-A)^-1 and
 // P reused in conv_out's V region). The recurrent kernel owns a 32-column
 // state slice and walks chunks in order.
-static const char* gLinearAttnChunk64Inplace = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnChunk64Inplace, R"metal(
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -2924,11 +2926,11 @@ kernel void linear_attn_chunk64_recurrent_inplace(
         }
     }
 }
-)metal";
+)metal");
 
 // simdgroup_matrix (8x8 fp32 MMA) port of linear_attn_flash_chunk for devices
 // without the tensor API. Steps match; matmul blocks become 8x8 MMA loops.
-static const char* gLinearAttnFlashChunkSGMM = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnFlashChunkSGMM, R"metal(
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -3309,7 +3311,7 @@ kernel void linear_attn_flash_chunk_sgmm(
         state_gm[(dv_off + dvi) * d_k + dki] = (ftype)sh_state[dki][dvi];
     }
 }
-)metal";
+)metal");
 
 #endif /* MNN_SUPPORT_TRANSFORMER_FUSE */
 #endif /* MNN_METAL_ENABLED */

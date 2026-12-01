@@ -5,7 +5,8 @@
 
 // TiedBit: Q1 scan + global inclusive Top-M + original Q4 code reconstruction.
 // Compile after gBasicConvPrefix, with FLOAT32 computation and the backend storage type.
-static const char* gMetalTiedBitShader = R"metal(
+#include "MetalShaderSource.hpp"
+static inline MNN_METAL_SHADER(gMetalTiedBitShader, R"metal(
 #ifndef TIED_BIT_BLOCK_QUADS
 #error TIED_BIT_BLOCK_QUADS must match the original quantization metadata
 #endif
@@ -482,7 +483,7 @@ kernel void tied_bit_compact_rerank(const device ftype4 *in               [[buff
 #endif
 }
 
-)metal";
+)metal");
 
 #endif
 #endif

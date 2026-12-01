@@ -9,6 +9,14 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^aarch64" OR ARCHS STREQUAL "arm64" OR AR
     file(GLOB MNN_ARM82_SRCS_ASM "${CMAKE_CURRENT_LIST_DIR}/asm/arm64/*")
     if (MNN_LOW_MEMORY)
         file(GLOB MNN_ARM82_SRCS_ASM ${MNN_ARM82_SRCS_ASM} ${CMAKE_CURRENT_LIST_DIR}/asm/arm64/low_memory/*)
+        if (NOT MNN_SUPPORT_SUB4BIT_WEIGHT)
+            list(REMOVE_ITEM MNN_ARM82_SRCS_ASM
+                ${CMAKE_CURRENT_LIST_DIR}/asm/arm64/low_memory/MNNGemmInt8AddBiasScale_ARMV82_w2_Unit_FP16.S
+                ${CMAKE_CURRENT_LIST_DIR}/asm/arm64/low_memory/MNNGemmInt8AddBiasScale_ARMV82_w3_Unit_FP16.S
+                ${CMAKE_CURRENT_LIST_DIR}/asm/arm64/low_memory/MNNGemmInt8AddBiasScale_ARMV86_w2_Unit_FP16.S
+                ${CMAKE_CURRENT_LIST_DIR}/asm/arm64/low_memory/MNNGemmInt8AddBiasScale_ARMV86_w3_Unit_FP16.S
+            )
+        endif()
     endif()
     if (MNN_SME2)
         file(GLOB MNN_SME2_SRCS_ASM_FP16 ${MNN_SME2_SRCS_ASM_FP16} ${CMAKE_CURRENT_LIST_DIR}/asm/arm64/sme2_asm/*)
