@@ -24,12 +24,11 @@ public:
     virtual ErrorCode onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
 private:
     int getLocalSize(int size, int maxGroupSize);
-    OpenCLBackend *mOpenCLBackend;
-    MNN::DataType mdataType;
-    int mAxis;
+    OpenCLBackend* mOpenCLBackend;
+    const int mAxis;
     std::vector<uint32_t> mGlobalWorkSize = {1, 1, 1};
     std::vector<uint32_t> mLocalWorkSize{1, 1, 1};
-    uint32_t mMaxWorkGroupSize;
+    uint32_t mMaxWorkGroupSize = 0;
     std::set<std::string> mBuildOptions;
 };
 

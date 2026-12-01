@@ -9,6 +9,7 @@
 #ifndef OpenCLRuntime_hpp
 #define OpenCLRuntime_hpp
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -183,6 +184,15 @@ public:
 
     std::vector<size_t> getMaxImage2DSize();
     bool isCreateError() const { return mIsCreateError; }
+    bool tuneProfileAvailable() const { return mTuneProfileAvailable; }
+
+    void setNullKernelError() const { mNullKernelError = true; }
+    bool nullKernelError() const { return mNullKernelError; }
+    void clearNullKernelError() const { mNullKernelError = false; }
+
+    void setEnqueueError() const { mEnqueueError = true; }
+    bool enqueueError() const { return mEnqueueError; }
+    void clearEnqueueError() const { mEnqueueError = false; }
 
     float flops() const { return mFlops; }
 
@@ -252,6 +262,9 @@ private:
     std::string mDefaultBuildParams;
     float mFlops = 4.0f;
     bool mIsCreateError{false};
+    bool mTuneProfileAvailable{true};
+    mutable std::atomic<bool> mNullKernelError{false};
+    mutable std::atomic<bool> mEnqueueError{false};
 
     double mStartNanos;
     double mStopNanos;

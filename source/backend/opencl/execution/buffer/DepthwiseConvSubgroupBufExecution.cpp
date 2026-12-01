@@ -228,6 +228,7 @@ ErrorCode DepthwiseConvSubgroupBufExecution::onEncode(const std::vector<Tensor *
         mOpenCLBackend->onReleaseBuffer(mSource.get(), Backend::DYNAMIC);
         unit.kernel =
             mOpenCLBackend->getOpenCLRuntime()->buildKernel("input_transe_buf", "conv_transe_c4_c16", {}, mOpenCLBackend->getPrecision());
+        OPENCL_CHECK_KERNEL(unit.kernel);
 
         uint32_t mMaxWGS_S =
             static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(unit.kernel));
@@ -264,6 +265,7 @@ ErrorCode DepthwiseConvSubgroupBufExecution::onEncode(const std::vector<Tensor *
 
     std::string kernelname = "depthwise_conv_2d_buf_c16_c" + std::to_string(output_c_pack);
     unit.kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("depthwise_conv2d_subgroup_buf", kernelname, buildOptions, mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(unit.kernel);
     uint32_t idx = 0;
     if (mNeedTranse) {
         unit.kernel->get().setArg(idx++, openCLBuffer(mSource.get()));

@@ -15,12 +15,13 @@
 namespace MNN {
 namespace OpenCL {
 
-ReductionBufExecution::ReductionBufExecution(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, const MNN::Op* op, Backend* backend) : CommonExecution(backend, op) {
+ReductionBufExecution::ReductionBufExecution(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                                             const MNN::Op* op, Backend* backend)
+    : CommonExecution(backend, op), mAxis(op->main_as_ReductionParam()->dim()->data()[0]) {
 #ifdef LOG_VERBOSE
     MNN_PRINT("start ReductionBufExecution init !\n");
 #endif
-    mOpenCLBackend = static_cast<OpenCLBackend *>(backend);
-    mAxis = op->main_as_ReductionParam()->dim()->data()[0];
+    mOpenCLBackend = static_cast<OpenCLBackend*>(backend);
     bool isInt32 = (inputs[0]->getType().code == halide_type_int && inputs[0]->getType().bits == 32);
     switch (op->main_as_ReductionParam()->operation()) {
         case ReductionType_MEAN:
@@ -72,19 +73,24 @@ ErrorCode ReductionBufExecution::onEncode(const std::vector<Tensor *> &inputs, c
     auto MaxLocalSize = std::min(runtime->getMaxWorkItemSizes()[0], mMaxWorkGroupSize);
     auto input = inputs[0];
     auto output = outputs[0];
-    if(mAxis < 0){
-        mAxis = input->dimensions() + mAxis;
+    int axis = mAxis;
+    if (axis < 0) {
+        axis = input->dimensions() + axis;
+    }
+    if (axis < 0 || axis >= input->dimensions()) {
+        MNN_ERROR("ReductionBufExecution: invalid axis %d for dims %d\n", mAxis, input->dimensions());
+        return INVALID_VALUE;
     }
     int inside = 1;
     int outside = 1;
-    for(int i = 0; i < mAxis; ++i){
+    for (int i = 0; i < axis; ++i) {
         outside *= input->length(i);
     }
-    for(int i = mAxis + 1; i < input->dimensions(); ++i){
+    for (int i = axis + 1; i < input->dimensions(); ++i) {
         inside *= input->length(i);
     }
-    int dim = input->length(mAxis);
-    
+    int dim = input->length(axis);
+
     int localSize = getLocalSize(dim, MaxLocalSize);
     if(localSize < 4){
         localSize = 1;
@@ -100,6 +106,7 @@ ErrorCode ReductionBufExecution::onEncode(const std::vector<Tensor *> &inputs, c
         unit.kernel = runtime->buildKernel("reduction_buf", "reduct_buf", buildOptions, mOpenCLBackend->getPrecision(), input, output);
         mGlobalWorkSize = {static_cast<uint32_t>(localSize), static_cast<uint32_t>(inside), static_cast<uint32_t>(outside)};
     }
+    OPENCL_CHECK_KERNEL(unit.kernel);
     mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
     mLocalWorkSize = {(uint32_t)(localSize), 1, 1};
 
@@ -145,6 +152,11 @@ public:
             return NULL;
         }
         if(reduct->dim()->size() != 1) {
+            return NULL;
+        }
+        const int axis = reduct->dim()->data()[0];
+        const int dims = inputs[0]->dimensions();
+        if (axis >= dims || axis < -dims) {
             return NULL;
         }
         if (inputs[0]->getType().code != halide_type_float &&

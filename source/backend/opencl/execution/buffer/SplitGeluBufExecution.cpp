@@ -49,7 +49,8 @@ ErrorCode SplitGeluBufExecution::onEncode(const std::vector<Tensor*>& inputs, co
     auto &unit = mUnits[0];
     std::string kernelName = "splitgelu_buf";
     unit.kernel = runtime->buildKernel("splitgelu_buf", kernelName, buildOptions, mOpenCLBackend->getPrecision());
-    
+    OPENCL_CHECK_KERNEL(unit.kernel);
+
     auto maxWorkGroupSize  = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
 
     mGWS = {static_cast<uint32_t>(UP_DIV(shape[2], pack_wh)),

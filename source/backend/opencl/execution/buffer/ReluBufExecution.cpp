@@ -76,6 +76,7 @@ ErrorCode ReluBufExecution::onEncode(const std::vector<Tensor *> &inputs, const 
     std::set<std::string> buildOption;
     buildOption.emplace("-DOPERATOR=select(in0*in1,in0,in0>=(float4)0)");
     mUnits[0].kernel = runTime->buildKernel("binary_buf", "prelu_buf", buildOption, mOpenCLBackend->getPrecision(), inputs[0], outputs[0]);
+    OPENCL_CHECK_KERNEL(mUnits[0].kernel);
     mMaxWorkGroupSize      = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(mUnits[0].kernel));
     int fullCount[2] = {1, 1};
     
@@ -170,6 +171,7 @@ ErrorCode ReluBufExecution::SubgrouponResize(const std::vector<Tensor *> &inputs
     }
     buildOptions.emplace("-DOPERATOR=select(in0*in1,in0,in0>=(float4)0)");
     mUnits[0].kernel  = runTime->buildKernel("binary_subgroup_buf", kernelName, buildOptions, mOpenCLBackend->getPrecision(), inputs[0], output);
+    OPENCL_CHECK_KERNEL(mUnits[0].kernel);
     mMaxWorkGroupSize      = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(mUnits[0].kernel));
     int fullCount[2] = {1, 1};
     

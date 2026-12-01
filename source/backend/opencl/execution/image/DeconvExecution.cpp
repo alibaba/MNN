@@ -134,6 +134,7 @@ ErrorCode DeconvExecution::onEncode(const std::vector<Tensor *> &inputs, const s
     
     auto runtime      = mOpenCLBackend->getOpenCLRuntime();
     unit.kernel = runtime->buildKernel("deconv_2d", "deconv_2d", mResource->mBuildOptions, mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(unit.kernel);
     auto maxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
     mGWS              = {static_cast<uint32_t>(outputChannelBlocks), static_cast<uint32_t>(outputWidth),
             static_cast<uint32_t>(outputHeight * outputBatch)};

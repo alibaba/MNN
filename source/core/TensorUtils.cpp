@@ -178,7 +178,7 @@ static const Tensor* createHostPlanar(const Tensor* source) {
 
         if (device) {
             void *host = ((Tensor *)source)->map(MNN::Tensor::MAP_TENSOR_READ, result->getDimensionType());
-            if(host != nullptr) {
+            if (host != nullptr) {
                 ::memcpy(result->buffer().host, host, result->size());
             }
             ((Tensor *)source)->unmap(MNN::Tensor::MAP_TENSOR_READ,  result->getDimensionType(), host);

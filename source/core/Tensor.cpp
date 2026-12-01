@@ -457,6 +457,16 @@ void* Tensor::map(MapType mtype, DimensionType dtype) {
 
         //use onCopyBuffer
         bn->onCopyBuffer(this, &tmpTensor);
+        auto copyRuntime = bn->getRuntime();
+        if (nullptr != copyRuntime && NO_ERROR != copyRuntime->pExecutionStatus) {
+            // The copy was skipped or failed; handing back the unfilled buffer would let the
+            // caller read garbage as a valid result.
+            MNN_ERROR("Backend runtime is in error state(%d) after fallback copy, return nullptr for tensor map addr\n",
+                      copyRuntime->pExecutionStatus);
+            tmpTensor.buffer().host = nullptr;
+            free(hostPtr);
+            return nullptr;
+        }
     }
     return hostPtr;
 }
@@ -482,7 +492,7 @@ void Tensor::unmap(MapType mtype, DimensionType dtype, void *mapPtr) {
         //use onCopyBuffer
         bn->onCopyBuffer(&srcTensor, this);
     }
-    if(mapPtr != nullptr) {
+    if (mapPtr != nullptr) {
         free(mapPtr);
         mapPtr = nullptr;
     }

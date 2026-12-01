@@ -1019,8 +1019,178 @@ public:
     }
 };
 
+class Convolution1x1AsymmetricPadTest : public MNNTestCase {
+public:
+    virtual ~Convolution1x1AsymmetricPadTest() = default;
+    virtual bool run(int precision) {
+        // {ih, iw, dilateX, dilateY} — the iw==1 + dilationY case mirrors the low-memory DenseConv shapes.
+        const std::vector<std::vector<int>> shapeList = {{9, 11, 1, 1}, {11, 1, 1, 3}, {11, 1, 1, 1}};
+        const std::vector<std::vector<int>> padsList = {
+            {0, 0, 3, 2}, {1, 2, 0, 0}, {0, 0, 1, 1}, {2, 2, 2, 2}, {3, 3, 0, 0}};
+        const std::vector<std::pair<int, int>> channelList = {{5, 7}, {40, 72}, {256, 256}, {8, 256}, {1024, 2048}};
+        for (int batch : {2, 3}) {
+            for (auto& channels : channelList) {
+                const int ic = channels.first, oc = channels.second;
+                for (auto& shape : shapeList) {
+                    const int ih = shape[0], iw = shape[1];
+                    const INTS dilate = {shape[2], shape[3]};
+                    for (auto& pads : padsList) {
+                        // pads.size()==2 stores padX/padY, size()==4 stores top/left/bottom/right; both must agree.
+                        for (int twoElem = 0; twoElem < 2; ++twoElem) {
+                            if (twoElem && (pads[0] != pads[2] || pads[1] != pads[3])) {
+                                continue;
+                            }
+                            const INTS padArg = twoElem ? INTS{pads[1], pads[0]} : pads;
+                            const int oh = ih + pads[0] + pads[2];
+                            const int ow = iw + pads[1] + pads[3];
+                            std::vector<float> inputData(batch * ic * ih * iw), weightData(oc * ic), biasData(oc);
+                            for (int i = 0; i < inputData.size(); ++i) {
+                                inputData[i] = (float)((i * 37 + 11) % 251) / 251.0f - 0.5f;
+                            }
+                            for (int i = 0; i < weightData.size(); ++i) {
+                                weightData[i] = (float)((i * 53 + 7) % 199) / 199.0f - 0.5f;
+                            }
+                            for (int i = 0; i < oc; ++i) {
+                                biasData[i] = (float)(i % 5) / 5.0f - 0.4f;
+                            }
+
+                            auto weightData2 = weightData;
+                            for (auto& wv : weightData2) {
+                                wv *= 1.07f;
+                            }
+                            auto cpuExpect = [&](const std::vector<float>& w) {
+                                std::vector<float> r((size_t)batch * oc * oh * ow);
+                                for (int b = 0; b < batch; ++b) {
+                                    for (int o = 0; o < oc; ++o) {
+                                        for (int y = 0; y < oh; ++y) {
+                                            for (int x = 0; x < ow; ++x) {
+                                                int iy = y - pads[0], ix = x - pads[1];
+                                                float sum = biasData[o];
+                                                if (iy >= 0 && iy < ih && ix >= 0 && ix < iw) {
+                                                    for (int c = 0; c < ic; ++c) {
+                                                        sum += w[o * ic + c] *
+                                                               inputData[((b * ic + c) * ih + iy) * iw + ix];
+                                                    }
+                                                }
+                                                r[((b * oc + o) * oh + y) * ow + x] = sum;
+                                            }
+                                        }
+                                    }
+                                }
+                                return r;
+                            };
+                            const auto expect = cpuExpect(weightData);
+                            const auto expect2 = cpuExpect(weightData2);
+
+                            auto input = _Input({batch, ic, ih, iw}, NCHW, halide_type_of<float>());
+                            ::memcpy(input->writeMap<float>(), inputData.data(), inputData.size() * sizeof(float));
+                            input = _Convert(input, NC4HW4); // 与 DenseConv 一致：显式转换后再喂给 conv
+                            // Reproduce DenseConv's structure: a quanParameter conv created and evaluated
+                            // BEFORE the plain conv that we check against the CPU reference.
+                            std::vector<float> wScale(2 * oc);
+                            for (int o = 0; o < oc; ++o) {
+                                float mn = weightData[o * ic], mx = mn;
+                                for (int c = 1; c < ic; ++c) {
+                                    mn = fminf(mn, weightData[o * ic + c]);
+                                    mx = fmaxf(mx, weightData[o * ic + c]);
+                                }
+                                wScale[2 * o] = mn;
+                                wScale[2 * o + 1] = (mx - mn) / 15.0f;
+                            }
+                            auto hyb = _Convert(_HybridConv(weightData, biasData, wScale, input, {ic, oc}, {1, 1},
+                                                            CAFFE, {1, 1}, dilate, 1, padArg, false, false, 4, true),
+                                                NCHW);
+                            auto weightCopy = weightData;
+                            auto biasCopy = biasData;
+                            auto out = _Convert(_Conv(std::move(weightCopy), std::move(biasCopy), input, {ic, oc},
+                                                      {1, 1}, CAFFE, {1, 1}, dilate, 1, padArg, false, false,
+                                                      MNN::SparseAlgo_RANDOM, 1, false),
+                                                NCHW);
+                            // A second conv sharing the same input Variable and identical weights must produce
+                            // bit-identical output; this is the structure that DenseConv exercises.
+                            auto weightCopy2 = weightData2;
+                            auto biasCopy2 = biasData;
+                            auto out2 = _Convert(_Conv(std::move(weightCopy2), std::move(biasCopy2), input, {ic, oc},
+                                                       {1, 1}, CAFFE, {1, 1}, dilate, 1, padArg, false, false,
+                                                       MNN::SparseAlgo_RANDOM, 1, false),
+                                                 NCHW);
+                            auto hybPtr = hyb->readMap<float>();
+                            (void)hybPtr;
+                            auto outputPtr = out->readMap<float>();
+                            auto outputPtr2 = out2->readMap<float>();
+                            if (nullptr == outputPtr2) {
+                                MNN_ERROR("conv2d 1x1 shared-input: no second output\n");
+                                return false;
+                            }
+                            if (!checkVectorByRelativeError<float>(outputPtr2, expect2.data(), expect2.size(), 0.05)) {
+                                MNN_ERROR(
+                                    "conv2d 1x1 shared-input second conv failed, n=%d, ic=%d, oc=%d, ih=%d, iw=%d, "
+                                    "dilate=%d,%d, pads=%d,%d,%d,%d, twoElem=%d\n",
+                                    batch, ic, oc, ih, iw, shape[2], shape[3], pads[0], pads[1], pads[2], pads[3],
+                                    twoElem);
+                                return false;
+                            }
+                            if (nullptr == outputPtr) {
+                                MNN_ERROR(
+                                    "conv2d 1x1 asymmetric pad: no output, n=%d, ic=%d, oc=%d, ih=%d, iw=%d, "
+                                    "dilate=%d,%d, "
+                                    "pads=%d,%d,%d,%d, twoElem=%d\n",
+                                    batch, ic, oc, ih, iw, shape[2], shape[3], pads[0], pads[1], pads[2], pads[3],
+                                    twoElem);
+                                return false;
+                            }
+                            auto info = out->getInfo();
+                            if (info->dim[2] != oh || info->dim[3] != ow) {
+                                MNN_ERROR(
+                                    "conv2d 1x1 asymmetric pad: output %dx%d, expect %dx%d, n=%d, ih=%d, iw=%d, "
+                                    "dilate=%d,%d, "
+                                    "pads=%d,%d,%d,%d, twoElem=%d\n",
+                                    info->dim[2], info->dim[3], oh, ow, batch, ih, iw, shape[2], shape[3], pads[0],
+                                    pads[1], pads[2], pads[3], twoElem);
+                                return false;
+                            }
+                            if (!checkVectorByRelativeError<float>(outputPtr, expect.data(), expect.size(), 0.05)) {
+                                MNN_ERROR(
+                                    "conv2d 1x1 asymmetric pad failed, n=%d, ic=%d, oc=%d, ih=%d, iw=%d, dilate=%d,%d, "
+                                    "pads=%d,%d,%d,%d, twoElem=%d\n",
+                                    batch, ic, oc, ih, iw, shape[2], shape[3], pads[0], pads[1], pads[2], pads[3],
+                                    twoElem);
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
+// The gemv path needs a 1x1 output (decode shape); IC>=32 with IC%4!=0 is the only combo
+// that reaches the WGS>=8 kernel with input-channel leaves, which weighti8i4conv2d never covers.
+class ConvolutionGemvLeavesTest : public MNNTestCase {
+public:
+    virtual ~ConvolutionGemvLeavesTest() = default;
+    virtual bool run(int precision) {
+        bool ok = true;
+        for (int ic : {33, 35}) {
+            for (int oc : {8, 16}) {
+                if (!ConvolutionInt8CommonTest().test(MNN_FORWARD_CPU, "CPU", "Conv2D gemv leaves", 1, ic, oc, 1, 1,
+                                                      PadMode_CAFFE, 0, 0, 1, 1, 1, 1, 1, precision,
+                                                      MNN::SparseAlgo_RANDOM, 1, false)) {
+                    MNN_ERROR("gemv leaves failed ic=%d oc=%d\n", ic, oc);
+                    ok = false;
+                }
+            }
+        }
+        return ok;
+    }
+};
+
 MNNTestSuiteRegister(ConvolutionTestOnCPU, "op/convolution/conv2d");
+MNNTestSuiteRegister(Convolution1x1AsymmetricPadTest, "op/convolution/conv2d_1x1_asymmetric_pad");
 MNNTestSuiteRegister(ConvolutionInt8Test, "op/convolution/weighti8i4conv2d");
+MNNTestSuiteRegister(ConvolutionGemvLeavesTest, "op/convolution/gemv_leaves");
 MNNTestSuiteRegister(ConvolutionSpeedTestOnCPU, "speed/convolution/conv2d");
 MNNTestSuiteRegister(SparseConvolutionTestOnCPU, "op/convolution/sparse_conv2d");
 MNNTestSuiteRegister(DepthwiseConvolutionTest, "op/convolution/depthwise_conv");

@@ -229,6 +229,7 @@ ErrorCode ConvWinograd::onEncode(const std::vector<Tensor*>& inputs, const std::
         mUnits[i * 3].kernel =
             runTime->buildKernel("winogradTransformSource" + formatStr,
                                  "winogradTransformSource", basic, mOpenCLBackend->getPrecision());
+        OPENCL_CHECK_KERNEL(mUnits[i * 3].kernel);
         mMaxWGS_S[i] = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(mUnits[i * 3].kernel));
         {
             std::set<std::string> buildOptions = basic;
@@ -241,6 +242,7 @@ ErrorCode ConvWinograd::onEncode(const std::vector<Tensor*>& inputs, const std::
             mUnits[i * 3 + 2].kernel =
                 runTime->buildKernel("winogradTransformDest" + formatStr,
                                      "winogradTransformDest", buildOptions, mOpenCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(mUnits[i * 3 + 2].kernel);
             mMaxWGS_D[i] = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(mUnits[i * 3 + 2].kernel));
         }
     }
@@ -300,9 +302,18 @@ ErrorCode ConvWinograd::onEncode(const std::vector<Tensor*>& inputs, const std::
             std::vector<uint32_t> globalWorkSize[total_kernel];
             std::vector<uint32_t> localWorkSize[total_kernel];
             std::pair<uint32_t, int> min_cost(UINT_MAX, 0); //(min_time, min_index)
+            int firstBuilt = -1;
+            mLWS_M[b] = {0, 0};
             for (int knl_idx = 0; knl_idx < actual_kernel; knl_idx++) {
                 cl_int ret = CL_SUCCESS;
                 kernel[knl_idx] = mOpenCLBackend->getOpenCLRuntime()->buildKernel("gemm", kernelName[knl_idx], basic, mOpenCLBackend->getPrecision());
+                if (nullptr == kernel[knl_idx]) {
+                    MNN_ERROR("OpenCL tuning candidate %s build failed, skip\n", kernelName[knl_idx].c_str());
+                    continue;
+                }
+                if (firstBuilt < 0) {
+                    firstBuilt = knl_idx;
+                }
                 uint32_t maxWorkGroupSize = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(kernel[knl_idx]));
 
                 globalWorkSize[knl_idx] = {static_cast<uint32_t>(UP_DIV(wUnit, itemW[knl_idx]) * hUnit), static_cast<uint32_t>(alpha * alpha * ocC4)};
@@ -325,11 +336,19 @@ ErrorCode ConvWinograd::onEncode(const std::vector<Tensor*>& inputs, const std::
                     mLWS_M[b]       = {retTune.first[0], retTune.first[1]};
                 }
             }
+            if (firstBuilt < 0) {
+                MNN_ERROR("ConvWinograd: all gemm tuning candidates failed to build\n");
+                return NOT_SUPPORT;
+            }
             cl_int ret = CL_SUCCESS;
             int min_index = min_cost.second;
+            if (nullptr == kernel[min_index]) {
+                min_index = firstBuilt;
+            }
             //printf("gemm min_index = %d  %d\n", min_index, min_cost.first);
             mUnits[b * 3 + 1].kernel = runTime->buildKernel("gemm", kernelName[min_index], basic, mOpenCLBackend->getPrecision());
-            
+            OPENCL_CHECK_KERNEL(mUnits[b * 3 + 1].kernel);
+
             ret |= mUnits[b * 3 + 1].kernel->get().setArg(0, openCLImage(mSource.get()));
             ret |= mUnits[b * 3 + 1].kernel->get().setArg(1, *mResource->mWeight);
             ret |= mUnits[b * 3 + 1].kernel->get().setArg(2, openCLImage(mDest.get()));

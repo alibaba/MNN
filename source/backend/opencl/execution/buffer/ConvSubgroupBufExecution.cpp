@@ -305,6 +305,7 @@ ErrorCode ConvSubgroupBuf::onEncode(const std::vector<Tensor *> &inputs, const s
              mOpenCLBackend->onAcquireBuffer(mSource.get(), Backend::DYNAMIC);
              mOpenCLBackend->onReleaseBuffer(mSource.get(), Backend::DYNAMIC);
              unit.kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("input_transe_buf", "conv_transe_c4_c1", {}, mOpenCLBackend->getPrecision());
+             OPENCL_CHECK_KERNEL(unit.kernel);
 
              uint32_t mMaxWGS_S = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(unit.kernel));
 
@@ -334,6 +335,7 @@ ErrorCode ConvSubgroupBuf::onEncode(const std::vector<Tensor *> &inputs, const s
              mOpenCLBackend->onAcquireBuffer(mSource.get(), Backend::DYNAMIC);
              mOpenCLBackend->onReleaseBuffer(mSource.get(), Backend::DYNAMIC);
              unit.kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("input_transe_buf", "conv_transe_c4_c16", {}, mOpenCLBackend->getPrecision());
+             OPENCL_CHECK_KERNEL(unit.kernel);
 
              uint32_t mMaxWGS_S = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(unit.kernel));
 
@@ -376,6 +378,7 @@ ErrorCode ConvSubgroupBuf::onEncode(const std::vector<Tensor *> &inputs, const s
          buildOptions.emplace("-DSTRIDE_WIDTH=" + std::to_string(strideShape[1]));
          std::string kernelname = "conv_2d_buf_subgroup_c1_c" + std::to_string(out_c_pack) + "_b" + std::to_string(blockWidth);
          unit.kernel  = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d_c1_subgroup_buf", kernelname, buildOptions, mOpenCLBackend->getPrecision());
+         OPENCL_CHECK_KERNEL(unit.kernel);
     } else {
          std::set<std::string> buildOptions = mResource->mBuildOptions;
          buildOptions.emplace("-DINPUT_LINE_SIZE=" + std::to_string(input_line_size));
@@ -391,6 +394,7 @@ ErrorCode ConvSubgroupBuf::onEncode(const std::vector<Tensor *> &inputs, const s
          buildOptions.emplace("-DSTRIDE_WIDTH=" + std::to_string(strideShape[1]));
          std::string kernelname = "conv_2d_buf_subgroup_c16_c" + std::to_string(out_c_pack) + "_b" + std::to_string(blockWidth);
          unit.kernel  = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d_c16_subgroup_buf", kernelname, buildOptions, mOpenCLBackend->getPrecision());
+         OPENCL_CHECK_KERNEL(unit.kernel);
     }
     uint32_t idx    = 0;
     if (mNeedTranse) {

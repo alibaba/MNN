@@ -12,9 +12,9 @@
 namespace MNN {
 namespace OpenCL {
 
-ArgMaxBufExecution::ArgMaxBufExecution(const std::string &compute, const MNN::Op* op, Backend* backend, const int axis) : CommonExecution(backend, op) {
+ArgMaxBufExecution::ArgMaxBufExecution(const std::string& compute, const MNN::Op* op, Backend* backend, const int axis)
+    : CommonExecution(backend, op), mAxis(axis) {
     mBuildOptions.emplace(compute);
-    mAxis = axis;
     // Do nothing
     mOpenCLBackend = static_cast<OpenCLBackend *>(backend);
     std::set<std::string> buildOptions = mBuildOptions;
@@ -51,24 +51,29 @@ ErrorCode ArgMaxBufExecution::onEncode(const std::vector<Tensor*>& inputs, const
         }
         mTempInputTensor.reset(Tensor::createDevice<float>({inputTotalSize}));
         mTempOutputTensor.reset(Tensor::createDevice<float>({outputTotalSize}));
-        mOpenCLBackend->onAcquireBuffer(mTempInputTensor.get(), Backend::DYNAMIC);
-        mOpenCLBackend->onAcquireBuffer(mTempOutputTensor.get(), Backend::DYNAMIC);
+        bool acqIn = mOpenCLBackend->onAcquireBuffer(mTempInputTensor.get(), Backend::DYNAMIC);
+        bool acqOut = mOpenCLBackend->onAcquireBuffer(mTempOutputTensor.get(), Backend::DYNAMIC);
         mOpenCLBackend->onReleaseBuffer(mTempInputTensor.get(), Backend::DYNAMIC);
         mOpenCLBackend->onReleaseBuffer(mTempOutputTensor.get(), Backend::DYNAMIC);
-        
+        OPENCL_CHECK_ALLOC(acqIn && acqOut);
     }
-    if(mAxis < 0){
-        mAxis = input->dimensions() + mAxis;
+    int axis = mAxis;
+    if (axis < 0) {
+        axis = input->dimensions() + axis;
+    }
+    if (axis < 0 || axis >= input->dimensions()) {
+        MNN_ERROR("ArgMaxBufExecution: invalid axis %d for dims %d\n", mAxis, input->dimensions());
+        return INVALID_VALUE;
     }
     int inside = 1;
     int outside = 1;
-    for(int i = 0; i < mAxis; ++i){
+    for (int i = 0; i < axis; ++i) {
         outside *= input->length(i);
     }
-    for(int i = mAxis + 1; i < input->dimensions(); ++i){
+    for (int i = axis + 1; i < input->dimensions(); ++i) {
         inside *= input->length(i);
     }
-    int dim = input->length(mAxis);
+    int dim = input->length(axis);
 
     // NC4HW4 -> NCHW
     if(mNeedUnpackC4){
@@ -79,6 +84,7 @@ ErrorCode ArgMaxBufExecution::onEncode(const std::vector<Tensor*>& inputs, const
         buildOptions.emplace("-DINPUT_FORMAT=MNN_DATA_FORMAT_NC4HW4");
         buildOptions.emplace("-DOUTPUT_FORMAT=MNN_DATA_FORMAT_NCHW");
         unit.kernel = runtime->buildKernel("buffer_convert_buf", "buffer_convert_to_buffer", buildOptions, mOpenCLBackend->getPrecision(), input, output);
+        OPENCL_CHECK_KERNEL(unit.kernel);
         mGlobalWorkSize = {static_cast<uint32_t>(shape[2] * shape[3]), static_cast<uint32_t>(shape[1]), static_cast<uint32_t>(shape[0])};
         cl_int ret = CL_SUCCESS;
         uint32_t idx = 0;
@@ -118,6 +124,7 @@ ErrorCode ArgMaxBufExecution::onEncode(const std::vector<Tensor*>& inputs, const
             unit.kernel = runtime->buildKernel("argmax_buf", kernelName, buildOptions, mOpenCLBackend->getPrecision());
             mGlobalWorkSize = {static_cast<uint32_t>(localSize), static_cast<uint32_t>(inside), static_cast<uint32_t>(outside)};
         }
+        OPENCL_CHECK_KERNEL(unit.kernel);
         mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
         mLocalSize = {(uint32_t)(localSize), 1, 1};
         
@@ -156,6 +163,7 @@ ErrorCode ArgMaxBufExecution::onEncode(const std::vector<Tensor*>& inputs, const
         buildOptions.emplace("-DINPUT_FORMAT=MNN_DATA_FORMAT_NCHW");
         buildOptions.emplace("-DOUTPUT_FORMAT=MNN_DATA_FORMAT_NC4HW4");
         unit.kernel = runtime->buildKernel("buffer_convert_buf", "buffer_convert_to_buffer", buildOptions, mOpenCLBackend->getPrecision(), input, output);
+        OPENCL_CHECK_KERNEL(unit.kernel);
         mGlobalWorkSize = {static_cast<uint32_t>(shape[2] * shape[3]), static_cast<uint32_t>(shape[1]), static_cast<uint32_t>(shape[0])};
         cl_int ret = CL_SUCCESS;
         uint32_t idx = 0;
@@ -193,6 +201,10 @@ public:
             return nullptr;
         }
         int axis = op->main_as_ArgMax()->axis();
+        const int dims = inputs[0]->dimensions();
+        if (axis >= dims || axis < -dims) {
+            return nullptr;
+        }
         if (op->type() == OpType_ArgMax) {
             OPENCL_CREATOR_CHECK(new ArgMaxBufExecution("-DARGMAX", op, backend, axis));
         }else{

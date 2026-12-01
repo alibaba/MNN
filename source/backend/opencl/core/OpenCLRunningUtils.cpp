@@ -107,6 +107,10 @@ localWS3DDefault(const std::vector<uint32_t>& gws, const uint32_t maxWorkGroupSi
                  const std::string& kernelName, const std::shared_ptr<KernelWrap>& mKernelW, int tuneLevel,
                  const std::string programName, const LwsShortlist& wideShortlist) {
     MNN_ASSERT(gws.size() == 3);
+    if (nullptr == mKernelW) {
+        MNN_ERROR("localWS3DDefault: null kernel %s\n", kernelName.c_str());
+        return std::make_pair(std::vector<uint32_t>(4, 0), (uint32_t)0);
+    }
     auto mKernel = mKernelW->get();
     auto maxWorkItemSizes = runtime->getMaxWorkItemSizes();
     MNN_ASSERT(maxWorkItemSizes.size() >= 3);
@@ -176,6 +180,9 @@ localWS3DDefault(const std::vector<uint32_t>& gws, const uint32_t maxWorkGroupSi
         // Fast with no match: heuristicUsed stays false, fall through to Normal tuning
     }
 
+    if (!heuristicUsed && !runtime->tuneProfileAvailable()) {
+        return std::make_pair(std::vector<uint32_t>(4, 0), (uint32_t)0);
+    }
     ScopedPrebuildTune prebuildTune(runtime, tuneLevel != None && !heuristicUsed);
     if (heuristicUsed) {
         // Skip tuning, use heuristic result
@@ -426,6 +433,10 @@ localWS2DDefault(const std::vector<uint32_t>& gws, const uint32_t maxWorkGroupSi
                  const std::string& kernelName, const std::shared_ptr<KernelWrap>& mKernelW, int tuneLevel,
                  const std::string programName, const LwsShortlist2D& wideShortlist) {
     MNN_ASSERT(gws.size() == 2);
+    if (nullptr == mKernelW) {
+        MNN_ERROR("localWS2DDefault: null kernel %s\n", kernelName.c_str());
+        return std::make_pair(std::vector<uint32_t>(gws.size(), 0), (uint32_t)0);
+    }
     auto mKernel = mKernelW->get();
 
     auto maxWorkItemSizes = runtime->getMaxWorkItemSizes();
@@ -489,6 +500,9 @@ localWS2DDefault(const std::vector<uint32_t>& gws, const uint32_t maxWorkGroupSi
         // Fast with no match: fall through to Normal tuning
     }
 
+    if (!heuristicUsed && !runtime->tuneProfileAvailable()) {
+        return std::make_pair(std::vector<uint32_t>(gws.size(), 0), (uint32_t)0);
+    }
     ScopedPrebuildTune prebuildTune(runtime, tuneLevel != None && !heuristicUsed);
     if (heuristicUsed) {
         // Skip tuning, use heuristic result
@@ -703,11 +717,18 @@ localWS2DDefault(const std::vector<uint32_t>& gws, const uint32_t maxWorkGroupSi
 uint32_t get2DUseLocalMemTime(const std::vector<uint32_t>& gws, const std::vector<uint32_t>& lws,
                               OpenCLRuntime* runtime, const std::string& kernelName,
                               const std::shared_ptr<KernelWrap>& mKernelW, const std::string programName) {
+    if (nullptr == mKernelW) {
+        MNN_ERROR("get2DUseLocalMemTime: null kernel %s\n", kernelName.c_str());
+        return UINT_MAX;
+    }
     auto mKernel = mKernelW->get();
     auto& tunedLws = runtime->tunedLwsMap();
     std::pair<std::string, std::vector<uint32_t>> info = std::make_pair(kernelName, gws);
     if (tunedLws.find(info) != tunedLws.end()) {
         return tunedLws[info].timeCost;
+    }
+    if (!runtime->tuneProfileAvailable()) {
+        return UINT_MAX;
     }
 
     ScopedPrebuildTune prebuildTune(runtime, true);
@@ -745,6 +766,11 @@ void run3DKernelDefault(const ::std::shared_ptr<KernelWrap>& kernelw, const std:
 #ifdef LOG_VERBOSE
     MNN_PRINT("start run3DKernelDefault !\n");
 #endif
+    if (nullptr == kernelw) {
+        MNN_ERROR("run3DKernelDefault: null kernel\n");
+        runtime->setNullKernelError();
+        return;
+    }
     auto kernel = kernelw->get();
 
     MNN_ASSERT(lws.size() >= 3);
@@ -757,7 +783,10 @@ void run3DKernelDefault(const ::std::shared_ptr<KernelWrap>& kernelw, const std:
         res = runtime->commandQueue().enqueueNDRangeKernel(kernel, cl::NullRange, cl::NDRange(gws[0], gws[1], gws[2]),
                                                            cl::NDRange(lws[0], lws[1], lws[2]), nullptr, eventPtr);
     }
-    MNN_CHECK_CL_SUCCESS(res, "run3d");
+    if (CL_SUCCESS != res) {
+        MNN_ERROR("CL ERROR CODE : %d, info:%s \n", (int)res, "run3d");
+        runtime->setEnqueueError();
+    }
 
     unsigned int num_flush = runtime->getQueueNum();
     if (runtime->getGpuType() != GpuType::ADRENO) {
@@ -780,6 +809,11 @@ void runKernel2D(const ::std::shared_ptr<KernelWrap>& kernelw, const std::vector
 #ifdef LOG_VERBOSE
     MNN_PRINT("start runKernel2D !\n");
 #endif
+    if (nullptr == kernelw) {
+        MNN_ERROR("runKernel2D: null kernel\n");
+        runtime->setNullKernelError();
+        return;
+    }
     auto kernel = kernelw->get();
     cl_int res = CL_SUCCESS;
     if (lws[0] == 0 || lws[1] == 0) {
@@ -790,7 +824,10 @@ void runKernel2D(const ::std::shared_ptr<KernelWrap>& kernelw, const std::vector
         res = runtime->commandQueue().enqueueNDRangeKernel(kernel, cl::NullRange, cl::NDRange(gws[0], gws[1]),
                                                            cl::NDRange(lws[0], lws[1]), nullptr, eventPtr);
     }
-    MNN_CHECK_CL_SUCCESS(res, "run2d");
+    if (CL_SUCCESS != res) {
+        MNN_ERROR("CL ERROR CODE : %d, info:%s \n", (int)res, "run2d");
+        runtime->setEnqueueError();
+    }
 
     unsigned int num_flush = runtime->getQueueNum();
     if (runtime->getGpuType() != GpuType::ADRENO) {
@@ -814,6 +851,11 @@ void copyBufferToImage(OpenCLRuntime* runtime, const cl::Buffer& buffer, const c
     buildOptions.emplace("-DBUFFER_INP_FP32");
     auto kernelW =
         runtime->buildKernelWithCache("copy_buffer_to_image2d", "copy_buffer_to_image2d", buildOptions, precision);
+    if (nullptr == kernelW) {
+        MNN_ERROR("copyBufferToImage: build kernel failed\n");
+        runtime->setNullKernelError();
+        return;
+    }
     auto kernel = kernelW->get();
     auto status = kernel.setArg(0, buffer);
     MNN_ASSERT(status == CL_SUCCESS);
@@ -824,7 +866,11 @@ void copyBufferToImage(OpenCLRuntime* runtime, const cl::Buffer& buffer, const c
     status = kernel.setArg(3, h);
     MNN_ASSERT(status == CL_SUCCESS);
     auto comandQueue = runtime->commandQueue();
-    comandQueue.enqueueNDRangeKernel(kernel, cl::NullRange, cl::NDRange(w, h, 1));
+    auto res = comandQueue.enqueueNDRangeKernel(kernel, cl::NullRange, cl::NDRange(w, h, 1));
+    if (CL_SUCCESS != res) {
+        MNN_ERROR("CL ERROR CODE : %d, info:%s \n", (int)res, "copyBufferToImage");
+        runtime->setEnqueueError();
+    }
 }
 
 bool localWSTune(const std::map<std::string, std::vector<TuneInfo>>& tuneMap, const std::vector<uint32_t>& gws,

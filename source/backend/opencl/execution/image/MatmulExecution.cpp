@@ -46,6 +46,7 @@ ErrorCode MatMulExecution::onEncode(const std::vector<Tensor *> &inputs, const s
         buildOptions.emplace("-DBIAS");
     }
     unit.kernel           = runtime->buildKernel("matmul", kernelName, buildOptions, mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(unit.kernel);
     mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
 
     //处理二维矩阵相乘，N C相当于H W

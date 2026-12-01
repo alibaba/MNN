@@ -126,7 +126,6 @@ void conv_2d_1x1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
     FLOAT4 weights1;
     FLOAT4 weights2;
     FLOAT4 weights3;
-    int weight_offset = output_channel_block_idx * in_channel_block * 4 * 4;
 
     for (int in_channel_block_idx = 0; in_channel_block_idx < in_channel_block; ++in_channel_block_idx) {
         int kindex = (in_channel_block_idx * 4) / blockDim * out_channel_blocks * 8;
@@ -135,14 +134,13 @@ void conv_2d_1x1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
         COMPUTE_FLOAT4 offset0 = (COMPUTE_FLOAT4)(ScaleOffset0.s1, ScaleOffset0.s3, ScaleOffset0.s5, ScaleOffset0.s7);
 
         int input_width_base  = in_channel_block_idx * input_shape.y;
-        int weights_width_base = in_channel_block_idx << 2;
         
 #if QUANT_BIT == 8
         FLOAT16 weights = CONVERT_FLOAT16(vload16(0, kernel_ptr + weight_ic_offset + in_channel_block_idx * weight_oc_offset));
-        FLOAT4 weights0 = CONVERT_FLOAT4(weights.s0123) * scale0 + offset0;
-        FLOAT4 weights1 = CONVERT_FLOAT4(weights.s4567) * scale0 + offset0;
-        FLOAT4 weights2 = CONVERT_FLOAT4(weights.s89ab) * scale0 + offset0;
-        FLOAT4 weights3 = CONVERT_FLOAT4(weights.scdef) * scale0 + offset0;
+        FLOAT4 weights0 = CONVERT_FLOAT4(CONVERT_COMPUTE_FLOAT4(weights.s0123) * scale0 + offset0);
+        FLOAT4 weights1 = CONVERT_FLOAT4(CONVERT_COMPUTE_FLOAT4(weights.s4567) * scale0 + offset0);
+        FLOAT4 weights2 = CONVERT_FLOAT4(CONVERT_COMPUTE_FLOAT4(weights.s89ab) * scale0 + offset0);
+        FLOAT4 weights3 = CONVERT_FLOAT4(CONVERT_COMPUTE_FLOAT4(weights.scdef) * scale0 + offset0);
 #else
         uchar8 charWeightsInt4 = vload8(0, kernel_ptr + weight_ic_offset + in_channel_block_idx * weight_oc_offset);
         char4 charWeights0 = (char4)(0, 0, 0, 0);
@@ -165,10 +163,10 @@ void conv_2d_1x1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
         charWeights3.y = (charWeightsInt4.s6 & MOD_NUM);
         charWeights3.z = (charWeightsInt4.s7 >> 4);
         charWeights3.w = (charWeightsInt4.s7 & MOD_NUM);
-        weights0 = mad(CONVERT_FLOAT4(charWeights0), scale0, offset0);
-        weights1 = mad(CONVERT_FLOAT4(charWeights1), scale0, offset0);
-        weights2 = mad(CONVERT_FLOAT4(charWeights2), scale0, offset0);
-        weights3 = mad(CONVERT_FLOAT4(charWeights3), scale0, offset0);
+        weights0 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeights0), scale0, offset0));
+        weights1 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeights1), scale0, offset0));
+        weights2 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeights2), scale0, offset0));
+        weights3 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeights3), scale0, offset0));
 #endif
         PADZEROSVEC(in_channel_block_idx, inChannel, weights0, weights1, weights2, weights3);
         in0 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx0, input_height_block_idx));
@@ -298,8 +296,6 @@ void conv_2d_1x1_c8h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
     FLOAT4 weights5;
     FLOAT4 weights6;
     FLOAT4 weights7;
-    int weight_offset = output_channel_idx * in_channel_block * 4 * 4;
-    int weight_offset1 = weight_offset + in_channel_block * 4 * 4;
 
     for (int in_channel_block_idx = 0; in_channel_block_idx < in_channel_block; ++in_channel_block_idx) {
         int kindex = (in_channel_block_idx * 4) / blockDim * out_channel_blocks * 8;
@@ -307,12 +303,15 @@ void conv_2d_1x1_c8h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
         COMPUTE_FLOAT8 ScaleOffset0 = CONVERT_COMPUTE_FLOAT8(vload8(output_channel_idx, dequantScaleOffset + kindex));
         COMPUTE_FLOAT4 scale0 = (COMPUTE_FLOAT4)(ScaleOffset0.s0, ScaleOffset0.s2, ScaleOffset0.s4, ScaleOffset0.s6);
         COMPUTE_FLOAT4 offset0 = (COMPUTE_FLOAT4)(ScaleOffset0.s1, ScaleOffset0.s3, ScaleOffset0.s5, ScaleOffset0.s7);
+        #ifdef CHANNEL_BOUNDARY_PROTECT
+        COMPUTE_FLOAT8 ScaleOffset1 = output_channel_idx + 1 >= out_channel_blocks ? (COMPUTE_FLOAT8)0 : CONVERT_COMPUTE_FLOAT8(vload8(output_channel_idx + 1, dequantScaleOffset + kindex));
+        #else
         COMPUTE_FLOAT8 ScaleOffset1 = CONVERT_COMPUTE_FLOAT8(vload8(output_channel_idx + 1, dequantScaleOffset + kindex));
+        #endif
         COMPUTE_FLOAT4 scale1 = (COMPUTE_FLOAT4)(ScaleOffset1.s0, ScaleOffset1.s2, ScaleOffset1.s4, ScaleOffset1.s6);
         COMPUTE_FLOAT4 offset1 = (COMPUTE_FLOAT4)(ScaleOffset1.s1, ScaleOffset1.s3, ScaleOffset1.s5, ScaleOffset1.s7);
         
         int input_width_base  = in_channel_block_idx * input_shape.y;
-        int weights_width_base = in_channel_block_idx << 2;
         in0 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx0, input_height_block_idx));
         in1 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx1, input_height_block_idx));
         in2 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx2, input_height_block_idx));
@@ -325,16 +324,23 @@ void conv_2d_1x1_c8h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
         #else
         FLOAT16 weightsInt81 = CONVERT_FLOAT16(vload16(0, kernel_ptr + 16 + weight_ic_offset + in_channel_block_idx * weight_oc_offset));
         #endif
-        FLOAT4 weights0 = CONVERT_FLOAT4(weightsInt80.s0123) * scale0 + offset0;
-        FLOAT4 weights1 = CONVERT_FLOAT4(weightsInt80.s4567) * scale0 + offset0;
-        FLOAT4 weights2 = CONVERT_FLOAT4(weightsInt80.s89ab) * scale0 + offset0;
-        FLOAT4 weights3 = CONVERT_FLOAT4(weightsInt80.scdef) * scale0 + offset0;
-        FLOAT4 weights4 = CONVERT_FLOAT4(weightsInt81.s0123) * scale1 + offset1;
-        FLOAT4 weights5 = CONVERT_FLOAT4(weightsInt81.s4567) * scale1 + offset1;
-        FLOAT4 weights6 = CONVERT_FLOAT4(weightsInt81.s89ab) * scale1 + offset1;
-        FLOAT4 weights7 = CONVERT_FLOAT4(weightsInt81.scdef) * scale1 + offset1;
+        FLOAT4 weights0 = CONVERT_FLOAT4(CONVERT_COMPUTE_FLOAT4(weightsInt80.s0123) * scale0 + offset0);
+        FLOAT4 weights1 = CONVERT_FLOAT4(CONVERT_COMPUTE_FLOAT4(weightsInt80.s4567) * scale0 + offset0);
+        FLOAT4 weights2 = CONVERT_FLOAT4(CONVERT_COMPUTE_FLOAT4(weightsInt80.s89ab) * scale0 + offset0);
+        FLOAT4 weights3 = CONVERT_FLOAT4(CONVERT_COMPUTE_FLOAT4(weightsInt80.scdef) * scale0 + offset0);
+        FLOAT4 weights4 = CONVERT_FLOAT4(CONVERT_COMPUTE_FLOAT4(weightsInt81.s0123) * scale1 + offset1);
+        FLOAT4 weights5 = CONVERT_FLOAT4(CONVERT_COMPUTE_FLOAT4(weightsInt81.s4567) * scale1 + offset1);
+        FLOAT4 weights6 = CONVERT_FLOAT4(CONVERT_COMPUTE_FLOAT4(weightsInt81.s89ab) * scale1 + offset1);
+        FLOAT4 weights7 = CONVERT_FLOAT4(CONVERT_COMPUTE_FLOAT4(weightsInt81.scdef) * scale1 + offset1);
 #else
+        #ifdef CHANNEL_BOUNDARY_PROTECT
+        // One vload16 would also read the absent second C4's 8 bytes, so load the halves separately.
+        uchar8 charWeightsLo = vload8(0, kernel_ptr + weight_ic_offset + in_channel_block_idx * weight_oc_offset);
+        uchar8 charWeightsHi = output_channel_idx + 1 >= out_channel_blocks ? (uchar8)0 : vload8(0, kernel_ptr + weight_ic_offset + in_channel_block_idx * weight_oc_offset + 8);
+        uchar16 charWeightsInt4 = (uchar16)(charWeightsLo, charWeightsHi);
+        #else
         uchar16 charWeightsInt4 = vload16(0, kernel_ptr + weight_ic_offset + in_channel_block_idx * weight_oc_offset);
+        #endif
         char4 charWeights0 = (char4)(0, 0, 0, 0);
         char4 charWeights1 = (char4)(0, 0, 0, 0);
         char4 charWeights2 = (char4)(0, 0, 0, 0);
@@ -375,14 +381,14 @@ void conv_2d_1x1_c8h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
         charWeights7.y = (charWeightsInt4.se & MOD_NUM);
         charWeights7.z = (charWeightsInt4.sf >> 4);
         charWeights7.w = (charWeightsInt4.sf & MOD_NUM);
-        weights0 = mad(CONVERT_FLOAT4(charWeights0), scale0, offset0);
-        weights1 = mad(CONVERT_FLOAT4(charWeights1), scale0, offset0);
-        weights2 = mad(CONVERT_FLOAT4(charWeights2), scale0, offset0);
-        weights3 = mad(CONVERT_FLOAT4(charWeights3), scale0, offset0);
-        weights4 = mad(CONVERT_FLOAT4(charWeights4), scale1, offset1);
-        weights5 = mad(CONVERT_FLOAT4(charWeights5), scale1, offset1);
-        weights6 = mad(CONVERT_FLOAT4(charWeights6), scale1, offset1);
-        weights7 = mad(CONVERT_FLOAT4(charWeights7), scale1, offset1);
+        weights0 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeights0), scale0, offset0));
+        weights1 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeights1), scale0, offset0));
+        weights2 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeights2), scale0, offset0));
+        weights3 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeights3), scale0, offset0));
+        weights4 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeights4), scale1, offset1));
+        weights5 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeights5), scale1, offset1));
+        weights6 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeights6), scale1, offset1));
+        weights7 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeights7), scale1, offset1));
 #endif
         PADZEROSVEC(in_channel_block_idx, inChannel, weights0, weights1, weights2, weights3);
         PADZEROSVEC(in_channel_block_idx, inChannel, weights4, weights5, weights6, weights7);
@@ -519,7 +525,6 @@ void conv_2d_c4h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
     int in_height_end      = min(weights_shape.x + height_start, input_shape.x);
 
     const int batch_idx          = mul24((output_batch_height_idx / output_shape.x), input_shape.x);
-    const int weights_h_idx = mul24(out_channel_block_idx, mul24(weights_shape.y, weights_shape.x)) + mul24(select(0, (-height_start), height_start < 0), weights_shape.y);
 #else
     const int height_start = mad24((output_batch_height_idx % output_shape.x), stride_shape.x, -padding_shape.x);
     const int kh_start = select(0, (-height_start + dilation_shape.x - 1) / dilation_shape.x, height_start < 0);
@@ -527,7 +532,6 @@ void conv_2d_c4h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
     int in_height_end      = min(mad24(weights_shape.x, dilation_shape.x, height_start), input_shape.x);
 
     const int batch_idx          = mul24((output_batch_height_idx / output_shape.x), input_shape.x);
-    const int weights_h_idx = mul24(out_channel_block_idx, mul24(weights_shape.y, weights_shape.x)) + mul24(select(0, (-height_start + dilation_shape.x - 1) / dilation_shape.x, height_start < 0), weights_shape.y);
 #endif
 
     const int weight_oc_offset = out_channel_blocks * weights_shape.x * weights_shape.y * 4;
@@ -557,10 +561,10 @@ void conv_2d_c4h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
                 char4 charWeight1 = vload4(0, kernel_ptr+weight_offset+weight_oc_offset);
                 char4 charWeight2 = vload4(0, kernel_ptr+weight_offset+weight_oc_offset*2);
                 char4 charWeight3 = vload4(0, kernel_ptr+weight_offset+weight_oc_offset*3);
-                weights0 = mad(CONVERT_FLOAT4(charWeight0), scale0, offset0);
-                weights1 = mad(CONVERT_FLOAT4(charWeight1), scale0, offset0);
-                weights2 = mad(CONVERT_FLOAT4(charWeight2), scale0, offset0);
-                weights3 = mad(CONVERT_FLOAT4(charWeight3), scale0, offset0);
+                weights0 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight0), scale0, offset0));
+                weights1 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight1), scale0, offset0));
+                weights2 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight2), scale0, offset0));
+                weights3 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight3), scale0, offset0));
                 weight_offset += 4;
 #else
                 uchar2 charWeightInt40 = vload2(0, kernel_ptr+weight_offset/2);
@@ -587,10 +591,10 @@ void conv_2d_c4h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
                 charWeight3.y = (charWeightInt43.s0 & MOD_NUM);
                 charWeight3.z = (charWeightInt43.s1 >> 4);
                 charWeight3.w = (charWeightInt43.s1 & MOD_NUM);
-                weights0 = mad(CONVERT_FLOAT4(charWeight0), scale0, offset0);
-                weights1 = mad(CONVERT_FLOAT4(charWeight1), scale0, offset0);
-                weights2 = mad(CONVERT_FLOAT4(charWeight2), scale0, offset0);
-                weights3 = mad(CONVERT_FLOAT4(charWeight3), scale0, offset0);
+                weights0 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight0), scale0, offset0));
+                weights1 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight1), scale0, offset0));
+                weights2 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight2), scale0, offset0));
+                weights3 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight3), scale0, offset0));
                 weight_offset += 4;
 #endif
                 PADZEROSVEC(in_channel_block_idx, inChannel, weights0, weights1, weights2, weights3);
@@ -609,10 +613,10 @@ void conv_2d_c4h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
                 char4 charWeight1 = vload4(0, kernel_ptr+weight_offset+weight_oc_offset);
                 char4 charWeight2 = vload4(0, kernel_ptr+weight_offset+weight_oc_offset*2);
                 char4 charWeight3 = vload4(0, kernel_ptr+weight_offset+weight_oc_offset*3);
-                weights0 = mad(CONVERT_FLOAT4(charWeight0), scale0, offset0);
-                weights1 = mad(CONVERT_FLOAT4(charWeight1), scale0, offset0);
-                weights2 = mad(CONVERT_FLOAT4(charWeight2), scale0, offset0);
-                weights3 = mad(CONVERT_FLOAT4(charWeight3), scale0, offset0);
+                weights0 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight0), scale0, offset0));
+                weights1 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight1), scale0, offset0));
+                weights2 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight2), scale0, offset0));
+                weights3 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight3), scale0, offset0));
                 weight_offset += 4;
 #else
                 uchar2 charWeightInt40 = vload2(0, kernel_ptr+weight_offset/2);
@@ -639,10 +643,10 @@ void conv_2d_c4h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
                 charWeight3.y = (charWeightInt43.s0 & MOD_NUM);
                 charWeight3.z = (charWeightInt43.s1 >> 4);
                 charWeight3.w = (charWeightInt43.s1 & MOD_NUM);
-                weights0 = mad(CONVERT_FLOAT4(charWeight0), scale0, offset0);
-                weights1 = mad(CONVERT_FLOAT4(charWeight1), scale0, offset0);
-                weights2 = mad(CONVERT_FLOAT4(charWeight2), scale0, offset0);
-                weights3 = mad(CONVERT_FLOAT4(charWeight3), scale0, offset0);
+                weights0 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight0), scale0, offset0));
+                weights1 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight1), scale0, offset0));
+                weights2 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight2), scale0, offset0));
+                weights3 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight3), scale0, offset0));
                 weight_offset += 4;
 #endif
                 PADZEROSVEC(in_channel_block_idx, inChannel, weights0, weights1, weights2, weights3);
@@ -663,10 +667,10 @@ void conv_2d_c4h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
                 char4 charWeight1 = vload4(0, kernel_ptr+weight_offset+weight_oc_offset);
                 char4 charWeight2 = vload4(0, kernel_ptr+weight_offset+weight_oc_offset*2);
                 char4 charWeight3 = vload4(0, kernel_ptr+weight_offset+weight_oc_offset*3);
-                weights0 = mad(CONVERT_FLOAT4(charWeight0), scale0, offset0);
-                weights1 = mad(CONVERT_FLOAT4(charWeight1), scale0, offset0);
-                weights2 = mad(CONVERT_FLOAT4(charWeight2), scale0, offset0);
-                weights3 = mad(CONVERT_FLOAT4(charWeight3), scale0, offset0);
+                weights0 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight0), scale0, offset0));
+                weights1 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight1), scale0, offset0));
+                weights2 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight2), scale0, offset0));
+                weights3 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight3), scale0, offset0));
                 weight_offset += 4;
 #else
                 uchar2 charWeightInt40 = vload2(0, kernel_ptr+weight_offset/2);
@@ -693,10 +697,10 @@ void conv_2d_c4h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
                 charWeight3.y = (charWeightInt43.s0 & MOD_NUM);
                 charWeight3.z = (charWeightInt43.s1 >> 4);
                 charWeight3.w = (charWeightInt43.s1 & MOD_NUM);
-                weights0 = mad(CONVERT_FLOAT4(charWeight0), scale0, offset0);
-                weights1 = mad(CONVERT_FLOAT4(charWeight1), scale0, offset0);
-                weights2 = mad(CONVERT_FLOAT4(charWeight2), scale0, offset0);
-                weights3 = mad(CONVERT_FLOAT4(charWeight3), scale0, offset0);
+                weights0 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight0), scale0, offset0));
+                weights1 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight1), scale0, offset0));
+                weights2 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight2), scale0, offset0));
+                weights3 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight3), scale0, offset0));
                 weight_offset += 4;
 #endif
                 PADZEROSVEC(in_channel_block_idx, inChannel, weights0, weights1, weights2, weights3);
@@ -806,9 +810,7 @@ void conv_2d_c8h4w1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
     int in_height1         = in_height0 + stride_shape.x;
     int in_height2         = in_height1 + stride_shape.x;
     int in_height3         = in_height2 + stride_shape.x;
-    int weight_size        = mul24(weights_shape.y, weights_shape.x);
     
-    const int weights_h_idx = mul24(out_channel_block_idx, weight_size);
     const int batch_idx = mul24(out_batch_block_idx, input_shape.x);
     
     FLOAT4 in0, in1, in2, in3;
@@ -818,7 +820,11 @@ void conv_2d_c8h4w1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
         COMPUTE_FLOAT8 ScaleOffset0 = CONVERT_COMPUTE_FLOAT8(vload8(out_channel_block_idx, dequantScaleOffset + kindex));
         COMPUTE_FLOAT4 scale0 = (COMPUTE_FLOAT4)(ScaleOffset0.s0, ScaleOffset0.s2, ScaleOffset0.s4, ScaleOffset0.s6);
         COMPUTE_FLOAT4 offset0 = (COMPUTE_FLOAT4)(ScaleOffset0.s1, ScaleOffset0.s3, ScaleOffset0.s5, ScaleOffset0.s7);
+        #ifdef CHANNEL_BOUNDARY_PROTECT
+        COMPUTE_FLOAT8 ScaleOffset1 = out_channel_block_idx + 1 >= out_channel_blocks ? (COMPUTE_FLOAT8)0 : CONVERT_COMPUTE_FLOAT8(vload8(out_channel_block_idx + 1, dequantScaleOffset + kindex));
+        #else
         COMPUTE_FLOAT8 ScaleOffset1 = CONVERT_COMPUTE_FLOAT8(vload8(out_channel_block_idx + 1, dequantScaleOffset + kindex));
+        #endif
         COMPUTE_FLOAT4 scale1 = (COMPUTE_FLOAT4)(ScaleOffset1.s0, ScaleOffset1.s2, ScaleOffset1.s4, ScaleOffset1.s6);
         COMPUTE_FLOAT4 offset1 = (COMPUTE_FLOAT4)(ScaleOffset1.s1, ScaleOffset1.s3, ScaleOffset1.s5, ScaleOffset1.s7);
         
@@ -843,10 +849,10 @@ void conv_2d_c8h4w1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
                 char4 charWeight1 = vload4(0, kernel_ptr+weight_offset+weight_ic_offset);
                 char4 charWeight2 = vload4(0, kernel_ptr+weight_offset+weight_ic_offset*2);
                 char4 charWeight3 = vload4(0, kernel_ptr+weight_offset+weight_ic_offset*3);
-                weights0 = mad(CONVERT_FLOAT4(charWeight0), scale0, offset0);
-                weights1 = mad(CONVERT_FLOAT4(charWeight1), scale0, offset0);
-                weights2 = mad(CONVERT_FLOAT4(charWeight2), scale0, offset0);
-                weights3 = mad(CONVERT_FLOAT4(charWeight3), scale0, offset0);
+                weights0 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight0), scale0, offset0));
+                weights1 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight1), scale0, offset0));
+                weights2 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight2), scale0, offset0));
+                weights3 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight3), scale0, offset0));
                 #ifdef CHANNEL_BOUNDARY_PROTECT
                 charWeight0 = out_channel_block_idx + 1 >= out_channel_blocks ? (char4)0 : vload4(0, kernel_ptr+weight_offset+weight_oc_offset);
                 charWeight1 = out_channel_block_idx + 1 >= out_channel_blocks ? (char4)0 : vload4(0, kernel_ptr+weight_offset+weight_oc_offset+weight_ic_offset);
@@ -859,10 +865,10 @@ void conv_2d_c8h4w1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
                 charWeight2 = vload4(0, kernel_ptr+weight_offset+weight_oc_offset+weight_ic_offset*2);
                 charWeight3 = vload4(0, kernel_ptr+weight_offset+weight_oc_offset+weight_ic_offset*3);
                 #endif
-                weights4 = mad(CONVERT_FLOAT4(charWeight0), scale1, offset1);
-                weights5 = mad(CONVERT_FLOAT4(charWeight1), scale1, offset1);
-                weights6 = mad(CONVERT_FLOAT4(charWeight2), scale1, offset1);
-                weights7 = mad(CONVERT_FLOAT4(charWeight3), scale1, offset1);
+                weights4 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight0), scale1, offset1));
+                weights5 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight1), scale1, offset1));
+                weights6 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight2), scale1, offset1));
+                weights7 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight3), scale1, offset1));
                 weight_offset += 4;
 #else
                 uchar2 charWeightInt40 = vload2(0, kernel_ptr+weight_offset/2);
@@ -889,14 +895,21 @@ void conv_2d_c8h4w1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
                 charWeight3.y = (charWeightInt43.s0 & MOD_NUM);
                 charWeight3.z = (charWeightInt43.s1 >> 4);
                 charWeight3.w = (charWeightInt43.s1 & MOD_NUM);
-                weights0 = mad(CONVERT_FLOAT4(charWeight0), scale0, offset0);
-                weights1 = mad(CONVERT_FLOAT4(charWeight1), scale0, offset0);
-                weights2 = mad(CONVERT_FLOAT4(charWeight2), scale0, offset0);
-                weights3 = mad(CONVERT_FLOAT4(charWeight3), scale0, offset0);
+                weights0 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight0), scale0, offset0));
+                weights1 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight1), scale0, offset0));
+                weights2 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight2), scale0, offset0));
+                weights3 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight3), scale0, offset0));
+                #ifdef CHANNEL_BOUNDARY_PROTECT
+                charWeightInt40 = out_channel_block_idx + 1 >= out_channel_blocks ? (uchar2)0 : vload2(0, kernel_ptr+weight_offset/2+weight_oc_offset/2);
+                charWeightInt41 = out_channel_block_idx + 1 >= out_channel_blocks ? (uchar2)0 : vload2(0, kernel_ptr+weight_offset/2+weight_oc_offset/2+weight_ic_offset/2);
+                charWeightInt42 = out_channel_block_idx + 1 >= out_channel_blocks ? (uchar2)0 : vload2(0, kernel_ptr+weight_offset/2+weight_oc_offset/2+weight_ic_offset*2/2);
+                charWeightInt43 = out_channel_block_idx + 1 >= out_channel_blocks ? (uchar2)0 : vload2(0, kernel_ptr+weight_offset/2+weight_oc_offset/2+weight_ic_offset*3/2);
+                #else
                 charWeightInt40 = vload2(0, kernel_ptr+weight_offset/2+weight_oc_offset/2);
                 charWeightInt41 = vload2(0, kernel_ptr+weight_offset/2+weight_oc_offset/2+weight_ic_offset/2);
                 charWeightInt42 = vload2(0, kernel_ptr+weight_offset/2+weight_oc_offset/2+weight_ic_offset*2/2);
                 charWeightInt43 = vload2(0, kernel_ptr+weight_offset/2+weight_oc_offset/2+weight_ic_offset*3/2);
+                #endif
                 charWeight0 = (char4)(0, 0, 0, 0);
                 charWeight1 = (char4)(0, 0, 0, 0);
                 charWeight2 = (char4)(0, 0, 0, 0);
@@ -917,10 +930,10 @@ void conv_2d_c8h4w1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
                 charWeight3.y = (charWeightInt43.s0 & MOD_NUM);
                 charWeight3.z = (charWeightInt43.s1 >> 4);
                 charWeight3.w = (charWeightInt43.s1 & MOD_NUM);
-                weights4 = mad(CONVERT_FLOAT4(charWeight0), scale1, offset1);
-                weights5 = mad(CONVERT_FLOAT4(charWeight1), scale1, offset1);
-                weights6 = mad(CONVERT_FLOAT4(charWeight2), scale1, offset1);
-                weights7 = mad(CONVERT_FLOAT4(charWeight3), scale1, offset1);
+                weights4 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight0), scale1, offset1));
+                weights5 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight1), scale1, offset1));
+                weights6 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight2), scale1, offset1));
+                weights7 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight3), scale1, offset1));
 		weight_offset += 4;
 #endif
                 PADZEROSVEC(in_channel_block_idx, inChannel, weights0, weights1, weights2, weights3);
@@ -1059,9 +1072,7 @@ void conv_2d_c4h4w1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
     int in_height1         = in_height0 + stride_shape.x;
     int in_height2         = in_height1 + stride_shape.x;
     int in_height3         = in_height2 + stride_shape.x;
-    int weight_size        = mul24(weights_shape.y, weights_shape.x);
     
-    const int weights_h_idx = mul24(out_channel_block_idx, weight_size);
     const int batch_idx = mul24(out_batch_block_idx, input_shape.x);
     
     FLOAT4 in0, in1, in2, in3;
@@ -1092,10 +1103,10 @@ void conv_2d_c4h4w1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
                 char4 charWeight1 = vload4(0, kernel_ptr+weight_offset+weight_oc_offset);
                 char4 charWeight2 = vload4(0, kernel_ptr+weight_offset+weight_oc_offset*2);
                 char4 charWeight3 = vload4(0, kernel_ptr+weight_offset+weight_oc_offset*3);
-                weights0 = mad(CONVERT_FLOAT4(charWeight0), scale0, offset0);
-                weights1 = mad(CONVERT_FLOAT4(charWeight1), scale0, offset0);
-                weights2 = mad(CONVERT_FLOAT4(charWeight2), scale0, offset0);
-                weights3 = mad(CONVERT_FLOAT4(charWeight3), scale0, offset0);
+                weights0 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight0), scale0, offset0));
+                weights1 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight1), scale0, offset0));
+                weights2 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight2), scale0, offset0));
+                weights3 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight3), scale0, offset0));
                 weight_offset += 4;
 #else
                 uchar2 charWeightInt40 = vload2(0, kernel_ptr+weight_offset/2);
@@ -1122,10 +1133,10 @@ void conv_2d_c4h4w1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
                 charWeight3.y = (charWeightInt43.s0 & MOD_NUM);
                 charWeight3.z = (charWeightInt43.s1 >> 4);
                 charWeight3.w = (charWeightInt43.s1 & MOD_NUM);
-                weights0 = mad(CONVERT_FLOAT4(charWeight0), scale0, offset0);
-                weights1 = mad(CONVERT_FLOAT4(charWeight1), scale0, offset0);
-                weights2 = mad(CONVERT_FLOAT4(charWeight2), scale0, offset0);
-                weights3 = mad(CONVERT_FLOAT4(charWeight3), scale0, offset0);
+                weights0 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight0), scale0, offset0));
+                weights1 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight1), scale0, offset0));
+                weights2 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight2), scale0, offset0));
+                weights3 = CONVERT_FLOAT4(mad(CONVERT_COMPUTE_FLOAT4(charWeight3), scale0, offset0));
                 weight_offset += 4;
 #endif
                 PADZEROSVEC(in_channel_block_idx, inChannel, weights0, weights1, weights2, weights3);
