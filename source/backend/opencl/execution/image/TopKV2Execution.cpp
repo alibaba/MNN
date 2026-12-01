@@ -34,8 +34,7 @@ ErrorCode TopKV2Execution::onResize(const std::vector<Tensor*>& inputs, const st
         return NO_ERROR;
     }
     mNumRows = input->elementSize() / rowSize;
-    CommonExecution::onResize(inputs, outputs);
-    return NO_ERROR;
+    return CommonExecution::onResize(inputs, outputs);
 }
 
 ErrorCode TopKV2Execution::onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {

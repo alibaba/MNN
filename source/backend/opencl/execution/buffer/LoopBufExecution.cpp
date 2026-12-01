@@ -168,6 +168,7 @@ ErrorCode LoopBufExecution::InitCommandOnEncode(){
                 region[1] = ROUND_UP(outputShape[3], 4);
             }
             unit.kernel         = runTime->buildKernel("loop", "set_zero", {}, mOpenCLBackend->getPrecision(), output, output);
+            OPENCL_CHECK_KERNEL(unit.kernel);
             unit.localWorkSize  = {8, 8};
             unit.globalWorkSize = {(uint32_t)UP_DIV((region[2] * region[3]), 8)*8,
                 (uint32_t)UP_DIV((region[0] * region[1]), 8)*8};
@@ -212,6 +213,7 @@ ErrorCode LoopBufExecution::InitCommandOnEncode(){
             std::set<std::string> buildOptions;
             
             unit.kernel = runTime->buildKernel("loop", "batch_gather", buildOptions, mOpenCLBackend->getPrecision(), input, output);
+            OPENCL_CHECK_KERNEL(unit.kernel);
             uint32_t mMaxWorkGroupSize = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(unit.kernel));
             std::vector<uint32_t> mGlobalWorkSize = {(uint32_t)(x * y), (uint32_t)(z), (uint32_t)(1)};
             
@@ -297,6 +299,7 @@ ErrorCode LoopBufExecution::LoopGather(const Tensor *output, int cmdIndex, int i
     }
     
     unit.kernel = runTime->buildKernel("loop", "batch_gather", buildOptions, mOpenCLBackend->getPrecision(), input, output);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     uint32_t mMaxWorkGroupSize = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(unit.kernel));
     std::vector<uint32_t> mGlobalWorkSize = {(uint32_t)(x * y), (uint32_t)(z), (uint32_t)(n)};
     
@@ -329,7 +332,11 @@ ErrorCode LoopBufExecution::LoopGather(const Tensor *output, int cmdIndex, int i
     mOpenCLBackend->recordKernel3d(unit.kernel, mGlobalWorkSize, mLocalWorkSize);
     
     if(cmd->fuse() >= 0){
-        FuseOutput(cmdIndex, mStride_dst, cmd->size()->data()[0], cmd->size()->data()[1], cmd->size()->data()[2], n, iter);
+        auto fuseRes = FuseOutput(cmdIndex, mStride_dst, cmd->size()->data()[0], cmd->size()->data()[1],
+                                  cmd->size()->data()[2], n, iter);
+        if (NO_ERROR != fuseRes) {
+            return fuseRes;
+        }
     }
     return NO_ERROR;
 }
@@ -374,6 +381,7 @@ ErrorCode LoopBufExecution::LoopBatchMatMul(const Tensor *output, int cmdIndex, 
     buildOptions.emplace("-DH_LEAVES=" + std::to_string(h % 4));
     buildOptions.emplace("-DE_LEAVES=" + std::to_string(e % 4));
     unit.kernel = runTime->buildKernel("loop", KernelName, buildOptions, mOpenCLBackend->getPrecision(), mTensors[cmd->indexes()->data()[1]], mTensors[cmd->indexes()->data()[0]]);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     uint32_t mMaxWorkGroupSize = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(unit.kernel));
     std::vector<uint32_t> mGlobalWorkSize = {(uint32_t)(UP_DIV(h, 4)), (uint32_t)(UP_DIV(e, 4)),(uint32_t)(n)};
     
@@ -417,7 +425,10 @@ ErrorCode LoopBufExecution::LoopBatchMatMul(const Tensor *output, int cmdIndex, 
         mStride_dst[1] = h;
         mStride_dst[2] = 1;
         mStride_dst[3] = 1;
-        FuseOutput(cmdIndex, mStride_dst, 1, e, h, n, iter);
+        auto fuseRes = FuseOutput(cmdIndex, mStride_dst, 1, e, h, n, iter);
+        if (NO_ERROR != fuseRes) {
+            return fuseRes;
+        }
     }
 
     return NO_ERROR;
@@ -482,6 +493,7 @@ ErrorCode LoopBufExecution::LoopBinary(const Tensor *output, int cmdIndex, int i
         buildOptions.emplace("-DOFFSET_SRC1");
     }
     unit.kernel = runTime->buildKernel("loop", "loop_binary", buildOptions, mOpenCLBackend->getPrecision(), input0, output);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     uint32_t mMaxWorkGroupSize = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(unit.kernel));
     
     std::vector<uint32_t> mGlobalWorkSize = {(uint32_t)(x), (uint32_t)(y), (uint32_t)(z*n)};
@@ -522,7 +534,11 @@ ErrorCode LoopBufExecution::LoopBinary(const Tensor *output, int cmdIndex, int i
     mOpenCLBackend->recordKernel3d(unit.kernel, mGlobalWorkSize, mLocalWorkSize);
     
     if(cmd->fuse() >= 0){
-        FuseOutput(cmdIndex, mStride_dst, cmd->size()->data()[0], cmd->size()->data()[1], cmd->size()->data()[2], n, iter);
+        auto fuseRes = FuseOutput(cmdIndex, mStride_dst, cmd->size()->data()[0], cmd->size()->data()[1],
+                                  cmd->size()->data()[2], n, iter);
+        if (NO_ERROR != fuseRes) {
+            return fuseRes;
+        }
     }
     return NO_ERROR;
 }
@@ -579,6 +595,7 @@ ErrorCode LoopBufExecution::LoopCumsum(const Tensor *output) {
     mOffset[1] = cmd->view()->GetAs<View>(1)->offset();
     mOffset[2] = cmd->view()->GetAs<View>(2)->offset();
     unit.kernel = runTime->buildKernel("loop", "loop_cumsum", buildOptions, mOpenCLBackend->getPrecision(), input0, output);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     uint32_t mMaxWorkGroupSize = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(unit.kernel));
     
     std::vector<uint32_t> mGlobalWorkSize = {(uint32_t)(x), (uint32_t)(y), (uint32_t)(z)};
@@ -664,6 +681,7 @@ ErrorCode LoopBufExecution::FuseOutput(int iter, int* inputStride, int sizeZ, in
         buildOptions.emplace("-DOFFSET_SRC1");
     }
     unit.kernel = runTime->buildKernel("loop", "loop_binary", buildOptions, mOpenCLBackend->getPrecision(), input, output);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     uint32_t mMaxWorkGroupSize = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(unit.kernel));
     
     std::vector<uint32_t> mGlobalWorkSize = {(uint32_t)(x), (uint32_t)(y), (uint32_t)(z*n)};
@@ -729,12 +747,16 @@ ErrorCode LoopBufExecution::onEncode(const std::vector<Tensor *> &inputs, const 
     }
     if(mMaxFuseBufferSize != 0){
         mFuseTensor.reset(Tensor::createDevice<float>({loopNumber * mMaxFuseBufferSize}));
-        mOpenCLBackend->onAcquireBuffer(mFuseTensor.get(), Backend::DYNAMIC);
+        bool acquired = mOpenCLBackend->onAcquireBuffer(mFuseTensor.get(), Backend::DYNAMIC);
         mOpenCLBackend->onReleaseBuffer(mFuseTensor.get(), Backend::DYNAMIC);
+        OPENCL_CHECK_ALLOC(acquired);
     }
     mUnits.clear();
     if(mLoop->initCommand() != nullptr){
-        InitCommandOnEncode();
+        auto res = InitCommandOnEncode();
+        if (NO_ERROR != res) {
+            return res;
+        }
     }
     if (1 == mLoop->commands()->size()) {
         auto cmd = mLoop->commands()->GetAs<RegionCommand>(0);
@@ -750,17 +772,28 @@ ErrorCode LoopBufExecution::onEncode(const std::vector<Tensor *> &inputs, const 
         for (int index = 0; index<mLoop->commands()->size(); ++index) {
             auto cmd = mLoop->commands()->GetAs<RegionCommand>(index);
             auto op = cmd->op();
+            if (nullptr == op) {
+                MNN_ERROR("LoopBufExecution: null op in loop command %d\n", index);
+                return NOT_SUPPORT;
+            }
             Tensor *originOutput = mTensors[cmd->indexes()->data()[0]];
             Tensor *output = originOutput;
             if(cmd->fuse() >= 0){
                 output = mFuseTensor.get();
             }
+            ErrorCode res = NO_ERROR;
             if (OpType_UnaryOp == op->type()){
-                LoopGather(output, index, iter);
+                res = LoopGather(output, index, iter);
             }else if (OpType_MatMul == op->type()){
-                LoopBatchMatMul(output, index, iter);
+                res = LoopBatchMatMul(output, index, iter);
             }else if(OpType_BinaryOp == op->type()){
-                LoopBinary(output, index, iter);
+                res = LoopBinary(output, index, iter);
+            } else {
+                MNN_ERROR("LoopBufExecution: unsupported op %s in loop command\n", EnumNameOpType(op->type()));
+                res = NOT_SUPPORT;
+            }
+            if (NO_ERROR != res) {
+                return res;
             }
         }
     }

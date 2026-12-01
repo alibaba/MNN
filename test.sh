@@ -367,7 +367,10 @@ trap _on_exit EXIT
 # Static checks
 # ─────────────────────────────────────────────────────────────────────────────
 _changed_files() {
-    git show --name-only --format= 2>/dev/null || true
+    # Only paths that still exist in the work tree: a HEAD commit that deletes a
+    # source file would otherwise hand cppcheck a missing path and fail the check.
+    git show --name-only --format= --diff-filter=d 2>/dev/null \
+        | while IFS= read -r f; do [[ -e "${f}" ]] && printf '%s\n' "${f}"; done
 }
 
 _emit_static_success() {
@@ -458,7 +461,9 @@ static_check() {
         log_err "cppcheck is required for static_check"
         _fail_static
     fi
-    if cppcheck --error-exitcode=1 --language=c++ --std=c++14 ${source_change} >/dev/null; then
+    # MNN_PUBLIC only carries symbol visibility. Left unresolved, cppcheck misparses
+    # `class MNN_PUBLIC X` and reports a bogus syntaxError inside the class body.
+    if cppcheck --error-exitcode=1 --language=c++ --std=c++14 -DMNN_PUBLIC= ${source_change} >/dev/null; then
         printf "TEST_NAME_STATIC_CHECK: cppcheck静态分析\nTEST_CASE_AMOUNT_STATIC_CHECK: {\"blocked\":0,\"failed\":0,\"passed\":1,\"skipped\":0}\n"
     else
         printf "TEST_NAME_STATIC_CHECK: cppcheck静态分析\nTEST_CASE_AMOUNT_STATIC_CHECK: {\"blocked\":0,\"failed\":1,\"passed\":0,\"skipped\":0}\n"

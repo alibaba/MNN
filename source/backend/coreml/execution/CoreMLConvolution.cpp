@@ -125,7 +125,9 @@ static Tensor* loadQuantizedWeight(CoreMLBackend* backend, const Op* op, const s
                 size_t size = std::min<size_t>(1024, blockSize - j);
                 size_t start = group * blockSize + j;
                 dequantizeBlock(quant->weight.get(), values, start, size, quant->canUseInt4, scale, offset);
+#if defined(__ANDROID__) || defined(__aarch64__)
                 MNNQuantizeFP16(values, dst + start, size);
+#endif
             }
         }
     };

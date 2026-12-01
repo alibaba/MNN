@@ -355,7 +355,7 @@ OpenCLBackend::OpenCLBackend(BackendConfig::PrecisionMode precision, BackendConf
         mImagePool = mImagePoolFirst.get();
         mBufferPool = mBufferPoolFirst.get();
     }
-    mMapMem = std::make_pair(0, nullptr);
+    mMapBuffers.clear();
     mCLRuntime->onBackendCreate(this);
 }
 
@@ -389,17 +389,10 @@ OpenCLBackend::~OpenCLBackend() {
     mImagePool = nullptr;
     mBufferPool = nullptr;
     mExecutionBufferPool->clear();
-    if (mMapMem.second != nullptr) {
-#ifdef MNN_OPENCL_SVM_ENABLE
-        if (mUseSvm) {
-            clSVMFree(mOpenCLRuntime->context().get(), mMapMem.second);
-        } else
-#endif
-        {
-            free(mMapMem.second);
-            mMapMem.second = nullptr;
-        }
+    for (auto& mb : mMapBuffers) {
+        freeMapBuffer(mb);
     }
+    mMapBuffers.clear();
 }
 
 OpenCLRuntime* OpenCLBackend::getOpenCLRuntime() {
@@ -487,6 +480,44 @@ float OpenCLBackend::getBytes(const Tensor* tensor) {
     return bytes;
 }
 
+// Buffer-mode allocation in elements; NC4HW4 carries tail padding that kernels may touch.
+static size_t _bufferElementCount(const Tensor* tensor) {
+    auto tensorShape = OpenCL::tensorShapeFormat(tensor);
+    int N = tensorShape.at(0);
+    int H = tensorShape.at(1);
+    int W = tensorShape.at(2);
+    int C = tensorShape.at(3);
+    size_t size;
+    if (MNN_DATA_FORMAT_NC4HW4 == TensorUtils::getDescribe(tensor)->dimensionFormat && tensor->dimensions() >= 2) {
+        auto alignC = ROUND_UP(C, 4);
+        auto hR = ROUND_UP(H + 3, 4) - H;
+        auto wR = ROUND_UP(W + 3, 4) - W;
+        size = N * alignC * W * H;
+        size = size + hR * W * 4 + wR * 4;
+    } else {
+        size = N * H * W * C;
+        size = ROUND_UP(size, 4);
+    }
+    return size;
+}
+
+bool OpenCLBackend::onCanShareBuffer(const Tensor* source, const Tensor* view) const {
+#ifndef MNN_OPENCL_BUFFER_CLOSED
+    if (mMemType != BUFFER) {
+        return false;
+    }
+#ifdef MNN_SUPPORT_INTEL_SUBGROUP
+    if (mOpenCLRuntime->isSupportedIntelSubgroup()) {
+        return false;
+    }
+#endif
+    return TensorUtils::isBufferLayoutCompatible(source, view, 4) &&
+        _bufferElementCount(source) >= _bufferElementCount(view);
+#else
+    return false;
+#endif
+}
+
 Backend::MemObj* OpenCLBackend::onAcquire(const Tensor* nativeTensor, StorageType storageType) {
 #ifdef LOG_VERBOSE
     MNN_PRINT("Start OpenCLBackend::onAcquireBuffer !\n");
@@ -504,20 +535,8 @@ Backend::MemObj* OpenCLBackend::onAcquire(const Tensor* nativeTensor, StorageTyp
 
 #ifndef MNN_OPENCL_BUFFER_CLOSED
     if (mMemType == BUFFER) {
-        size_t size;
         float typeSize = getBytes(nativeTensor);
-        if (MNN_DATA_FORMAT_NC4HW4 == TensorUtils::getDescribe(nativeTensor)->dimensionFormat &&
-            nativeTensor->dimensions() >= 2) {
-            auto alignC = ROUND_UP(C, 4);
-            // increment of height and width
-            auto hR = ROUND_UP(H + 3, 4) - H;
-            auto wR = ROUND_UP(W + 3, 4) - W;
-            size = N * alignC * W * H;
-            size = size + hR * W * 4 + wR * 4;
-        } else {
-            size = N * H * W * C;
-            size = ROUND_UP(size, 4);
-        }
+        size_t size = _bufferElementCount(nativeTensor);
 #ifdef MNN_SUPPORT_INTEL_SUBGROUP
         if (mOpenCLRuntime->isSupportedIntelSubgroup()) {
             int cPack = TensorUtils::getTensorChannelPack(nativeTensor);
@@ -657,15 +676,15 @@ bool OpenCLBackend::onClearBuffer() {
         mCLRuntime->mMmapPool->sync();
         mCLRuntime->mUseMmapPool = false;
     }
-    if (mMapMem.second != nullptr) {
-#ifdef MNN_OPENCL_SVM_ENABLE
-        if (mUseSvm) {
-            clSVMFree(mOpenCLRuntime->context().get(), mMapMem.second);
-        } else
-#endif
-        {
-            free(mMapMem.second);
-            mMapMem.second = nullptr;
+    for (auto it = mMapBuffers.begin(); it != mMapBuffers.end();) {
+        if (!it->inUse) {
+            freeMapBuffer(*it);
+            it = mMapBuffers.erase(it);
+        } else {
+            // Still handed out: freeing now would be a use-after-free for the holder.
+            // Mark it so the memory is released when the holder unmaps.
+            it->pendingRelease = true;
+            ++it;
         }
     }
     return true;
@@ -782,6 +801,15 @@ Execution* OpenCLBackend::onCreate(const std::vector<Tensor*>& inputs, const std
 }
 
 void OpenCLBackend::onResizeBegin() {
+    // A new resize round starts fresh: drop the previous round's transient execution error so
+    // onResizeEnd only reports this round's failures; a dead device/queue stays latched.
+    if (NO_EXECUTION != mCLRuntime->pCurrentStatus) {
+        mCLRuntime->pExecutionStatus = NO_ERROR;
+    }
+    mCLRuntime->mResetStatusOnNextExecute = true;
+    // Resize rebuilds the device tensors and re-arms the framework's upload flags, so any
+    // recorded upload debt refers to a layout that no longer exists.
+    mUploadPending.clear();
     mOpenCLRuntime->setPrebuildResizeActive(true);
 #ifndef ENABLE_OPENCL_TIME_PROFILER
     mOpenCLRuntime->setCommandQueueProfileEnable();
@@ -803,16 +831,37 @@ ErrorCode OpenCLBackend::onResizeEnd() {
         endRecord(mRecordings.back().record, true);
     }
     mOpenCLRuntime->setPrebuildResizeActive(false);
+    if (_drainDispatchError()) {
+        // Latch so the mark survives the next onExecuteBegin reset and reaches the caller's readback.
+        mCLRuntime->mResetStatusOnNextExecute = false;
+        return NOT_SUPPORT;
+    }
+    if (NO_ERROR != mCLRuntime->pExecutionStatus) {
+        // Resize-time failures marked elsewhere (record/map paths) must not be silently re-armed.
+        mCLRuntime->mResetStatusOnNextExecute = false;
+        return (ErrorCode)mCLRuntime->pExecutionStatus;
+    }
     return NO_ERROR;
 }
 
 void OpenCLBackend::onExecuteBegin() const {
+    _resetTransientStatusIfNeeded();
+    // Self-heal after an aborted resize: an early return in the framework may skip onResizeEnd,
+    // leaving prebuild latched. Executing must never run in resize-prebuild mode.
+    mOpenCLRuntime->setPrebuildResizeActive(false);
+    if (!mUploadPending.empty()) {
+        // Some device inputs never received a successful upload; refuse the whole round instead
+        // of computing over stale data. Cleared when the caller re-uploads them.
+        markExecutionFailed("inputs pending re-upload");
+    }
     mOpenCLRuntime->mQueueCount = 0;
     clearRecord();
     mOpenCLRuntime->clearEvent();
 }
 
 void OpenCLBackend::onExecuteEnd() const {
+    _drainDispatchError();
+    mCLRuntime->mResetStatusOnNextExecute = true;
     mOpenCLRuntime->mQueueCount = 0;
     clearRecord();
     enqeueRecord();
@@ -826,6 +875,84 @@ void OpenCLBackend::onExecuteEnd() const {
 
 bool OpenCLBackend::isCreateError() const {
     return mIsCreateError;
+}
+
+namespace {
+bool _isFatalCLError(cl_int res) {
+    switch (res) {
+        case CL_INVALID_COMMAND_QUEUE:
+        case CL_INVALID_CONTEXT:
+        case CL_MEM_OBJECT_ALLOCATION_FAILURE:
+        case CL_OUT_OF_RESOURCES:
+        case CL_OUT_OF_HOST_MEMORY:
+        case CL_MAP_FAILURE:
+        case CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST:
+            return true;
+        default:
+            return false;
+    }
+}
+} // namespace
+
+void OpenCLBackend::markExecutionFailed(const char* info) const {
+    // Callers that must keep the error until readback (onResizeEnd, recordKernel2d/3d)
+    // re-latch mResetStatusOnNextExecute to false right after.
+    mCLRuntime->markExecutionFailed(info);
+}
+
+void OpenCLBackend::_recordCLError(cl_int res, const char* info) const {
+    if (CL_SUCCESS == res) {
+        return;
+    }
+    MNN_ERROR("CL ERROR CODE : %d, info:%s \n", (int)res, info);
+    if (!_isFatalCLError(res)) {
+        return;
+    }
+    markExecutionFailed(info);
+    if (CL_INVALID_COMMAND_QUEUE == res || CL_INVALID_CONTEXT == res) {
+        mCLRuntime->pCurrentStatus = NO_EXECUTION;
+    }
+}
+
+void OpenCLBackend::_recordCLErrorStrict(cl_int res, const char* info) const {
+    if (CL_SUCCESS == res) {
+        return;
+    }
+    MNN_ERROR("CL ERROR CODE : %d, info:%s \n", (int)res, info);
+    markExecutionFailed(info);
+    if (CL_INVALID_COMMAND_QUEUE == res || CL_INVALID_CONTEXT == res) {
+        mCLRuntime->pCurrentStatus = NO_EXECUTION;
+    }
+}
+
+void OpenCLBackend::_resetTransientStatusIfNeeded() const {
+    if (mCLRuntime->mResetStatusOnNextExecute) {
+        if (NO_EXECUTION != mCLRuntime->pCurrentStatus) {
+            mCLRuntime->pExecutionStatus = NO_ERROR;
+        }
+        mCLRuntime->mResetStatusOnNextExecute = false;
+        return;
+    }
+    if (NO_ERROR != mCLRuntime->pExecutionStatus) {
+        mCLRuntime->mResetStatusOnNextExecute = true;
+    }
+}
+
+bool OpenCLBackend::_drainDispatchError() const {
+    bool failed = false;
+    // Transient, not terminal: nothing ever resets pCurrentStatus, so escalating would permanently
+    // kill every session sharing this Runtime over one op's dispatch failure.
+    if (mOpenCLRuntime->nullKernelError()) {
+        markExecutionFailed("dispatch skipped: null kernel");
+        mOpenCLRuntime->clearNullKernelError();
+        failed = true;
+    }
+    if (mOpenCLRuntime->enqueueError()) {
+        markExecutionFailed("kernel enqueue failed");
+        mOpenCLRuntime->clearEnqueueError();
+        failed = true;
+    }
+    return failed;
 }
 
 bool OpenCLBackend::_allocHostBuffer(int length, const Tensor* srcTensor) const {
@@ -883,6 +1010,8 @@ bool OpenCLBackend::_allocHostBuffer(int length, const Tensor* srcTensor) const 
                                                 (size_t)length, NULL, &error));
         if (nullptr == mHostBuffer.second.get() || error != CL_SUCCESS) {
             MNN_ERROR("Alloc mHostBuffer %d error, code:%d \n", length, error);
+            mHostBuffer.first = 0;
+            mHostBuffer.second.reset();
             return false;
         }
     }
@@ -899,11 +1028,19 @@ void OpenCLBackend::copyFromDeviceInt8(const Tensor* srcTensor, const Tensor* ds
 
 #ifndef MNN_OCL_QUANT_DUMP
     error = mOpenCLRuntime->commandQueue().enqueueReadBuffer(*DeviceBuffer, CL_TRUE, 0, needSize, hostPtr);
-    MNN_ASSERT(error == 0);
+    _recordCLErrorStrict(error, "copyFromDeviceInt8 enqueueReadBuffer");
 #else // for dump test
     int8_t* tmpPtr = (int8_t*)malloc(needSize);
+    if (nullptr == tmpPtr) {
+        MNN_ERROR("copyFromDeviceInt8: failed to allocate dump buffer\n");
+        return;
+    }
     error = mOpenCLRuntime->commandQueue().enqueueReadBuffer(*DeviceBuffer, CL_TRUE, 0, needSize, tmpPtr);
-    MNN_ASSERT(error == 0);
+    _recordCLErrorStrict(error, "copyFromDeviceInt8 enqueueReadBuffer");
+    if (CL_SUCCESS != error) {
+        free(tmpPtr);
+        return;
+    }
     int C_4 = (bufferShape[3] + 3) / 4;
     for (int n = 0; n < bufferShape[0]; n++) {
         for (int c = 0; c < bufferShape[3]; c++) {
@@ -934,26 +1071,37 @@ void OpenCLBackend::copyFromDeviceInt8(const Tensor* srcTensor, const Tensor* ds
 }
 
 void OpenCLBackend::copyToDeviceInt8(const Tensor* srcTensor, const Tensor* dstTensor) const {
+    _resetTransientStatusIfNeeded();
     auto needSize = srcTensor->size();
     auto hostPtr = srcTensor->host<int8_t>();
-    cl_int error = CL_SUCCESS;
     auto DeviceBuffer = (cl::Buffer*)dstTensor->deviceId();
-    mOpenCLRuntime->commandQueue().enqueueWriteBuffer(*DeviceBuffer, CL_TRUE, 0, needSize, hostPtr);
+    cl_int error = mOpenCLRuntime->commandQueue().enqueueWriteBuffer(*DeviceBuffer, CL_TRUE, 0, needSize, hostPtr);
+    _recordCLErrorStrict(error, "copyToDeviceInt8 enqueueWriteBuffer");
 }
 int OpenCLBackend::onSync(Tensor::MapType mtype, bool toCpu, const Tensor* dstTensor) {
-    if (toCpu) {
+    if (NO_EXECUTION == mCLRuntime->pExecutionStatus) {
         mOpenCLRuntime->commandQueue().finish();
+        return NO_EXECUTION;
+    }
+    if (toCpu || Tensor::MAP_TENSOR_READ == mtype) {
+        _recordCLErrorStrict(mOpenCLRuntime->commandQueue().finish(), "onSync finish");
+        if (NO_EXECUTION == mCLRuntime->pExecutionStatus) {
+            return NO_EXECUTION;
+        }
     }
     return 0;
 }
 
-void CLRuntime::convertFromDevice(const Tensor* srcTensor, const Tensor* dstTensor, MNN_DATA_FORMAT data_format,
+bool CLRuntime::convertFromDevice(const Tensor* srcTensor, const Tensor* dstTensor, MNN_DATA_FORMAT data_format,
                                   int precision, int backend_memtype, bool svmFlag, int memtype) const {
 #ifdef __ANDROID__
     if (MNN_MEMORY_AHARDWAREBUFFER == memtype) {
-        convertBetweenAHDandCLmem(const_cast<Tensor*>(srcTensor), const_cast<Tensor*>(dstTensor), mOpenCLRuntime.get(),
-                                  precision, backend_memtype, false, true);
-        return;
+        if (!convertBetweenAHDandCLmem(const_cast<Tensor*>(srcTensor), const_cast<Tensor*>(dstTensor),
+                                       mOpenCLRuntime.get(), precision, backend_memtype, false, true)) {
+            markExecutionFailed("convertBetweenAHDandCLmem download");
+            return false;
+        }
+        return true;
     }
 #endif
 #ifndef MNN_OPENCL_BUFFER_CLOSED
@@ -961,19 +1109,20 @@ void CLRuntime::convertFromDevice(const Tensor* srcTensor, const Tensor* dstTens
 #ifdef MNN_SUPPORT_INTEL_SUBGROUP
         int cPack = TensorUtils::getTensorChannelPack(srcTensor);
         if (cPack == 16 && mOpenCLRuntime->isSupportedIntelSubgroup()) {
+            bool converted = false;
             switch (data_format) {
                 case MNN_DATA_FORMAT_NHWC:
-                    OpenCL::convertNC4HW4OrNC16HW16BufferToNCHWOrNHWCBuffer(
+                    converted = OpenCL::convertNC4HW4OrNC16HW16BufferToNCHWOrNHWCBuffer(
                         srcTensor, const_cast<Tensor*>(dstTensor), "nc16hw16_buffer_to_nhwc_buffer",
                         mOpenCLRuntime.get(), precision, true, false, svmFlag);
                     break;
                 case MNN_DATA_FORMAT_NCHW:
-                    OpenCL::convertNC4HW4OrNC16HW16BufferToNCHWOrNHWCBuffer(
+                    converted = OpenCL::convertNC4HW4OrNC16HW16BufferToNCHWOrNHWCBuffer(
                         srcTensor, const_cast<Tensor*>(dstTensor), "nc16hw16_buffer_to_nchw_buffer",
                         mOpenCLRuntime.get(), precision, true, false, svmFlag);
                     break;
                 case MNN_DATA_FORMAT_NC4HW4:
-                    OpenCL::convertNC4HW4BufferBetweenNC16HW16Buffer(
+                    converted = OpenCL::convertNC4HW4BufferBetweenNC16HW16Buffer(
                         srcTensor, const_cast<Tensor*>(dstTensor), "nc16hw16_buffer_to_nc4hw4_buffer",
                         mOpenCLRuntime.get(), precision, OutTrans, false, svmFlag, false, true);
                     break;
@@ -981,34 +1130,56 @@ void CLRuntime::convertFromDevice(const Tensor* srcTensor, const Tensor* dstTens
                     MNN_PRINT("output data format not support for subgroup!\n");
                     break;
             }
+            if (!converted) {
+                markExecutionFailed("subgroup buffer download");
+            }
+            return converted;
         } else
 #endif
-            OpenCL::convertBufferToBuffer(const_cast<Tensor*>(srcTensor), const_cast<Tensor*>(dstTensor),
-                                          mOpenCLRuntime.get(), precision, precision, precision, false, true, true,
-                                          svmFlag);
+            if (!OpenCL::convertBufferToBuffer(const_cast<Tensor*>(srcTensor), const_cast<Tensor*>(dstTensor),
+                                               mOpenCLRuntime.get(), precision, precision, precision, false, true, true,
+                                               svmFlag)) {
+            markExecutionFailed("convertBufferToBuffer download");
+            return false;
+        }
+        return true;
     } else
 #endif /* MNN_OPENCL_BUFFER_CLOSED */
     {
         switch (data_format) {
             case MNN_DATA_FORMAT_NHWC:
-                OpenCL::convertImageToNHWCBuffer(srcTensor, const_cast<Tensor*>(dstTensor), mOpenCLRuntime.get(),
-                                                 precision, false, svmFlag);
-                break;
+                if (!OpenCL::convertImageToNHWCBuffer(srcTensor, const_cast<Tensor*>(dstTensor), mOpenCLRuntime.get(),
+                                                      precision, false, svmFlag)) {
+                    markExecutionFailed("convertImageToNHWCBuffer");
+                    return false;
+                }
+                return true;
             case MNN_DATA_FORMAT_NCHW:
-                OpenCL::convertImageToNCHWBuffer(srcTensor, const_cast<Tensor*>(dstTensor), mOpenCLRuntime.get(),
-                                                 precision, false, svmFlag);
-                break;
+                if (!OpenCL::convertImageToNCHWBuffer(srcTensor, const_cast<Tensor*>(dstTensor), mOpenCLRuntime.get(),
+                                                      precision, false, svmFlag)) {
+                    markExecutionFailed("convertImageToNCHWBuffer");
+                    return false;
+                }
+                return true;
             case MNN_DATA_FORMAT_NC4HW4:
-                OpenCL::convertImageToNC4HW4Buffer(srcTensor, const_cast<Tensor*>(dstTensor), mOpenCLRuntime.get(),
-                                                   precision, false, svmFlag);
-                break;
+                if (!OpenCL::convertImageToNC4HW4Buffer(srcTensor, const_cast<Tensor*>(dstTensor), mOpenCLRuntime.get(),
+                                                        precision, false, svmFlag)) {
+                    markExecutionFailed("convertImageToNC4HW4Buffer");
+                    return false;
+                }
+                return true;
             default:
-                break;
+                markExecutionFailed("convertFromDevice unsupported format");
+                return false;
         }
     }
 }
 
 void OpenCLBackend::copyFromDevice(const Tensor* srcTensor, const Tensor* dstTensor) const {
+    if (NO_ERROR != mCLRuntime->pExecutionStatus) {
+        MNN_ERROR("copyFromDevice skipped, runtime in error state %d\n", mCLRuntime->pExecutionStatus);
+        return;
+    }
     auto needSize = dstTensor->size();
     auto shape = tensorShapeFormat(srcTensor);
     auto srcDimensionFormat = TensorUtils::getDescribe(srcTensor)->dimensionFormat;
@@ -1033,19 +1204,27 @@ void OpenCLBackend::copyFromDevice(const Tensor* srcTensor, const Tensor* dstTen
 #endif
     void* hostPtr = dstTensor->host<float>();
     if (directCopy) {
-        mOpenCLRuntime->commandQueue().enqueueReadBuffer(openCLBuffer(srcTensor), CL_TRUE, 0, needSize, hostPtr);
+        _recordCLErrorStrict(
+            mOpenCLRuntime->commandQueue().enqueueReadBuffer(openCLBuffer(srcTensor), CL_TRUE, 0, needSize, hostPtr),
+            "copyFromDevice enqueueReadBuffer");
         return;
     }
 
-    _allocHostBuffer(needSize, dstTensor);
+    if (!_allocHostBuffer(needSize, dstTensor)) {
+        markExecutionFailed("copyFromDevice allocHostBuffer");
+        return;
+    }
 
     MNN::Tensor interTensor(dstTensor, dstTensor->getDimensionType(), false);
     interTensor.buffer().device = (uint64_t)mHostBuffer.second.get();
     TensorUtils::getDescribe(&interTensor)->dimensionFormat = dstDimensionFormat;
 
-    // Convert format
-    mCLRuntime->convertFromDevice(srcTensor, (const Tensor*)&interTensor, dstDimensionFormat, mPrecision, mMemType,
-                                  false);
+    // Convert format; on failure markExecutionFailed already ran, and reading the stale
+    // staging buffer would only hand the caller data that does not match this execution.
+    if (!mCLRuntime->convertFromDevice(srcTensor, (const Tensor*)&interTensor, dstDimensionFormat, mPrecision, mMemType,
+                                       false)) {
+        return;
+    }
     mOpenCLRuntime->printEventTime();
 
     cl_int res;
@@ -1058,6 +1237,13 @@ void OpenCLBackend::copyFromDevice(const Tensor* srcTensor, const Tensor* dstTen
 #else
     res = mOpenCLRuntime->commandQueue().enqueueReadBuffer(*mHostBuffer.second, CL_TRUE, 0, needSize, hostPtr);
 #endif
+    _recordCLErrorStrict(res, "copyFromDevice enqueueReadBuffer staging");
+}
+
+void CLRuntime::markExecutionFailed(const char* info) const {
+    MNN_ERROR("CL execution failed, info:%s \n", info);
+    pExecutionStatus = NO_EXECUTION;
+    mResetStatusOnNextExecute = true;
 }
 
 void CLRuntime::convertToDevice(const Tensor* srcTensor, const Tensor* dstTensor, MNN_DATA_FORMAT data_format,
@@ -1093,21 +1279,29 @@ void CLRuntime::convertToDevice(const Tensor* srcTensor, const Tensor* dstTensor
             }
         } else
 #endif
-            OpenCL::convertBufferToBuffer(const_cast<Tensor*>(srcTensor), const_cast<Tensor*>(dstTensor),
-                                          mOpenCLRuntime.get(), precision, precision, precision, true, false, false,
-                                          svmFlag);
+            if (!OpenCL::convertBufferToBuffer(const_cast<Tensor*>(srcTensor), const_cast<Tensor*>(dstTensor),
+                                               mOpenCLRuntime.get(), precision, precision, precision, true, false,
+                                               false, svmFlag)) {
+            markExecutionFailed("convertBufferToBuffer");
+        }
     } else
 #endif /* MNN_OPENCL_BUFFER_CLOSED */
     {
         if (MNN_DATA_FORMAT_NHWC == data_format) {
-            OpenCL::convertNHWCBufferToImage(srcTensor, const_cast<Tensor*>(dstTensor), mOpenCLRuntime.get(), precision,
-                                             false, svmFlag);
+            if (!OpenCL::convertNHWCBufferToImage(srcTensor, const_cast<Tensor*>(dstTensor), mOpenCLRuntime.get(),
+                                                  precision, false, svmFlag)) {
+                markExecutionFailed("convertNHWCBufferToImage");
+            }
         } else if (MNN_DATA_FORMAT_NCHW == data_format) {
-            OpenCL::convertNCHWBufferToImage(srcTensor, const_cast<Tensor*>(dstTensor), mOpenCLRuntime.get(), precision,
-                                             false, svmFlag);
+            if (!OpenCL::convertNCHWBufferToImage(srcTensor, const_cast<Tensor*>(dstTensor), mOpenCLRuntime.get(),
+                                                  precision, false, svmFlag)) {
+                markExecutionFailed("convertNCHWBufferToImage");
+            }
         } else if (MNN_DATA_FORMAT_NC4HW4 == data_format) {
-            OpenCL::convertNC4HW4BufferToImage(srcTensor, const_cast<Tensor*>(dstTensor), mOpenCLRuntime.get(),
-                                               precision, false, svmFlag);
+            if (!OpenCL::convertNC4HW4BufferToImage(srcTensor, const_cast<Tensor*>(dstTensor), mOpenCLRuntime.get(),
+                                                    precision, false, svmFlag)) {
+                markExecutionFailed("convertNC4HW4BufferToImage");
+            }
         } else {
             MNN_PRINT("data format not support\n");
             MNN_ASSERT(false);
@@ -1116,6 +1310,24 @@ void CLRuntime::convertToDevice(const Tensor* srcTensor, const Tensor* dstTensor
 }
 
 void OpenCLBackend::copyToDevice(const Tensor* srcTensor, const Tensor* dstTensor) const {
+    _resetTransientStatusIfNeeded();
+    if (NO_ERROR != mCLRuntime->pExecutionStatus) {
+        MNN_ERROR("copyToDevice skipped, runtime in error state %d\n", mCLRuntime->pExecutionStatus);
+        mUploadPending.insert(dstTensor);
+        return;
+    }
+    struct UploadGuard {
+        const OpenCLBackend* self;
+        const Tensor* dst;
+        ~UploadGuard() {
+            if (NO_ERROR != self->mCLRuntime->pExecutionStatus) {
+                self->mCLRuntime->mResetStatusOnNextExecute = false;
+                self->mUploadPending.insert(dst);
+            } else {
+                self->mUploadPending.erase(dst);
+            }
+        }
+    } uploadGuard{this, dstTensor};
     auto needSize = srcTensor->size();
     auto shape = tensorShapeFormat(srcTensor);
     auto srcDimensionFormat = TensorUtils::getDescribe(srcTensor)->dimensionFormat;
@@ -1127,8 +1339,14 @@ void OpenCLBackend::copyToDevice(const Tensor* srcTensor, const Tensor* dstTenso
         mPrecision != BackendConfig::Precision_High && 1 == shape[0] * shape[1] * shape[2] * shape[3]) {
         needSize /= 2;
         void* tmpPtr = malloc(needSize);
+        if (nullptr == tmpPtr) {
+            markExecutionFailed("copyToDevice malloc");
+            return;
+        }
         ((half_float::half*)tmpPtr)[0] = (half_float::half)(((float*)hostPtr)[0]);
-        mOpenCLRuntime->commandQueue().enqueueWriteBuffer(openCLBuffer(dstTensor), CL_TRUE, 0, needSize, tmpPtr);
+        _recordCLErrorStrict(
+            mOpenCLRuntime->commandQueue().enqueueWriteBuffer(openCLBuffer(dstTensor), CL_TRUE, 0, needSize, tmpPtr),
+            "copyToDevice enqueueWriteBuffer half");
         free(tmpPtr);
         return;
     }
@@ -1151,11 +1369,16 @@ void OpenCLBackend::copyToDevice(const Tensor* srcTensor, const Tensor* dstTenso
     }
 #endif
     if (directCopy) {
-        mOpenCLRuntime->commandQueue().enqueueWriteBuffer(openCLBuffer(dstTensor), CL_TRUE, 0, needSize, hostPtr);
+        _recordCLErrorStrict(
+            mOpenCLRuntime->commandQueue().enqueueWriteBuffer(openCLBuffer(dstTensor), CL_TRUE, 0, needSize, hostPtr),
+            "copyToDevice enqueueWriteBuffer");
         return;
     }
 
-    _allocHostBuffer(needSize, srcTensor);
+    if (!_allocHostBuffer(needSize, srcTensor)) {
+        markExecutionFailed("copyToDevice allocHostBuffer");
+        return;
+    }
 
     MNN::Tensor interTensor(srcTensor, srcTensor->getDimensionType(), false);
     interTensor.buffer().device = (uint64_t)mHostBuffer.second.get();
@@ -1170,7 +1393,7 @@ void OpenCLBackend::copyToDevice(const Tensor* srcTensor, const Tensor* dstTenso
 #else
     auto res = mOpenCLRuntime->commandQueue().enqueueWriteBuffer(*mHostBuffer.second, CL_TRUE, 0, needSize, hostPtr);
     if (res != CL_SUCCESS) {
-        MNN_ERROR("OpenCL enqueue write error:%d\n", res);
+        _recordCLErrorStrict(res, "copyToDevice enqueueWriteBuffer staging");
         return;
     }
 #endif
@@ -1212,8 +1435,11 @@ void CLRuntime::copyBetweenDevice(const Tensor* srcTensor, const Tensor* dstTens
     int output_precision = ((OpenCLBackend*)(TensorUtils::getDescribeOrigin(dstTensor)->getBackend()))->getPrecision();
 #ifndef MNN_OPENCL_BUFFER_CLOSED
     if (backend_memtype == BUFFER) {
-        OpenCL::convertBufferToBuffer(const_cast<Tensor*>(srcTensor), const_cast<Tensor*>(dstTensor),
-                                      mOpenCLRuntime.get(), input_precision, output_precision, precision, true, true);
+        if (!OpenCL::convertBufferToBuffer(const_cast<Tensor*>(srcTensor), const_cast<Tensor*>(dstTensor),
+                                           mOpenCLRuntime.get(), input_precision, output_precision, precision, true,
+                                           true)) {
+            markExecutionFailed("convertBufferToBuffer upload");
+        }
     } else
 #endif /* MNN_OPENCL_BUFFER_CLOSED */
         if (input_precision == output_precision) {
@@ -1223,8 +1449,10 @@ void CLRuntime::copyBetweenDevice(const Tensor* srcTensor, const Tensor* dstTens
                 openCLImage(srcTensor), openCLImage(dstTensor), {0, 0, 0}, {0, 0, 0},
                 {(size_t)bufferShape[2] * UP_DIV(bufferShape[3], 4), (size_t)bufferShape[0] * bufferShape[1], 1});
         } else {
-            OpenCL::convertImageToImage(const_cast<Tensor*>(srcTensor), const_cast<Tensor*>(dstTensor),
-                                        mOpenCLRuntime.get(), input_precision, output_precision, precision);
+            if (!OpenCL::convertImageToImage(const_cast<Tensor*>(srcTensor), const_cast<Tensor*>(dstTensor),
+                                             mOpenCLRuntime.get(), input_precision, output_precision, precision)) {
+                markExecutionFailed("convertImageToImage");
+            }
         }
     return;
 }
@@ -1247,53 +1475,97 @@ void OpenCLBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTenso
 #endif
 }
 
+void OpenCLBackend::freeMapBuffer(MapBuffer& mb) {
+#ifdef MNN_OPENCL_SVM_ENABLE
+    if (mb.svm) {
+        clSVMFree(mOpenCLRuntime->context().get(), mb.ptr);
+        mb.ptr = nullptr;
+        return;
+    }
+#endif
+    free(mb.ptr);
+    mb.ptr = nullptr;
+}
+
 void* OpenCLBackend::allocMapTensorMemory(int length, bool svmFlag, cl_device_svm_capabilities svm_cap_) {
-    if (length <= mMapMem.first) {
-        return mMapMem.second;
+    // Recycle only buffers whose holder already unmapped; an outstanding mapping keeps its
+    // memory and the new map gets an independent buffer, so holders never alias each other.
+    for (auto& mb : mMapBuffers) {
+        if (!mb.inUse && !mb.pendingRelease && mb.svm == svmFlag && mb.size >= length) {
+            mb.inUse = true;
+            return mb.ptr;
+        }
     }
 
+    void* ptr = nullptr;
+    bool actualSvm = false;
 #ifdef MNN_OPENCL_SVM_ENABLE
     if (svmFlag) {
-        if (mMapMem.first != 0) {
-            // Release small SVM Memory
-            clSVMFree(mOpenCLRuntime->context().get(), mMapMem.second);
-        }
-        // Alloc proper SVM Memory
         cl_svm_mem_flags flags = CL_MEM_READ_WRITE;
         flags |= (svm_cap_ & CL_DEVICE_SVM_FINE_GRAIN_BUFFER) ? CL_MEM_SVM_FINE_GRAIN_BUFFER : 0;
         flags |= ((svm_cap_ & CL_DEVICE_SVM_FINE_GRAIN_BUFFER) && (svm_cap_ & CL_DEVICE_SVM_ATOMICS))
                      ? CL_MEM_SVM_ATOMICS
                      : 0;
 
-        mMapMem.second = clSVMAlloc(mOpenCLRuntime->context().get(), flags, length, 0);
-        if (mMapMem.second == nullptr) {
+        ptr = clSVMAlloc(mOpenCLRuntime->context().get(), flags, length, 0);
+        if (nullptr == ptr) {
             MNN_PRINT("SVM Alloc Failed\n");
+            return nullptr;
         }
+        actualSvm = true;
     } else
 #endif
     {
-        if (mMapMem.first != 0) {
-            free(mMapMem.second);
-            mMapMem.second = nullptr;
+        ptr = malloc(length);
+        if (nullptr == ptr) {
+            // Don't poison pExecutionStatus; Tensor::map's fallback reports the failure.
+            MNN_ERROR("allocMapTensorMemory malloc %d bytes failed\n", length);
+            return nullptr;
         }
-        mMapMem.second = malloc(length);
     }
-    mMapMem.first = length;
-    return mMapMem.second;
+    MapBuffer mb;
+    mb.ptr = ptr;
+    mb.size = length;
+    mb.svm = actualSvm;
+    mb.inUse = true;
+    mMapBuffers.push_back(mb);
+    return ptr;
 }
 
 void* OpenCLBackend::onMapTensor(Tensor::MapType mtype, Tensor::DimensionType dtype, const Tensor* srcTensor) {
+    if (NO_EXECUTION == mCLRuntime->pExecutionStatus) {
+        return nullptr;
+    }
     auto needSize = srcTensor->size();
     clearRecord();
+    auto returnToPool = [this](void* ptr) {
+        for (auto& mb : mMapBuffers) {
+            if (mb.ptr == ptr) {
+                mb.inUse = false;
+                return;
+            }
+        }
+    };
+    auto dropFromPool = [this](void* ptr) {
+        for (auto it = mMapBuffers.begin(); it != mMapBuffers.end(); ++it) {
+            if (it->ptr == ptr) {
+                freeMapBuffer(*it);
+                mMapBuffers.erase(it);
+                return;
+            }
+        }
+    };
 #ifdef MNN_OPENCL_SVM_ENABLE
     auto svm_cap_ = mOpenCLRuntime->getSvmCapabilities();
     bool use_svm = (svm_cap_ & CL_DEVICE_SVM_FINE_GRAIN_BUFFER); // support fine grain svm
     use_svm |= ((svm_cap_ & CL_DEVICE_SVM_COARSE_GRAIN_BUFFER) &&
                 mOpenCLRuntime->getGpuType() == ADRENO); // support coarse grain svm and adreno gpu
 
-    mUseSvm = (mOpenCLRuntime->getCLVersion() > 1.99f && use_svm);
-    if (mUseSvm) { // CL version beyond 2.0 & support svm
-        svmPtr = allocMapTensorMemory(needSize, true, svm_cap_);
+    if (mOpenCLRuntime->getCLVersion() > 1.99f && use_svm) { // CL version beyond 2.0 & support svm
+        void* svmPtr = allocMapTensorMemory(needSize, true, svm_cap_);
+        if (nullptr == svmPtr) {
+            return nullptr;
+        }
 
         if (mtype == Tensor::MAP_TENSOR_READ) {
             // tmpTensor alloc
@@ -1312,7 +1584,15 @@ void* OpenCLBackend::onMapTensor(Tensor::MapType mtype, Tensor::DimensionType dt
 
         if (svm_cap_ & CL_DEVICE_SVM_FINE_GRAIN_BUFFER) {
             // Make sure command finished
-            mOpenCLRuntime->commandQueue().finish();
+            _recordCLErrorStrict(mOpenCLRuntime->commandQueue().finish(), "onMapTensor finish");
+            if (_drainDispatchError()) {
+                returnToPool(svmPtr);
+                return nullptr;
+            }
+            if (NO_EXECUTION == mCLRuntime->pExecutionStatus) {
+                returnToPool(svmPtr);
+                return nullptr;
+            }
             return svmPtr;
         }
 
@@ -1324,7 +1604,20 @@ void* OpenCLBackend::onMapTensor(Tensor::MapType mtype, Tensor::DimensionType dt
         cl_int res = clEnqueueSVMMap(mOpenCLRuntime->commandQueue().get(), true, map_flag, svmPtr, needSize, 0, nullptr,
                                      nullptr);
 
-        MNN_CHECK_CL_SUCCESS(res, "svm_map")
+        _recordCLError(res, "svm_map");
+        if (CL_SUCCESS != res) {
+            _recordCLError(mOpenCLRuntime->commandQueue().finish(), "svm_map fail finish");
+            dropFromPool(svmPtr);
+            return nullptr;
+        }
+        _drainDispatchError();
+        if (NO_EXECUTION == mCLRuntime->pExecutionStatus) {
+            _recordCLError(clEnqueueSVMUnmap(mOpenCLRuntime->commandQueue().get(), svmPtr, 0, nullptr, nullptr),
+                           "svm_map abort unmap");
+            _recordCLError(mOpenCLRuntime->commandQueue().finish(), "svm_map abort finish");
+            dropFromPool(svmPtr);
+            return nullptr;
+        }
         return svmPtr;
     }
 #endif
@@ -1332,35 +1625,83 @@ void* OpenCLBackend::onMapTensor(Tensor::MapType mtype, Tensor::DimensionType dt
     /**
     Not Support Svm, Use onopyBuffer
      */
-    svmPtr = allocMapTensorMemory(needSize, false);
+    void* hostBuf = allocMapTensorMemory(needSize, false);
+    if (nullptr == hostBuf) {
+        return nullptr;
+    }
 
     if (mtype == Tensor::MAP_TENSOR_READ) {
         // tmpTensor alloc
         MNN::Tensor tmpTensor(srcTensor, dtype, false);
-        tmpTensor.buffer().host = (uint8_t*)svmPtr;
+        tmpTensor.buffer().host = (uint8_t*)hostBuf;
 
         // use onCopyBuffer
         onCopyBuffer(srcTensor, &tmpTensor);
     }
-    return svmPtr;
+    _drainDispatchError();
+    if (NO_EXECUTION == mCLRuntime->pExecutionStatus) {
+        returnToPool(hostBuf);
+        return nullptr;
+    }
+    return hostBuf;
 }
 
 bool OpenCLBackend::onUnmapTensor(Tensor::MapType mtype, Tensor::DimensionType dtype, const Tensor* dstTensor,
                                   void* mapPtr) {
+    size_t index = mMapBuffers.size();
+    for (size_t i = 0; i < mMapBuffers.size(); ++i) {
+        if (mMapBuffers[i].ptr == mapPtr) {
+            index = i;
+            break;
+        }
+    }
+    if (index == mMapBuffers.size()) {
+        // Never handed out by onMapTensor: it is the fallback buffer Tensor::map allocated
+        // itself, so let Tensor::unmap free it.
+        return false;
+    }
+    auto& mb = mMapBuffers[index];
+    auto releaseIfPending = [this, &mb, index]() {
+        if (mb.pendingRelease) {
+            freeMapBuffer(mb);
+            mMapBuffers.erase(mMapBuffers.begin() + index);
+        }
+    };
+    if (!mb.inUse) {
+        // Already returned by a previous unmap; nothing to write back.
+        releaseIfPending();
+        return true;
+    }
+    mb.inUse = false;
+
+    if (NO_EXECUTION == mCLRuntime->pExecutionStatus) {
+#ifdef MNN_OPENCL_SVM_ENABLE
+        if (mb.svm && NO_EXECUTION != mCLRuntime->pCurrentStatus) {
+            auto svm_cap_ = mOpenCLRuntime->getSvmCapabilities();
+            if (!(svm_cap_ & CL_DEVICE_SVM_FINE_GRAIN_BUFFER)) {
+                cl_int res = clEnqueueSVMUnmap(mOpenCLRuntime->commandQueue().get(), mapPtr, 0, nullptr, nullptr);
+                _recordCLError(res, "svm_unmap (broken runtime)");
+                _recordCLError(mOpenCLRuntime->commandQueue().finish(), "svm_unmap (broken runtime) finish");
+            }
+        }
+#endif
+        releaseIfPending();
+        return true;
+    }
 #ifdef MNN_OPENCL_SVM_ENABLE
     auto svm_cap_ = mOpenCLRuntime->getSvmCapabilities();
-    if (mUseSvm) { // CL version beyond 2.0 & support svm
+    if (mb.svm) { // CL version beyond 2.0 & support svm
 
         // If COARSE_SVM, Unmap first
         if (!(svm_cap_ & CL_DEVICE_SVM_FINE_GRAIN_BUFFER)) {
-            cl_int res = clEnqueueSVMUnmap(mOpenCLRuntime->commandQueue().get(), svmPtr, 0, nullptr, nullptr);
-            MNN_CHECK_CL_SUCCESS(res, "svm_unmap")
+            cl_int res = clEnqueueSVMUnmap(mOpenCLRuntime->commandQueue().get(), mapPtr, 0, nullptr, nullptr);
+            _recordCLErrorStrict(res, "svm_unmap");
         }
 
         if (mtype == Tensor::MAP_TENSOR_WRITE) {
             // interTensor alloc
             MNN::Tensor interTensor(dstTensor, dtype, false);
-            interTensor.buffer().device = (uint64_t)svmPtr;
+            interTensor.buffer().device = (uint64_t)mapPtr;
 
             // Convert format
             MNN_DATA_FORMAT format_type = MNN_DATA_FORMAT_NCHW;
@@ -1371,8 +1712,9 @@ bool OpenCLBackend::onUnmapTensor(Tensor::MapType mtype, Tensor::DimensionType d
             }
             mCLRuntime->convertToDevice(&interTensor, dstTensor, format_type, mPrecision, mMemType, true);
         }
-        mOpenCLRuntime->commandQueue().finish();
+        _recordCLErrorStrict(mOpenCLRuntime->commandQueue().finish(), "onUnmapTensor finish");
 
+        releaseIfPending();
         return true;
     }
 #endif
@@ -1383,11 +1725,12 @@ bool OpenCLBackend::onUnmapTensor(Tensor::MapType mtype, Tensor::DimensionType d
     if (mtype == Tensor::MAP_TENSOR_WRITE) {
         // srcTensor alloc
         MNN::Tensor srcTensor(dstTensor, dtype, false);
-        srcTensor.buffer().host = (uint8_t*)svmPtr;
+        srcTensor.buffer().host = (uint8_t*)mapPtr;
 
         // use onCopyBuffer
         onCopyBuffer(&srcTensor, dstTensor);
     }
+    releaseIfPending();
     return true;
 }
 
@@ -1471,10 +1814,11 @@ void OpenCLBackend::clearRecord() const {
                 mRecordings[i].record, update_kernel_args.size(), update_kernel_args.data(), 0, nullptr,
                 update_global_size.size(), update_global_size.data(), update_local_size.size(),
                 update_local_size.data(), 0, nullptr, nullptr);
-            MNN_CHECK_CL_SUCCESS(res, "EnqueueRecordingQCOM");
+            _recordCLError(res, "EnqueueRecordingQCOM");
         }
         mOpenCLRuntime->commandQueue().finish();
         mRecordings.clear();
+        mRecordNums = 0;
     }
 #endif
 }
@@ -1501,7 +1845,8 @@ void OpenCLBackend::enqeueRecord() const {
                 mRecordings[i].record, update_kernel_args.size(), update_kernel_args.data(), 0, nullptr,
                 update_global_size.size(), update_global_size.data(), update_local_size.size(),
                 update_local_size.data(), 0, nullptr, nullptr);
-            MNN_CHECK_CL_SUCCESS(res, "EnqueueRecordingQCOM");
+            // A failed replay means this frame never ran, so it must reach runSession's caller.
+            _recordCLErrorStrict(res, "EnqueueRecordingQCOM");
         }
         // No finish() here: the queue is in-order, so this frame's replays run
         // after the previous frame's without CPU-side sync, and every point
@@ -1525,6 +1870,9 @@ void OpenCLBackend::releaseRecord() {
             MNN_CHECK_CL_SUCCESS(res, "clReleaseRecordingQCOM");
         }
         mRecordings.clear();
+        // Reset alongside the container: a resize that bailed out early can be retried, and a stale
+        // count would make the next recording call back() on the now-empty mRecordings.
+        mRecordNums = 0;
     }
 #endif
 }
@@ -1594,6 +1942,11 @@ void OpenCLBackend::recordKernel2d(const std::shared_ptr<KernelWrap>& kernelW, c
     if (!mUseRecordQueue) {
         return;
     }
+    if (nullptr == kernelW) {
+        markExecutionFailed("recordKernel2d: null kernel");
+        mCLRuntime->mResetStatusOnNextExecute = false;
+        return;
+    }
     auto kernel = kernelW->get();
 #ifdef LOG_VERBOSE
     MNN_PRINT("start record2dKernel !\n");
@@ -1661,6 +2014,11 @@ void OpenCLBackend::recordKernel3d(const std::shared_ptr<KernelWrap>& kernelW, c
                                    const std::vector<uint32_t>& lws, RecordUpdateInfo* updateInfo) {
 #if !defined(ENABLE_OPENCL_TIME_PROFILER) && defined(MNN_USE_LIB_WRAPPER)
     if (!mUseRecordQueue) {
+        return;
+    }
+    if (nullptr == kernelW) {
+        markExecutionFailed("recordKernel3d: null kernel");
+        mCLRuntime->mResetStatusOnNextExecute = false;
         return;
     }
     auto kernel = kernelW->get();

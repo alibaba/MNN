@@ -24,6 +24,7 @@ ErrorCode RangeExecution::onEncode(const std::vector<Tensor*>& inputs, const std
     auto openCLBackend = static_cast<OpenCLBackend*>(backend());
     auto runtime       = openCLBackend->getOpenCLRuntime();
     unit.kernel = runtime->buildKernel("range", "range", mBuildOptions, openCLBackend->getPrecision(), inputs[0], outputs[0]);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
 
     std::vector<int> outputShape = tensorShapeFormat(outputs[0]);

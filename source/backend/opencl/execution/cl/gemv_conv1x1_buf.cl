@@ -4,6 +4,11 @@
 
 __constant sampler_t SAMPLER = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;
 
+// The 8-bit paths index the input as a plain pointer; image1d input is only wired up for 2/3/4-bit.
+#if defined(USE_IMAGE1D_INPUT) && (QUANT_BIT == 8)
+#error "gemv_conv1x1_buf: USE_IMAGE1D_INPUT requires QUANT_BIT 2, 3 or 4"
+#endif
+
 #ifdef USE_IMAGE1D_INPUT
 #ifdef MNN_SUPPORT_FP16
 #define RI_F(i, coord) read_imageh(i, coord)
@@ -334,7 +339,8 @@ __kernel void gemv_conv_c8_buf(GLOBAL_SIZE_DIM_3
         #endif
     }
 #if INPUT_CHANNEL_LEAVES_NUM != 0
-    {
+    // Not distributed across work-items: accumulate once, or the group reduction multiplies the tail channels by WGS.
+    if (lid == 0) {
         #if QUANT_BIT == 8
         int k2 = loop << 1;
         COMPUTE_FLOAT16 scale, offset;
@@ -379,40 +385,70 @@ __kernel void gemv_conv_c8_buf(GLOBAL_SIZE_DIM_3
         COMPUTE_FLOAT8 wei;
         #if QUANT_BIT == 2
         uchar8 charWeightsInt20 = vload8(loop, weight + weight_offset);
+        #ifdef USE_IMAGE1D_INPUT
+        COMPUTE_FLOAT4 _leaves_in = CONVERT_COMPUTE_FLOAT4(RI_F(input, (k4 + input_offset) >> 2));
+        #endif
         {
             UCHAR2_TO_CHAR8_W2(charWeightsInt20.s0, charWeightsInt20.s1, scale, offset);
+            #ifdef USE_IMAGE1D_INPUT
+            out0 = mad((COMPUTE_FLOAT8)_leaves_in.s0, wei, out0);
+            #else
             out0 = mad((COMPUTE_FLOAT8)input[k4], wei, out0);
+            #endif
         }
         #if INPUT_CHANNEL_LEAVES_NUM >= 2
         {
             UCHAR2_TO_CHAR8_W2(charWeightsInt20.s2, charWeightsInt20.s3, scale, offset);
+            #ifdef USE_IMAGE1D_INPUT
+            out0 = mad((COMPUTE_FLOAT8)_leaves_in.s1, wei, out0);
+            #else
             out0 = mad((COMPUTE_FLOAT8)input[k4 + 1], wei, out0);
+            #endif
         }
         #endif
         #if INPUT_CHANNEL_LEAVES_NUM >= 3
         {
             UCHAR2_TO_CHAR8_W2(charWeightsInt20.s4, charWeightsInt20.s5, scale, offset);
+            #ifdef USE_IMAGE1D_INPUT
+            out0 = mad((COMPUTE_FLOAT8)_leaves_in.s2, wei, out0);
+            #else
             out0 = mad((COMPUTE_FLOAT8)input[k4 + 2], wei, out0);
+            #endif
         }
         #endif
         #elif QUANT_BIT == 3
         const int wo3_loop = loop * 12;
         uchar8 charWeightsInt30Lo = vload8(0, weight + weight_offset + wo3_loop);
         uchar4 charWeightsInt30Hi = vload4(0, weight + weight_offset + wo3_loop + 8);
+        #ifdef USE_IMAGE1D_INPUT
+        COMPUTE_FLOAT4 _leaves_in = CONVERT_COMPUTE_FLOAT4(RI_F(input, (k4 + input_offset) >> 2));
+        #endif
         {
             UCHAR3_TO_CHAR8_W3(charWeightsInt30Lo.s0, charWeightsInt30Lo.s1, charWeightsInt30Hi.s0, scale, offset);
+            #ifdef USE_IMAGE1D_INPUT
+            out0 = mad((COMPUTE_FLOAT8)_leaves_in.s0, wei, out0);
+            #else
             out0 = mad((COMPUTE_FLOAT8)input[k4], wei, out0);
+            #endif
         }
         #if INPUT_CHANNEL_LEAVES_NUM >= 2
         {
             UCHAR3_TO_CHAR8_W3(charWeightsInt30Lo.s2, charWeightsInt30Lo.s3, charWeightsInt30Hi.s1, scale, offset);
+            #ifdef USE_IMAGE1D_INPUT
+            out0 = mad((COMPUTE_FLOAT8)_leaves_in.s1, wei, out0);
+            #else
             out0 = mad((COMPUTE_FLOAT8)input[k4 + 1], wei, out0);
+            #endif
         }
         #endif
         #if INPUT_CHANNEL_LEAVES_NUM >= 3
         {
             UCHAR3_TO_CHAR8_W3(charWeightsInt30Lo.s4, charWeightsInt30Lo.s5, charWeightsInt30Hi.s2, scale, offset);
+            #ifdef USE_IMAGE1D_INPUT
+            out0 = mad((COMPUTE_FLOAT8)_leaves_in.s2, wei, out0);
+            #else
             out0 = mad((COMPUTE_FLOAT8)input[k4 + 2], wei, out0);
+            #endif
         }
         #endif
         #else
@@ -421,10 +457,12 @@ __kernel void gemv_conv_c8_buf(GLOBAL_SIZE_DIM_3
         #else
         uchar16 charWeightsInt40 = vload16(loop, weight + weight_offset);
         #endif
+        #ifdef USE_IMAGE1D_INPUT
+        COMPUTE_FLOAT4 _leaves_in = CONVERT_COMPUTE_FLOAT4(RI_F(input, (k4 + input_offset) >> 2));
+        #endif
         {
             UCHAR4_TO_CHAR8(charWeightsInt40.s0123, scale, offset);
             #ifdef USE_IMAGE1D_INPUT
-            COMPUTE_FLOAT4 _leaves_in = CONVERT_COMPUTE_FLOAT4(RI_F(input, k4 >> 2));
             out0 = mad((COMPUTE_FLOAT8)_leaves_in.s0, wei, out0);
             #else
             out0 = mad((COMPUTE_FLOAT8)input[k4], wei, out0);
@@ -699,40 +737,70 @@ __kernel void gemv_conv_c8_buf(GLOBAL_SIZE_DIM_3
             COMPUTE_FLOAT8 wei;
             #if QUANT_BIT == 2
             uchar8 charWeightsInt20 = vload8(k, weight + weight_offset);
+            #ifdef USE_IMAGE1D_INPUT
+            COMPUTE_FLOAT4 _leaves_in2 = CONVERT_COMPUTE_FLOAT4(RI_F(input, k4 >> 2));
+            #endif
             {
                 UCHAR2_TO_CHAR8_W2(charWeightsInt20.s0, charWeightsInt20.s1, scale, offset);
+                #ifdef USE_IMAGE1D_INPUT
+                out0 = mad((COMPUTE_FLOAT8)_leaves_in2.s0, wei, out0);
+                #else
                 out0 = mad((COMPUTE_FLOAT8)input[k4], wei, out0);
+                #endif
             }
             #if INPUT_CHANNEL_LEAVES_NUM >= 2
             {
                 UCHAR2_TO_CHAR8_W2(charWeightsInt20.s2, charWeightsInt20.s3, scale, offset);
+                #ifdef USE_IMAGE1D_INPUT
+                out0 = mad((COMPUTE_FLOAT8)_leaves_in2.s1, wei, out0);
+                #else
                 out0 = mad((COMPUTE_FLOAT8)input[k4 + 1], wei, out0);
+                #endif
             }
             #endif
             #if INPUT_CHANNEL_LEAVES_NUM >= 3
             {
                 UCHAR2_TO_CHAR8_W2(charWeightsInt20.s4, charWeightsInt20.s5, scale, offset);
+                #ifdef USE_IMAGE1D_INPUT
+                out0 = mad((COMPUTE_FLOAT8)_leaves_in2.s2, wei, out0);
+                #else
                 out0 = mad((COMPUTE_FLOAT8)input[k4 + 2], wei, out0);
+                #endif
             }
             #endif
             #elif QUANT_BIT == 3
             const int wo3_k = k * 12;
             uchar8 charWeightsInt30Lo = vload8(0, weight + weight_offset + wo3_k);
             uchar4 charWeightsInt30Hi = vload4(0, weight + weight_offset + wo3_k + 8);
+            #ifdef USE_IMAGE1D_INPUT
+            COMPUTE_FLOAT4 _leaves_in2 = CONVERT_COMPUTE_FLOAT4(RI_F(input, k4 >> 2));
+            #endif
             {
                 UCHAR3_TO_CHAR8_W3(charWeightsInt30Lo.s0, charWeightsInt30Lo.s1, charWeightsInt30Hi.s0, scale, offset);
+                #ifdef USE_IMAGE1D_INPUT
+                out0 = mad((COMPUTE_FLOAT8)_leaves_in2.s0, wei, out0);
+                #else
                 out0 = mad((COMPUTE_FLOAT8)input[k4], wei, out0);
+                #endif
             }
             #if INPUT_CHANNEL_LEAVES_NUM >= 2
             {
                 UCHAR3_TO_CHAR8_W3(charWeightsInt30Lo.s2, charWeightsInt30Lo.s3, charWeightsInt30Hi.s1, scale, offset);
+                #ifdef USE_IMAGE1D_INPUT
+                out0 = mad((COMPUTE_FLOAT8)_leaves_in2.s1, wei, out0);
+                #else
                 out0 = mad((COMPUTE_FLOAT8)input[k4 + 1], wei, out0);
+                #endif
             }
             #endif
             #if INPUT_CHANNEL_LEAVES_NUM >= 3
             {
                 UCHAR3_TO_CHAR8_W3(charWeightsInt30Lo.s4, charWeightsInt30Lo.s5, charWeightsInt30Hi.s2, scale, offset);
+                #ifdef USE_IMAGE1D_INPUT
+                out0 = mad((COMPUTE_FLOAT8)_leaves_in2.s2, wei, out0);
+                #else
                 out0 = mad((COMPUTE_FLOAT8)input[k4 + 2], wei, out0);
+                #endif
             }
             #endif
             #else
@@ -741,10 +809,12 @@ __kernel void gemv_conv_c8_buf(GLOBAL_SIZE_DIM_3
             #else
             uchar16 charWeightsInt40 = vload16(k, weight + weight_offset);
             #endif
+            #ifdef USE_IMAGE1D_INPUT
+            COMPUTE_FLOAT4 _leaves_in2 = CONVERT_COMPUTE_FLOAT4(RI_F(input, k4 >> 2));
+            #endif
             {
                 UCHAR4_TO_CHAR8(charWeightsInt40.s0123, scale, offset);
                 #ifdef USE_IMAGE1D_INPUT
-                COMPUTE_FLOAT4 _leaves_in2 = CONVERT_COMPUTE_FLOAT4(RI_F(input, k4 >> 2));
                 out0 = mad((COMPUTE_FLOAT8)_leaves_in2.s0, wei, out0);
                 #else
                 out0 = mad((COMPUTE_FLOAT8)input[k4], wei, out0);

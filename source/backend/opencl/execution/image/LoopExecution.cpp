@@ -12,15 +12,15 @@
 namespace MNN {
 namespace OpenCL {
 
-static void _TileTensor(Tensor *input, cl::Buffer *output, std::shared_ptr<KernelWrap>& kernelW, cl::NDRange &globalWorkSize,
-                        cl::NDRange &localWorkSize, const int Width, const int Height, const int Channel,
-                        const int Batch, OpenCLBackend *bn, std::set<std::string> buildOptions) {
-    
+static ErrorCode _TileTensor(Tensor* input, cl::Buffer* output, std::shared_ptr<KernelWrap>& kernelW,
+                             cl::NDRange& globalWorkSize, cl::NDRange& localWorkSize, const int Width, const int Height,
+                             const int Channel, const int Batch, OpenCLBackend* bn,
+                             std::set<std::string> buildOptions) {
     if (TensorUtils::getDescribe(input)->dimensionFormat == MNN::MNN_DATA_FORMAT_NHWC){
         buildOptions.emplace("-DMNN_NHWC");
     }
     kernelW = bn->getOpenCLRuntime()->buildKernel("loop", "tile", buildOptions, bn->getPrecision(), input, input);
-    if (kernelW == nullptr) { return; }
+    OPENCL_CHECK_KERNEL(kernelW);
     uint32_t mMaxWorkGroupSize  = static_cast<uint32_t>(bn->getOpenCLRuntime()->getMaxWorkGroupSize(kernelW));
     std::vector<uint32_t> mGlobalWorkSize = {(uint32_t)(Width * Height), (uint32_t)(UP_DIV(Channel, 4)), (uint32_t)(Batch)};
     auto kernel = kernelW->get();
@@ -40,18 +40,20 @@ static void _TileTensor(Tensor *input, cl::Buffer *output, std::shared_ptr<Kerne
 
     globalWorkSize = {mGlobalWorkSize[0], mGlobalWorkSize[1], mGlobalWorkSize[2]};
     localWorkSize  = {mLocalWorkSize[0], mLocalWorkSize[1], mLocalWorkSize[2]};
-    
+
     bn->recordKernel3d(kernelW, mGlobalWorkSize, mLocalWorkSize);
+    return NO_ERROR;
 }
 
-static void _PackTensor(cl::Buffer *input, Tensor *output, std::shared_ptr<KernelWrap>& kernelW, cl::NDRange &globalWorkSize,
-                        cl::NDRange &localWorkSize, const int Width, const int Height, const int Channel,
-                        const int Batch, OpenCLBackend *bn, std::set<std::string> buildOptions) {
+static ErrorCode _PackTensor(cl::Buffer* input, Tensor* output, std::shared_ptr<KernelWrap>& kernelW,
+                             cl::NDRange& globalWorkSize, cl::NDRange& localWorkSize, const int Width, const int Height,
+                             const int Channel, const int Batch, OpenCLBackend* bn,
+                             std::set<std::string> buildOptions) {
     if (TensorUtils::getDescribe(output)->dimensionFormat == MNN::MNN_DATA_FORMAT_NHWC){
         buildOptions.emplace("-DMNN_NHWC");
     }
     kernelW = bn->getOpenCLRuntime()->buildKernel("loop", "pack", buildOptions, bn->getPrecision(), output, output);
-    if (kernelW == nullptr) { return; }
+    OPENCL_CHECK_KERNEL(kernelW);
     uint32_t mMaxWorkGroupSize  = static_cast<uint32_t>(bn->getOpenCLRuntime()->getMaxWorkGroupSize(kernelW));
     std::vector<uint32_t> mGlobalWorkSize = {(uint32_t)(Width * Height), (uint32_t)(UP_DIV(Channel, 4)), (uint32_t)(Batch)};
     auto kernel = kernelW->get();
@@ -72,6 +74,7 @@ static void _PackTensor(cl::Buffer *input, Tensor *output, std::shared_ptr<Kerne
     globalWorkSize = {mGlobalWorkSize[0], mGlobalWorkSize[1], mGlobalWorkSize[2]};
     localWorkSize  = {mLocalWorkSize[0], mLocalWorkSize[1], mLocalWorkSize[2]};
     bn->recordKernel3d(kernelW, mGlobalWorkSize, mLocalWorkSize);
+    return NO_ERROR;
 }
 
 static std::string getComputeOption(MNN::BinaryOpOperation type){
@@ -210,9 +213,25 @@ LoopExecution::LoopExecution(const LoopParam *loop, const MNN::Op *op, Backend *
     mTensors.resize(mLoop->tensorNumber());
 }
 
-void LoopExecution::ImageToBufferAllTensor(){
+void LoopExecution::recycleTmpBuffers(OpenCLBackend* backend) {
+    if (mTmpBuffers.empty()) {
+        return;
+    }
+    auto bufferPool = backend->getBufferPool();
+    for (auto& iter : mTmpBuffers) {
+        if (nullptr != iter.second) {
+            bufferPool->recycle(iter.second);
+        }
+    }
+    mTmpBuffers.clear();
+}
+
+ErrorCode LoopExecution::ImageToBufferAllTensor() {
     OpenCLBackend *mOpenCLBackend = (OpenCLBackend *)backend();
     auto bufferPool = mOpenCLBackend->getBufferPool();
+    // Between encodes a resize runs BufferPool::clear(), which already destroyed the previous
+    // staging buffers; recycling those stale pointers could hit a reused heap node, so just drop them.
+    mTmpBuffers.clear();
     int bufferUnitSize = mOpenCLBackend->getPrecision() != BackendConfig::Precision_High ? sizeof(half_float::half) : sizeof(float);
     for(int i = 0; i < mTensors.size(); ++i){
         auto input = mTensors[i];
@@ -226,15 +245,27 @@ void LoopExecution::ImageToBufferAllTensor(){
             // tile kernel reads/writes the tensor's raw type (e.g. int32), not FLOAT
             unitSize = input->getType().bytes();
         }
-        mTmpBuffers[input] = bufferPool->alloc(input->elementSize() * unitSize);
-        
+        auto tmpBuffer = bufferPool->alloc(input->elementSize() * unitSize);
+        if (nullptr == tmpBuffer) {
+            MNN_ERROR("LoopExecution: buffer pool exhausted while staging tensor %d\n", i);
+            recycleTmpBuffers(mOpenCLBackend);
+            return OUT_OF_MEMORY;
+        }
+        mTmpBuffers[input] = tmpBuffer;
+
         Unit unit;
-        _TileTensor(input, mTmpBuffers[input], unit.kernel, unit.globalWorkSize, unit.localWorkSize, Width, Height,Channel, Batch, mOpenCLBackend, {});
+        auto tileRes = _TileTensor(input, mTmpBuffers[input], unit.kernel, unit.globalWorkSize, unit.localWorkSize,
+                                   Width, Height, Channel, Batch, mOpenCLBackend, {});
+        if (NO_ERROR != tileRes) {
+            recycleTmpBuffers(mOpenCLBackend);
+            return tileRes;
+        }
         mUnits.emplace_back(unit);
     }
+    return NO_ERROR;
 }
 
-void LoopExecution::BufferToImageOutputTensor(const std::vector<Tensor *> &outputs){
+ErrorCode LoopExecution::BufferToImageOutputTensor(const std::vector<Tensor*>& outputs) {
     OpenCLBackend *mOpenCLBackend = (OpenCLBackend *)backend();
     for(int i = 0; i < outputs.size(); ++i){
         auto output = outputs[i];
@@ -243,10 +274,20 @@ void LoopExecution::BufferToImageOutputTensor(const std::vector<Tensor *> &outpu
         const int Width = Shape.at(2);
         const int Height = Shape.at(1);
         const int Batch = Shape.at(0);
+        auto staging = mTmpBuffers.find(output);
+        if (staging == mTmpBuffers.end() || nullptr == staging->second) {
+            MNN_ERROR("LoopExecution: no staging buffer for output %d\n", i);
+            return INVALID_VALUE;
+        }
         Unit unit;
-        _PackTensor(mTmpBuffers[output], output, unit.kernel, unit.globalWorkSize, unit.localWorkSize, Width, Height, Channel, Batch, mOpenCLBackend, {});
+        auto packRes = _PackTensor(staging->second, output, unit.kernel, unit.globalWorkSize, unit.localWorkSize, Width,
+                                   Height, Channel, Batch, mOpenCLBackend, {});
+        if (NO_ERROR != packRes) {
+            return packRes;
+        }
         mUnits.emplace_back(unit);
     }
+    return NO_ERROR;
 }
 
 ErrorCode LoopExecution::InitCommandOnEncode(){
@@ -268,6 +309,7 @@ ErrorCode LoopExecution::InitCommandOnEncode(){
                 region[1] = ROUND_UP(outputShape[3], 4);
             }
             unit.kernel         = runTime->buildKernel("loop", "set_zero", {}, mOpenCLBackend->getPrecision(), output, output);
+            OPENCL_CHECK_KERNEL(unit.kernel);
             unit.localWorkSize  = {8, 8};
             unit.globalWorkSize = {(uint32_t)UP_DIV((region[2] * region[3]), 8)*8,
                 (uint32_t)UP_DIV((region[0] * region[1]), 8)*8};
@@ -312,6 +354,7 @@ ErrorCode LoopExecution::InitCommandOnEncode(){
             std::set<std::string> buildOptions;
             
             unit.kernel = runTime->buildKernel("loop", "batch_gather", buildOptions, mOpenCLBackend->getPrecision(), input, output);
+            OPENCL_CHECK_KERNEL(unit.kernel);
             uint32_t mMaxWorkGroupSize = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(unit.kernel));
             std::vector<uint32_t> mGlobalWorkSize = {(uint32_t)(x * y), (uint32_t)(z), (uint32_t)(1)};
             
@@ -398,6 +441,7 @@ ErrorCode LoopExecution::LoopGather(int cmdIndex, int iter) {
     }
     
     unit.kernel = runTime->buildKernel("loop", "batch_gather", buildOptions, mOpenCLBackend->getPrecision(), input, output);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     uint32_t mMaxWorkGroupSize = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(unit.kernel));
     std::vector<uint32_t> mGlobalWorkSize = {(uint32_t)(x * y), (uint32_t)(z), (uint32_t)(n)};
     
@@ -434,7 +478,11 @@ ErrorCode LoopExecution::LoopGather(int cmdIndex, int iter) {
     mOpenCLBackend->recordKernel3d(unit.kernel, mGlobalWorkSize, mLocalWorkSize);
     
     if(cmd->fuse() >= 0){
-        FuseOutput(cmdIndex, mStride_dst, cmd->size()->data()[0], cmd->size()->data()[1], cmd->size()->data()[2], n, iter);
+        auto fuseRes = FuseOutput(cmdIndex, mStride_dst, cmd->size()->data()[0], cmd->size()->data()[1],
+                                  cmd->size()->data()[2], n, iter);
+        if (NO_ERROR != fuseRes) {
+            return fuseRes;
+        }
     }
     return NO_ERROR;
 }
@@ -479,6 +527,7 @@ ErrorCode LoopExecution::LoopBatchMatMul(int cmdIndex, int iter) {
     buildOptions.emplace("-DH_LEAVES=" + std::to_string(h % 4));
     buildOptions.emplace("-DE_LEAVES=" + std::to_string(e % 4));
     unit.kernel = runTime->buildKernel("loop", KernelName, buildOptions, mOpenCLBackend->getPrecision(), mTensors[cmd->indexes()->data()[1]], mTensors[cmd->indexes()->data()[0]]);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     uint32_t mMaxWorkGroupSize = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(unit.kernel));
     std::vector<uint32_t> mGlobalWorkSize = {(uint32_t)(UP_DIV(h, 4)), (uint32_t)(UP_DIV(e, 4)),(uint32_t)(n)};
     
@@ -526,7 +575,10 @@ ErrorCode LoopExecution::LoopBatchMatMul(int cmdIndex, int iter) {
         mStride_dst[1] = h;
         mStride_dst[2] = 1;
         mStride_dst[3] = 1;
-        FuseOutput(cmdIndex, mStride_dst, 1, e, h, n, iter);
+        auto fuseRes = FuseOutput(cmdIndex, mStride_dst, 1, e, h, n, iter);
+        if (NO_ERROR != fuseRes) {
+            return fuseRes;
+        }
     }
 
     return NO_ERROR;
@@ -591,6 +643,7 @@ ErrorCode LoopExecution::LoopBinary(int cmdIndex, int iter) {
         buildOptions.emplace("-DOFFSET_SRC1");
     }
     unit.kernel = runTime->buildKernel("loop", "loop_binary", buildOptions, mOpenCLBackend->getPrecision(), input0, output);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     uint32_t mMaxWorkGroupSize = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(unit.kernel));
     
     std::vector<uint32_t> mGlobalWorkSize = {(uint32_t)(x), (uint32_t)(y), (uint32_t)(z*n)};
@@ -635,7 +688,11 @@ ErrorCode LoopExecution::LoopBinary(int cmdIndex, int iter) {
     mOpenCLBackend->recordKernel3d(unit.kernel, mGlobalWorkSize, mLocalWorkSize);
     
     if(cmd->fuse() >= 0){
-        FuseOutput(cmdIndex, mStride_dst, cmd->size()->data()[0], cmd->size()->data()[1], cmd->size()->data()[2], n, iter);
+        auto fuseRes = FuseOutput(cmdIndex, mStride_dst, cmd->size()->data()[0], cmd->size()->data()[1],
+                                  cmd->size()->data()[2], n, iter);
+        if (NO_ERROR != fuseRes) {
+            return fuseRes;
+        }
     }
     return NO_ERROR;
 }
@@ -693,6 +750,7 @@ ErrorCode LoopExecution::LoopCumsum() {
     mOffset[1] = cmd->view()->GetAs<View>(1)->offset();
     mOffset[2] = cmd->view()->GetAs<View>(2)->offset();
     unit.kernel = runTime->buildKernel("loop", "loop_cumsum", buildOptions, mOpenCLBackend->getPrecision(), input0, output);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     uint32_t mMaxWorkGroupSize = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(unit.kernel));
     
     std::vector<uint32_t> mGlobalWorkSize = {(uint32_t)(x), (uint32_t)(y), (uint32_t)(z)};
@@ -777,6 +835,7 @@ ErrorCode LoopExecution::FuseOutput(int iter, int* inputStride, int sizeZ, int s
         buildOptions.emplace("-DOFFSET_SRC1");
     }
     unit.kernel = runTime->buildKernel("loop", "loop_binary", buildOptions, mOpenCLBackend->getPrecision(), output, output);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     uint32_t mMaxWorkGroupSize = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(unit.kernel));
     
     std::vector<uint32_t> mGlobalWorkSize = {(uint32_t)(x), (uint32_t)(y), (uint32_t)(z*n)};
@@ -825,7 +884,10 @@ ErrorCode LoopExecution::onEncode(const std::vector<Tensor *> &inputs, const std
     _setTensorStack(mTensors, inputs, outputs, mLoop);
     mUnits.clear();
     // convert all image to buffer
-    ImageToBufferAllTensor();
+    auto tileRes = ImageToBufferAllTensor();
+    if (NO_ERROR != tileRes) {
+        return tileRes;
+    }
     // Make Temp output buffer
     auto bufferPool = mOpenCLBackend->getBufferPool();
     int bufferUnitSize = mOpenCLBackend->getPrecision() != BackendConfig::Precision_High ? sizeof(half_float::half) : sizeof(float);
@@ -846,46 +908,74 @@ ErrorCode LoopExecution::onEncode(const std::vector<Tensor *> &inputs, const std
     }
     if(mMaxFuseBufferSize != 0){
         mFuseBuffer = bufferPool->alloc(mMaxFuseBufferSize * bufferUnitSize);
+        if (nullptr == mFuseBuffer) {
+            return OUT_OF_MEMORY;
+        }
     }
+    struct FuseGuard {
+        LoopExecution* self;
+        BufferPool* pool;
+        int maxSize;
+        FuseGuard(LoopExecution* s, BufferPool* p, int m) : self(s), pool(p), maxSize(m) {}
+        FuseGuard(const FuseGuard&) = delete;
+        FuseGuard& operator=(const FuseGuard&) = delete;
+        ~FuseGuard() {
+            if (maxSize != 0 && nullptr != self->mFuseBuffer) {
+                pool->recycle(self->mFuseBuffer);
+                self->mFuseBuffer = nullptr;
+            }
+        }
+    } fuseGuard{this, bufferPool, mMaxFuseBufferSize};
     if(mLoop->initCommand() != nullptr){
-        InitCommandOnEncode();
+        auto res = InitCommandOnEncode();
+        if (NO_ERROR != res) {
+            return res;
+        }
     }
     if (1 == mLoop->commands()->size()) {
         auto cmd = mLoop->commands()->GetAs<RegionCommand>(0);
         auto op = cmd->op();
         if (OpType_UnaryOp == op->type() && nullptr == op->main() && cmd->fuse() < 0) {
-            LoopGather(0, 0);
+            auto res = LoopGather(0, 0);
+            if (NO_ERROR != res) {
+                return res;
+            }
             // convert all output buffer to image
-            BufferToImageOutputTensor(outputs);
-            return NO_ERROR;
+            return BufferToImageOutputTensor(outputs);
         }
         if(OpType_BinaryOp == op->type() && mLoop->parallel() == false && cmd->fuse() < 0){
-            LoopCumsum();
+            auto res = LoopCumsum();
+            if (NO_ERROR != res) {
+                return res;
+            }
             // convert all output buffer to image
-            BufferToImageOutputTensor(outputs);
-            return NO_ERROR;
+            return BufferToImageOutputTensor(outputs);
         }
     }
     for(int iter = 0; iter < loopNumber; ++iter){
         for (int index = 0; index<mLoop->commands()->size(); ++index) {
             auto cmd = mLoop->commands()->GetAs<RegionCommand>(index);
             auto op = cmd->op();
+            ErrorCode res = NO_ERROR;
             if (OpType_UnaryOp == op->type()){
-                LoopGather(index, iter);
+                res = LoopGather(index, iter);
             }else if (OpType_MatMul == op->type()){
-                LoopBatchMatMul(index, iter);
+                res = LoopBatchMatMul(index, iter);
             }else if(OpType_BinaryOp == op->type()){
-                LoopBinary(index, iter);
+                res = LoopBinary(index, iter);
+            } else {
+                // Without this the command is silently skipped and the output stays wrong.
+                MNN_ERROR("LoopExecution: unsupported op %s in loop command\n", EnumNameOpType(op->type()));
+                res = NOT_SUPPORT;
+            }
+            if (NO_ERROR != res) {
+                return res;
             }
         }
     }
-    
+
     // convert all output buffer to image
-    BufferToImageOutputTensor(outputs);
-    if(mMaxFuseBufferSize != 0){
-        bufferPool->recycle(mFuseBuffer);
-    }
-    return NO_ERROR;
+    return BufferToImageOutputTensor(outputs);
 }
 
 class LoopCreator : public OpenCLBackend::Creator {

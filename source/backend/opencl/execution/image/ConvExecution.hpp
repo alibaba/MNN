@@ -44,7 +44,6 @@ struct ConvResource {
     bool mRelu = false;
     bool mRelu6 = false;
     bool mPrelu = false;
-    uint32_t mMaxWorkGroupSize;
 };
 
 class ConvCommonExecution {

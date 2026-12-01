@@ -1,4 +1,5 @@
 import math
+import copy
 import torch
 try:
     from transformers.initialization import no_init_weights
@@ -129,13 +130,13 @@ class Attention(torch.nn.Module):
             self.num_key_value_heads = config.num_key_value_heads
         self.num_key_value_groups = self.num_heads // self.num_key_value_heads
         ModelMapper.do_map(self, attn, mapper['attention'])
-        if config.model_type == 'mobilemoe' and not attn.use_rope:
+        if not getattr(attn, 'use_rope', True):
             self.rotary = None
         if config.model_type == 'mobilemoe' and attn.attn_temperature_tuning and not attn.use_rope:
             raise ValueError('MobileMoE attention temperature tuning is not supported')
-        if config.model_type in ['qwen3_5', 'qwen3_5_moe', 'qwen3_5_text', 'minicpmv4_7', 'minicpm_ocr']:
-            # Qwen3.5 attention norms use gamma=(1+weight). FusedRoPE stores
-            # norm.weight as gamma, so canonicalize the offset semantics first.
+        if config.model_type in ['qwen3_5', 'qwen3_5_moe', 'qwen3_5_text', 'minicpmv4_7', 'minicpm_ocr',
+                                 'gemma3', 'gemma3_text']:
+            # FusedRoPE reads gamma directly; these attention norms use gamma=(1+weight).
             self.q_norm = canonical_rms_norm(getattr(self, 'q_norm', None), 1.0)
             self.k_norm = canonical_rms_norm(getattr(self, 'k_norm', None), 1.0)
         self.q_gate_proj = None
@@ -413,6 +414,7 @@ class Attention(torch.nn.Module):
             attn_output = self.fused_attn(query_states, key_states, value_states, attention_mask, attention_sink)
             if gate is not None:
                 attn_output = attn_output * torch.sigmoid(gate)
+            attn_output = self.apply_head_gate(attn_output, hidden_states)
             attn_output = self.o_proj(attn_output)
             return attn_output
 
@@ -470,8 +472,18 @@ class Attention(torch.nn.Module):
 
         if gate is not None:
             attn_output = attn_output * torch.sigmoid(gate)
+        attn_output = self.apply_head_gate(attn_output, hidden_states)
         attn_output = self.o_proj(attn_output)
         return attn_output
+
+    def apply_head_gate(self, attn_output, hidden_states):
+        if getattr(self, 'head_gate_proj', None) is None:
+            return attn_output
+        bsz, q_len, _ = hidden_states.shape
+        # Broadcast in 2D with the NCHW gate first; fused RoPE's NHWC tag must not reach o_proj.
+        gate = torch.sigmoid(self.head_gate_proj(hidden_states)).reshape(-1, 1)
+        attn_output = gate * attn_output.reshape(-1, self.head_dim)
+        return attn_output.reshape(bsz, q_len, self.num_heads * self.head_dim)
 
 def l2norm(x: torch.FloatTensor, dim: int = -1, eps: float = 1e-6):
     """This function is intended to align with the l2norm implementation in the FLA library."""
@@ -721,6 +733,7 @@ class ShortConvAttention(torch.nn.Module):
             use_qk_l2norm=False
         )
         self.conv_state = None
+        self.kv_cache = True
 
     def forward(
         self,
@@ -735,12 +748,15 @@ class ShortConvAttention(torch.nn.Module):
         # in_proj: [B, L, H] -> [B, L, 3H]
         bcx = self.in_proj(hidden_states)
 
+        if not self.kv_cache:
+            b, c, x = bcx.chunk(3, dim=-1)
+            convolved = self.conv((b * x).transpose(1, 2))[..., :seq_len]
+            return self.out_proj(c * convolved.transpose(1, 2))
+
         if torch.onnx.is_in_onnx_export():
             # ONNX path: pass through FusedLinearAttention custom op
             bcx_t = bcx.transpose(1, 2)  # [B, 3H, L]
-            gate = torch.zeros(batch_size, seq_len, 1, dtype=bcx.dtype, device=bcx.device)
-            beta = torch.zeros(batch_size, seq_len, 1, dtype=bcx.dtype, device=bcx.device)
-            attn_out = self.fused_attn(bcx_t, gate, beta, self.conv.weight.data.detach())
+            attn_out = self.fused_attn(bcx_t, conv_weight=self.conv.weight.data.detach())
             # attn_out: [B, L, 1, H] -> [B, L, H]
             attn_out = attn_out.view(batch_size, seq_len, -1)
             output = self.out_proj(attn_out)
@@ -1080,7 +1096,7 @@ class Rotary(torch.nn.Module):
                     scaling_config=scaling_config,
                     max_position_embeddings=config.max_position_embeddings
                 )
-            elif rope_type == 'llama3' and self.model_type == 'mobilemoe':
+            elif rope_type == 'llama3':
                 factor = scaling_config['factor']
                 low = scaling_config['low_freq_factor']
                 high = scaling_config['high_freq_factor']
@@ -1127,6 +1143,7 @@ class Rotary(torch.nn.Module):
         self.is_mrope = self.theta_sections is not None or self.mrope_interleaved
         self.rope_table_split = 2048
         self.rope_max_pos = getattr(config, 'max_position_embeddings', None) or 131072
+        self.rope_tables_interleaved = self.model_type in ['ernie4_5', 'mobilemoe'] and not self.is_mrope
         self.build_rope_tables()
 
     def build_rope_tables(self):
@@ -1157,10 +1174,14 @@ class Rotary(torch.nn.Module):
         self.rope_sin_low = torch.sin(low_angle).float()
         self.rope_cos_high = torch.cos(high_angle).float()
         self.rope_sin_high = torch.sin(high_angle).float()
+        if self.rope_tables_interleaved:
+            self.rope_cos_low = self.rope_cos_low.repeat_interleave(2, dim=-1)
+            self.rope_sin_low = self.rope_sin_low.repeat_interleave(2, dim=-1)
+            self.rope_cos_high = self.rope_cos_high.repeat_interleave(2, dim=-1)
+            self.rope_sin_high = self.rope_sin_high.repeat_interleave(2, dim=-1)
 
     def _rope_cos_sin(self, position_ids):
         # fp16-safe gather of cos/sin for integer positions; see build_rope_tables.
-        # Returns cos, sin of shape [*position_ids.shape, rotary_dim // 2].
         device = position_ids.device
         shape = position_ids.shape
         # clamp the position itself: positions outside the reserved table range
@@ -1180,18 +1201,22 @@ class Rotary(torch.nn.Module):
         sin_l = torch.nn.functional.embedding(r, self.rope_sin_low.to(device))
         cos_pos = cos_h * cos_l - sin_h * sin_l
         sin_pos = sin_h * cos_l + cos_h * sin_l
-        return cos_pos.reshape(*shape, -1), sin_pos.reshape(*shape, -1)
+        if len(shape) > 1:
+            cos_pos = cos_pos.reshape(*shape, -1)
+            sin_pos = sin_pos.reshape(*shape, -1)
+        return cos_pos, sin_pos
 
     def forward(self, position_ids):
         if self.is_mrope:
             return self.mrope_forward(position_ids)
         cos_pos, sin_pos = self._rope_cos_sin(position_ids.reshape(-1))
         rotary_pos_emb = torch.stack([cos_pos, sin_pos])
-        if self.model_type in ['ernie4_5', 'mobilemoe']:
-            rotary_pos_emb = torch.stack((rotary_pos_emb, rotary_pos_emb), dim=-1)
-            rotary_pos_emb = rotary_pos_emb.reshape(*rotary_pos_emb.shape[:-2], -1)
-        elif self.model_type != 'chatglm2':
-            rotary_pos_emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
+        if not self.rope_tables_interleaved:
+            if self.model_type in ['ernie4_5', 'mobilemoe']:
+                rotary_pos_emb = torch.stack((rotary_pos_emb, rotary_pos_emb), dim=-1)
+                rotary_pos_emb = rotary_pos_emb.reshape(*rotary_pos_emb.shape[:-2], -1)
+            elif self.model_type != 'chatglm2':
+                rotary_pos_emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
         rotary_pos_emb = rotary_pos_emb.unsqueeze(2).unsqueeze(1)
         if self.is_scaled:
             rotary_pos_emb *= self.attention_scaling
@@ -1440,7 +1465,8 @@ class Mlp(torch.nn.Module):
             self.moe_type = 'qwen3_moe'
         elif not hasattr(self, 'router'):
             self.moe_type = 'qwen3_5_moe'
-            self.norm_topk_prob = True
+            if getattr(self, 'norm_topk_prob', None) is None:
+                self.norm_topk_prob = True
             # refacte experts to qwen3_experts
             original_experts = self.experts
             hidden_size = getattr(original_experts, 'hidden_dim', None) or getattr(original_experts, 'hidden_size')
@@ -1476,7 +1502,7 @@ class Mlp(torch.nn.Module):
                     copy_qat_source(self.gate, gate)
                 self.gate = gate
 
-        if hasattr(self, 'expert_bias') and self.expert_bias is not None:
+        if model_type == 'lfm2_moe' or (hasattr(self, 'expert_bias') and self.expert_bias is not None):
             self.moe_type = 'lfm2_moe'
         if model_type == 'mobilemoe':
             self.moe_type = 'mobilemoe'
@@ -1532,9 +1558,12 @@ class Mlp(torch.nn.Module):
             router_input = hidden_states.float() if self.moe_type == 'mobilemoe' else hidden_states
             router_logits = self.gate(router_input)
             routing_weights = router_logits.sigmoid()
-            scores_for_routing = routing_weights + self.expert_bias
-            _, selected_experts = torch.topk(scores_for_routing, self.top_k, dim=-1)
-            routing_weights = torch.gather(routing_weights, dim=-1, index=selected_experts)
+            if getattr(self, 'expert_bias', None) is not None:
+                scores_for_routing = routing_weights + self.expert_bias
+                _, selected_experts = torch.topk(scores_for_routing, self.top_k, dim=-1)
+                routing_weights = torch.gather(routing_weights, dim=-1, index=selected_experts)
+            else:
+                routing_weights, selected_experts = torch.topk(routing_weights, self.top_k, dim=-1)
             if self.norm_topk_prob:
                 eps = 1e-20 if self.moe_type == 'mobilemoe' else 1e-6
                 routing_weights = routing_weights / (routing_weights.sum(dim=-1, keepdim=True) + eps)
@@ -1817,3 +1846,57 @@ class Lm(torch.nn.Module):
             m_logits = torch.tanh(m_logits)
             m_logits = m_logits * self.final_logit_softcapping
         return m_logits
+
+
+class Lfm3OfflineBackbone(torch.nn.Module):
+    def __init__(self, model, window=0, causal=True):
+        super().__init__()
+        config = copy.deepcopy(model.config)
+        parameters = config.rope_parameters
+        mapping = ModelMapper().get_map(config)[1]
+        self.rotaries = torch.nn.ModuleDict()
+        self.blocks = torch.nn.ModuleList()
+        self.layer_types = config.layer_types
+        self.windows = []
+        for i, layer in enumerate(model.layers):
+            layer_type = self.layer_types[i]
+            layer_config = copy.copy(config)
+            rotary = Rotary(None)
+            if not hasattr(layer, 'conv'):
+                params = parameters if 'rope_theta' in parameters else parameters[layer_type]
+                layer_config.head_dim = layer.self_attn.head_dim
+                layer_config.rope_theta = params['rope_theta']
+                layer_config.rope_ratio = 1.0
+                layer_config.rope_parameters = dict(params)
+                if config.model_type == 'lfm3':
+                    layer_config.rope_parameters['partial_rotary_factor'] = 1.0
+                if layer_type not in self.rotaries:
+                    rotary = Rotary(layer_config)
+                    if config.model_type == 'lfm3':
+                        # LFM3 preserves full-head frequencies and leaves the partial-RoPE tail unrotated.
+                        angles = int(layer_config.head_dim * params.get('partial_rotary_factor', 1.0)) // 2
+                        rotary.theta[angles:] = 0
+                        rotary.build_rope_tables()
+                    self.rotaries[layer_type] = rotary
+                rotary = self.rotaries[layer_type]
+            block = Decoder(layer, i, layer_config, rotary, mapping)
+            block.self_attn.kv_cache = False
+            if not hasattr(layer, 'conv'):
+                block.self_attn.fused_attn.kv_cache = 0
+            self.blocks.append(block)
+            self.windows.append(window or (config.sliding_window if layer_type == 'sliding_attention' else 0))
+        self.norm = model.embedding_norm
+        self.causal = causal
+
+    def forward(self, hidden_states):
+        positions = torch.arange(hidden_states.shape[1], device=hidden_states.device)
+        distance = positions[:, None] - positions[None, :]
+        allowed = distance >= 0 if self.causal else torch.ones_like(distance, dtype=torch.bool)
+        rotaries = {key: rotary(positions[None]) for key, rotary in self.rotaries.items()}
+        for block, layer_type, window in zip(self.blocks, self.layer_types, self.windows):
+            layer_allowed = allowed & (distance < window) if window else allowed
+            mask = torch.where(layer_allowed, 0.0, torch.finfo(torch.float32).min)[None, None]
+            if hasattr(block.self_attn, 'past_key_value'):
+                block.self_attn.past_key_value = None
+            hidden_states = block(hidden_states, rotaries.get(layer_type), mask)
+        return self.norm(hidden_states)

@@ -57,6 +57,7 @@ public:
     LlmConfig() {}
     std::shared_ptr<LlmResources> resources_;
     LlmResources::Policy resource_policy_;
+    std::shared_ptr<LlmResources> lora_;
 
     explicit LlmConfig(std::shared_ptr<LlmResources> provider) : resources_(std::move(provider)) {
         resource_policy_ = resources_->policy();
@@ -85,6 +86,9 @@ public:
     }
 
     LlmResources::Resource resource(const std::string& path) const {
+        if (lora_ && path == llm_model()) {
+            return lora_->resource("lora.mnn");
+        }
         if (resources_) {
             const auto name = relativeResourcePath("", path);
             return name.empty() ? LlmResources::Resource() : resources_->resource(name);
@@ -158,9 +162,16 @@ public:
         }
         return ujson::json::parse(std::string(reinterpret_cast<const char*>(data), size));
     }
-    bool diskCacheEnabled() const { return !resources_ || resource_policy_.diskCache; }
-    bool debugCallbacksEnabled() const { return !resources_ || resource_policy_.debugCallbacks; }
-    LlmConfig(const LlmConfig& other) = default;
+    bool diskCacheEnabled() const { return resource_policy_.diskCache; }
+    bool debugCallbacksEnabled() const { return resource_policy_.debugCallbacks; }
+    LlmConfig(const LlmConfig& other)
+        : base_dir_(other.base_dir_), resources_(other.resources_), resource_policy_(other.resource_policy_),
+          lora_(other.lora_) {
+        // ujson copies are views; assign into fresh values to isolate adapter configuration.
+        config_ = other.config_;
+        mllm_config_ = other.mllm_config_;
+        cur_config_ = other.cur_config_;
+    }
     LlmConfig(const std::string& path) {
         // load config
         if (has_suffix(path, ".json")) {
@@ -198,12 +209,35 @@ public:
     }
 
     // < model file config start
+    static bool isQualifiedPath(const std::string& path) {
+        if (path.empty()) {
+            return false;
+        }
+        if (path[0] == '/') {
+            return true;
+        }
+#ifdef _WIN32
+        if (path[0] == '\\') {
+            return true;
+        }
+        if (path.size() >= 2 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+            path[1] == ':') {
+            return true;
+        }
+#endif
+        return false;
+    }
+
+    std::string joinBaseDir(const std::string& path) const {
+        return isQualifiedPath(path) ? path : base_dir_ + path;
+    }
+
     std::string llm_config() const {
         return base_dir_ + config_.value("llm_config", "llm_config.json");
     }
 
     std::string llm_model() const {
-        return base_dir_ + config_.value("llm_model", "llm.mnn");
+        return joinBaseDir(config_.value("llm_model", "llm.mnn"));
     }
 
     std::string llm_weight() const {
@@ -267,6 +301,11 @@ public:
 
     bool prompt_cache() const { return config_.value("prompt_cache", false); }
 
+    bool prompt_cache_preserve_template() const {
+        // LFM3 retains think delimiters in historical assistant messages.
+        return config_.value("model_type", std::string()).compare(0, 4, "lfm3") == 0;
+    }
+
     int token_compress() const {
         if (!config_.contains("token_compress")) {
             return 0;
@@ -289,6 +328,9 @@ public:
     // generate config end >
 
     // < backend config start
+    std::string delegate() const {
+        return config_.value("delegate", "");
+    }
     std::string backend_type(bool mllm = false) const {
         if (mllm) return mllm_config_.value("backend_type", "cpu");
         return config_.value("backend_type", "cpu");

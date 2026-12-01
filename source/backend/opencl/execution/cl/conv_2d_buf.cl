@@ -22,6 +22,9 @@ void conv_2d_1x1_local(__private const int out_w_blocks,
                           __private const int out_w,
                           __private const int out_c_block,
                           __private const int out_c_pack
+                          #ifdef HAS_PAD
+                          ,__private const int4 pad_info
+                          #endif
                           #ifdef PRELU
                           ,__global const FLOAT *slope_ptr
                           #endif
@@ -41,15 +44,29 @@ void conv_2d_1x1_local(__private const int out_w_blocks,
     COMPUTE_FLOAT4 bias0 = CONVERT_COMPUTE_FLOAT4(vload4(out_c_idx, bias_ptr));
     COMPUTE_FLOAT4 out0 = (COMPUTE_FLOAT4)0;
 
-    int offset = out_c_idx*4;
+#ifdef HAS_PAD
+    const int in_h = pad_info.z;
+    const int in_w = pad_info.w;
+    const int ih = out_h_idx - pad_info.x;
+    const int iw = out_w_idx - pad_info.y;
+    const bool valid0 = (ih >= 0 && ih < in_h) && (iw >= 0 && iw < in_w);
+    int inp_offset = ((out_b_idx * in_h + ih) * in_w + iw) * 4;
+
+    const int inp_add = batch*in_h*in_w*4;
+#else
     int inp_offset = ((out_b_idx*out_h + out_h_idx)* out_w + out_w_idx) << 2;
-    
+
     const int inp_add = batch*out_h*out_w*4;
+#endif
     for (ushort in_channel_block_idx = lid; in_channel_block_idx < in_c_block; in_channel_block_idx+=CONV_LOCAL_SIZE) {
         
         int offset = mad24(in_channel_block_idx*4, out_c_pack, out_c_idx*4);
 
+#ifdef HAS_PAD
+        COMPUTE_FLOAT4 in0 = valid0 ? CONVERT_COMPUTE_FLOAT4(vload4(0, input+inp_offset+in_channel_block_idx*inp_add)) : (COMPUTE_FLOAT4)0;
+#else
         COMPUTE_FLOAT4 in0 = CONVERT_COMPUTE_FLOAT4(vload4(0, input+inp_offset+in_channel_block_idx*inp_add));
+#endif
         COMPUTE_FLOAT4 weights0 = CONVERT_COMPUTE_FLOAT4(vload4(0, kernel_ptr + offset));
         COMPUTE_FLOAT4 weights1 = CONVERT_COMPUTE_FLOAT4(vload4(0, kernel_ptr + offset + out_c_pack));
         COMPUTE_FLOAT4 weights2 = CONVERT_COMPUTE_FLOAT4(vload4(0, kernel_ptr + offset + out_c_pack + out_c_pack));
@@ -101,6 +118,9 @@ void conv_2d_1x1_c4h1w4(GLOBAL_SIZE_2_DIMS __private const int out_w_blocks,
                           __private const int out_b,
                           __private const int out_c_block,
                           __private const int out_c_pack
+                          #ifdef HAS_PAD
+                          ,__private const int4 pad_info
+                          #endif
                           #ifdef PRELU
                           ,__global const FLOAT *slope_ptr
                           #endif
@@ -122,17 +142,38 @@ void conv_2d_1x1_c4h1w4(GLOBAL_SIZE_2_DIMS __private const int out_w_blocks,
     COMPUTE_FLOAT4 out2 = out0;
     COMPUTE_FLOAT4 out3 = out0;
 
+#ifdef HAS_PAD
+    const int in_h = pad_info.z;
+    const int in_w = pad_info.w;
+    const int ih = out_h_idx - pad_info.x;
+    const int iw0 = out_w4_idx - pad_info.y;
+    const bool row_valid = (ih >= 0 && ih < in_h);
+    const bool valid0 = row_valid && iw0 >= 0 && iw0 < in_w;
+    const bool valid1 = row_valid && (iw0 + 1) >= 0 && (iw0 + 1) < in_w;
+    const bool valid2 = row_valid && (iw0 + 2) >= 0 && (iw0 + 2) < in_w;
+    const bool valid3 = row_valid && (iw0 + 3) >= 0 && (iw0 + 3) < in_w;
+    int inp_offset = (((out_b_idx * in_h + ih) * in_w + iw0) * 4);
+    const int inp_add = out_b * in_h * in_w * 4;
+#else
     const int intput_width_idx0 = out_w4_idx;
     int inp_offset = ((out_b_idx * out_h + out_h_idx)* out_w + intput_width_idx0) << 2;
-    int offset = out_c_idx*4;
     const int inp_add = out_b*out_h*out_w*4;
+#endif
+    int offset = out_c_idx*4;
     for (ushort in_channel_block_idx = 0; in_channel_block_idx < in_c_block; ++in_channel_block_idx) {
-        
 
+
+#ifdef HAS_PAD
+        COMPUTE_FLOAT4 in0 = valid0 ? CONVERT_COMPUTE_FLOAT4(vload4(0, input+inp_offset)) : (COMPUTE_FLOAT4)0;
+        COMPUTE_FLOAT4 in1 = valid1 ? CONVERT_COMPUTE_FLOAT4(vload4(1, input+inp_offset)) : (COMPUTE_FLOAT4)0;
+        COMPUTE_FLOAT4 in2 = valid2 ? CONVERT_COMPUTE_FLOAT4(vload4(2, input+inp_offset)) : (COMPUTE_FLOAT4)0;
+        COMPUTE_FLOAT4 in3 = valid3 ? CONVERT_COMPUTE_FLOAT4(vload4(3, input+inp_offset)) : (COMPUTE_FLOAT4)0;
+#else
         COMPUTE_FLOAT4 in0 = CONVERT_COMPUTE_FLOAT4(vload4(0, input+inp_offset));
         COMPUTE_FLOAT4 in1 = CONVERT_COMPUTE_FLOAT4(vload4(1, input+inp_offset));
         COMPUTE_FLOAT4 in2 = CONVERT_COMPUTE_FLOAT4(vload4(2, input+inp_offset));
         COMPUTE_FLOAT4 in3 = CONVERT_COMPUTE_FLOAT4(vload4(3, input+inp_offset));
+#endif
         COMPUTE_FLOAT4 weights0 = CONVERT_COMPUTE_FLOAT4(vload4(0, kernel_ptr + offset));
         COMPUTE_FLOAT4 weights1 = CONVERT_COMPUTE_FLOAT4(vload4(0, kernel_ptr + offset + out_c_pack));
         COMPUTE_FLOAT4 weights2 = CONVERT_COMPUTE_FLOAT4(vload4(0, kernel_ptr + offset + out_c_pack + out_c_pack));
@@ -215,6 +256,9 @@ void conv_2d_1x1_c8h1w4(GLOBAL_SIZE_2_DIMS __private const int out_w_blocks,
                           __private const int out_b,
                           __private const int out_c_block,
                           __private const int out_c_pack
+                          #ifdef HAS_PAD
+                          ,__private const int4 pad_info
+                          #endif
                           #ifdef PRELU
                           ,__global const FLOAT *slope_ptr
                           #endif
@@ -249,19 +293,40 @@ void conv_2d_1x1_c8h1w4(GLOBAL_SIZE_2_DIMS __private const int out_w_blocks,
     COMPUTE_FLOAT4 out7 = out4;
     #endif
 
+#ifdef HAS_PAD
+    const int in_h = pad_info.z;
+    const int in_w = pad_info.w;
+    const int ih = out_h_idx - pad_info.x;
+    const int iw0 = out_w4_idx - pad_info.y;
+    const bool row_valid = (ih >= 0 && ih < in_h);
+    const bool valid0 = row_valid && iw0 >= 0 && iw0 < in_w;
+    const bool valid1 = row_valid && (iw0 + 1) >= 0 && (iw0 + 1) < in_w;
+    const bool valid2 = row_valid && (iw0 + 2) >= 0 && (iw0 + 2) < in_w;
+    const bool valid3 = row_valid && (iw0 + 3) >= 0 && (iw0 + 3) < in_w;
+    int inp_offset = ((out_b_idx * in_h + ih) * in_w + iw0) * 4;
+    const int inp_add = out_b*in_h*in_w*4;
+#else
     const int intput_width_idx0 = out_w4_idx;
     int inp_offset = ((out_b_idx * out_h + out_h_idx)* out_w + intput_width_idx0)<<2;
-    int offset = out_c_idx_0*4;
     const int inp_add = out_b*out_h*out_w*4;
+#endif
+    int offset = out_c_idx_0*4;
 
     for (int in_channel_block_idx = 0; in_channel_block_idx < in_c_block; ++in_channel_block_idx) {
 
         
+#ifdef HAS_PAD
+        COMPUTE_FLOAT4 in0 = valid0 ? CONVERT_COMPUTE_FLOAT4(vload4(0, input+inp_offset)) : (COMPUTE_FLOAT4)0;
+        COMPUTE_FLOAT4 in1 = valid1 ? CONVERT_COMPUTE_FLOAT4(vload4(1, input+inp_offset)) : (COMPUTE_FLOAT4)0;
+        COMPUTE_FLOAT4 in2 = valid2 ? CONVERT_COMPUTE_FLOAT4(vload4(2, input+inp_offset)) : (COMPUTE_FLOAT4)0;
+        COMPUTE_FLOAT4 in3 = valid3 ? CONVERT_COMPUTE_FLOAT4(vload4(3, input+inp_offset)) : (COMPUTE_FLOAT4)0;
+#else
         COMPUTE_FLOAT4 in0 = CONVERT_COMPUTE_FLOAT4(vload4(0, input+inp_offset));
         COMPUTE_FLOAT4 in1 = CONVERT_COMPUTE_FLOAT4(vload4(1, input+inp_offset));
         COMPUTE_FLOAT4 in2 = CONVERT_COMPUTE_FLOAT4(vload4(2, input+inp_offset));
         COMPUTE_FLOAT4 in3 = CONVERT_COMPUTE_FLOAT4(vload4(3, input+inp_offset));
-        
+#endif
+
         // output_channel at least pack to 8, no need boundry protect
         COMPUTE_FLOAT4 weights0 = CONVERT_COMPUTE_FLOAT4(vload4(0, kernel_ptr + offset));
         COMPUTE_FLOAT4 weights1 = CONVERT_COMPUTE_FLOAT4(vload4(1, kernel_ptr + offset));
@@ -378,7 +443,7 @@ void conv_2d_1x1_c8h1w4(GLOBAL_SIZE_2_DIMS __private const int out_w_blocks,
     if (remain >= 4) {
         vstore16(CONVERT_FLOAT16((COMPUTE_FLOAT16)(out4, out5, out6, out7)), 0, _tempoutput1);
     } else if (remain == 3) {
-        vstore8(CONVERT_FLOAT8(CONVERT_FLOAT8((COMPUTE_FLOAT8)(out4, out5))), 0, _tempoutput1);
+        vstore8(CONVERT_FLOAT8((COMPUTE_FLOAT8)(out4, out5)), 0, _tempoutput1);
         vstore4(CONVERT_FLOAT4(out6), 2, _tempoutput1);
     } else if (remain == 2) {
         vstore8(CONVERT_FLOAT8((COMPUTE_FLOAT8)(out4, out5)), 0, _tempoutput1);
@@ -409,6 +474,9 @@ void conv_2d_1x1_c8h1w2(GLOBAL_SIZE_2_DIMS __private const int out_w_blocks,
                           __private const int out_b,
                           __private const int out_c_block,
                           __private const int out_c_pack
+                          #ifdef HAS_PAD
+                          ,__private const int4 pad_info
+                          #endif
                           #ifdef PRELU
                           ,__global const FLOAT *slope_ptr
                           #endif
@@ -436,14 +504,31 @@ void conv_2d_1x1_c8h1w2(GLOBAL_SIZE_2_DIMS __private const int out_w_blocks,
     #endif
     COMPUTE_FLOAT4 out5 = out4;
 
+#ifdef HAS_PAD
+    const int in_h = pad_info.z;
+    const int in_w = pad_info.w;
+    const int ih = out_h_idx - pad_info.x;
+    const int iw0 = out_w2_idx - pad_info.y;
+    const bool row_valid = (ih >= 0 && ih < in_h);
+    const bool valid0 = row_valid && iw0 >= 0 && iw0 < in_w;
+    const bool valid1 = row_valid && (iw0 + 1) >= 0 && (iw0 + 1) < in_w;
+    int inp_offset = ((out_b_idx * in_h + ih) * in_w + iw0) * 4;
+    const int inp_add = out_b*in_h*in_w*4;
+#else
     const int intput_width_idx0 = out_w2_idx;
     int inp_offset = ((out_b_idx * out_h + out_h_idx)* out_w + intput_width_idx0)<<2;
-    int offset = out_c_idx_0*4;
     const int inp_add = out_b*out_h*out_w*4;
+#endif
+    int offset = out_c_idx_0*4;
     for (int in_channel_block_idx = 0; in_channel_block_idx < in_c_block; ++in_channel_block_idx) {
         
+#ifdef HAS_PAD
+        COMPUTE_FLOAT4 in0 = valid0 ? CONVERT_COMPUTE_FLOAT4(vload4(0, input+inp_offset)) : (COMPUTE_FLOAT4)0;
+        COMPUTE_FLOAT4 in1 = valid1 ? CONVERT_COMPUTE_FLOAT4(vload4(1, input+inp_offset)) : (COMPUTE_FLOAT4)0;
+#else
         COMPUTE_FLOAT4 in0 = CONVERT_COMPUTE_FLOAT4(vload4(0, input+inp_offset));
         COMPUTE_FLOAT4 in1 = CONVERT_COMPUTE_FLOAT4(vload4(1, input+inp_offset));
+#endif
         COMPUTE_FLOAT4 weights0 = CONVERT_COMPUTE_FLOAT4(vload4(0, kernel_ptr + offset));
         COMPUTE_FLOAT4 weights1 = CONVERT_COMPUTE_FLOAT4(vload4(1, kernel_ptr + offset));
         COMPUTE_FLOAT4 weights2 = CONVERT_COMPUTE_FLOAT4(vload4(0, kernel_ptr + offset + out_c_pack));
@@ -548,6 +633,9 @@ void conv_2d_1x1_c4h1w1(GLOBAL_SIZE_2_DIMS __private const int out_w_blocks,
                           __private const int out_b,
                           __private const int out_c_block,
                           __private const int out_c_pack
+                          #ifdef HAS_PAD
+                          ,__private const int4 pad_info
+                          #endif
                           #ifdef PRELU
                           ,__global const FLOAT *slope_ptr
                           #endif
@@ -558,21 +646,35 @@ void conv_2d_1x1_c4h1w1(GLOBAL_SIZE_2_DIMS __private const int out_w_blocks,
 
     DEAL_NON_UNIFORM_DIM2(out_c_w_idx, out_b_h_idx);
 
-    const int out_c_idx = out_c_w_idx / out_w;
-    const int out_w_idx = out_c_w_idx % out_w;
+    const int out_c_idx = out_c_w_idx / out_w_blocks;
+    const int out_w_idx = out_c_w_idx % out_w_blocks;
     const int out_b_idx = out_b_h_idx / out_h;//equal to in_b_idx
     const int out_h_idx = out_b_h_idx % out_h;//equal to in_h_idx
 
     COMPUTE_FLOAT4 out0 = CONVERT_COMPUTE_FLOAT4(vload4(out_c_idx, bias_ptr));
+#ifdef HAS_PAD
+    const int in_h = pad_info.z;
+    const int in_w = pad_info.w;
+    const int ih = out_h_idx - pad_info.x;
+    const int iw = out_w_idx - pad_info.y;
+    const bool valid0 = (ih >= 0 && ih < in_h) && (iw >= 0 && iw < in_w);
+    int inp_offset = ((out_b_idx * in_h + ih) * in_w + iw)*4;
+    const int inp_add = out_b*in_h*in_w*4;
+#else
     const int intput_width_idx0 = out_w_idx;
-    int offset = out_c_idx*4;
     int inp_offset = ((out_b_idx * out_h + out_h_idx) * out_w + intput_width_idx0)*4;
     const int inp_add = out_b*out_h*out_w*4;
+#endif
+    int offset = out_c_idx*4;
     
     for (int in_channel_block_idx = 0; in_channel_block_idx < in_c_block; ++in_channel_block_idx) {
         
         
+#ifdef HAS_PAD
+        COMPUTE_FLOAT4 in0 = valid0 ? CONVERT_COMPUTE_FLOAT4(vload4(0, input+inp_offset)) : (COMPUTE_FLOAT4)0;
+#else
         COMPUTE_FLOAT4 in0 = CONVERT_COMPUTE_FLOAT4(vload4(0, input+inp_offset));
+#endif
         COMPUTE_FLOAT4 weights0 = CONVERT_COMPUTE_FLOAT4(vload4(0, kernel_ptr + offset));
         COMPUTE_FLOAT4 weights1 = CONVERT_COMPUTE_FLOAT4(vload4(0, kernel_ptr + offset + out_c_pack));
         COMPUTE_FLOAT4 weights2 = CONVERT_COMPUTE_FLOAT4(vload4(0, kernel_ptr + offset + out_c_pack + out_c_pack));
@@ -582,7 +684,7 @@ void conv_2d_1x1_c4h1w1(GLOBAL_SIZE_2_DIMS __private const int out_w_blocks,
         out0 = mad(in0.y, weights1, out0);
         out0 = mad(in0.z, weights2, out0);
         out0 = mad(in0.w, weights3, out0);
-        
+
         offset += 4 * out_c_pack;
         inp_offset += inp_add;
     }
@@ -618,6 +720,9 @@ void conv_2d_1x1_c4h1w2(GLOBAL_SIZE_2_DIMS __private const int out_w_blocks,
                           __private const int out_b,
                           __private const int out_c_block,
                           __private const int out_c_pack
+                          #ifdef HAS_PAD
+                          ,__private const int4 pad_info
+                          #endif
                           #ifdef PRELU
                           ,__global const FLOAT *slope_ptr
                           #endif
@@ -638,15 +743,32 @@ void conv_2d_1x1_c4h1w2(GLOBAL_SIZE_2_DIMS __private const int out_w_blocks,
     COMPUTE_FLOAT4 out0 = CONVERT_COMPUTE_FLOAT4(vload4(out_c_idx, bias_ptr));
     COMPUTE_FLOAT4 out1 = out0;
 
+#ifdef HAS_PAD
+    const int in_h = pad_info.z;
+    const int in_w = pad_info.w;
+    const int ih = out_h_idx - pad_info.x;
+    const int iw0 = out_w2_idx - pad_info.y;
+    const bool row_valid = (ih >= 0 && ih < in_h);
+    const bool valid0 = row_valid && iw0 >= 0 && iw0 < in_w;
+    const bool valid1 = row_valid && (iw0 + 1) >= 0 && (iw0 + 1) < in_w;
+    int inp_offset = ((out_b_idx*in_h + ih)* in_w + iw0)*4;
+    const int inp_add = out_b*in_h*in_w*4;
+#else
     const int intput_width_idx0 = out_w2_idx;
-    int offset = out_c_idx*4;
     int inp_offset = ((out_b_idx*out_h + out_h_idx)* out_w + intput_width_idx0)*4;
     const int inp_add = out_b*out_h*out_w*4;
+#endif
+    int offset = out_c_idx*4;
     
     for (int in_channel_block_idx = 0; in_channel_block_idx < in_c_block; ++in_channel_block_idx) {
         
+#ifdef HAS_PAD
+        COMPUTE_FLOAT4 in0 = valid0 ? CONVERT_COMPUTE_FLOAT4(vload4(0, input+inp_offset)) : (COMPUTE_FLOAT4)0;
+        COMPUTE_FLOAT4 in1 = valid1 ? CONVERT_COMPUTE_FLOAT4(vload4(1, input+inp_offset)) : (COMPUTE_FLOAT4)0;
+#else
         COMPUTE_FLOAT4 in0 = CONVERT_COMPUTE_FLOAT4(vload4(0, input+inp_offset));
         COMPUTE_FLOAT4 in1 = CONVERT_COMPUTE_FLOAT4(vload4(1, input+inp_offset));
+#endif
 
         COMPUTE_FLOAT4 weights0 = CONVERT_COMPUTE_FLOAT4(vload4(0, kernel_ptr + offset));
         COMPUTE_FLOAT4 weights1 = CONVERT_COMPUTE_FLOAT4(vload4(0, kernel_ptr + offset + out_c_pack));

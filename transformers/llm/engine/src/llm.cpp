@@ -6,6 +6,7 @@
 //
 // #define MNN_OPEN_TIME_TRACE 1
 
+#include <algorithm>
 #include <fstream>
 #include <limits>
 #include <iostream>
@@ -16,11 +17,14 @@
 #include "prompt_cache_utils.hpp"
 #include <MNN/AutoTime.hpp>
 #include "core/TensorUtils.hpp"
-#include "core/AttentionMaskConvention.hpp"
+#include "core/AttentionCommon.hpp"
 #include "cpp/ExprDebug.hpp"
 #include "llm/llm.hpp"
 #include "kvmeta.hpp"
 #include "llmconfig.hpp"
+#ifdef MNN_LLM_DELEGATES
+#include "../delegates/LlmDelegate.hpp"
+#endif
 #include "tokenizer/tokenizer.hpp"
 #ifdef MNN_LLM_TOKEN_COMPRESS
 #include "token_compressor.hpp"
@@ -68,6 +72,11 @@ Llm* Llm::createLLM(std::shared_ptr<LlmResources> resources) {
         MNN_ERROR("Invalid resource model configuration.\n");
         return nullptr;
     }
+#ifdef MNN_LLM_DELEGATES
+    if (!config->delegate().empty()) {
+        return createLlmDelegate(config);
+    }
+#endif
     if (config->is_visual() || config->is_audio() || config->has_talker()) {
         return new Omni(config);
     }
@@ -150,6 +159,11 @@ Llm* Llm::createLLM(const std::string& config_path) {
     }
     std::shared_ptr<LlmConfig> config(new LlmConfig(config_path));
     Llm* llm = nullptr;
+#ifdef MNN_LLM_DELEGATES
+    if (!config->delegate().empty()) {
+        return createLlmDelegate(config);
+    }
+#endif
     if (config->is_visual() || config->is_audio() || config->has_talker()) {
         llm = new Omni(config);
     } else {
@@ -173,26 +187,23 @@ std::string Llm::dump_config() {
 void Llm::setChatTemplate() {
     if (!mTokenizer || !mConfig->config_.contains("jinja")) return;
     auto jinja = mConfig->config_["jinja"];
-    if (jinja.contains("chat_template")) {
-        ujson::json context_json = jinja.contains("context") ? jinja["context"] : ujson::json::object();
-        if (!context_json.is_object()) {
-            context_json = ujson::json::object();
-        }
-        if (mConfig->config_.contains("asr_language")) {
-            context_json["asr_language"] = mConfig->asr_language();
-        }
-        mTokenizer->set_chat_template(jinja["chat_template"].get<std::string>(), jinja.value("eos", ""),
-                                      context_json.dump());
+
+    auto context = ujson::json::object();
+    if (jinja.contains("bos") && jinja["bos"].is_string()) {
+        context["bos_token"] = jinja["bos"];
     }
-    if (jinja.contains("context") || mConfig->config_.contains("asr_language")) {
-        ujson::json context_json = jinja.contains("context") ? jinja["context"] : ujson::json::object();
-        if (!context_json.is_object()) {
-            context_json = ujson::json::object();
-        }
-        if (mConfig->config_.contains("asr_language")) {
-            context_json["asr_language"] = mConfig->asr_language();
-        }
-        mTokenizer->set_chat_template_context(context_json.dump());
+    if (jinja.contains("context") && jinja["context"].is_object()) {
+        context.merge(jinja["context"]);
+    }
+    if (mConfig->config_.contains("asr_language")) {
+        context["asr_language"] = mConfig->asr_language();
+    }
+
+    if (jinja.contains("chat_template")) {
+        mTokenizer->set_chat_template(jinja["chat_template"].get<std::string>(), jinja.value("eos", ""),
+                                      context.dump());
+    } else if (jinja.contains("bos") || jinja.contains("context") || mConfig->config_.contains("asr_language")) {
+        mTokenizer->set_chat_template_context(context.dump());
     }
 }
 
@@ -464,6 +475,9 @@ bool Llm::load() {
     }
     setChatTemplate();
     mSampler.reset(Sampler::createSampler(mContext, mConfig));
+    if (mConfig->backend_type() == "metal") {
+        mSampler->setRuntimeManager(mRuntimeManager);
+    }
     // 3. load model
     Module::Config module_config;
     if (mConfig->backend_type() == "opencl" || mConfig->backend_type() == "vulkan" ||
@@ -475,7 +489,7 @@ bool Llm::load() {
     module_config.rearrange    = true;
     // using base module for lora module
     if (mBaseModule != nullptr) {
-        module_config.base = mBaseModule;
+        module_config.base = mBaseModule.get();
     }
     // load single model
     std::vector<std::string> inputNames {"input_ids", "attention_mask", "position_ids", "logits_index"};
@@ -558,8 +572,25 @@ bool Llm::load() {
 }
 
 Llm* Llm::create_lora(const std::string& lora_path) {
+    if (!mModule || mConfig->lora_) {
+        MNN_ERROR("Create LoRA adapters from a loaded base model.\n");
+        return nullptr;
+    }
     auto llm = new Llm(std::make_shared<LlmConfig>(*mConfig));
-    if (mConfig->resources_) {
+    std::shared_ptr<LlmResources> adapter;
+    const bool qualified = LlmConfig::isQualifiedPath(lora_path);
+    const auto adapterPath = !qualified && !mConfig->resources_ ? mConfig->base_dir_ + lora_path : lora_path;
+    if (tryOpenLlmFile(adapterPath, adapter)) {
+        if (!adapter || !adapter->resource("lora.mnn").valid()) {
+            MNN_ERROR("Invalid LoRA package.\n");
+            delete llm;
+            return nullptr;
+        }
+        llm->mConfig->lora_ = adapter;
+        llm->mConfig->resource_policy_.diskCache &= adapter->policy().diskCache;
+        llm->mConfig->resource_policy_.debugCallbacks &= adapter->policy().debugCallbacks;
+        llm->set_config("{\"use_mmap\": false, \"use_cached_mmap\": false}");
+    } else if (mConfig->resources_) {
         struct LoraResources final : LlmResources {
             std::shared_ptr<LlmResources> base;
             std::string model, adapter;
@@ -580,9 +611,13 @@ Llm* Llm::create_lora(const std::string& lora_path) {
         llm->mConfig->resources_ = std::move(resources);
         llm->set_config("{\"use_mmap\": false, \"use_cached_mmap\": false}");
     } else {
-        llm->set_config("{\"llm_model\": \"" + lora_path + "\", \"use_mmap\": false, \"use_cached_mmap\": false}");
+        ujson::json patch = ujson::json::object();
+        patch["llm_model"] = lora_path;
+        patch["use_mmap"] = false;
+        patch["use_cached_mmap"] = false;
+        llm->set_config(patch.dump());
     }
-    llm->mBaseModule = mModule.get();
+    llm->mBaseModule = mModule;
     auto res = llm->load();
     if (!res) {
         MNN_ERROR("[MNN:LLM] Load Lora error\n");
@@ -600,7 +635,7 @@ void Llm::tuning(TuneType type, std::vector<int> candidates) {
         return;
     }
     // FIXME: Currently OpenCL Don't support KVMeta
-    if (mConfig->backend_type() == "opencl") {
+    if (!mRuntimeManager || mConfig->backend_type() == "opencl") {
         return;
     }
     // The tuned hint (OP_ENCODER_NUMBER_FOR_COMMIT) is only read by the Metal and OpenCL backends. On Hexagon
@@ -737,16 +772,23 @@ std::vector<Express::VARP> Llm::forwardRaw(Express::VARP hiddenState, Express::V
         mContext->status = LlmStatus::INTERNAL_ERROR;
         return outputs;
     }
-    // Validate output VARP and readMap
-    for (auto o : outputs) {
-        if(nullptr == o || nullptr == o->readMap<float>()) {
-            MNN_ERROR("[Error]: invalid output tensor from onForward. output_count=%zu\n", outputs.size());
-            mContext->status = LlmStatus::INTERNAL_ERROR;
-            return outputs;
-        }
+    if (mSampler) {
+        mSampler->clearDeviceSampleCache();
     }
-    if (!mAsync) {
-        ((MNN::Tensor*)(outputs[0]->getTensor()))->wait(Tensor::MAP_TENSOR_READ, true);
+    const bool deviceSampled = (mConfig->backend_type() == "metal" && outputs.size() == 1 && mSampler &&
+                                mSampler->prepareDeviceSample(outputs[0]));
+    if (!deviceSampled) {
+        // Validate output VARP and readMap
+        for (auto o : outputs) {
+            if(nullptr == o || nullptr == o->readMap<float>()) {
+                MNN_ERROR("[Error]: invalid output tensor from onForward. output_count=%zu\n", outputs.size());
+                mContext->status = LlmStatus::INTERNAL_ERROR;
+                return outputs;
+            }
+        }
+        if (!mAsync) {
+            ((MNN::Tensor*)(outputs[0]->getTensor()))->wait(Tensor::MAP_TENSOR_READ, true);
+        }
     }
     mGenerateParam->input_embeds = hiddenState;
     mGenerateParam->outputs = outputs;
@@ -1163,6 +1205,7 @@ std::vector<int> Llm::generate(const std::vector<int>& input_ids, int max_tokens
         }
     }
 
+    KVMeta::CapacityScope capacityScope(mMeta.get(), input_ids.size(), max_tokens);
     {
         std::lock_guard<std::mutex> _l(mContext->mutex);
         mContext->history_tokens.insert(mContext->history_tokens.end(), input_ids.begin(), input_ids.end()); // push to history_ids_
@@ -1203,6 +1246,10 @@ std::vector<int> Llm::generate(const std::vector<int>& input_ids, int max_tokens
     return mContext->output_tokens;
 }
 
+bool Llm::has_chat_template() const {
+    return !mTokenizer->chat_template().empty();
+}
+
 std::string Llm::apply_chat_template(const std::string& user_content) const {
     return mTokenizer->apply_chat_template(user_content, mConfig->system_prompt());
 }
@@ -1211,20 +1258,17 @@ std::string Llm::apply_chat_template(const ChatMessages& chat_prompts) const {
     return mTokenizer->apply_chat_template(chat_prompts, true);
 }
 
-std::vector<int> Llm::tokenizer_encode(const std::string& user_content) {
+std::vector<int> Llm::tokenizer_encode(const std::string& user_content, bool add_special_tokens) {
 #ifdef MNN_LLM_TOKEN_COMPRESS
-    return TokenCompression::encodePrompt(mTokenizer.get(), user_content, mConfig->token_compress());
+    return TokenCompression::encodePrompt(mTokenizer.get(), user_content, mConfig->token_compress(),
+                                          add_special_tokens);
 #else
-    return mTokenizer->encode(user_content);
+    return mTokenizer->encode(user_content, add_special_tokens);
 #endif
 }
 
-std::vector<int> Llm::tokenizer_encode(const MultimodalPrompt& multimodal_input) {
-#ifdef MNN_LLM_TOKEN_COMPRESS
-    return TokenCompression::encodePrompt(mTokenizer.get(), multimodal_input.prompt_template, mConfig->token_compress());
-#else
-    return mTokenizer->encode(multimodal_input.prompt_template);
-#endif
+std::vector<int> Llm::tokenizer_encode(const MultimodalPrompt& multimodal_input, bool add_special_tokens) {
+    return Llm::tokenizer_encode(multimodal_input.prompt_template, add_special_tokens);
 }
 
 void Llm::response(const MultimodalPrompt& multimodal_input,
@@ -1235,7 +1279,8 @@ void Llm::response(const MultimodalPrompt& multimodal_input,
     if (mConfig->use_template()) {
         multimodal_input_copy.prompt_template = apply_chat_template(multimodal_input_copy.prompt_template);
     }
-    std::vector<int> input_ids = tokenizer_encode(multimodal_input_copy);
+    const bool add_special_tokens = !mConfig->use_template() || mTokenizer->chat_template().empty();
+    std::vector<int> input_ids = tokenizer_encode(multimodal_input_copy, add_special_tokens);
     response(input_ids, os, end_with, max_new_tokens);
 }
 
@@ -1247,6 +1292,7 @@ std::vector<int> Llm::generate(MNN::Express::VARP input_embeds, int max_tokens) 
         max_tokens = mConfig->max_new_tokens();
     }
     int seqLen = input_embeds->getInfo()->dim[mSeqLenIndex];
+    KVMeta::CapacityScope capacityScope(mMeta.get(), seqLen, max_tokens);
     mContext->prompt_len = seqLen;
 
     // Disable record queue during prefill for better performance
@@ -1354,13 +1400,16 @@ void Llm::response(const std::string& user_content, std::ostream* os, const char
     CHECK_LLM_RUNNING(mContext);
     MNN::Express::ExecutorScope s(mExecutor);
     auto prompt = user_content;
+    bool add_special_tokens = true;
     if (mConfig->use_template()) {
         prompt = apply_chat_template(user_content);
         if (prompt.empty()) {
             prompt = user_content;
+        } else {
+            add_special_tokens = mTokenizer->chat_template().empty();
         }
     }
-    std::vector<int> input_ids = tokenizer_encode(prompt);
+    std::vector<int> input_ids = tokenizer_encode(prompt, add_special_tokens);
     if (input_ids.empty()) {
         MNN_ERROR("[Error]: empty input_ids after tokenizer_encode in Llm::response(text)\n");
         mContext->status = LlmStatus::INTERNAL_ERROR;
@@ -1376,6 +1425,7 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
         return;
     }
     std::string prompt = apply_chat_template(chat_prompts);
+    const bool add_special_tokens = mTokenizer->chat_template().empty();
 
     // Prompt cache: compare current prompt text against the previous turn's to
     // find the common prefix, then only tokenize and prefill the new suffix.
@@ -1391,7 +1441,7 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
 
         // If history was trimmed (text_common < cached), fall back to full
         // re-prefill rather than conditioning on stale KV entries.
-        if (text_common < mCachedPromptText.size()) {
+        if (text_common < mCachedPromptText.size() || !preparePromptCache(prompt)) {
             // History was trimmed — clear all stale state and do full re-prefill.
             mCachedPromptText.clear();
             mContext->all_seq_len = 0;
@@ -1400,7 +1450,7 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
                 mContext->history_tokens.clear();
             }
             mMeta->remove = mMeta->previous;
-            std::vector<int> input_ids = tokenizer_encode(prompt);
+            std::vector<int> input_ids = tokenizer_encode(prompt, add_special_tokens);
             size_t history_before = input_ids.size(); // generate() pushes these first
             response(input_ids, os, end_with, max_new_tokens);
             if (mConfig->prompt_cache()) {
@@ -1411,15 +1461,9 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
 
         // Tokenize the full prompt and split at a token boundary rather than
         // tokenizing a text substring (which can land mid-token for BPE/UTF-8).
-        std::vector<int> full_tokens = tokenizer_encode(prompt);
-        // Detect prefix token count (BOS, etc.) by encoding an empty string.
-        // tokenizer_encode("") returns only the prefix tokens that are
-        // automatically prepended to every input (e.g., <|begin_of_text|>).
-        // This count is used to skip prefix tokens when mapping text
-        // positions to token indices, since they don't correspond to any
-        // prompt text bytes. Assumption: prefix tokens are constant across
-        // inputs for a given tokenizer configuration.
-        size_t prefix_count = tokenizer_encode("").size();
+        std::vector<int> full_tokens = tokenizer_encode(prompt, add_special_tokens);
+        // Template control tokens correspond to text bytes; only skip automatically inserted tokens.
+        size_t prefix_count = tokenizer_encode("", add_special_tokens).size();
         size_t char_pos = 0;
         size_t token_split = prefix_count; // start after prefix tokens
         for (size_t i = prefix_count; i < full_tokens.size(); i++) {
@@ -1476,7 +1520,7 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
             }
             mMeta->remove = mMeta->previous;
         }
-        std::vector<int> input_ids = tokenizer_encode(prompt);
+        std::vector<int> input_ids = tokenizer_encode(prompt, add_special_tokens);
         // history_before accounts for input_ids that generate() pushes first
         size_t history_before = input_ids.size();
         response(input_ids, os, end_with, max_new_tokens);
@@ -1512,8 +1556,7 @@ void Llm::updateCachedPromptText(const ChatMessages& chat_prompts, size_t histor
     if (!response_text.empty()) {
         msgs_with_response.emplace_back("assistant", response_text);
     }
-    mCachedPromptText = mTokenizer->apply_chat_template(msgs_with_response, false);
-    MNN::Transformer::stripThinkBlocks(mCachedPromptText);
+    syncPromptCache(msgs_with_response);
 }
 
 Llm::Llm(std::shared_ptr<LlmConfig> config) : mConfig(config) {
@@ -1536,6 +1579,7 @@ Llm::~Llm() {
     }
 #endif
     mGenerateParam.reset();
+    mSampler.reset();
     mModulePool.clear();
     mModule.reset();
     mRuntimeManager.reset();
@@ -1649,14 +1693,33 @@ void Llm::completePrefixWrite() {
 
 bool Llm::reuse_kv() { return mConfig->reuse_kv(); }
 
+bool Llm::preparePromptCache(const std::string& prompt) {
+    if (!mConfig->prompt_cache_preserve_template()) {
+        return true;
+    }
+    const auto tokens = Llm::tokenizer_encode(prompt);
+    const size_t cached = mContext->all_seq_len;
+    std::lock_guard<std::mutex> lock(mContext->mutex);
+    auto& history = mContext->history_tokens;
+    if (mMeta->remove != 0 || cached == 0 || cached >= tokens.size() || cached > history.size() ||
+        !std::equal(history.begin(), history.begin() + cached, tokens.begin())) {
+        return false;
+    }
+    history.resize(cached);
+    return true;
+}
+
 void Llm::syncPromptCache(const ChatMessages& chat_prompts) {
     if (!mConfig->prompt_cache() || chat_prompts.empty())
         return;
-    // Override cached text with caller-provided messages (e.g. after
-    // deleteThinkPart processing in Android). Uses the same rendering
-    // and <think> stripping as updateCachedPromptText.
     mCachedPromptText = mTokenizer->apply_chat_template(chat_prompts, false);
-    MNN::Transformer::stripThinkBlocks(mCachedPromptText);
+    if (mConfig->prompt_cache_preserve_template()) {
+        mCachedPromptText = evaluatedPromptText(mCachedPromptText, mContext->history_tokens, mContext->all_seq_len,
+                                              Llm::tokenizer_encode("").size(),
+                                              [this](int token) { return tokenizer_decode(token); });
+    } else {
+        MNN::Transformer::stripThinkBlocks(mCachedPromptText);
+    }
 }
 
 static inline bool needNewVar(VARP var, int axis, int seq_len, int kv_seq_len = 0) {

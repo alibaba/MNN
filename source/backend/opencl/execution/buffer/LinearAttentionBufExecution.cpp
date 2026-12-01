@@ -10,6 +10,7 @@
 
 #include "LinearAttentionBufExecution.hpp"
 #include "core/TensorUtils.hpp"
+#include "core/AttentionCommon.hpp"
 #include "core/OpCommonUtils.hpp"
 
 namespace MNN {
@@ -54,10 +55,10 @@ static void addLinearAttentionLayoutOptions(const std::vector<Tensor*>& inputs, 
     if (TensorUtils::getDescribe(inputs[0])->dimensionFormat == MNN_DATA_FORMAT_NC4HW4) {
         buildOptions.emplace("-DQKV_C4");
     }
-    if (TensorUtils::getDescribe(inputs[1])->dimensionFormat == MNN_DATA_FORMAT_NC4HW4) {
+    if (inputs.size() >= 4 && TensorUtils::getDescribe(inputs[1])->dimensionFormat == MNN_DATA_FORMAT_NC4HW4) {
         buildOptions.emplace("-DGATE_C4");
     }
-    if (TensorUtils::getDescribe(inputs[2])->dimensionFormat == MNN_DATA_FORMAT_NC4HW4) {
+    if (inputs.size() >= 4 && TensorUtils::getDescribe(inputs[2])->dimensionFormat == MNN_DATA_FORMAT_NC4HW4) {
         buildOptions.emplace("-DBETA_C4");
     }
     if (TensorUtils::getDescribe(outputs[0])->dimensionFormat == MNN_DATA_FORMAT_NC4HW4) {
@@ -103,6 +104,10 @@ LinearAttentionBufExecution::LinearAttentionBufExecution(const MNN::Op* op, Back
 
 ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inputs,
                                                 const std::vector<Tensor*>& outputs) {
+    const int weightIndex = linearAttentionWeightIndex(mAttentionType == "short_conv", inputs.size());
+    if (weightIndex < 0 || outputs.empty()) {
+        return INVALID_VALUE;
+    }
     auto qkv = inputs[0];
     int batch = 0, convDim = 0, seqLen = 0;
     linearAttentionDims(qkv, batch, convDim, seqLen);
@@ -116,7 +121,7 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
     int H = mNumVHeads;
     int dk = mHeadKDim;
     int dv = mHeadVDim;
-    int K_conv = inputs[3]->length(2);
+    int K_conv = inputs[weightIndex]->length(2);
     int convStateSize = K_conv - 1;
     int key_dim = mNumKHeads * dk;
     int val_dim = mNumVHeads * dv;
@@ -219,6 +224,7 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
         int total = batch * mHeadVDim * seqLen;
         mKernelShortConv = runtime->buildKernel("linear_attention_buf", "linear_attn_short_conv_nosilu", buildOptions,
                                                 mOpenCLBackend->getPrecision());
+        OPENCL_CHECK_KERNEL(mKernelShortConv);
         mGWSShortConv = {(uint32_t)total, 1, 1};
         auto maxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(mKernelShortConv));
         uint32_t localSize = std::min(maxWorkGroupSize, (uint32_t)256);
@@ -230,7 +236,7 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
         ret |= mKernelShortConv->get().setArg(idx++, total);
         ret |= mKernelShortConv->get().setArg(idx++, openCLBuffer(inputs[0]));
         ret |= mKernelShortConv->get().setArg(idx++, openCLBuffer(mStateCache->mConvState.get()));
-        ret |= mKernelShortConv->get().setArg(idx++, openCLBuffer(inputs[3]));
+        ret |= mKernelShortConv->get().setArg(idx++, openCLBuffer(inputs[weightIndex]));
         ret |= mKernelShortConv->get().setArg(idx++, openCLBuffer(mConvOut.get()));
         ret |= mKernelShortConv->get().setArg(idx++, batch);
         ret |= mKernelShortConv->get().setArg(idx++, convDim);
@@ -245,6 +251,7 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
             mKernelShortConvStateUpdate =
                 runtime->buildKernel("linear_attention_buf", "linear_attn_short_conv_state_update", buildOptions,
                                      mOpenCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(mKernelShortConvStateUpdate);
             mGWSShortConvStateUpdate = {(uint32_t)stateTotal, 1, 1};
             maxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(mKernelShortConvStateUpdate));
             uint32_t stateLocalSize = std::min(maxWorkGroupSize, (uint32_t)256);
@@ -266,6 +273,7 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
 
         mKernelShortConvOutput = runtime->buildKernel("linear_attention_buf", "linear_attn_short_conv_output",
                                                       buildOptions, mOpenCLBackend->getPrecision());
+        OPENCL_CHECK_KERNEL(mKernelShortConvOutput);
         mGWSShortConvOutput = {(uint32_t)total, 1, 1};
         maxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(mKernelShortConvOutput));
         uint32_t outputLocalSize = std::min(maxWorkGroupSize, (uint32_t)256);
@@ -302,6 +310,7 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
     // Kernel 1: Conv1D + SiLU
     mKernelConvSilu = runtime->buildKernel("linear_attention_buf", "linear_attn_conv_silu", buildOptions,
                                            mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(mKernelConvSilu);
 
     int totalConvSilu = batch * convDim * seqLen;
     mGWSConvSilu = {(uint32_t)totalConvSilu, 1, 1};
@@ -314,6 +323,7 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
     if (convStateSize > 0) {
         mKernelConvStateUpdate = runtime->buildKernel("linear_attention_buf", "linear_attn_conv_state_update",
                                                       buildOptions, mOpenCLBackend->getPrecision());
+        OPENCL_CHECK_KERNEL(mKernelConvStateUpdate);
 
         int totalConvUpdate = batch * convDim * convStateSize;
         mGWSConvStateUpdate = {(uint32_t)totalConvUpdate, 1, 1};
@@ -330,6 +340,7 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
     }
     mKernelGatedDeltaRule = runtime->buildKernel("linear_attention_buf", "linear_attn_gated_delta_rule",
                                                  gateDeltaRuleBuildOptions, mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(mKernelGatedDeltaRule);
 
     // Set kernel arguments
     // Kernel 1: conv_silu
@@ -372,6 +383,7 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
         }
         mKernell2Norm =
             runtime->buildKernel("linear_attention_buf", "l2_norm", l2BuildOptions, mOpenCLBackend->getPrecision());
+        OPENCL_CHECK_KERNEL(mKernell2Norm);
 
         mGWSl2Norm = {(uint32_t)dk, (uint32_t)(mNumKHeads * UP_DIV(seqLen, 4)), (uint32_t)(batch * 2)};
         mLWSl2Norm = {(uint32_t)dk, 1, 1};
@@ -576,6 +588,7 @@ ErrorCode LinearAttentionBufExecution::onResizeChunkedPrefill(const std::vector<
     // Conv1D + SiLU
     mKernelConvSiluPrefill = runtime->buildKernel("linear_attention_buf", "linear_attn_conv_silu", buildOptions,
                                                   mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(mKernelConvSiluPrefill);
     int totalConvSilu = batch * convDim * seqLen;
     mGWSConvSiluPrefill = {(uint32_t)totalConvSilu, 1, 1};
     {
@@ -605,6 +618,7 @@ ErrorCode LinearAttentionBufExecution::onResizeChunkedPrefill(const std::vector<
     if (convStateSize > 0) {
         mKernelConvStateUpdatePrefill = runtime->buildKernel("linear_attention_buf", "linear_attn_conv_state_update",
                                                              buildOptions, mOpenCLBackend->getPrecision());
+        OPENCL_CHECK_KERNEL(mKernelConvStateUpdatePrefill);
         int totalConvUpdate = batch * convDim * convStateSize;
         mGWSConvStateUpdatePrefill = {(uint32_t)totalConvUpdate, 1, 1};
         {
@@ -634,6 +648,7 @@ ErrorCode LinearAttentionBufExecution::onResizeChunkedPrefill(const std::vector<
         l2BuildOptions.emplace("-DUSE_VEC");
         mKernell2NormPrefill =
             runtime->buildKernel("linear_attention_buf", "l2_norm", l2BuildOptions, mOpenCLBackend->getPrecision());
+        OPENCL_CHECK_KERNEL(mKernell2NormPrefill);
         mGWSl2NormPrefill = {(uint32_t)dk, (uint32_t)(mNumKHeads * UP_DIV(seqLen, 4)), (uint32_t)(batch * 2)};
         mLWSl2NormPrefill = {(uint32_t)dk, 1, 1};
         uint32_t idx = 0;
@@ -656,6 +671,7 @@ ErrorCode LinearAttentionBufExecution::onResizeChunkedPrefill(const std::vector<
     // C1: chunk_g_cumsum
     mKernelChunkGCumsum =
         runtime->buildKernel("linear_attention_buf", "chunk_g_cumsum", chunkOpts, mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(mKernelChunkGCumsum);
     mGWSChunkGCumsum = {(uint32_t)H, (uint32_t)numChunks, (uint32_t)batch};
     mLWSChunkGCumsum = {1, 1, 1};
     {
@@ -678,6 +694,7 @@ ErrorCode LinearAttentionBufExecution::onResizeChunkedPrefill(const std::vector<
             // C2: chunk_build_neumann_attn
             mKernelChunkNeumannAttn0 = runtime->buildKernel("linear_attention_buf", "chunk_build_neumann_attn_step0",
                                                             chunkOpts, mOpenCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(mKernelChunkNeumannAttn0);
             mGWSChunkNeumannAttn0 = {(uint32_t)chunkSize * chunkSize, (uint32_t)(H * numChunks), (uint32_t)batch};
             uint32_t idx = 0;
             cl_int ret = CL_SUCCESS;
@@ -709,6 +726,7 @@ ErrorCode LinearAttentionBufExecution::onResizeChunkedPrefill(const std::vector<
             // C2: chunk_build_neumann_attn
             mKernelChunkNeumannAttn1 = runtime->buildKernel("linear_attention_buf", "chunk_build_neumann_attn_step1",
                                                             chunkOpts, mOpenCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(mKernelChunkNeumannAttn1);
             mGWSChunkNeumannAttn1 = {(uint32_t)chunkSize, (uint32_t)(H * numChunks), (uint32_t)batch};
             mLWSChunkNeumannAttn1 = {(uint32_t)chunkSize, 1, 1};
             uint32_t idx = 0;
@@ -729,6 +747,7 @@ ErrorCode LinearAttentionBufExecution::onResizeChunkedPrefill(const std::vector<
     // C3: chunk_correct_v
     mKernelChunkCorrectV =
         runtime->buildKernel("linear_attention_buf", "chunk_correct_v", chunkOpts, mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(mKernelChunkCorrectV);
     mGWSChunkCorrectV = {(uint32_t)UP_DIV(dv, 4), (uint32_t)(chunkSize * numChunks), (uint32_t)(batch * H)};
     {
         uint32_t idx = 0;
@@ -765,6 +784,7 @@ ErrorCode LinearAttentionBufExecution::onResizeChunkedPrefill(const std::vector<
     // C5: chunk_qk_attn (reuses attn_matrix buffer)
     mKernelChunkQKAttn =
         runtime->buildKernel("linear_attention_buf", "chunk_qk_attn", chunkOpts, mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(mKernelChunkQKAttn);
     mGWSChunkQKAttn = {(uint32_t)chunkSize, (uint32_t)(chunkSize * numChunks), (uint32_t)(batch * H)};
     {
         uint32_t idx = 0;
@@ -794,6 +814,7 @@ ErrorCode LinearAttentionBufExecution::onResizeChunkedPrefill(const std::vector<
     // C6: chunk_compute_vnew (per-chunk, chunk_idx=11 set dynamically)
     mKernelChunkVnew =
         runtime->buildKernel("linear_attention_buf", "chunk_compute_vnew", chunkOpts, mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(mKernelChunkVnew);
     mGWSChunkVnew = {(uint32_t)UP_DIV(dv, 4), (uint32_t)chunkSize, (uint32_t)(batch * H)};
     {
         uint32_t idx = 0;
@@ -824,6 +845,7 @@ ErrorCode LinearAttentionBufExecution::onResizeChunkedPrefill(const std::vector<
     // C6.5: chunk_output (per-chunk, chunk_idx=17 set dynamically)
     mKernelChunkOutput =
         runtime->buildKernel("linear_attention_buf", "chunk_output", chunkOpts, mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(mKernelChunkOutput);
     mGWSChunkOutput = {(uint32_t)UP_DIV(dv, 4) * chunkSize, (uint32_t)H, (uint32_t)batch};
     {
         uint32_t idx = 0;
@@ -859,6 +881,7 @@ ErrorCode LinearAttentionBufExecution::onResizeChunkedPrefill(const std::vector<
     // C7: chunk_output_state_update (per-chunk, chunk_idx=17 set dynamically)
     mKernelChunkOutputUpdate = runtime->buildKernel("linear_attention_buf", "chunk_output_state_update", chunkOpts,
                                                     mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(mKernelChunkOutputUpdate);
     mGWSChunkOutputUpdate = {(uint32_t)UP_DIV(dv, 4) * dk, (uint32_t)H, (uint32_t)batch};
     {
         uint32_t idx = 0;
@@ -1065,7 +1088,7 @@ ErrorCode LinearAttentionBufExecution::onExecute(const std::vector<Tensor*>& inp
     }
 
     auto runtime = mOpenCLBackend->getOpenCLRuntime();
-    int convStateSize = inputs[3]->length(2) - 1;
+    int convStateSize = inputs[linearAttentionWeightIndex(mAttentionType == "short_conv", inputs.size())]->length(2) - 1;
 
     if (mAttentionType == "short_conv") {
 #ifdef ENABLE_OPENCL_TIME_PROFILER

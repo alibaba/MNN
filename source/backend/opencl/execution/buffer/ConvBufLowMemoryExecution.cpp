@@ -605,6 +605,8 @@ void ConvBufLowMemoryExecution::tuneGeneralCaseLowMemory(Tensor* input, Tensor* 
     std::vector<uint32_t> globalWorkSize[total_kernel];
     std::vector<uint32_t> localWorkSize[total_kernel];
     std::pair<int, int> min_cost(INT_MAX, 0); //(min_time, min_index)
+    int firstBuilt = -1;
+    mLocalWorkSize = {0, 0};
     // MNN_PRINT("Checking kernel %d.\n", knlCheck);
     for (int knl_idx = 0; knl_idx < actual_kernel; knl_idx++) {
         std::set<std::string> buildOption = mResource->mBuildOptions;
@@ -619,6 +621,13 @@ void ConvBufLowMemoryExecution::tuneGeneralCaseLowMemory(Tensor* input, Tensor* 
         }
         kernel[knl_idx] = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d_int_buf", kernelName[knl_idx],
                                                                           buildOption, mOpenCLBackend->getPrecision());
+        if (nullptr == kernel[knl_idx]) {
+            MNN_ERROR("OpenCL tuning candidate %s build failed, skip\n", kernelName[knl_idx].c_str());
+            continue;
+        }
+        if (firstBuilt < 0) {
+            firstBuilt = knl_idx;
+        }
         uint32_t maxWorkGroupSize =
             static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(kernel[knl_idx]));
 
@@ -660,7 +669,15 @@ void ConvBufLowMemoryExecution::tuneGeneralCaseLowMemory(Tensor* input, Tensor* 
             mLocalWorkSize = {retTune.first[0], retTune.first[1]};
         }
     }
+    if (firstBuilt < 0) {
+        MNN_ERROR("ConvBufLowMemoryExecution: all tuning candidates failed to build\n");
+        mTuneError = NOT_SUPPORT;
+        return;
+    }
     int min_index = min_cost.second;
+    if (nullptr == kernel[min_index]) {
+        min_index = firstBuilt;
+    }
     mGlobalWorkSize = {globalWorkSize[min_index][0], globalWorkSize[min_index][1]};
 
     std::set<std::string> buildOption = mResource->mBuildOptions;
@@ -676,6 +693,10 @@ void ConvBufLowMemoryExecution::tuneGeneralCaseLowMemory(Tensor* input, Tensor* 
     }
     unit.kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d_int_buf", kernelName[min_index], buildOption,
                                                                   mOpenCLBackend->getPrecision());
+    if (nullptr == unit.kernel) {
+        mTuneError = NOT_SUPPORT;
+        return;
+    }
 
     uint32_t idx = 0;
     cl_int ret = CL_SUCCESS;
@@ -731,9 +752,18 @@ void ConvBufLowMemoryExecution::useFPWeightGemmLowMemory(Tensor* input, Tensor* 
     mConvGemmWeightTensor.reset(Tensor::createDevice<float>({alignN * alignK}));
     mConvGemmInpTensor.reset(Tensor::createDevice<float>({alignK * alignM}));
     mConvGemmOutTensor.reset(Tensor::createDevice<float>({alignN * alignM}));
-    mOpenCLBackend->onAcquireBuffer(mConvGemmWeightTensor.get(), Backend::DYNAMIC);
-    mOpenCLBackend->onAcquireBuffer(mConvGemmOutTensor.get(), Backend::DYNAMIC);
-    mOpenCLBackend->onAcquireBuffer(mConvGemmInpTensor.get(), Backend::DYNAMIC);
+    auto releaseGemmBufs = [this]() {
+        mOpenCLBackend->onReleaseBuffer(mConvGemmWeightTensor.get(), Backend::DYNAMIC);
+        mOpenCLBackend->onReleaseBuffer(mConvGemmOutTensor.get(), Backend::DYNAMIC);
+        mOpenCLBackend->onReleaseBuffer(mConvGemmInpTensor.get(), Backend::DYNAMIC);
+    };
+    if (!mOpenCLBackend->onAcquireBuffer(mConvGemmWeightTensor.get(), Backend::DYNAMIC) ||
+        !mOpenCLBackend->onAcquireBuffer(mConvGemmOutTensor.get(), Backend::DYNAMIC) ||
+        !mOpenCLBackend->onAcquireBuffer(mConvGemmInpTensor.get(), Backend::DYNAMIC)) {
+        releaseGemmBufs();
+        mTuneError = OUT_OF_MEMORY;
+        return;
+    }
 
     // weight inverse quantization and rearrange
     {
@@ -749,6 +779,11 @@ void ConvBufLowMemoryExecution::useFPWeightGemmLowMemory(Tensor* input, Tensor* 
                            static_cast<uint32_t>(UP_DIV(mResource->mOutputChannel, 8))};
         unit.kernel = runtime->buildKernel("gemm_conv1x1_inverse_quant_buf", "inverse_quant_weight", buildOption,
                                            mOpenCLBackend->getPrecision());
+        if (nullptr == unit.kernel) {
+            mTuneError = NOT_SUPPORT;
+            releaseGemmBufs();
+            return;
+        }
         uint32_t maxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
         uint32_t idx = 0;
         cl_int ret = CL_SUCCESS;
@@ -788,6 +823,11 @@ void ConvBufLowMemoryExecution::useFPWeightGemmLowMemory(Tensor* input, Tensor* 
         mGlobalWorkSize = {static_cast<uint32_t>(alignM / m_pack), static_cast<uint32_t>(alignK / 4)};
         unit.kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("gemm_buf", "transpose_pad", buildOptions,
                                                                       mOpenCLBackend->getPrecision());
+        if (nullptr == unit.kernel) {
+            mTuneError = NOT_SUPPORT;
+            releaseGemmBufs();
+            return;
+        }
         uint32_t maxWorkGroupSize =
             static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(unit.kernel));
 
@@ -817,10 +857,15 @@ void ConvBufLowMemoryExecution::useFPWeightGemmLowMemory(Tensor* input, Tensor* 
     // call gemm strassen
     {
         mStrassenComputor.reset(new StrassenMatrixComputor(backend(), 3));
-        mStrassenComputor->onEncode(alignM, alignK, alignN, alignM, alignN, alignN,
-                                    openCLBuffer(mConvGemmInpTensor.get()), openCLBuffer(mConvGemmWeightTensor.get()),
-                                    openCLBuffer(mConvGemmOutTensor.get()), false,
-                                    openCLBuffer(mResource->mBias.get()));
+        auto strassenRes = mStrassenComputor->onEncode(
+            alignM, alignK, alignN, alignM, alignN, alignN, openCLBuffer(mConvGemmInpTensor.get()),
+            openCLBuffer(mConvGemmWeightTensor.get()), openCLBuffer(mConvGemmOutTensor.get()), false,
+            openCLBuffer(mResource->mBias.get()));
+        if (NO_ERROR != strassenRes) {
+            mTuneError = strassenRes;
+            releaseGemmBufs();
+            return;
+        }
     }
 
     // call output transpose
@@ -835,6 +880,11 @@ void ConvBufLowMemoryExecution::useFPWeightGemmLowMemory(Tensor* input, Tensor* 
         }
         buildOptions.emplace("-DM_VEC=" + std::to_string(pack_m));
         unit.kernel = runtime->buildKernel("gemm_buf", "transpose_bias", buildOptions, mOpenCLBackend->getPrecision());
+        if (nullptr == unit.kernel) {
+            mTuneError = NOT_SUPPORT;
+            releaseGemmBufs();
+            return;
+        }
         uint32_t maxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
 
         mGlobalWorkSize = {static_cast<uint32_t>(UP_DIV(M, pack_m)), static_cast<uint32_t>(UP_DIV(N, 4))};
@@ -939,6 +989,10 @@ void ConvBufLowMemoryExecution::tuneGemvLowMemory(Tensor* input, Tensor* output)
             option.emplace("-DWGS=" + std::to_string(ksize));
             auto kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("gemv_conv1x1_buf", "gemv_conv_c8_buf",
                                                                           option, mOpenCLBackend->getPrecision());
+            if (nullptr == kernel) {
+                MNN_ERROR("OpenCL tuning candidate gemv_conv_c8_buf (WGS=%d) build failed, skip\n", ksize);
+                continue;
+            }
             uint32_t maxWorkGroupSize =
                 static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(kernel));
             std::vector<uint32_t> gws = {static_cast<uint32_t>(ksize), static_cast<uint32_t>(UP_DIV(outChannel, 8))};
@@ -984,6 +1038,10 @@ void ConvBufLowMemoryExecution::tuneGemvLowMemory(Tensor* input, Tensor* output)
     mGlobalWorkSize = {static_cast<uint32_t>(local_size), static_cast<uint32_t>(UP_DIV(outChannel, 8))};
     unit.kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("gemv_conv1x1_buf", "gemv_conv_c8_buf", buildOption,
                                                                   mOpenCLBackend->getPrecision());
+    if (nullptr == unit.kernel) {
+        mTuneError = NOT_SUPPORT;
+        return;
+    }
     uint32_t maxWorkGroupSize =
         static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(unit.kernel));
     uint32_t idx = 0;
@@ -1069,10 +1127,14 @@ void ConvBufLowMemoryExecution::tuneGemmLowMemory(Tensor* input, Tensor* output)
         int outputChannelAlign8 = ROUND_UP(outChannel, 8);
         mConvGemmInpTensor.reset(Tensor::createDevice<float>({inputChannelAlign * ROUND_UP(global_y, 4)}));
         mConvGemmOutTensor.reset(Tensor::createDevice<float>({outputChannelAlign8 * ROUND_UP(global_y, 4)}));
-        mOpenCLBackend->onAcquireBuffer(mConvGemmInpTensor.get(), Backend::DYNAMIC);
-        mOpenCLBackend->onAcquireBuffer(mConvGemmOutTensor.get(), Backend::DYNAMIC);
+        bool acqIn = mOpenCLBackend->onAcquireBuffer(mConvGemmInpTensor.get(), Backend::DYNAMIC);
+        bool acqOut = mOpenCLBackend->onAcquireBuffer(mConvGemmOutTensor.get(), Backend::DYNAMIC);
         mOpenCLBackend->onReleaseBuffer(mConvGemmInpTensor.get(), Backend::DYNAMIC);
         mOpenCLBackend->onReleaseBuffer(mConvGemmOutTensor.get(), Backend::DYNAMIC);
+        if (!acqIn || !acqOut) {
+            mTuneError = OUT_OF_MEMORY;
+            return;
+        }
         const std::set<std::string> layoutOptions;
 
         {
@@ -1080,6 +1142,10 @@ void ConvBufLowMemoryExecution::tuneGemmLowMemory(Tensor* input, Tensor* output)
             auto& unit = mUnits[0];
             unit.kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel(
                 "gemm_conv1x1_layout_buf", "gemm_c4nhw4_to_nhwc", layoutOptions, mOpenCLBackend->getPrecision());
+            if (nullptr == unit.kernel) {
+                mTuneError = NOT_SUPPORT;
+                return;
+            }
             uint32_t maxWorkGroupSize =
                 static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(unit.kernel));
 
@@ -1122,6 +1188,10 @@ void ConvBufLowMemoryExecution::tuneGemmLowMemory(Tensor* input, Tensor* output)
                     option.emplace("-DWGS=" + std::to_string(ksize));
                     auto kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel(
                         "gemv_conv1x1_buf", "gemv_conv_c8_buf", option, mOpenCLBackend->getPrecision());
+                    if (nullptr == kernel) {
+                        MNN_ERROR("OpenCL tuning candidate gemv_conv_c8_buf (WGS=%d) build failed, skip\n", ksize);
+                        continue;
+                    }
                     uint32_t maxWorkGroupSize =
                         static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(kernel));
                     std::vector<uint32_t> gws = {static_cast<uint32_t>(ksize),
@@ -1166,6 +1236,10 @@ void ConvBufLowMemoryExecution::tuneGemmLowMemory(Tensor* input, Tensor* output)
                                static_cast<uint32_t>(UP_DIV(global_y, 4))};
             unit.kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("gemv_conv1x1_buf", "gemv_conv_c8_buf",
                                                                           buildOption, mOpenCLBackend->getPrecision());
+            if (nullptr == unit.kernel) {
+                mTuneError = NOT_SUPPORT;
+                return;
+            }
             uint32_t maxWorkGroupSize =
                 static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(unit.kernel));
             uint32_t idx = 0;
@@ -1200,6 +1274,10 @@ void ConvBufLowMemoryExecution::tuneGemmLowMemory(Tensor* input, Tensor* output)
             auto& unit = mUnits[2];
             unit.kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel(
                 "gemm_conv1x1_layout_buf", "gemm_nhwc_to_c4nhw4", layoutOptions, mOpenCLBackend->getPrecision());
+            if (nullptr == unit.kernel) {
+                mTuneError = NOT_SUPPORT;
+                return;
+            }
             uint32_t maxWorkGroupSize =
                 static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(unit.kernel));
             mGlobalWorkSize = {static_cast<uint32_t>(UP_DIV(global_y, 4)),
@@ -1270,6 +1348,10 @@ void ConvBufLowMemoryExecution::tuneGemmLowMemory(Tensor* input, Tensor* output)
             const char* programName = lowMemoryGemmProgram(4, bt);
             auto tuneKernel =
                 mOpenCLBackend->getOpenCLRuntime()->buildKernel(programName, kn, opt, mOpenCLBackend->getPrecision());
+            if (nullptr == tuneKernel) {
+                MNN_ERROR("OpenCL tuning candidate gemm_b_c8_int4 (bt=%d) build failed, skip\n", bt);
+                continue;
+            }
             uint32_t maxWGS =
                 static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(tuneKernel));
             std::vector<uint32_t> gws = {static_cast<uint32_t>(UP_DIV(global_y, bt)),
@@ -1322,6 +1404,10 @@ void ConvBufLowMemoryExecution::tuneGemmLowMemory(Tensor* input, Tensor* output)
     const char* programName = lowMemoryGemmProgram(mResource->mNumQuantBit, batchTile);
     unit.kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel(programName, kernelName, buildOption,
                                                                   mOpenCLBackend->getPrecision());
+    if (nullptr == unit.kernel) {
+        mTuneError = NOT_SUPPORT;
+        return;
+    }
     uint32_t maxWorkGroupSize =
         static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(unit.kernel));
 
@@ -1551,8 +1637,8 @@ ConvBufLowMemoryExecution::ConvBufLowMemoryExecution(const std::vector<Tensor*>&
 
     // select opt conv method
     if (mResource->mKernelHeight == mResource->mKernelWidth && mResource->mKernelHeight == 1 &&
-        mResource->mStrides[0] == 1 && mResource->mStrides[1] == 1 && conv2dCommonParams->padX() == 0 &&
-        conv2dCommonParams->padY() == 0 && conv2dCommonParams->dilateX() == 1 && conv2dCommonParams->dilateY() == 1) {
+        mResource->mStrides[0] == 1 && mResource->mStrides[1] == 1 && conv2dCommonParams->dilateX() == 1 &&
+        conv2dCommonParams->dilateY() == 1 && convHasNoPadding(conv2dCommonParams, inputs[0], outputs[0])) {
         set1x1WeightLowMemory();
         mResource->mConv1x1Opt = true;
     } else {
@@ -1615,6 +1701,9 @@ ErrorCode ConvBufLowMemoryExecution::onResize(const std::vector<Tensor*>& inputs
 #ifdef LOG_VERBOSE
     MNN_PRINT("Start ConvBufLowMemoryExecution onResize !\n");
 #endif
+    // Resize-time failures go to mTuneError, not mValid: Pipeline checks valid() before
+    // calling onResize, so poisoning mValid here would make the cached execution unusable.
+    mTuneError = NO_ERROR;
     auto runTime = mOpenCLBackend->getOpenCLRuntime();
     mOpenCLBackend->startRecord(mRecording);
     mUnits.resize(1);
@@ -1649,24 +1738,32 @@ ErrorCode ConvBufLowMemoryExecution::onResize(const std::vector<Tensor*>& inputs
                         if (mOpenCLBackend->getCLTuneLevel() != None) {
                             setRecordClose closeRecord(mOpenCLBackend);
                             tuneGemmLowMemory(input, output);
-                            auto shortBatchTime = getExecuteTime();
-                            mUseFPWeight = true;
-                            useFPWeightGemmLowMemory(input, output);
-                            auto longBatchTime = getExecuteTime();
-                            mUseFPWeight = false;
-                            if (longBatchTime < shortBatchTime) {
+                            if (NO_ERROR == mTuneError) {
+                                auto shortBatchTime = getExecuteTime();
                                 mUseFPWeight = true;
+                                useFPWeightGemmLowMemory(input, output);
+                                if (NO_ERROR != mTuneError) {
+                                    mTuneError = NO_ERROR;
+                                    mUseFPWeight = false;
+                                } else {
+                                    auto longBatchTime = getExecuteTime();
+                                    mUseFPWeight = false;
+                                    if (longBatchTime < shortBatchTime) {
+                                        mUseFPWeight = true;
+                                    }
+                                }
+                                std::pair<std::vector<uint32_t>, uint32_t> tuneInfoTmp =
+                                    std::make_pair<std::vector<uint32_t>, uint32_t>({mUseFPWeight}, 0);
+                                const char* tunePrograms =
+                                    mResource->mNumQuantBit == 4
+                                        ? "gemm_conv1x1_int4_b4_buf;gemm_conv1x1_int4_b8_buf;"
+                                          "gemm_conv1x1_inverse_quant_buf;gemm_buf;"
+                                          "matmul_params_buf;strassen_binary_buf"
+                                        : "gemm_conv1x1_int8_b4_buf;gemm_conv1x1_inverse_quant_buf;"
+                                          "gemm_buf;matmul_params_buf;strassen_binary_buf";
+                                setTunedInfo(info, {static_cast<unsigned int>(batch)}, tuneInfoTmp,
+                                             mOpenCLBackend->getOpenCLRuntime(), tunePrograms);
                             }
-                            std::pair<std::vector<uint32_t>, uint32_t> tuneInfoTmp =
-                                std::make_pair<std::vector<uint32_t>, uint32_t>({mUseFPWeight}, 0);
-                            const char* tunePrograms = mResource->mNumQuantBit == 4
-                                                           ? "gemm_conv1x1_int4_b4_buf;gemm_conv1x1_int4_b8_buf;"
-                                                             "gemm_conv1x1_inverse_quant_buf;gemm_buf;"
-                                                             "matmul_params_buf;strassen_binary_buf"
-                                                           : "gemm_conv1x1_int8_b4_buf;gemm_conv1x1_inverse_quant_buf;"
-                                                             "gemm_buf;matmul_params_buf;strassen_binary_buf";
-                            setTunedInfo(info, {static_cast<unsigned int>(batch)}, tuneInfoTmp,
-                                         mOpenCLBackend->getOpenCLRuntime(), tunePrograms);
                         } else {
                             if (batch > 512) {
                                 mUseFPWeight = true;
@@ -1674,15 +1771,27 @@ ErrorCode ConvBufLowMemoryExecution::onResize(const std::vector<Tensor*>& inputs
                         }
                     }
                 }
-                if (mUseFPWeight) {
-                    useFPWeightGemmLowMemory(input, output);
-                } else {
-                    tuneGemmLowMemory(input, output);
+                if (NO_ERROR == mTuneError) {
+                    if (mUseFPWeight) {
+                        useFPWeightGemmLowMemory(input, output);
+                        if (NO_ERROR != mTuneError) {
+                            // FP weights need extra temp buffers; the quantized gemm path does not.
+                            mTuneError = NO_ERROR;
+                            mUseFPWeight = false;
+                            tuneGemmLowMemory(input, output);
+                        }
+                    } else {
+                        tuneGemmLowMemory(input, output);
+                    }
                 }
             }
         }
     } else {
         tuneGeneralCaseLowMemory(input, output);
+    }
+    if (NO_ERROR != mTuneError) {
+        mOpenCLBackend->endRecord(mRecording);
+        return mTuneError;
     }
     for (auto& unit : mUnits) {
         bool lws_null = true;
@@ -1702,6 +1811,16 @@ ErrorCode ConvBufLowMemoryExecution::onResize(const std::vector<Tensor*>& inputs
     MNN_PRINT("end ConvBufLowMemoryExecution onResize !\n");
 #endif
     return NO_ERROR;
+}
+
+static inline int addExecuteTimeSat(int acc, unsigned int t) {
+    if (0 == t) {
+        return acc;
+    }
+    if (t > (unsigned int)INT_MAX || acc > INT_MAX - (int)t) {
+        return INT_MAX;
+    }
+    return acc + (int)t;
 }
 
 int ConvBufLowMemoryExecution::getExecuteTime() {
@@ -1729,10 +1848,14 @@ int ConvBufLowMemoryExecution::getExecuteTime() {
             cl::Event event;
             res = runtime->commandQueue().enqueueNDRangeKernel(unit.kernel->get(), cl::NullRange, unit.globalWorkSize,
                                                                unit.localWorkSize, nullptr, &event);
-            executeTime += runtime->getEventTime(event);
+            executeTime = addExecuteTimeSat(executeTime, runtime->getEventTime(event));
         }
         // call gemm execute
-        executeTime += mStrassenComputor->getExecuteTime();
+        int strassenTime = mStrassenComputor->getExecuteTime();
+        if (strassenTime < 0) {
+            strassenTime = INT_MAX;
+        }
+        executeTime = addExecuteTimeSat(executeTime, (unsigned int)strassenTime);
 
         // rearrange output
         for (; i < mUnits.size(); ++i) {
@@ -1740,14 +1863,14 @@ int ConvBufLowMemoryExecution::getExecuteTime() {
             cl::Event event;
             res = runtime->commandQueue().enqueueNDRangeKernel(unit.kernel->get(), cl::NullRange, unit.globalWorkSize,
                                                                unit.localWorkSize, nullptr, &event);
-            executeTime += runtime->getEventTime(event);
+            executeTime = addExecuteTimeSat(executeTime, runtime->getEventTime(event));
         }
     } else {
         for (auto& unit : mUnits) {
             cl::Event event;
             res = runtime->commandQueue().enqueueNDRangeKernel(unit.kernel->get(), cl::NullRange, unit.globalWorkSize,
                                                                unit.localWorkSize, nullptr, &event);
-            executeTime += runtime->getEventTime(event);
+            executeTime = addExecuteTimeSat(executeTime, runtime->getEventTime(event));
         }
     }
     return executeTime;
@@ -1782,7 +1905,7 @@ ErrorCode ConvBufLowMemoryExecution::onExecute(const std::vector<Tensor*>& input
             res = runtime->commandQueue().enqueueNDRangeKernel(unit.kernel->get(), cl::NullRange, unit.globalWorkSize,
                                                                unit.localWorkSize);
 #endif
-            MNN_CHECK_CL_SUCCESS(res, EnumNameOpType(mOp->type()));
+            MNN_CHECK_CL_SUCCESS(res, EnumNameOpType(mOpType));
         }
         // call gemm execute
         mStrassenComputor->onExecute();
@@ -1799,7 +1922,7 @@ ErrorCode ConvBufLowMemoryExecution::onExecute(const std::vector<Tensor*>& input
             res = runtime->commandQueue().enqueueNDRangeKernel(unit.kernel->get(), cl::NullRange, unit.globalWorkSize,
                                                                unit.localWorkSize);
 #endif
-            MNN_CHECK_CL_SUCCESS(res, EnumNameOpType(mOp->type()));
+            MNN_CHECK_CL_SUCCESS(res, EnumNameOpType(mOpType));
         }
     } else {
         for (auto& unit : mUnits) {
@@ -1812,7 +1935,7 @@ ErrorCode ConvBufLowMemoryExecution::onExecute(const std::vector<Tensor*>& input
             res = runtime->commandQueue().enqueueNDRangeKernel(unit.kernel->get(), cl::NullRange, unit.globalWorkSize,
                                                                unit.localWorkSize);
 #endif
-            MNN_CHECK_CL_SUCCESS(res, EnumNameOpType(mOp->type()));
+            MNN_CHECK_CL_SUCCESS(res, EnumNameOpType(mOpType));
         }
     }
 #ifdef LOG_VERBOSE

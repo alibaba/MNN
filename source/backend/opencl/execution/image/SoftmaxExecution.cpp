@@ -13,27 +13,29 @@
 namespace MNN {
 namespace OpenCL {
 
-SoftmaxExecution::SoftmaxExecution(const std::vector<Tensor *> &inputs, int axis, const MNN::Op *op, Backend *backend)
-    : CommonExecution(backend, op) {
-    mAxis          = axis;
+SoftmaxExecution::SoftmaxExecution(const std::vector<Tensor*>& inputs, int axis, const MNN::Op* op, Backend* backend)
+    : CommonExecution(backend, op), mAxis(axis) {
     mOpenCLBackend = static_cast<OpenCLBackend *>(backend);
     auto kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("softmax", "softmax_channel", {"-DSOFTMAX_LOCAL_SIZE=512"}, mOpenCLBackend->getPrecision());
     OPENCL_CHECK_KERNEL_CTOR(kernel);
     mMaxWorkGroupSize = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(kernel));
 }
 
-bool SoftmaxExecution::buildSoftmaxKernel(int localSize) {
+bool SoftmaxExecution::buildSoftmaxKernel(int localSize, int kernelAxis) {
     auto runtime = mOpenCLBackend->getOpenCLRuntime();
     std::set<std::string> buildOptions;
     buildOptions.emplace("-DSOFTMAX_LOCAL_SIZE=" + std::to_string(localSize));
-    std::string kernelName;
-    if (mAxis == 1) {
+    if (kernelAxis == 1) {
         mUnits[0].kernel           = runtime->buildKernel("softmax", "softmax_channel", buildOptions, mOpenCLBackend->getPrecision());
-    } else if (mAxis == 2) {
+    } else if (kernelAxis == 2) {
         mUnits[0].kernel           = runtime->buildKernel("softmax", "softmax_height", buildOptions, mOpenCLBackend->getPrecision());
     } else {
-        MNN_ASSERT(mAxis == 3);
+        MNN_ASSERT(kernelAxis == 3);
         mUnits[0].kernel           = runtime->buildKernel("softmax", "softmax_width", buildOptions, mOpenCLBackend->getPrecision());
+    }
+    if (nullptr == mUnits[0].kernel) {
+        MNN_ERROR("OpenCL kernel build failed at %s:%d\n", __FILE__, __LINE__);
+        return false;
     }
     mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(mUnits[0].kernel));
     return true;
@@ -55,6 +57,10 @@ ErrorCode SoftmaxExecution::onEncode(const std::vector<Tensor *> &inputs, const 
     Tensor *output = outputs[0];
     
     const auto dims = input->buffer().dimensions;
+    if (mAxis < 0 || mAxis >= dims) {
+        MNN_ERROR("SoftmaxExecution: invalid axis %d for dims %d\n", mAxis, dims);
+        return NOT_SUPPORT;
+    }
     int inside  = 1;
     int outside = 1;
     int channel = 1;
@@ -86,18 +92,30 @@ ErrorCode SoftmaxExecution::onEncode(const std::vector<Tensor *> &inputs, const 
         localSize = 1;
     }
     std::vector<uint32_t> mGlobalWorkSize{1, 1, 1};
+    // Axis implied by the current image layout; mAxis must stay the model-declared one across resizes.
+    int kernelAxis = mAxis;
+    bool matched = false;
     if(inputBatch == outside && channel == inputChannels && inside == inputWidth * inputHeight){
-        mAxis = 1;
+        matched = true;
+        kernelAxis = 1;
         localSize = getLocalSize(channelBlocks, MaxLocalSize);
         mGlobalWorkSize = {(uint32_t)(localSize), (uint32_t)outputWidth, (uint32_t)outputHeight * outputBatch};
     }else if(inputBatch * inputChannels == outside && channel == inputHeight && inside == inputWidth){
-        mAxis = 2;
+        matched = true;
+        kernelAxis = 2;
         mGlobalWorkSize = {(uint32_t)(localSize), (uint32_t)channelBlocks*outputWidth, (uint32_t)outputBatch};
     }else if(inputBatch * inputChannels * inputHeight == outside && channel == inputWidth && inside == 1){
-        mAxis = 3;
+        matched = true;
+        kernelAxis = 3;
         mGlobalWorkSize = {(uint32_t)(localSize), (uint32_t)channelBlocks, (uint32_t)outputBatch*outputHeight};
     }
-    buildSoftmaxKernel(localSize);
+    if (!matched) {
+        MNN_ERROR("SoftmaxExecution: unsupported image layout for axis %d\n", mAxis);
+        return NOT_SUPPORT;
+    }
+    if (!buildSoftmaxKernel(localSize, kernelAxis)) {
+        return NOT_SUPPORT;
+    }
     std::vector<uint32_t> mLocalWorkSize{(uint32_t)(localSize), 1, 1, 1};
     
     cl_int ret = CL_SUCCESS;

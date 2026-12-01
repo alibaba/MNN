@@ -21,10 +21,18 @@ ErrorCode CommonExecution::onResize(const std::vector<Tensor *> &inputs, const s
     openCLBackend->startRecord(mRecording);
     
     auto error = onEncode(inputs, outputs);
-    if(NO_ERROR != error){
+    if (NO_ERROR != error) {
+        openCLBackend->endRecord(mRecording);
         return error;
     }
-    
+    for (auto& unit : mUnits) {
+        if (nullptr == unit.kernel) {
+            MNN_ERROR("CommonExecution::onResize null kernel for op %s\n", EnumNameOpType(mOp->type()));
+            openCLBackend->endRecord(mRecording);
+            return NOT_SUPPORT;
+        }
+    }
+
     for (auto &unit : mUnits) {
         bool lws_null = true;
         for (size_t i = 0; i < unit.globalWorkSize.dimensions(); ++i) {
@@ -52,9 +60,20 @@ ErrorCode CommonExecution::onExecute(const std::vector<Tensor *> &inputs, const 
         return NO_ERROR;
     }
 #endif
+    // Once an earlier op marked the runtime failed, skip the rest of the pass instead of
+    // enqueueing onto stale inputs; Pipeline stops on the returned error code.
+    if (NO_ERROR != openCLBackend->getRuntime()->pExecutionStatus) {
+        MNN_ERROR("CommonExecution::onExecute skipped op %s, runtime in error state %d\n", EnumNameOpType(mOpType),
+                  openCLBackend->getRuntime()->pExecutionStatus);
+        return NO_EXECUTION;
+    }
     auto res = CL_SUCCESS;
     for (auto &unit : mUnits) {
-    #ifdef ENABLE_OPENCL_TIME_PROFILER
+        if (nullptr == unit.kernel) {
+            MNN_ERROR("CommonExecution::onExecute null kernel for op %s\n", EnumNameOpType(mOp->type()));
+            return NO_EXECUTION;
+        }
+#ifdef ENABLE_OPENCL_TIME_PROFILER
         cl::Event event;
         res = runtime->commandQueue().enqueueNDRangeKernel(unit.kernel->get(),
                                                     cl::NullRange,
@@ -63,13 +82,17 @@ ErrorCode CommonExecution::onExecute(const std::vector<Tensor *> &inputs, const 
                                                     nullptr,
                                                     &event);
         runtime->pushEvent({EnumNameOpType(mOpType) + std::to_string(idx++), event});
-    #else
+#else
         res = runtime->commandQueue().enqueueNDRangeKernel(unit.kernel->get(),
                                                     cl::NullRange,
                                                     unit.globalWorkSize,
                                                     unit.localWorkSize);
-    #endif
-        MNN_CHECK_CL_SUCCESS(res, EnumNameOpType(mOp->type()));
+#endif
+        if (CL_SUCCESS != res) {
+            MNN_ERROR("CL ERROR CODE : %d, op:%s \n", (int)res, EnumNameOpType(mOpType));
+            runtime->setEnqueueError();
+            return NO_EXECUTION;
+        }
     }
     return NO_ERROR;
 }
