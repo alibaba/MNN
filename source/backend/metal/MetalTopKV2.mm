@@ -11,13 +11,14 @@
 #import "backend/metal/MNNMetalContext.h"
 #import "core/TensorUtils.hpp"
 #include "MNN_generated.h"
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 namespace MNN {
 
 static const int kTopKLocalK = 16;
 
-static const char* gTopKV2K1Template = R"metal(
+static inline MNN_METAL_SHADER(gTopKV2K1Template, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -179,10 +180,10 @@ kernel void topkv2(device T* outValue [[buffer(0)]],
     }
 #endif
 }
-)metal";
+)metal");
 
 
-static const char* gTopKV2K32Template = R"metal(
+static inline MNN_METAL_SHADER(gTopKV2K32Template, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -333,10 +334,10 @@ kernel void topkv2(device T* outValue [[buffer(0)]],
         }
     }
 }
-)metal";
+)metal");
 
 
-static const char* gTopKV2FastTemplate = R"metal(
+static inline MNN_METAL_SHADER(gTopKV2FastTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -618,7 +619,7 @@ kernel void topk_peel_stage2(device T* outValue [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
-)metal";
+)metal");
 
 class MetalTopKV2 : public MetalExecution {
 private:
@@ -674,13 +675,13 @@ private:
             const char* entry1 = (k == 1) ? "topk1_stage1" : "topk_peel_stage1";
             const char* entry2 = (k == 1) ? "topk1_stage2" : "topk_peel_stage2";
             if (p1 == nil) {
-                p1 = mtbn->makeComputePipelineWithSourceOption(gTopKV2FastTemplate, entry1, opts);
+                p1 = mtbn->makeComputePipelineWithSourceOption(gTopKV2FastTemplate(), entry1, opts);
                 if (p1 != nil) {
                     rt->insertPipeline(k1, p1);
                 }
             }
             if (p2 == nil) {
-                p2 = mtbn->makeComputePipelineWithSourceOption(gTopKV2FastTemplate, entry2, opts);
+                p2 = mtbn->makeComputePipelineWithSourceOption(gTopKV2FastTemplate(), entry2, opts);
                 if (p2 != nil) {
                     rt->insertPipeline(k2, p2);
                 }
@@ -815,10 +816,10 @@ public:
         const char* sourceTemplate = nullptr;
         if (k == 1) {
             keys.push_back("k1");
-            sourceTemplate = gTopKV2K1Template;
+            sourceTemplate = gTopKV2K1Template();
         } else if (k <= kTopKLocalK) {
             keys.push_back("smallk");
-            sourceTemplate = gTopKV2K32Template;
+            sourceTemplate = gTopKV2K32Template();
         }
 
         auto pipeline = mtbn->runtime()->findPipeline(keys);
@@ -915,7 +916,7 @@ public:
 
 };
 
-static const char* gMoeRouteTemplate = R"metal(
+static inline MNN_METAL_SHADER(gMoeRouteTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -969,7 +970,7 @@ kernel void moe_route(device T* outProbs [[buffer(0)]],
         ids[j] = bestIdx[j];
     }
 }
-)metal";
+)metal");
 
 class MetalMoeRoute : public MetalExecution {
 public:
@@ -1018,7 +1019,7 @@ public:
                 [dic setValue:@"1" forKey:@"USE_FP16"];
             }
             compileOptions.preprocessorMacros = dic;
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gMoeRouteTemplate, "moe_route", compileOptions);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gMoeRouteTemplate(), "moe_route", compileOptions);
             mtbn->runtime()->insertPipeline(keys, pipeline);
         }
         if (nil == pipeline) {

@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
@@ -32,7 +33,7 @@ namespace MNN {
 // kernel has no epilogue fold (for example, the prefill GEMM tiles).
 // In the Metal C4 layout, each channel quad stores all tokens consecutively.
 // Each thread updates one vector in place; its token index is index % tokens.
-static const char* const gFusedProjRowScale = R"metal(
+static inline MNN_METAL_SHADER(gFusedProjRowScale, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 kernel void row_scale(device T4* output [[buffer(0)]], const device T4* scale [[buffer(1)]],
@@ -40,7 +41,7 @@ kernel void row_scale(device T4* output [[buffer(0)]], const device T4* scale [[
     if (index >= uint(shape.y)) return;
     output[index] = T4(float4(output[index]) * float(scale[index % uint(shape.x)].x));
 }
-)metal";
+)metal");
 
 #ifdef MNN_LOW_MEMORY
 // kMetalSimdGroupWidth and the GEMV geometry rules come from MetalConv1x1Decode.hpp,
@@ -539,7 +540,7 @@ private:
                 MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
                 options.preprocessorMacros = @{@"T4": half ? @"half4" : @"float4"};
                 mRowScalePipeline =
-                    backend->makeComputePipelineWithSourceOption(gFusedProjRowScale, "row_scale", options);
+                    backend->makeComputePipelineWithSourceOption(gFusedProjRowScale(), "row_scale", options);
                 if (mRowScalePipeline != nil) {
                     backend->runtime()->insertPipeline(keys, mRowScalePipeline);
                 }

@@ -12,10 +12,11 @@
 #import "core/Macro.h"
 #import "backend/metal/MetalBackend.hpp"
 #import "core/TensorUtils.hpp"
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 namespace MNN {
-static const char* gReduceTemplate = R"metal(
+static inline MNN_METAL_SHADER(gReduceTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -124,7 +125,7 @@ kernel void reduce_shader(const device T* uInput [[buffer(0)]],
 #endif
 
 }
-)metal";
+)metal");
 MetalReduction::MetalReduction(Backend *backend, const ReductionParam *p) : MetalExecution(backend) {
     // The reduce after geometry compute has only one axis
     mAxis = p->dim()->data()[0];
@@ -209,7 +210,7 @@ ErrorCode MetalReduction::onResize(const std::vector<Tensor *> &inputs, const st
         }
         compileOptions.preprocessorMacros = dic;
 
-        pipeline = mtbn->makeComputePipelineWithSourceOption(gReduceTemplate, "reduce_shader", compileOptions);
+        pipeline = mtbn->makeComputePipelineWithSourceOption(gReduceTemplate(), "reduce_shader", compileOptions);
         mtbn->runtime()->insertPipeline(keys, pipeline);
     }
     if (nil == pipeline) {

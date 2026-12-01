@@ -11,10 +11,11 @@
 #import "MNNMetalContext.h"
 #import "MetalBackend.hpp"
 #import "MetalUnary.hpp"
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 namespace MNN {
-static const char* gUnaryTemplate = R"metal(
+static inline MNN_METAL_SHADER(gUnaryTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -60,7 +61,7 @@ kernel void unary(const device T *in [[buffer(0)]], \
         out[off] = (T)(FUNC((float4)(in[off]))); \
     } \
 }
-)metal";
+)metal");
 
 static NSString *kernelForType(UnaryOpOperation type) {
 #define op_case(type, imp)        \
@@ -163,7 +164,7 @@ public:
                 @"T" : T,
                 @"FUNC" : kernel,
             };
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gUnaryTemplate, "unary", compileOptions);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gUnaryTemplate(), "unary", compileOptions);
             mtbn->runtime()->insertPipeline(keys, pipeline);
         }
         if (nil == pipeline) {

@@ -1,5 +1,6 @@
 #include "AllRenderShader.hpp"
-const char* render_shader_float2int_metal = 
+#include "backend/metal/MetalShaderSource.hpp"
+MNN_METAL_SHADER(render_shader_float2int_metal,
 "using namespace metal;\n"
 "struct constBuffer\n"
 "{\n"
@@ -24,8 +25,8 @@ const char* render_shader_float2int_metal =
 " uOutput.data[pos]=int((uInput.data[pos]*uConstant.scale.x)+uConstant.scale.y);\n"
 " }\n"
 "}\n"
-;
-const char* render_shader_texture2dgrad_metal = 
+);
+MNN_METAL_SHADER(render_shader_texture2dgrad_metal,
 "using namespace metal;\n"
 "struct gridSampleBuffer\n"
 "{\n"
@@ -114,8 +115,8 @@ const char* render_shader_texture2dgrad_metal =
 " WriteSample(param_15,param_16,param_17,param_18,param_19,uGridSampleParam,uInput);\n"
 " }\n"
 "}\n"
-;
-const char* render_shader_rastersort_collect_key_metal = 
+);
+MNN_METAL_SHADER(render_shader_rastersort_collect_key_metal,
 "using namespace metal;\n"
 "struct constBuffer\n"
 "{\n"
@@ -193,8 +194,8 @@ const char* render_shader_rastersort_collect_key_metal =
 " }\n"
 " }\n"
 "}\n"
-;
-const char* render_shader_radixsort_histogram_metal = 
+);
+MNN_METAL_SHADER(render_shader_radixsort_histogram_metal,
 "using namespace metal;\n"
 "template<typename T,size_t Num>\n"
 "struct spvUnsafeArray\n"
@@ -282,8 +283,8 @@ const char* render_shader_radixsort_histogram_metal =
 " uHistogram.data[(uint(i_3)*threadNumber)+threadId]=binSize[i_3];\n"
 " }\n"
 "}\n"
-;
-const char* render_shader_texturecube_metal = 
+);
+MNN_METAL_SHADER(render_shader_texturecube_metal,
 "using namespace metal;\n"
 "struct gridSampleBuffer\n"
 "{\n"
@@ -490,8 +491,8 @@ const char* render_shader_texturecube_metal =
 " uOutput.data[(((0+(x*outputShape.z))+((y*outputShape.x)*outputShape.z))+z)+(((on*outputShape.x)*outputShape.y)*outputShape.z)]=V;\n"
 " }\n"
 "}\n"
-;
-const char* render_shader_radixsort_cumsum_metal = 
+);
+MNN_METAL_SHADER(render_shader_radixsort_cumsum_metal,
 "using namespace metal;\n"
 "struct constBuffer\n"
 "{\n"
@@ -582,8 +583,8 @@ const char* render_shader_radixsort_cumsum_metal =
 " }\n"
 " }\n"
 "}\n"
-;
-const char* render_shader_radixsort_reorder_option_metal = 
+);
+MNN_METAL_SHADER(render_shader_radixsort_reorder_option_metal,
 "using namespace metal;\n"
 "template<typename T,size_t Num>\n"
 "struct spvUnsafeArray\n"
@@ -677,8 +678,8 @@ const char* render_shader_radixsort_reorder_option_metal =
 " offsets[key]++;\n"
 " }\n"
 "}\n"
-;
-const char* render_shader_cumsum_metal = 
+);
+MNN_METAL_SHADER(render_shader_cumsum_metal,
 "using namespace metal;\n"
 "template<typename T,size_t Num>\n"
 "struct spvUnsafeArray\n"
@@ -785,8 +786,8 @@ const char* render_shader_cumsum_metal =
 " }\n"
 " }\n"
 "}\n"
-;
-const char* render_shader_rastersort_count_valid_number_metal = 
+);
+MNN_METAL_SHADER(render_shader_rastersort_count_valid_number_metal,
 "using namespace metal;\n"
 "constant uint _25=(uint(LOCAL_SIZE)+0u);\n"
 "struct constBuffer\n"
@@ -845,8 +846,8 @@ const char* render_shader_rastersort_count_valid_number_metal =
 " }\n"
 " uHistogram.data[threadId]=binSize;\n"
 "}\n"
-;
-const char* render_shader_int2float_metal = 
+);
+MNN_METAL_SHADER(render_shader_int2float_metal,
 "using namespace metal;\n"
 "struct constBuffer\n"
 "{\n"
@@ -871,8 +872,8 @@ const char* render_shader_int2float_metal =
 " uOutput.data[pos]=(float(uInput.data[pos])*uConstant.scale.x)+uConstant.scale.y;\n"
 " }\n"
 "}\n"
-;
-const char* render_shader_dfdxdy_metal = 
+);
+MNN_METAL_SHADER(render_shader_dfdxdy_metal,
 "using namespace metal;\n"
 "struct constBuffer\n"
 "{\n"
@@ -925,8 +926,8 @@ const char* render_shader_dfdxdy_metal =
 " }\n"
 " }\n"
 "}\n"
-;
-const char* render_shader_radixsort_histogram_option_metal = 
+);
+MNN_METAL_SHADER(render_shader_radixsort_histogram_option_metal,
 "using namespace metal;\n"
 "template<typename T,size_t Num>\n"
 "struct spvUnsafeArray\n"
@@ -1008,8 +1009,8 @@ const char* render_shader_radixsort_histogram_option_metal =
 " uHistogram.data[(uint(i_2)*threadNumber)+threadId]=binSize[i_2];\n"
 " }\n"
 "}\n"
-;
-const char* render_shader_dfdxdygrad_metal = 
+);
+MNN_METAL_SHADER(render_shader_dfdxdygrad_metal,
 "using namespace metal;\n"
 "struct constBuffer\n"
 "{\n"
@@ -1056,8 +1057,8 @@ const char* render_shader_dfdxdygrad_metal =
 " uInput.data[outPos]=summer;\n"
 " }\n"
 "}\n"
-;
-const char* render_shader_texture2d_metal = 
+);
+MNN_METAL_SHADER(render_shader_texture2d_metal,
 "using namespace metal;\n"
 "struct gridSampleBuffer\n"
 "{\n"
@@ -1146,8 +1147,8 @@ const char* render_shader_texture2d_metal =
 " uOutput.data[(((0+(x*outputShape.z))+((y*outputShape.x)*outputShape.z))+z)+(((n*outputShape.x)*outputShape.y)*outputShape.z)]=V;\n"
 " }\n"
 "}\n"
-;
-const char* render_shader_texturecubegrad_metal = 
+);
+MNN_METAL_SHADER(render_shader_texturecubegrad_metal,
 "using namespace metal;\n"
 "struct gridSampleBuffer\n"
 "{\n"
@@ -1353,4 +1354,4 @@ const char* render_shader_texturecubegrad_metal =
 " }\n"
 " }\n"
 "}\n"
-;
+);

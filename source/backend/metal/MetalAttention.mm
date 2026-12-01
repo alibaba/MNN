@@ -176,7 +176,7 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
         }
     }
     std::vector<std::vector<std::string>> keys = {qkKeys, qkvKeys, qkPrefillKeys, qkvPrefillKeys, copyPastKeys};
-    std::vector<const char*> sources = {gMatMulDivMask, gMatMulQKV, gMatMulDivMask, gMatMulQKV, gCopyPastKV};
+    std::vector<const char*> sources = {gMatMulDivMask(), gMatMulQKV(), gMatMulDivMask(), gMatMulQKV(), gCopyPastKV()};
 
     std::vector<id<MTLComputePipelineState>> pipelines(keys.size());
     for (int i = 0; i < keys.size(); ++i) {
@@ -241,7 +241,7 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
         }
         auto pipeline = rt->findPipeline(keys);
         if (nil == pipeline) {
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gSoftmaxSgReduce, mPlan.softmaxSimdReduce ? "softmax_plane_sg" : "softmax_plane", option);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gSoftmaxSgReduce(), mPlan.softmaxSimdReduce ? "softmax_plane_sg" : "softmax_plane", option);
             rt->insertPipeline(keys, pipeline);
         }
         mKernel_softmax = pipeline;
@@ -276,7 +276,7 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
                 [dic setValue:@"1" forKey:@(keys[j].c_str())];
             }
             option.preprocessorMacros = dic;
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gDecodeQkSoftmax, "decode_qk_softmax", option);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gDecodeQkSoftmax(), "decode_qk_softmax", option);
             rt->insertPipeline(keys, pipeline);
         }
         mKernel_qk_softmax = pipeline;
@@ -333,7 +333,7 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
                     [dic setValue:@"1" forKey:@(keys[j].c_str())];
                 }
                 option.preprocessorMacros = dic;
-                pipeline = mtbn->makeComputePipelineWithSourceOption(gDecodeSplitKV, "decode_splitkv", option, true);
+                pipeline = mtbn->makeComputePipelineWithSourceOption(gDecodeSplitKV(), "decode_splitkv", option, true);
                 rt->insertPipeline(keys, pipeline);
             }
             return pipeline;
@@ -386,7 +386,7 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
                 if (mQuantKey) { [dic setValue:@"1" forKey:@"QUANT_K"]; if (dynamicQuantK) [dic setValue:@"1" forKey:@"DYNAMIC_QUANT_K"]; }
                 if (mQuantValue) { [dic setValue:@"1" forKey:@"QUANT_V"]; if (dynamicQuantV) [dic setValue:@"1" forKey:@"DYNAMIC_QUANT_V"]; }
                 option.preprocessorMacros = dic;
-                ppipeline = mtbn->makeComputePipelineWithSourceOption(gDecodeSplitKV, "decode_splitkv", option, true);
+                ppipeline = mtbn->makeComputePipelineWithSourceOption(gDecodeSplitKV(), "decode_splitkv", option, true);
                 rt->insertPipeline(pkeys, ppipeline);
             }
             std::vector<std::string> rkeys = {"decode_splitkv_reduce", ftype, group_str, "HEAD_DIM_" + head_dim_str};
@@ -401,7 +401,7 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
                 [dic setValue:@(head_dim_str.c_str()) forKey:@"HEAD_DIM"];
                 if (mOutputC4) [dic setValue:@"1" forKey:@"ATTENTION_C4"];
                 option.preprocessorMacros = dic;
-                rpipeline = mtbn->makeComputePipelineWithSourceOption(gDecodeSplitKV, "decode_splitkv_reduce", option, true);
+                rpipeline = mtbn->makeComputePipelineWithSourceOption(gDecodeSplitKV(), "decode_splitkv_reduce", option, true);
                 rt->insertPipeline(rkeys, rpipeline);
             }
             const bool partialOk = nil != ppipeline &&
@@ -478,7 +478,7 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
             }
             option.preprocessorMacros = dic;
             pipeline = mtbn->makeComputePipelineWithSourceOption(
-                gPrefillFlashAttnTc, "prefill_flash_attn_tc", option, true);
+                gPrefillFlashAttnTc(), "prefill_flash_attn_tc", option, true);
             rt->insertPipeline(keys, pipeline);
         }
         if (nil == pipeline || (int)pipeline.maxTotalThreadsPerThreadgroup < 32 * faTcQueryNsg * faTcHeadDimNsg ||
@@ -530,7 +530,7 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
             }
             option.preprocessorMacros = dic;
             pipeline = mtbn->makeComputePipelineWithSourceOption(
-                gPrefillFlashAttnSg, "prefill_flash_attn_sg", option, true);
+                gPrefillFlashAttnSg(), "prefill_flash_attn_sg", option, true);
             rt->insertPipeline(keys, pipeline);
         }
         if (nil == pipeline || (int)pipeline.maxTotalThreadsPerThreadgroup < 32 * mPlan.faSgNsg ||

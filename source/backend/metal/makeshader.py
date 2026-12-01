@@ -24,8 +24,8 @@ def generateFile(headfile, sourcefile, shaders):
     lasthead = headfile.split('/')
     lasthead = lasthead[len(lasthead)-1]
 
-    h = "#ifndef MNN_METAL_SHADER_AUTO_GENERATE_H\n#define MNN_METAL_SHADER_AUTO_GENERATE_H\n"
-    cpp = "#include \"" + lasthead +"\"\n"
+    h = "#pragma once\n"
+    cpp = '#include "' + lasthead + '"\n#include "backend/metal/MetalShaderSource.hpp"\n'
     mapcpp = "#include \"ShaderMap.hpp\"\n"
     mapcpp += '#include \"AllShader.hpp\"\n'
     mapcpp += 'namespace MNN {\n'
@@ -33,8 +33,8 @@ def generateFile(headfile, sourcefile, shaders):
     for s in shaders:
         name = getName(s)
         print(name)
-        h += "extern const char* " + name + ";\n";
-        cpp += "const char* " + name + " = \n";
+        h += "const char* " + name + "();\n"
+        cpp += "MNN_METAL_SHADER(" + name + ",\n"
         spaceReg = re.compile(' +')
         with open(s) as f:
             lines = f.read().split("\n")
@@ -62,16 +62,16 @@ def generateFile(headfile, sourcefile, shaders):
                 l = l.replace(' < ', '<')
                 l = l.replace(' > ', '>')
                 cpp += "\""+l+"\"\n"
-        cpp += ";\n"
-        mapcpp += 'mMaps.insert(std::make_pair(\"' + name + '\", ' + name + "));\n"
+        cpp += ");\n"
+        mapcpp += 'mMaps.insert(std::make_pair(\"' + name + '\", ' + name + "()));\n"
     mapcpp += '}\n}\n'
-    h+= "#endif"
     with open(headfile, "w") as f:
         f.write(h);
     with open(sourcefile, "w") as f:
         f.write(cpp);
-    with open('ShaderMap.cpp', 'w') as f:
-        f.write(mapcpp)
+    if lasthead == gOutputHeadFile:
+        with open('ShaderMap.cpp', 'w') as f:
+            f.write(mapcpp)
 
 if __name__ == '__main__':
     renderPath = "render"

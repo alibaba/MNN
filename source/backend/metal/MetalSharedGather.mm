@@ -7,6 +7,7 @@
 #import "backend/metal/MNNMetalContext.h"
 #import "core/Macro.h"
 #import "backend/metal/ConvSimdGroupShader.hpp"
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 
@@ -34,7 +35,7 @@ namespace MNN {
 //   biasVec  = dequantScale[2*sbIndex+1] / cst.scaleCoef;
 //   out = w * scaleVec[idx_nl] + biasVec[idx_nl].
 // Thread grid: 1D over all elements (selectSize * ic).
-static const char* gSharedGatherQuant = R"metal(
+static inline MNN_METAL_SHADER(gSharedGatherQuant, R"metal(
 kernel void shared_gather_quant(
     device ftype4 *wf                             [[buffer(0)]],
 #if defined(W_QUANT_2) || defined(W_QUANT_3)
@@ -172,7 +173,7 @@ kernel void shared_gather_quant(
     }
     #endif
 }
-)metal";
+)metal");
 
 MetalSharedGather::MetalSharedGather(Backend *backend,
                                      int oc,
@@ -265,7 +266,7 @@ ErrorCode MetalSharedGather::onResize(const std::vector<Tensor *> &inputs,
     }
 
     MetalRuntime *rt = (MetalRuntime *)backend->runtime();
-    std::string basicShaderPrefix = gBasicConvPrefix;
+    std::string basicShaderPrefix = gBasicConvPrefix();
 
     // Preferred path: direct int4/int8 quant gather in shader
     mQuantPipeline = nil;
@@ -291,7 +292,7 @@ ErrorCode MetalSharedGather::onResize(const std::vector<Tensor *> &inputs,
 
     auto pipeline = rt->findPipeline(keys);
     if (nil == pipeline) {
-        std::string shader = basicShaderPrefix + gSharedGatherQuant;
+        std::string shader = basicShaderPrefix + gSharedGatherQuant();
         pipeline = backend->makeComputePipelineWithSourceOption(shader.c_str(), "shared_gather_quant", optionQuant);
         rt->insertPipeline(keys, pipeline);
     }

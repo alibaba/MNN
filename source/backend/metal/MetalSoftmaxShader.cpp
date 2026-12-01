@@ -1,10 +1,11 @@
 // Copyright @ MNN
 #include "MetalSoftmaxShader.hpp"
+#include "MetalShaderSource.hpp"
 
 namespace MNN {
 
 // Plane Softmax (scalar)
-const char* gSoftmaxPlaneSrc = R"metal(
+MNN_METAL_SHADER(gSoftmaxPlaneSrc, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 struct softmax_shape {
@@ -35,10 +36,10 @@ kernel void softmax_plane(const device T* in [[buffer(0)]],
     axis_out[i * s.inside_size] = (T)(exp(float(axis_in[i * s.inside_size]) - maxv) / sumv);
   }
 }
-)metal";
+)metal");
 
 // Plane Softmax with simd group reduce (scalar)
-const char* gSoftmaxPlaneSgSrc = R"metal(
+MNN_METAL_SHADER(gSoftmaxPlaneSgSrc, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -72,10 +73,10 @@ kernel void softmax_plane_sg(const device T* in [[buffer(0)]],
     axis_out[i * s.inside_size] = (T)(exp(float(axis_in[i * s.inside_size]) - maxv) / sumv);
   }
 }
-)metal";
+)metal");
 
 // Plane Softmax with multi-simdgroup threadgroup reduction
-const char* gSoftmaxPlaneSgTG = R"metal(
+MNN_METAL_SHADER(gSoftmaxPlaneSgTG, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -146,10 +147,10 @@ kernel void softmax_plane_sg_tg(const device T* in [[buffer(0)]],
     axis_out[i * s.inside_size] = (T)(exp(float(axis_in[i * s.inside_size]) - maxv) / sumv);
   }
 }
-)metal";
+)metal");
 
 // Attention variant (uses ftype and axis_align_length)
-const char* gSoftmaxSgReduce = R"metal(
+MNN_METAL_SHADER(gSoftmaxSgReduce, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 struct softmax_shape {
@@ -269,6 +270,6 @@ kernel void softmax_plane_sg(const device ftype *in     [[buffer(0)]],
     }
 }
 
-)metal";
+)metal");
 
 }

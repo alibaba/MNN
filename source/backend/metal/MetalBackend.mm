@@ -32,6 +32,7 @@
 #include "core/MNNFileUtils.h"
 #import "backend/metal/MetalConvolution1x1.hpp"
 #import "backend/metal/MetalRaster.hpp"
+#include "MetalShaderSource.hpp"
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
 #endif
@@ -833,7 +834,7 @@ MTLSize getTensorShape(id<MTLBuffer> shape, const Tensor *tensor) {
     MTLSize threads = {(NSUInteger)s * b * z, 1, 1};
     return threads;
 }
-static const char* gTranspose = R"metal(
+static inline MNN_METAL_SHADER(gTranspose, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -852,9 +853,9 @@ kernel void main0(const device IType* in [[buffer(0)]], device OType* out [[buff
         int inPos = b * uConstant.size.y * uConstant.size.z + c + x * uConstant.size.y;
         out[outPos] = (OType)(in[inPos]);
     }
-})metal";
+})metal");
 
-static const char* gNC4HW4Convert = R"metal(
+static inline MNN_METAL_SHADER(gNC4HW4Convert, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -955,9 +956,9 @@ kernel void main0(const device IType* in [[buffer(0)]], device OType* out [[buff
 #endif
     }
 }
-)metal";
+)metal");
 
-static const char* gCopy = R"metal(
+static inline MNN_METAL_SHADER(gCopy, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -965,7 +966,7 @@ kernel void main0(const device IType *in [[buffer(0)]], device OType *out [[buff
     if (gid < limit.x) {
         out[int(gid)] = (OType)in[int(gid)];
     }
-})metal";
+})metal");
 
 void MetalBackend::onResizeBegin() {    
     // Abort last inference task if needed
@@ -1122,7 +1123,7 @@ MetalBackend::CopyPipeline MetalBackend::_makeCopyInfo(const Tensor *src, const 
             [dic setValue:@(keys[1].c_str()) forKey:@"IType"];
             [dic setValue:@(keys[2].c_str()) forKey:@"OType"];
             option.preprocessorMacros = dic;
-            pipeline = makeComputePipelineWithSourceOption(gCopy, "main0", option);
+            pipeline = makeComputePipelineWithSourceOption(gCopy(), "main0", option);
             mRuntime->insertPipeline(keys, pipeline);
         }
         res.groupSize = MTLSizeMake(UP_DIV(size, 256), 1, 1);
@@ -1156,7 +1157,7 @@ MetalBackend::CopyPipeline MetalBackend::_makeCopyInfo(const Tensor *src, const 
                 [dic setValue:@"1" forKey:@"MNN_OUTPUT_C4"];
             }
             option.preprocessorMacros = dic;
-            pipeline = makeComputePipelineWithSourceOption(gNC4HW4Convert, "main0", option);
+            pipeline = makeComputePipelineWithSourceOption(gNC4HW4Convert(), "main0", option);
             mRuntime->insertPipeline(keys, pipeline);
         }
         res.pipeline = pipeline;
@@ -1179,7 +1180,7 @@ MetalBackend::CopyPipeline MetalBackend::_makeCopyInfo(const Tensor *src, const 
         [dic setValue:@(keys[1].c_str()) forKey:@"IType"];
         [dic setValue:@(keys[2].c_str()) forKey:@"OType"];
         option.preprocessorMacros = dic;
-        pipeline = makeComputePipelineWithSourceOption(gTranspose, "main0", option);
+        pipeline = makeComputePipelineWithSourceOption(gTranspose(), "main0", option);
         mRuntime->insertPipeline(keys, pipeline);
     }
     res.pipeline = pipeline;

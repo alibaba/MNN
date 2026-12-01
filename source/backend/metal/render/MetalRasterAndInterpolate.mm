@@ -111,7 +111,7 @@ public:
                         @"UNIT" : @(un).stringValue,
                         @"LOCAL_SIZE" : @(l).stringValue
                     };
-                    id<MTLComputePipelineState> cumsum = mtbn->makeComputePipelineWithSourceOption(render_shader_radixsort_cumsum_metal, "main0", compileOptions);
+                    id<MTLComputePipelineState> cumsum = mtbn->makeComputePipelineWithSourceOption(render_shader_radixsort_cumsum_metal(), "main0", compileOptions);
                     NSArray *arr_cumsum = [NSArray arrayWithObjects:(id<MTLBuffer>)((MetalRuntimeAllocator::MetalBufferAlloc *)histogramSum.first)->getBuffer(),
                                            (id<MTLBuffer>)((MetalRuntimeAllocator::MetalBufferAlloc *)histogram.first)->getBuffer(),
                                            historyCumSumSize, nil];
@@ -131,7 +131,7 @@ public:
                 @"UNIT" : @(unit).stringValue,
                 @"LOCAL_SIZE" : @(mCumsumLocalSize).stringValue
             };
-            mPipeline.cumsum = mtbn->makeComputePipelineWithSourceOption(render_shader_radixsort_cumsum_metal, "main0", compileOptions);
+            mPipeline.cumsum = mtbn->makeComputePipelineWithSourceOption(render_shader_radixsort_cumsum_metal(), "main0", compileOptions);
         }
         
         int binSize = (1<<mPerSortBit);
@@ -149,7 +149,7 @@ public:
                             @"BIN_NUMBER" : @(binSize).stringValue,
                             @"LOCAL_SIZE" : @(l).stringValue
                         };
-                        id<MTLComputePipelineState> radixsort_histogram = mtbn->makeComputePipelineWithSourceOption(render_shader_radixsort_histogram_option_metal, "main0", compileOptions);
+                        id<MTLComputePipelineState> radixsort_histogram = mtbn->makeComputePipelineWithSourceOption(render_shader_radixsort_histogram_option_metal(), "main0", compileOptions);
                         NSArray *arr_histogram = [NSArray arrayWithObjects:(id<MTLBuffer>)((MetalRuntimeAllocator::MetalBufferAlloc *)histogram.first)->getBuffer(),
                                                   (id<MTLBuffer>)((MetalRuntimeAllocator::MetalBufferAlloc *)srcIndex.first)->getBuffer(),
                                                   sortNumber, pass, nil];
@@ -169,7 +169,7 @@ public:
                             @"BIN_NUMBER" : @(binSize).stringValue,
                             @"LOCAL_SIZE" : @(l).stringValue
                         };
-                        id<MTLComputePipelineState> radixsort_reorder = mtbn->makeComputePipelineWithSourceOption(render_shader_radixsort_reorder_option_metal, "main0", compileOptions);
+                        id<MTLComputePipelineState> radixsort_reorder = mtbn->makeComputePipelineWithSourceOption(render_shader_radixsort_reorder_option_metal(), "main0", compileOptions);
                         NSArray *arr_reorder = [NSArray arrayWithObjects:(id<MTLBuffer>)((MetalRuntimeAllocator::MetalBufferAlloc *)dstIndex.first)->getBuffer(),
                                                 (id<MTLBuffer>)((MetalRuntimeAllocator::MetalBufferAlloc *)srcIndex.first)->getBuffer(),
                                                 (id<MTLBuffer>)((MetalRuntimeAllocator::MetalBufferAlloc *)histogramSum.first)->getBuffer(),
@@ -209,7 +209,7 @@ public:
                 @"BIN_NUMBER" : @(binSize).stringValue,
                 @"LOCAL_SIZE" : @(mLocalSize).stringValue
             };
-            mPipeline.radixsort_histogram = mtbn->makeComputePipelineWithSourceOption(render_shader_radixsort_histogram_option_metal, "main0", compileOptions);
+            mPipeline.radixsort_histogram = mtbn->makeComputePipelineWithSourceOption(render_shader_radixsort_histogram_option_metal(), "main0", compileOptions);
         }
         {
             MTLCompileOptions *compileOptions = [[MTLCompileOptions alloc] init];
@@ -217,7 +217,7 @@ public:
                 @"BIN_NUMBER" : @(binSize).stringValue,
                 @"LOCAL_SIZE" : @(mLocalSize).stringValue
             };
-            mPipeline.radixsort_reorder = mtbn->makeComputePipelineWithSourceOption(render_shader_radixsort_reorder_option_metal, "main0", compileOptions);
+            mPipeline.radixsort_reorder = mtbn->makeComputePipelineWithSourceOption(render_shader_radixsort_reorder_option_metal(), "main0", compileOptions);
         }
         
         memPool->free(mBuffer.histogram);
@@ -344,7 +344,7 @@ public:
                 @"TYPE" : T,
                 @"LOCAL_SIZE" : @(mPrepareLocalSize).stringValue
             };
-            auto pipeline = mtbn->makeComputePipelineWithSourceOption(render_shader_rastersort_collect_key_metal, "main0", compileOptions);
+            auto pipeline = mtbn->makeComputePipelineWithSourceOption(render_shader_rastersort_collect_key_metal(), "main0", compileOptions);
             mPipeline.rastersort_collect_key = pipeline;
         }
         {
@@ -353,7 +353,7 @@ public:
                 @"TYPE" : T,
                 @"LOCAL_SIZE" : @(mPrepareLocalSize).stringValue
             };
-            auto pipeline = mtbn->makeComputePipelineWithSourceOption(render_shader_rastersort_count_valid_number_metal, "main0", compileOptions);
+            auto pipeline = mtbn->makeComputePipelineWithSourceOption(render_shader_rastersort_count_valid_number_metal(), "main0", compileOptions);
             mPipeline.rastersort_count_valid_number = pipeline;
         }
         ((uint32_t*)[mConst.pointClipHistormSize contents])[0] = mPrepareGroupSize * mPrepareLocalSize;

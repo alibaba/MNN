@@ -488,6 +488,15 @@ def removeRefCompFiles(objs):
     if removed and os.path.isdir(gGeneratedShaderDir) and not os.listdir(gGeneratedShaderDir):
         os.rmdir(gGeneratedShaderDir)
 
+def shader_guard(name):
+    if name.startswith("glsl_indexed_linear_"):
+        return "#ifdef MNN_SUPPORT_TRANSFORMER_FUSE\n"
+    if name.startswith(("glsl_conv1x1_int2_", "glsl_conv1x1_int3_", "glsl_gemv_dequant_int2_",
+                        "glsl_gemv_dequant_int3_", "glsl_int2_weight_to_pack_", "glsl_int3_weight_to_pack_")):
+        return "#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT\n"
+    return ""
+
+
 def genMapFile(objs):
     mapFile = "VulkanShaderMap.cpp"
     cpp = '/*Auto Generated File, Don\' Modified.*/\n'
@@ -497,10 +506,10 @@ def genMapFile(objs):
     cpp += 'void VulkanShaderMap::init() {\n'
     for obj in objs:
         name = obj.getFileName()
-        if name.startswith("glsl_indexed_linear_"):
-            cpp += '#ifdef MNN_SUPPORT_TRANSFORMER_FUSE\n'
+        guard = shader_guard(name)
+        cpp += guard
         cpp += 'mMaps.insert(std::make_pair(\"'+ name + '", std::make_pair(' + name + ',' + name + '_len' ')));\n'
-        if name.startswith("glsl_indexed_linear_"):
+        if guard:
             cpp += '#endif\n'
     cpp += '}\n'
     cpp += '}\n'
@@ -563,10 +572,10 @@ def genCppFile(objs, inc, dst):
             rep = out.replace(os.sep,'_')
             rep = rep.replace('.','_')
             allContent = f.read().replace(rep, name)
-            if name.startswith("glsl_indexed_linear_"):
-                cpp += '#ifdef MNN_SUPPORT_TRANSFORMER_FUSE\n'
+            guard = shader_guard(name)
+            cpp += guard
             cpp += 'const ' + allContent + '\n'
-            if name.startswith("glsl_indexed_linear_"):
+            if guard:
                 cpp += '#endif\n'
         if os.path.exists(cpp_tmp_file) and os.path.isfile(cpp_tmp_file) :
             os.remove(cpp_tmp_file)
@@ -584,11 +593,11 @@ def genHppFile(objs, fileName):
     for obj in objs:
         name = obj.getFileName()
         print(name)
-        if name.startswith("glsl_indexed_linear_"):
-            h += '#ifdef MNN_SUPPORT_TRANSFORMER_FUSE\n'
+        guard = shader_guard(name)
+        h += guard
         h += "extern const unsigned char " + name + "[];\n";
         h += 'extern unsigned int ' + name + '_len;\n'
-        if name.startswith("glsl_indexed_linear_"):
+        if guard:
             h += '#endif\n'
     h += "#endif"
     with open(fileName, "w") as f:

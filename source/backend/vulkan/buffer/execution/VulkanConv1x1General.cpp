@@ -48,7 +48,10 @@ static bool _prepareQuantBuffersGPU(VulkanBackend* vkBn, const ConvolutionCommon
     const size_t rawWeightBytes = static_cast<size_t>(quantCommon->weight.size());
     const size_t alignedWeightBytes = std::max<size_t>(4u, _alignUp4(rawWeightBytes));
     // int3 stores 2 uints per group of 16 weights; others store 1 uint per group.
-    const uint32_t wordsPerGroup = (quantBits == 3) ? 2u : 1u;
+    uint32_t wordsPerGroup = 1u;
+#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
+    wordsPerGroup = quantBits == 3 ? 2u : 1u;
+#endif
     const size_t decodeWeightBytes =
         static_cast<size_t>(padN) * static_cast<size_t>(decodeWeightStrideWords) *
         static_cast<size_t>(wordsPerGroup) * sizeof(uint32_t);
@@ -90,8 +93,10 @@ static bool _prepareQuantBuffersGPU(VulkanBackend* vkBn, const ConvolutionCommon
 
     const char* weightShader = nullptr;
     switch (quantBits) {
+#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
         case 2: weightShader = "glsl_conv1x1_int2_weight_prepare_comp"; break;
         case 3: weightShader = "glsl_conv1x1_int3_weight_prepare_comp"; break;
+#endif
         case 4: weightShader = "glsl_conv1x1_int4_weight_prepare_comp"; break;
         default: weightShader = "glsl_conv1x1_int8_weight_prepare_comp"; break;
     }
@@ -186,11 +191,14 @@ bool VulkanConv1x1General::_init(const float* biasPtr, bool initStaticResource) 
 
     const bool useFP16 = vkBn->useFP16();
     // Precedence: int2 > int3 > int4 > int8 (default).
+#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
     if (mQuantCommon->canUseInt2) {
         mQuantBits = 2;
     } else if (mQuantCommon->canUseInt3) {
         mQuantBits = 3;
-    } else if (mQuantCommon->canUseInt4) {
+    } else
+#endif
+    if (mQuantCommon->canUseInt4) {
         mQuantBits = 4;
     } else {
         mQuantBits = 8;
@@ -223,9 +231,12 @@ bool VulkanConv1x1General::_init(const float* biasPtr, bool initStaticResource) 
     }
     mBlockStride = mPadK / mBlockSize;
     // For int2/int3, weightStride counts groups-of-16; int3 uses 2 uints per group, int2 uses 1.
-    mDecodeWeightStrideWords = (mQuantBits == 2 || mQuantBits == 3) ? UP_DIV(mPadK, 16u)
-                              : (mQuantBits == 4)                   ? UP_DIV(mPadK, 8u)
-                                                                    : (mPadK / 4u);
+    mDecodeWeightStrideWords = mQuantBits == 4 ? UP_DIV(mPadK, 8u) : (mPadK / 4u);
+#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
+    if (mQuantBits == 2 || mQuantBits == 3) {
+        mDecodeWeightStrideWords = UP_DIV(mPadK, 16u);
+    }
+#endif
 
     if (initStaticResource) {
         if (!_prepareQuantBuffersGPU(vkBn, mQuantCommon.get(), useFP16, mCi, mCo, mPadN, mBlockStride,
@@ -288,8 +299,10 @@ bool VulkanConv1x1General::_init(const float* biasPtr, bool initStaticResource) 
         if (mUseSubgroup) {
             std::vector<uint32_t> spec = {static_cast<uint32_t>(activation)};
             switch (mQuantBits) {
+#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
                 case 2: shader = useFP16 ? "glsl_gemv_dequant_int2_FP16_comp" : "glsl_gemv_dequant_int2_comp"; break;
                 case 3: shader = useFP16 ? "glsl_gemv_dequant_int3_FP16_comp" : "glsl_gemv_dequant_int3_comp"; break;
+#endif
                 case 4: shader = useFP16 ? "glsl_gemv_dequant_int4_FP16_comp" : "glsl_gemv_dequant_int4_comp"; break;
                 default: shader = useFP16 ? "glsl_gemv_dequant_int8_FP16_comp" : "glsl_gemv_dequant_int8_comp"; break;
             }
@@ -298,8 +311,10 @@ bool VulkanConv1x1General::_init(const float* biasPtr, bool initStaticResource) 
             uint32_t localSize = 64u;
             std::vector<uint32_t> spec = {static_cast<uint32_t>(activation), localSize};
             switch (mQuantBits) {
+#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
                 case 2: shader = useFP16 ? "glsl_gemv_dequant_int2_nosubgroup_FP16_comp" : "glsl_gemv_dequant_int2_nosubgroup_comp"; break;
                 case 3: shader = useFP16 ? "glsl_gemv_dequant_int3_nosubgroup_FP16_comp" : "glsl_gemv_dequant_int3_nosubgroup_comp"; break;
+#endif
                 case 4: shader = useFP16 ? "glsl_gemv_dequant_int4_nosubgroup_FP16_comp" : "glsl_gemv_dequant_int4_nosubgroup_comp"; break;
                 default: shader = useFP16 ? "glsl_gemv_dequant_int8_nosubgroup_FP16_comp" : "glsl_gemv_dequant_int8_nosubgroup_comp"; break;
             }
@@ -332,8 +347,10 @@ bool VulkanConv1x1General::_init(const float* biasPtr, bool initStaticResource) 
         };
         const char* shader = nullptr;
         switch (mQuantBits) {
+#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
             case 2: shader = useFP16 ? "glsl_int2_weight_to_pack_FP16_comp" : "glsl_int2_weight_to_pack_comp"; break;
             case 3: shader = useFP16 ? "glsl_int3_weight_to_pack_FP16_comp" : "glsl_int3_weight_to_pack_comp"; break;
+#endif
             case 4: shader = useFP16 ? "glsl_int4_weight_to_pack_FP16_comp" : "glsl_int4_weight_to_pack_comp"; break;
             default: shader = useFP16 ? "glsl_int8_weight_to_pack_FP16_comp" : "glsl_int8_weight_to_pack_comp"; break;
         }
