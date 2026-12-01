@@ -35,11 +35,12 @@ ErrorCode TopKV2BufExecution::onResize(const std::vector<Tensor *> &inputs, cons
     const int rowSize = input->length(input->dimensions() - 1);
     if (rowSize <= 0) {
         mNumRows = 0;
+        // Drop units from a previous non-empty shape; they reference recycled buffers.
+        mUnits.clear();
         return NO_ERROR;
     }
     mNumRows = input->elementSize() / rowSize;
-    CommonExecution::onResize(inputs, outputs);
-    return NO_ERROR;
+    return CommonExecution::onResize(inputs, outputs);
 }
 
 ErrorCode TopKV2BufExecution::onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
@@ -85,6 +86,7 @@ ErrorCode TopKV2BufExecution::onEncode(const std::vector<Tensor *> &inputs, cons
     }
 
     unit.kernel = runtime->buildKernel("topkv2_buf", "topkv2_buf", buildOptions, mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(unit.kernel);
     mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
 
     mGlobalWorkSize = {

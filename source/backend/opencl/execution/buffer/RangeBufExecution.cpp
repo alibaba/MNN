@@ -32,6 +32,7 @@ ErrorCode RangeBufExecution::onEncode(const std::vector<Tensor*>& inputs, const 
         buildOption.emplace("-DPACK_LEAVE");
     }
     unit.kernel = runtime->buildKernel("range_buf", "range_buf", buildOption, openCLBackend->getPrecision(), inputs[0], outputs[0]);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
 
     uint32_t idx = 0;

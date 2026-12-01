@@ -47,6 +47,7 @@ static void compareNet(Interpreter* net, Interpreter* net2, MNNForwardType expec
     auto compareSession = net2->createSession(expectConfig);
 
     bool allCorrect = true;
+    bool saveFailed = false;
 
     MNN::TensorCallBackWithInfo beginCallBack = [&](const std::vector<MNN::Tensor*>& t, const OperatorInfo* op) {
         if (op->name() == stopOp) {
@@ -64,12 +65,17 @@ static void compareNet(Interpreter* net, Interpreter* net2, MNNForwardType expec
         for (int i=0; i<t.size(); ++i) {
             auto tensor = t[i];
             if (tensor->elementSize() <= 0) {
-                return true;
+                continue;
             }
             if (tensor->buffer().device == 0 && tensor->buffer().host == nullptr) {
-                return true;
+                continue;
             }
             std::shared_ptr<MNN::Tensor> copyTensor(MNN::Tensor::createHostTensorFromDevice(tensor, true));
+            if (nullptr == copyTensor) {
+                MNN_PRINT("%s - %d failed to save reference tensor (runtime error)\n", op->name().c_str(), i);
+                saveFailed = true;
+                return false;
+            }
             correctResult.emplace_back(copyTensor);
         }
         return true;
@@ -84,13 +90,24 @@ static void compareNet(Interpreter* net, Interpreter* net2, MNNForwardType expec
         for (int i=0; i<t.size(); ++i) {
             auto tensor = t[i];
             if (tensor->elementSize() <= 0) {
-                return true;
+                continue;
             }
             if (tensor->buffer().device == 0 && tensor->buffer().host == nullptr) {
-                return true;
+                continue;
+            }
+            if (index >= (int)correctResult.size()) {
+                MNN_PRINT("%s - %d reference index out of range (tensor count mismatch between runs)\n",
+                          op->name().c_str(), i);
+                allCorrect = false;
+                return false;
             }
             std::shared_ptr<MNN::Tensor> copyTensor(MNN::Tensor::createHostTensorFromDevice(tensor, true));
-            auto expectTensor = correctResult[index++];
+            const auto& expectTensor = correctResult[index++];
+            if (nullptr == copyTensor) {
+                MNN_PRINT("%s - %d failed to copy from device (runtime error)\n", op->name().c_str(), i);
+                allCorrect = false;
+                continue;
+            }
             auto correct      = TensorUtils::compareTensors(copyTensor.get(), expectTensor.get(), tolerance, true);
             if (!correct) {
                 MNN_PRINT("%s - %d is error\n", op->name().c_str(), i);
@@ -107,9 +124,28 @@ static void compareNet(Interpreter* net, Interpreter* net2, MNNForwardType expec
         compareInput->copyFromHostTensor(iter.second.get());
     }
     correctResult.clear();
-    net->runSessionWithCallBackInfo(expectSession, beginCallBack, saveExpect);
+    auto saveCode = net->runSessionWithCallBackInfo(expectSession, beginCallBack, saveExpect);
+    // CALL_BACK_STOP just means stopOp was hit on purpose; anything else would leave
+    // correctResult incomplete and make compareExpect print misleading diagnostics.
+    if (saveFailed || (MNN::NO_ERROR != saveCode && MNN::CALL_BACK_STOP != saveCode)) {
+        // Bail before comparing: correctResult is incomplete (callback failure, or the reference
+        // run itself died before any callback), and compareExpect would only print misleading
+        // "index out of range" lines that bury the real cause.
+        MNN_PRINT("Failed to save reference tensors (code=%d), skip comparison\n", (int)saveCode);
+        return;
+    }
     index = 0;
-    net2->runSessionWithCallBackInfo(compareSession, beginCallBack, compareExpect);
+    auto cmpCode = net2->runSessionWithCallBackInfo(compareSession, beginCallBack, compareExpect);
+    if (MNN::NO_ERROR != cmpCode && MNN::CALL_BACK_STOP != cmpCode) {
+        MNN_PRINT("Compare run failed (code=%d)\n", (int)cmpCode);
+        allCorrect = false;
+    }
+    // Only meaningful while nothing failed yet: a mismatch stops the callback early by design.
+    if (allCorrect && index < (int)correctResult.size()) {
+        MNN_PRINT("Only %d of %d reference tensors were compared (second run produced fewer)\n", index,
+                  (int)correctResult.size());
+        allCorrect = false;
+    }
     if (allCorrect) {
         MNN_PRINT("Correct ! Run second pass\n");
     } else {
@@ -120,7 +156,17 @@ static void compareNet(Interpreter* net, Interpreter* net2, MNNForwardType expec
         Tensor* compareInput = net->getSessionInput(compareSession, iter.first.empty() ? NULL : iter.first.c_str());
         compareInput->copyFromHostTensor(iter.second.get());
     }
-    net2->runSessionWithCallBackInfo(compareSession, beginCallBack, compareExpect);
+    cmpCode = net2->runSessionWithCallBackInfo(compareSession, beginCallBack, compareExpect);
+    if (MNN::NO_ERROR != cmpCode && MNN::CALL_BACK_STOP != cmpCode) {
+        MNN_PRINT("Compare run failed (code=%d)\n", (int)cmpCode);
+        allCorrect = false;
+    }
+    // Only meaningful while nothing failed yet: a mismatch stops the callback early by design.
+    if (allCorrect && index < (int)correctResult.size()) {
+        MNN_PRINT("Only %d of %d reference tensors were compared (second run produced fewer)\n", index,
+                  (int)correctResult.size());
+        allCorrect = false;
+    }
     if (allCorrect) {
         MNN_PRINT("Correct !\n");
     }

@@ -190,7 +190,10 @@ void ConvLowMemoryExecution::setGeneralWeightLowMemory(void* filterDataPtr, std:
         if (mNumQuantBit == 8) {
             // ROUND_UP(IC, 4), UP_DIV(OC, 4) * mKernelWidth * mKernelHeight
             mResource->mFilter.reset(Tensor::createDevice<int8_t>({1, UP_DIV(mResource->mOutputChannel, 4) * mResource->mKernelWidth * mResource->mKernelHeight, 1, 4 * ROUND_UP(mResource->mInputChannel, 4)}));
-            mResource->mKernelBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, buffer_size));
+            // Kernels read whole ROUND_UP(IC,4) blocks, so size this by mFilter; buffer_size is the packed source.
+            mResource->mKernelBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
+                                                          CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR,
+                                                          mResource->mFilter->usize()));
             mResource->mFilter->buffer().device = (uint64_t)(mResource->mKernelBuffer.get());
             MNN::OpenCL::BufferConvertor bufferConvertor{mOpenCLBackend->getOpenCLRuntime()};
             // filterBuffer shape: {OC, ROUND_UP(IC, 4), mKernelWidth, mKernelHeight}
@@ -201,7 +204,9 @@ void ConvLowMemoryExecution::setGeneralWeightLowMemory(void* filterDataPtr, std:
             // while "Tensor::createDevice<uint8_t>" occupies more memory than "Tensor::createDevice<int8_t>".
             // Therefore, we use "Tensor::createDevice<int8_t>" currently, leaving "Tensor::createDevice<uint8_t>" to be supported.
             mResource->mFilter.reset(Tensor::createDevice<int8_t>({1, UP_DIV(mResource->mOutputChannel, 4) * mResource->mKernelWidth * mResource->mKernelHeight, 1, 2 * ROUND_UP(mResource->mInputChannel, 4)}));
-            mResource->mKernelBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, buffer_size));
+            mResource->mKernelBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
+                                                          CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR,
+                                                          mResource->mFilter->usize()));
             mResource->mFilter->buffer().device = (uint64_t)(mResource->mKernelBuffer.get());
             MNN::OpenCL::BufferConvertor bufferConvertor{mOpenCLBackend->getOpenCLRuntime()};
             // filterBuffer shape: {OC, ROUND_UP(IC, 4), mKernelWidth, mKernelHeight}
@@ -240,7 +245,9 @@ void ConvLowMemoryExecution::tune1x1CaseLowMemory(Tensor * input, Tensor * outpu
     std::shared_ptr<KernelWrap> kernel[total_kernel];
     std::vector<uint32_t> globalWorkSize[total_kernel];
     std::vector<uint32_t> localWorkSize[total_kernel];
-    std::pair<int, int> min_cost(INT_MAX, 0);//(min_time, min_index)
+    std::pair<int, int> min_cost(INT_MAX, 0); //(min_time, min_index)
+    int firstBuilt = -1;
+    mLocalWorkSize = {0, 0};
     cl_int ret = CL_SUCCESS;
     for(int knl_idx = 0; knl_idx < actual_kernel; knl_idx++) {
         std::set<std::string> buildOption = mResource->mBuildOptions;
@@ -251,8 +258,15 @@ void ConvLowMemoryExecution::tune1x1CaseLowMemory(Tensor * input, Tensor * outpu
             buildOption.emplace("-DCHANNEL_BOUNDARY_PROTECT");
         }
         kernel[knl_idx]        = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d_int", kernelName[knl_idx], buildOption, mOpenCLBackend->getPrecision());
+        if (nullptr == kernel[knl_idx]) {
+            MNN_ERROR("OpenCL tuning candidate %s build failed, skip\n", kernelName[knl_idx].c_str());
+            continue;
+        }
+        if (firstBuilt < 0) {
+            firstBuilt = knl_idx;
+        }
         uint32_t maxWorkGroupSize = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(kernel[knl_idx]));
-        
+
         globalWorkSize[knl_idx] = {static_cast<uint32_t>(UP_DIV(outputShape.at(3), itemC[knl_idx]) * UP_DIV(outputShape.at(2), itemW[knl_idx])), static_cast<uint32_t>(outputShape.at(0) * UP_DIV(outputShape.at(1), itemH[knl_idx]))};
         uint32_t idx            = 0;
         ret |= kernel[knl_idx]->get().setArg(idx++, globalWorkSize[knl_idx][0]);
@@ -282,7 +296,15 @@ void ConvLowMemoryExecution::tune1x1CaseLowMemory(Tensor * input, Tensor * outpu
         }
     }
 
+    if (firstBuilt < 0) {
+        MNN_ERROR("ConvLowMemoryExecution: all tuning candidates failed to build\n");
+        mTuneError = NOT_SUPPORT;
+        return;
+    }
     int min_index  = min_cost.second;
+    if (nullptr == kernel[min_index]) {
+        min_index = firstBuilt;
+    }
     mGlobalWorkSize = {globalWorkSize[min_index][0], globalWorkSize[min_index][1]};
     std::set<std::string> buildOption = mResource->mBuildOptions;
     if(inputChannels % 4 != 0){
@@ -292,6 +314,11 @@ void ConvLowMemoryExecution::tune1x1CaseLowMemory(Tensor * input, Tensor * outpu
         buildOption.emplace("-DCHANNEL_BOUNDARY_PROTECT");
     }
     unit.kernel        = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d_int", kernelName[min_index], buildOption, mOpenCLBackend->getPrecision());
+    if (nullptr == unit.kernel) {
+        MNN_ERROR("OpenCL kernel build failed at %s:%d\n", __FILE__, __LINE__);
+        mTuneError = NOT_SUPPORT;
+        return;
+    }
     uint32_t idx = 0;
     ret |= unit.kernel->get().setArg(idx++, mGlobalWorkSize[0]);
     ret |= unit.kernel->get().setArg(idx++, mGlobalWorkSize[1]);
@@ -345,7 +372,9 @@ void ConvLowMemoryExecution::tuneGeneralCaseLowMemory(Tensor * input, Tensor * o
     std::shared_ptr<KernelWrap> kernel[total_kernel];
     std::vector<uint32_t> globalWorkSize[total_kernel];
     std::vector<uint32_t> localWorkSize[total_kernel];
-    std::pair<int, int> min_cost(INT_MAX, 0);//(min_time, min_index)
+    std::pair<int, int> min_cost(INT_MAX, 0); //(min_time, min_index)
+    int firstBuilt = -1;
+    mLocalWorkSize = {0, 0};
     // MNN_PRINT("Checking kernel %d.\n", knlCheck);
     for (int knl_idx = 0; knl_idx < actual_kernel; knl_idx++) {
         std::set<std::string> buildOption = mResource->mBuildOptions;
@@ -356,6 +385,13 @@ void ConvLowMemoryExecution::tuneGeneralCaseLowMemory(Tensor * input, Tensor * o
             buildOption.emplace("-DCHANNEL_BOUNDARY_PROTECT");
         }
         kernel[knl_idx]        = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d_int", kernelName[knl_idx], buildOption, mOpenCLBackend->getPrecision());
+        if (nullptr == kernel[knl_idx]) {
+            MNN_ERROR("OpenCL tuning candidate %s build failed, skip\n", kernelName[knl_idx].c_str());
+            continue;
+        }
+        if (firstBuilt < 0) {
+            firstBuilt = knl_idx;
+        }
         uint32_t maxWorkGroupSize = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(kernel[knl_idx]));
 
         globalWorkSize[knl_idx] = {static_cast<uint32_t>(UP_DIV(outputShape.at(3), itemC[knl_idx]) * UP_DIV(outputShape.at(2), itemW[knl_idx])), static_cast<uint32_t>(outputShape.at(0) * UP_DIV(outputShape.at(1), itemH[knl_idx]))};
@@ -389,7 +425,15 @@ void ConvLowMemoryExecution::tuneGeneralCaseLowMemory(Tensor * input, Tensor * o
             mLocalWorkSize = {retTune.first[0], retTune.first[1]};
         }
     }
+    if (firstBuilt < 0) {
+        MNN_ERROR("ConvLowMemoryExecution: all tuning candidates failed to build\n");
+        mTuneError = NOT_SUPPORT;
+        return;
+    }
     int min_index  = min_cost.second;
+    if (nullptr == kernel[min_index]) {
+        min_index = firstBuilt;
+    }
     mGlobalWorkSize = {globalWorkSize[min_index][0], globalWorkSize[min_index][1]};
 
     std::set<std::string> buildOption = mResource->mBuildOptions;
@@ -400,6 +444,11 @@ void ConvLowMemoryExecution::tuneGeneralCaseLowMemory(Tensor * input, Tensor * o
         buildOption.emplace("-DCHANNEL_BOUNDARY_PROTECT");
     }
     unit.kernel        = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d_int", kernelName[min_index], buildOption, mOpenCLBackend->getPrecision());
+    if (nullptr == unit.kernel) {
+        MNN_ERROR("OpenCL kernel build failed at %s:%d\n", __FILE__, __LINE__);
+        mTuneError = NOT_SUPPORT;
+        return;
+    }
 
     uint32_t idx            = 0;
     cl_int ret = CL_SUCCESS;
@@ -454,6 +503,11 @@ void ConvLowMemoryExecution::tuneGemmLowMemory(Tensor * input, Tensor * output) 
         buildOption.emplace("-DINPUT_CHANNEL_LEAVE");
     }
     unit.kernel        = mOpenCLBackend->getOpenCLRuntime()->buildKernel("gemm_int", kernelname, buildOption, mOpenCLBackend->getPrecision());
+    if (nullptr == unit.kernel) {
+        MNN_ERROR("OpenCL kernel build failed at %s:%d\n", __FILE__, __LINE__);
+        mTuneError = NOT_SUPPORT;
+        return;
+    }
     uint32_t maxWorkGroupSize = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(unit.kernel));
     mGlobalWorkSize = {static_cast<uint32_t>(global_x), static_cast<uint32_t>(global_y)};
     // MNN_PRINT("Kernel is %d.\n", min_index);
@@ -508,13 +562,15 @@ ConvLowMemoryExecution::ConvLowMemoryExecution(const std::vector<Tensor *> &inpu
     // set mDequantScale, mDequantOffset, mFilterDataPtr
     // prepare mDequantScale mDequantOffset mFilterDataPtr
     getInfoFromOpLowMemory(quanCommon);
-    //select opt conv method
-    if (mResource->mKernelHeight == mResource->mKernelWidth && mResource->mKernelHeight == 1 && mResource->mStrides[0] == 1 && mResource->mStrides[1] == 1 && mPaddings[0] == 0 && mPaddings[1] == 0) {
+    // select opt conv method
+    if (mResource->mKernelHeight == mResource->mKernelWidth && mResource->mKernelHeight == 1 &&
+        mResource->mStrides[0] == 1 && mResource->mStrides[1] == 1 &&
+        convHasNoPadding(conv2dCommonParams, inputs[0], outputs[0])) {
         // set mKernelBuffer for 1x1 case
         // At first, set packCout equal to 4
         set1x1WeightLowMemory(4, 4, mFilterDataPtr, quanCommon);
         mResource->mConv1x1Opt = true;
-    }else {
+    } else {
         // set mFilter for not 1x1 case
         setGeneralWeightLowMemory(mFilterDataPtr, quanCommon);
     }
@@ -563,11 +619,12 @@ ErrorCode ConvLowMemoryExecution::onEncode(const std::vector<Tensor *> &inputs, 
     MNN_PRINT("Start ConvExecution onResize !\n");
 #endif
     mUnits.resize(1);
+    mTuneError = NO_ERROR;
     auto input  = inputs[0];
     auto output = outputs[0];
     auto padding = ConvolutionCommon::convolutionPad(input, output, mResource->mConv2dCommonParams);
     mPaddings[0] = padding.second;//padY
-    mPaddings[1] = padding.first;//padX
+    mPaddings[1] = padding.first; // padX
     mResource->gemmOpt = (mResource->mConv1x1Opt && inputs[0]->width() == 1 && inputs[0]->height() == 1);
     if (mResource->gemmOpt) {
         tuneGemmLowMemory(input, output);
@@ -575,6 +632,9 @@ ErrorCode ConvLowMemoryExecution::onEncode(const std::vector<Tensor *> &inputs, 
         tune1x1CaseLowMemory(input, output);
     } else {
         tuneGeneralCaseLowMemory(input, output);
+    }
+    if (NO_ERROR != mTuneError) {
+        return mTuneError;
     }
 #ifdef LOG_VERBOSE
     MNN_PRINT("end ConvExecution onResize !\n");

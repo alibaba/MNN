@@ -38,6 +38,8 @@ private:
     void tuneGemvLowMemory(Tensor * input, Tensor * output);
     void tuneGemmLowMemory(Tensor * input, Tensor * output);
     bool convertToQuantWeight1x1Buffer(cl::Buffer input);
+    // Resize-phase failures go here, not into the base mValid that Pipeline checks before onResize.
+    ErrorCode mTuneError = NO_ERROR;
     std::vector<int> mPaddings{0, 0};
     std::vector<uint32_t> mGlobalWorkSize{1, 1, 1};
     std::vector<uint32_t> mLocalWorkSize{1, 1, 1, 1};

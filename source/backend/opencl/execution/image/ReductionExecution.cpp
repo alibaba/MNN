@@ -13,14 +13,15 @@
 namespace MNN {
 namespace OpenCL {
 
-ReductionExecution::ReductionExecution(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, const MNN::Op* op, Backend* backend) : CommonExecution(backend, op) {
+ReductionExecution::ReductionExecution(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                                       const MNN::Op* op, Backend* backend)
+    : CommonExecution(backend, op), mAxis(op->main_as_ReductionParam()->dim()->data()[0]) {
 #ifdef LOG_VERBOSE
     MNN_PRINT("start ReductionExecution init !\n");
 #endif
     mUnits.resize(1);
     auto &unit = mUnits[0];
-    mOpenCLBackend = static_cast<OpenCLBackend *>(backend);
-    mAxis = op->main_as_ReductionParam()->dim()->data()[0];
+    mOpenCLBackend = static_cast<OpenCLBackend*>(backend);
     switch (op->main_as_ReductionParam()->operation()) {
         case ReductionType_MEAN:
             mReductType = 0;
@@ -63,23 +64,28 @@ ErrorCode ReductionExecution::onEncode(const std::vector<Tensor *> &inputs, cons
     auto MaxLocalSize = std::min(runtime->getMaxWorkItemSizes()[0], mMaxWorkGroupSize);
     auto input = inputs[0];
     auto output = outputs[0];
-    if(mAxis < 0){
-        mAxis = input->dimensions() + mAxis;
+    // Resolve per encode: mAxis keeps the declared value so a resize to another rank still normalizes correctly.
+    int axis = mAxis;
+    if (axis < 0) {
+        axis = input->dimensions() + axis;
+    }
+    if (axis < 0 || axis >= input->dimensions()) {
+        MNN_ERROR("ReductionExecution: invalid axis %d for dims %d\n", mAxis, input->dimensions());
+        return INVALID_VALUE;
     }
     int inside = 1;
     int outside = 1;
-    for(int i = 0; i < mAxis; ++i){
+    for (int i = 0; i < axis; ++i) {
         outside *= input->length(i);
     }
-    for(int i = mAxis + 1; i < input->dimensions(); ++i){
+    for (int i = axis + 1; i < input->dimensions(); ++i) {
         inside *= input->length(i);
     }
-    int dim = input->length(mAxis);
+    int dim = input->length(axis);
     int local_size = 0;
-    
-    if(dim >= 16){
-        mUseLocal = true;
-    }
+
+    // Assign, not latch: a resize to a smaller dim must leave the local-memory path again.
+    mUseLocal = (dim >= 16);
 
     std::vector<int> inputShape = tensorShapeFormat(input);
     std::vector<int> outputShape = tensorShapeFormat(output);
@@ -133,7 +139,9 @@ ErrorCode ReductionExecution::onEncode(const std::vector<Tensor *> &inputs, cons
         static_cast<uint32_t>(outputHeight),
         static_cast<uint32_t>(outputBatch * outputChannelBlocks)
     };
-    
+
+    // Drop the constructor-built kernel so the OPENCL_CHECK_KERNEL below catches "no branch matched".
+    unit.kernel = nullptr;
     if(mUseLocal){
         if(batch * inputHeight * inputChannels == outside && 1 == inside && dim == inputWidth){
             local_size = getLocalSize(inputWidth, MaxLocalSize);
@@ -167,6 +175,8 @@ ErrorCode ReductionExecution::onEncode(const std::vector<Tensor *> &inputs, cons
             unit.kernel = runtime->buildKernel("reduction", "reduct_batch", buildOption, mOpenCLBackend->getPrecision(), input, output);
         }
     }
+    // No branch matched, or the build failed; either way there is nothing to encode.
+    OPENCL_CHECK_KERNEL(unit.kernel);
 
     mUnits.resize(1);
     uint32_t idx = 0;

@@ -128,6 +128,7 @@ ErrorCode BinaryBufExecution::SubgroupOnResize(const std::vector<Tensor*>& input
                              "_c" + std::to_string(output_c_pack);
     unit.kernel = runTime->buildKernel("binary_subgroup_buf", kernelName, buildOptions, openCLBackend->getPrecision(),
                                        inputs[0], output);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     mMaxWorkGroupSize = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(unit.kernel));
 
     fullCount[0] = realSize(inputs[0]) == 1 ? 0 : 1;
@@ -204,6 +205,7 @@ ErrorCode BinaryBufExecution::SubgroupOnResize(const std::vector<Tensor*>& input
                                     std::to_string(input1_c_pack_tmp) + "_c" + std::to_string(output_c_pack_tmp);
         unit.kernel = runTime->buildKernel("binary_subgroup_buf", kernelNameTmp, buildOptions,
                                            openCLBackend->getPrecision(), inputs[i], output);
+        OPENCL_CHECK_KERNEL(unit.kernel);
         mMaxWorkGroupSize = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(unit.kernel));
 
         auto input0padtmp = TensorUtils::getDescribe(output)->mPads;
@@ -328,6 +330,7 @@ ErrorCode BinaryBufExecution::onEncode(const std::vector<Tensor*>& inputs, const
     auto buildOptions = binaryBuildOptions(mBuildOptions, totalSize, fullCount[0] == 0, fullCount[1] == 0);
     unit.kernel = runTime->buildKernel("binary_buf", "binary_buf", buildOptions, openCLBackend->getPrecision(),
                                        inputs[0], output);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     mMaxWorkGroupSize = static_cast<uint32_t>(runTime->getMaxWorkGroupSize(unit.kernel));
 
     mGlobalWorkSize = {(uint32_t)UP_DIV(totalSize, 4), (uint32_t)1};
@@ -353,6 +356,7 @@ ErrorCode BinaryBufExecution::onEncode(const std::vector<Tensor*>& inputs, const
         buildOptions = binaryBuildOptions(mBuildOptions, totalSize, false, realSize(inputs[i]) == 1);
         unit.kernel = runTime->buildKernel("binary_buf", "binary_buf", buildOptions, openCLBackend->getPrecision(),
                                            inputs[i], output);
+        OPENCL_CHECK_KERNEL(unit.kernel);
 
         uint32_t index = 0;
         ret |= unit.kernel->get().setArg(index++, mGlobalWorkSize[0]);

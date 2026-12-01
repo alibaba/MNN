@@ -124,6 +124,7 @@ ErrorCode ScaleBufExecution::onEncode(const std::vector<Tensor *> &inputs, const
 
     std::set<std::string> buildOptions = mBuildOptions;
     unit.kernel            = runtime->buildKernel("scale_buf", "scale_buf", buildOptions, mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(unit.kernel);
     mMaxWorkGroupSize      = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
     
     mGlobalWorkSize = {static_cast<uint32_t>(inside),

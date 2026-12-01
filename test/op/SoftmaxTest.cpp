@@ -6,10 +6,13 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 
+#include <MNN/Interpreter.hpp>
+#include <MNN/Tensor.hpp>
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 #include <cmath>
 #include "MNNTestSuite.h"
+#include "MNN_generated.h"
 #include "TestUtils.h"
 
 using namespace MNN::Express;
@@ -307,8 +310,10 @@ public:
                 output = _Softmax(input, axis);
                 output->writeScaleMap(quantScales[1], zeroPoints[1]);
                 auto gotOutput                          = output->readMap<float>();
-
-                
+                if (nullptr == gotOutput) {
+                    MNN_PRINT("when axis = %d, SoftmaxInt8 readback failed!\n", axis);
+                    return false;
+                }
                 bool result = checkProbAndOrder((float*)gotOutput, outputs[axis], orders[axis], 48, dimensions, axis);
                 if (!result) {
                     MNN_PRINT("when axis = %d, SoftmaxInt8 case1 failed!\n", axis);
@@ -319,6 +324,94 @@ public:
         return true;
     }
 };
+// Resizing to a different normalization length must not reuse the axis chosen for the previous shape.
+// Runs through Interpreter/Session on purpose: that is what keeps one Execution alive across resizes.
+class SoftmaxResizeAxisTest : public MNNTestCase {
+public:
+    virtual bool run(int precision) {
+        const int heads = 2;
+        auto input = _Input({1, heads, 1, 1}, NCHW, halide_type_of<float>());
+        auto output = _Softmax(input, 3);
+        std::unique_ptr<MNN::NetT> net(new MNN::NetT);
+        Variable::save({output}, net.get());
+        flatbuffers::FlatBufferBuilder builder(1024);
+        builder.Finish(MNN::Net::Pack(builder, net.get()));
+        std::shared_ptr<MNN::Interpreter> interp(
+            MNN::Interpreter::createFromBuffer(builder.GetBufferPointer(), builder.GetSize()));
+        if (interp == nullptr) {
+            return false;
+        }
+        MNN::BackendConfig backendConfig;
+        backendConfig.precision = (MNN::BackendConfig::PrecisionMode)precision;
+        MNN::ScheduleConfig config;
+        config.type = (MNNForwardType)MNNTestSuite::get()->pStaus.forwardType;
+        config.backendConfig = &backendConfig;
+        if (config.type == MNN_FORWARD_OPENCL) {
+            config.mode = (MNNGpuMode)MNNTestSuite::get()->pStaus.thread;
+        }
+        auto session = interp->createSession(config);
+        if (session == nullptr) {
+            return false;
+        }
+        // Frozen scores of two attention heads: a length-1 step first, which hides the bug, then length 2.
+        std::vector<float> steps[2] = {{0.15373023f, 1.2677732f}, {0.22832575f, -5.8118649f, 0.19295590f, 2.5442789f}};
+        for (int width = 1; width <= 2; ++width) {
+            auto& scores = steps[width - 1];
+            auto tensor = interp->getSessionInput(session, nullptr);
+            interp->resizeTensor(tensor, {1, heads, 1, width});
+            interp->resizeSession(session);
+            std::shared_ptr<MNN::Tensor> given(
+                MNN::Tensor::create<float>({1, heads, 1, width}, scores.data(), MNN::Tensor::CAFFE));
+            if (!tensor->copyFromHostTensor(given.get())) {
+                MNN_PRINT("SoftmaxResizeAxis: input upload failed at width %d\n", width);
+                return false;
+            }
+            if (interp->runSession(session) != MNN::NO_ERROR) {
+                return false;
+            }
+            std::shared_ptr<MNN::Tensor> got(
+                MNN::Tensor::create<float>({1, heads, 1, width}, nullptr, MNN::Tensor::CAFFE));
+            if (!interp->getSessionOutput(session, nullptr)->copyToHostTensor(got.get())) {
+                MNN_PRINT("SoftmaxResizeAxis: output readback failed at width %d\n", width);
+                return false;
+            }
+            const float* probabilities = got->host<float>();
+            for (int h = 0; h < heads; ++h) {
+                const float* src = scores.data() + h * width;
+                const float* p = probabilities + h * width;
+                double peak = src[0], total = 0.0;
+                for (int i = 1; i < width; ++i) {
+                    peak = peak > src[i] ? peak : src[i];
+                }
+                std::vector<double> expect(width);
+                for (int i = 0; i < width; ++i) {
+                    expect[i] = exp(double(src[i]) - peak);
+                    total += expect[i];
+                }
+                float sum = 0.0f;
+                for (int i = 0; i < width; ++i) {
+                    // NaN fails every ordered comparison, so it needs an explicit check to avoid passing silently.
+                    if (!std::isfinite(p[i])) {
+                        MNN_PRINT("SoftmaxResizeAxis: head %d width %d slot %d is not finite\n", h, width, i);
+                        return false;
+                    }
+                    sum += p[i];
+                    if (fabs(p[i] - expect[i] / total) > 1e-3) {
+                        MNN_PRINT("SoftmaxResizeAxis: head %d width %d slot %d got %f expect %f\n", h, width, i, p[i],
+                                  expect[i] / total);
+                        return false;
+                    }
+                }
+                if (fabs(sum - 1.0) > 1e-3) {
+                    MNN_PRINT("SoftmaxResizeAxis: head %d width %d probability sum %f\n", h, width, sum);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
 MNNTestSuiteRegister(SoftmaxTest, "op/softmax");
 MNNTestSuiteRegister(SoftmaxLargeImageTest, "op/softmax/largeImage");
+MNNTestSuiteRegister(SoftmaxResizeAxisTest, "op/softmax/resizeAxis");
 MNNTestSuiteRegister(SoftmaxInt8Test, "op/softmaxInt8");

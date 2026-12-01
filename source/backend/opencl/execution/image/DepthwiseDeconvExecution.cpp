@@ -130,6 +130,7 @@ ErrorCode DepthwiseDeconvExecution::onEncode(const std::vector<Tensor *> &inputs
     std::string info = std::to_string(inputChannels) + "_" + std::to_string(outputChannels) + "_" + std::to_string(filterHeight) + "_" + std::to_string(filterWidth) + "_" + std::to_string(strideHeight) + "_" + std::to_string(strideWidth);
     auto runtime      = mOpenCLBackend->getOpenCLRuntime();
     unit.kernel       = runtime->buildKernel("depthwise_deconv2d", "depthwise_deconv2d", mResource->mBuildOptions, mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(unit.kernel);
     mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
 
     int inputImageShape[2]  = {inputHeight, inputWidth};

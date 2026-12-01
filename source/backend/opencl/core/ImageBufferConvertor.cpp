@@ -123,6 +123,10 @@ bool convertNCHWBufferToImage(const Tensor *input, Tensor *output,
     std::set<std::string> buildOptions;
     AddBuildOptionOfDataTypeForImage(input, output, buildOptions, precision, precision, true, false);
     auto bufferToImageKernelW = runtime->buildKernelWithCache("buffer_to_image", "nchw_buffer_to_image", buildOptions, precision);
+    if (nullptr == bufferToImageKernelW) {
+        MNN_PRINT("Build kernel nchw_buffer_to_image failed in convertNCHWBufferToImage\n");
+        return false;
+    }
     auto bufferToImageKernel = bufferToImageKernelW->get();
     uint32_t idx = 0;
     cl_int ret = CL_SUCCESS;
@@ -176,6 +180,10 @@ bool convertNHWCBufferToImage(const Tensor *input, Tensor *output,
     std::set<std::string> buildOptions;
     AddBuildOptionOfDataTypeForImage(input, output, buildOptions, precision, precision, true, false);
     auto bufferToImageKernelW = runtime->buildKernelWithCache("buffer_to_image", "nhwc_buffer_to_image", buildOptions, precision);
+    if (nullptr == bufferToImageKernelW) {
+        MNN_PRINT("Build kernel nhwc_buffer_to_image failed in convertNHWCBufferToImage\n");
+        return false;
+    }
     auto bufferToImageKernel = bufferToImageKernelW->get();
     uint32_t idx = 0;
     cl_int ret = CL_SUCCESS;
@@ -228,6 +236,10 @@ bool convertImageToNCHWBuffer(const Tensor *input, Tensor *output,
     std::set<std::string> buildOptions;
     AddBuildOptionOfDataTypeForImage(input, output, buildOptions, precision, precision, false, true);
     auto imageToBufferKernelW = runtime->buildKernelWithCache("buffer_to_image", "image_to_nchw_buffer", buildOptions, precision);
+    if (nullptr == imageToBufferKernelW) {
+        MNN_PRINT("Build kernel image_to_nchw_buffer failed in convertImageToNCHWBuffer\n");
+        return false;
+    }
     auto imageToBufferKernel = imageToBufferKernelW->get();
 
     uint32_t idx = 0;
@@ -281,6 +293,10 @@ bool convertNC4HW4BufferToImage(const Tensor *input, Tensor *output,
     std::set<std::string> buildOptions;
     AddBuildOptionOfDataTypeForImage(input, output, buildOptions, precision, precision, true, false);
     auto bufferToImageKernelW = runtime->buildKernelWithCache("buffer_to_image", "nc4hw4_buffer_to_image", buildOptions, precision);
+    if (nullptr == bufferToImageKernelW) {
+        MNN_PRINT("Build kernel nc4hw4_buffer_to_image failed in convertNC4HW4BufferToImage\n");
+        return false;
+    }
     auto bufferToImageKernel = bufferToImageKernelW->get();
     
     uint32_t idx   = 0;
@@ -343,6 +359,10 @@ bool convertImageToNC4HW4Buffer(const Tensor *input, Tensor *output,
     std::set<std::string> buildOptions;
     AddBuildOptionOfDataTypeForImage(input, output, buildOptions, precision, precision, false, true);
     auto imageToBufferKernelW = runtime->buildKernelWithCache("buffer_to_image", "image_to_nc4hw4_buffer", buildOptions, precision);
+    if (nullptr == imageToBufferKernelW) {
+        MNN_PRINT("Build kernel image_to_nc4hw4_buffer failed in convertImageToNC4HW4Buffer\n");
+        return false;
+    }
     auto imageToBufferKernel = imageToBufferKernelW->get();
 
     uint32_t idx   = 0;
@@ -398,6 +418,10 @@ bool convertImageToNHWCBuffer(const Tensor *input, Tensor *output,
     std::set<std::string> buildOptions;
     AddBuildOptionOfDataTypeForImage(input, output, buildOptions, precision, precision, false, true);
     auto imageToBufferKernelW = runtime->buildKernelWithCache("buffer_to_image", "image_to_nhwc_buffer", buildOptions, precision);
+    if (nullptr == imageToBufferKernelW) {
+        MNN_PRINT("Build kernel image_to_nhwc_buffer failed in convertImageToNHWCBuffer\n");
+        return false;
+    }
     auto imageToBufferKernel = imageToBufferKernelW->get();
 
     uint32_t idx = 0;
@@ -450,6 +474,10 @@ bool convertImageToImage(Tensor *input, Tensor *output, OpenCLRuntime *runtime, 
     std::set<std::string> buildOptions;
     AddBuildOptionOfDataTypeForImage(input, output, buildOptions, input_precision, output_precision, false, true);
     auto imageToBufferKernelW = runtime->buildKernelWithCache("buffer_to_image", "image_to_image", buildOptions, backend_precison);
+    if (nullptr == imageToBufferKernelW) {
+        MNN_PRINT("Build kernel image_to_image failed in convertImageToImage\n");
+        return false;
+    }
     auto imageToBufferKernel = imageToBufferKernelW->get();
         
     uint32_t idx = 0;
@@ -510,6 +538,10 @@ bool ImageBufferConvertor::convertImageToBuffer(const Tensor *image, const OpenC
         std::set<std::string> buildOptions;
 
         mImageToBufferKernel = runtime->buildKernelWithCache("buffer_to_image", kernelName, buildOptions, precision, image, buffer);
+        if (nullptr == mImageToBufferKernel) {
+            MNN_PRINT("Build kernel failed in ImageBufferConvertor::convertImageToBuffer\n");
+            return false;
+        }
     }
     auto kernel = mImageToBufferKernel->get();
     std::vector<size_t> gws;
@@ -607,6 +639,10 @@ bool ImageBufferConvertor::convertBufferToImage(const Tensor *buffer, const Open
         std::set<std::string> buildOptions;
         buildOptions.emplace(buildOption);
         mBufferToImageKernel = runtime->buildKernelWithCache("buffer_to_image", kernelName, buildOptions, precision, buffer, image);
+        if (nullptr == mBufferToImageKernel) {
+            MNN_PRINT("Build kernel failed in ImageBufferConvertor::convertBufferToImage\n");
+            return false;
+        }
     }
     auto kernel = mBufferToImageKernel->get();
 

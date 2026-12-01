@@ -93,6 +93,7 @@ void ConvBufWinograd::convertWeightFormat(cl::Buffer& buffer, const int alignK, 
     auto ocPad  = ROUND_UP(mCo, alignN);
     
     auto kernel = runtime->buildKernel("winogradTransform_buf", "winoTransWeightBuf2_3_1", {}, mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL_CTOR(kernel);
     uint32_t gws[2] = {static_cast<uint32_t>(icPad), static_cast<uint32_t>(ocPad)};
     uint32_t idx = 0;
     cl_int ret = CL_SUCCESS;
@@ -368,7 +369,9 @@ ErrorCode ConvBufWinograd::SubgroupOnResize(const std::vector<Tensor *> &inputs,
         sprintf(format, "%d_%d_%d", UNIT, mKernelX, INTERP);
         auto formatStr = std::string(format);
         mUnits[i * 3].kernel = runTime->buildKernel("winogradTransform_subgroup_buf", "winoTransSrcBuf" + formatStr + srcTranseKernelname, basic, mOpenCLBackend->getPrecision());
-        mMaxWGS_S[i] = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(mUnits[i * 3].kernel));
+        OPENCL_CHECK_KERNEL(mUnits[i * 3].kernel);
+        mMaxWGS_S[i] =
+            static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(mUnits[i * 3].kernel));
         {
             std::set<std::string> buildOptions = basic;
             if (mResource->mCommon->relu()) {
@@ -381,7 +384,9 @@ ErrorCode ConvBufWinograd::SubgroupOnResize(const std::vector<Tensor *> &inputs,
                 buildOptions.emplace("-DOUTPUT_LEFTOVERS");
             }
             mUnits[i * 3 + 2].kernel = runTime->buildKernel("winogradTransform_subgroup_buf", "winoTransDstBuf" + formatStr + dstTranseKernelname, buildOptions, mOpenCLBackend->getPrecision());
-            mMaxWGS_D[i] = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(mUnits[i * 3 + 2].kernel));
+            OPENCL_CHECK_KERNEL(mUnits[i * 3 + 2].kernel);
+            mMaxWGS_D[i] = static_cast<uint32_t>(
+                mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(mUnits[i * 3 + 2].kernel));
         }
     }
     
@@ -435,7 +440,8 @@ ErrorCode ConvBufWinograd::SubgroupOnResize(const std::vector<Tensor *> &inputs,
             mLWS_M[b] = {1, 16, 1};
             std::set<std::string> buildOptions = basic;
             mUnits[b * 3 + 1].kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("winogradTransform_subgroup_buf", "gemm_buf_intel", buildOptions, mOpenCLBackend->getPrecision());
-            
+            OPENCL_CHECK_KERNEL(mUnits[b * 3 + 1].kernel);
+
             int index = 0;
             cl_int ret = CL_SUCCESS;
             ret |= mUnits[b * 3 + 1].kernel->get().setArg(index++, openCLBuffer(mSource.get()));
@@ -567,6 +573,7 @@ ErrorCode ConvBufWinograd::onEncode(const std::vector<Tensor*>& inputs, const st
             sprintf(format, "%d_%d_%d", UNIT, mKernelX, INTERP);
             auto formatStr      = std::string(format);
             mUnits[b * loop_num].kernel = runTime->buildKernel("winogradTransform_buf", "winoTransSrcBuf" + formatStr, basic, mOpenCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(mUnits[b * loop_num].kernel);
             {
                 std::set<std::string> buildOptions = basic;
                 if (mResource->mCommon->relu()) {
@@ -576,6 +583,7 @@ ErrorCode ConvBufWinograd::onEncode(const std::vector<Tensor*>& inputs, const st
                     buildOptions.emplace("-DRELU6");
                 }
                 mUnits[b * loop_num + loop_num-1].kernel = runTime->buildKernel("winogradTransform_buf", "winoTransDstBuf" + formatStr, buildOptions, mOpenCLBackend->getPrecision());
+                OPENCL_CHECK_KERNEL(mUnits[b * loop_num + loop_num - 1].kernel);
             }
         }
         auto maxWGS_S = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(mUnits[0].kernel));
@@ -655,7 +663,8 @@ ErrorCode ConvBufWinograd::onEncode(const std::vector<Tensor*>& inputs, const st
 
                 int kernel_idx = b * loop_num + block_idx + 1;
                 mUnits[kernel_idx].kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("matmul_params_buf", "XgemmBatched", buildOptions, mOpenCLBackend->getPrecision());
-                
+                OPENCL_CHECK_KERNEL(mUnits[kernel_idx].kernel);
+
                 int out_per_thread_m = tileM / localM;
                 int out_per_thread_n = tileN / localN;
                 
