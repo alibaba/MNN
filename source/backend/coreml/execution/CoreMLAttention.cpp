@@ -190,7 +190,9 @@ ErrorCode CoreMLAttention::onExecute(const std::vector<Tensor*>& inputs, const s
     }
     if (dense && supplied->getType().code == halide_type_float) {
         suppliedFloat.resize(suppliedCount);
+#if defined(__ANDROID__) || defined(__aarch64__)
         MNNDequantizeFP16(supplied->host<int16_t>(), suppliedFloat.data(), suppliedCount);
+#endif
     }
     for (int row = 0; row < mSeqLen; ++row) {
         for (int col = 0; col < length; ++col) {
@@ -218,7 +220,9 @@ ErrorCode CoreMLAttention::onExecute(const std::vector<Tensor*>& inputs, const s
             mask[static_cast<size_t>(row) * capacity + col] = value;
         }
     }
+#if defined(__ANDROID__) || defined(__aarch64__)
     MNNQuantizeFP16(mask.data(), mMask->host<int16_t>(), mask.size());
+#endif
     return NO_ERROR;
 }
 REGISTER_COREML_OP_CREATOR(CoreMLAttention, OpType_Attention);

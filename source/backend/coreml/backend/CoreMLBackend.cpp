@@ -455,7 +455,9 @@ ErrorCode CoreMLBackend::buildProgramGroups(const std::vector<Command*>& command
                     auto owner = TensorUtils::getDescribeOrigin(tensor)->getBackend();
                     if (tensor->getType() == halide_type_of<float>() && (!owner || owner->type() != MNN_FORWARD_NN)) {
                         converted.resize(elements);
+#if defined(__ANDROID__) || defined(__aarch64__)
                         MNNQuantizeFP16(tensor->host<float>(), converted.data(), elements);
+#endif
                         data = converted.data();
                     }
                     if (!data) {
@@ -674,12 +676,16 @@ void CoreMLBackend::onCopyBuffer(const Tensor* src, const Tensor* dst) const {
         } else {
             MNNCPUCopyBuffer(src, dense.get());
         }
+#if defined(__ANDROID__) || defined(__aarch64__)
         MNNQuantizeFP16(dense->host<float>(), dst->host<int16_t>(), TensorUtils::getRawSize(dst));
+#endif
     } else if (fromCoreML) {
         std::shared_ptr<Tensor> dense(Tensor::create<float>(
             src->shape(), nullptr,
             TensorUtils::getDimType(src) == Tensor::TENSORFLOW ? Tensor::TENSORFLOW : Tensor::CAFFE));
+#if defined(__ANDROID__) || defined(__aarch64__)
         MNNDequantizeFP16(src->host<int16_t>(), dense->host<float>(), TensorUtils::getRawSize(src));
+#endif
         if (dstBackend && dstBackend->type() == MNN_FORWARD_CPU_EXTENSION) {
             dstBackend->onCopyBuffer(dense.get(), dst);
         } else {
@@ -731,7 +737,9 @@ std::string CoreMLBackend::getTensorName(const Tensor* tensor) {
         float value;
         auto owner = TensorUtils::getDescribeOrigin(tensor)->getBackend();
         if (owner && owner->type() == MNN_FORWARD_NN) {
+#if defined(__ANDROID__) || defined(__aarch64__)
             MNNDequantizeFP16(tensor->host<int16_t>(), &value, 1);
+#endif
         } else {
             value = tensor->host<float>()[0];
         }
@@ -785,7 +793,9 @@ std::string CoreMLBackend::buildBlobConst(const void* data, size_t size, CoreML_
             return "";
         }
         if (dtype == CORE_ML__SPECIFICATION__MILSPEC__DATA_TYPE__FLOAT32) {
+#if defined(__ANDROID__) || defined(__aarch64__)
             MNNQuantizeFP16(static_cast<const float*>(data), tensor->host<int16_t>(), size / sizeof(float));
+#endif
         } else {
             ::memcpy(tensor->host<void>(), data, size);
         }
