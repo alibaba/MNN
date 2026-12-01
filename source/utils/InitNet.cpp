@@ -48,26 +48,46 @@ bool initConstTensors(std::vector<std::shared_ptr<Tensor>>& tensors, const Net* 
         code = err;
         return false;
     };
+    if (nullptr == net || nullptr == net->tensorName() || nullptr == net->oplists()) {
+        return fail(INVALID_VALUE);
+    }
     tensors.resize(net->tensorName()->size());
-    // Set up const
-    for (int opIndex = 0; opIndex < net->oplists()->size(); ++opIndex) {
-        auto op = net->oplists()->GetAs<Op>(opIndex);
-        const auto* outputs = op->outputIndexes();
-        if (outputs != nullptr) {
-            for (auto index : *outputs) {
-                if (index < 0 || static_cast<size_t>(index) >= tensors.size()) {
-                    return fail(INVALID_VALUE);
-                }
+    auto checkIndexes = [&](const flatbuffers::Vector<int32_t>* indexes) -> bool {
+        if (nullptr == indexes) {
+            return true;
+        }
+        for (auto index : *indexes) {
+            if (index < 0 || static_cast<size_t>(index) >= tensors.size()) {
+                MNN_ERROR("Invalid tensor index %d (total %zu)\n", index, tensors.size());
+                return false;
             }
         }
+        return true;
+    };
+    // Set up const
+    for (flatbuffers::uoffset_t opIndex = 0; opIndex < net->oplists()->size(); ++opIndex) {
+        auto op = net->oplists()->GetAs<Op>(opIndex);
+        if (nullptr == op || !checkIndexes(op->inputIndexes()) || !checkIndexes(op->outputIndexes())) {
+            return fail(INVALID_VALUE);
+        }
+        const auto* outputs = op->outputIndexes();
         if (OpType_Const == op->type() || OpType_TrainableParam == op->type()) {
             if (outputs == nullptr || outputs->size() == 0) {
+                MNN_ERROR("Invalid const op without outputIndexes\n");
                 return fail(INVALID_VALUE);
             }
             auto index = outputs->Get(0);
+            auto parameter = op->main_as_Blob();
+            if (nullptr == parameter) {
+                MNN_ERROR("Invalid const op without Blob parameter\n");
+                return fail(INVALID_VALUE);
+            }
+            if (nullptr != parameter->dims() && parameter->dims()->size() > static_cast<size_t>(MNN_MAX_TENSOR_DIM)) {
+                MNN_ERROR("Invalid const blob dims %u (max %d)\n", parameter->dims()->size(), MNN_MAX_TENSOR_DIM);
+                return fail(INVALID_VALUE);
+            }
             tensors[index].reset(new Tensor);
             TensorUtils::getDescribe(tensors[index].get())->index = index;
-            auto parameter = op->main_as_Blob();
             auto output    = tensors[index].get();
             if (op->type() == OpType_TrainableParam) {
                 TensorUtils::getDescribe(output)->usage = Tensor::InsideDescribe::TRAINABLE;
@@ -111,14 +131,67 @@ bool initConstTensors(std::vector<std::shared_ptr<Tensor>>& tensors, const Net* 
                     return fail(INPUT_DATA_ERROR);
                 }
             }
-        } else if (outputs != nullptr) {
-            for (auto index : *outputs) {
-                if (nullptr == tensors[index].get()) {
-                    continue;
+        } else {
+            if (OpType_Input == op->type()) {
+                if (outputs == nullptr || outputs->size() == 0) {
+                    MNN_ERROR("Invalid input op without outputIndexes\n");
+                    return fail(INVALID_VALUE);
                 }
-                auto des = TensorUtils::getDescribe(tensors[index].get());
-                if (des->usage == Tensor::InsideDescribe::CONSTANT) {
-                    des->usage = Tensor::InsideDescribe::TRAINABLE;
+                auto inputParam = op->main_as_Input();
+                if (nullptr == inputParam) {
+                    MNN_ERROR("Invalid input op without Input parameter\n");
+                    return fail(INVALID_VALUE);
+                }
+                if (nullptr != inputParam->dims() &&
+                    inputParam->dims()->size() > static_cast<size_t>(MNN_MAX_TENSOR_DIM)) {
+                    MNN_ERROR("Invalid input dims %u (max %d)\n", inputParam->dims()->size(), MNN_MAX_TENSOR_DIM);
+                    return fail(INVALID_VALUE);
+                }
+            }
+            if (outputs != nullptr) {
+                for (auto index : *outputs) {
+                    if (nullptr == tensors[index].get()) {
+                        continue;
+                    }
+                    auto des = TensorUtils::getDescribe(tensors[index].get());
+                    if (des->usage == Tensor::InsideDescribe::CONSTANT) {
+                        des->usage = Tensor::InsideDescribe::TRAINABLE;
+                    }
+                }
+            }
+        }
+    }
+    if (auto describes = net->extraTensorDescribe()) {
+        for (flatbuffers::uoffset_t i = 0; i < describes->size(); ++i) {
+            auto des = describes->GetAs<TensorDescribe>(i);
+            if (nullptr == des) {
+                MNN_ERROR("Invalid extraTensorDescribe entry at %u\n", i);
+                return fail(INVALID_VALUE);
+            }
+            int index = des->index();
+            if (index < 0 || static_cast<size_t>(index) >= tensors.size()) {
+                MNN_ERROR("Invalid extraTensorDescribe index %d (total %zu)\n", index, tensors.size());
+                return fail(INVALID_VALUE);
+            }
+            if (net->usage() == Usage_INFERENCE_STATIC) {
+                if (auto blob = des->blob()) {
+                    if (nullptr != blob->dims() && blob->dims()->size() > static_cast<size_t>(MNN_MAX_TENSOR_DIM)) {
+                        MNN_ERROR("Invalid static tensor dims %u (max %d)\n", blob->dims()->size(), MNN_MAX_TENSOR_DIM);
+                        return fail(INVALID_VALUE);
+                    }
+                }
+                if (auto regions = des->regions()) {
+                    for (flatbuffers::uoffset_t r = 0; r < regions->size(); ++r) {
+                        auto region = regions->GetAs<Region>(r);
+                        if (nullptr == region || region->origin() < 0 ||
+                            static_cast<size_t>(region->origin()) >= tensors.size() || nullptr == region->src() ||
+                            nullptr == region->dst() || nullptr == region->size() || region->size()->size() < 3 ||
+                            nullptr == region->src()->stride() || region->src()->stride()->size() < 3 ||
+                            nullptr == region->dst()->stride() || region->dst()->stride()->size() < 3) {
+                            MNN_ERROR("Invalid region in extraTensorDescribe for tensor %d\n", index);
+                            return fail(INVALID_VALUE);
+                        }
+                    }
                 }
             }
         }
@@ -134,33 +207,60 @@ static void _createTensor(std::shared_ptr<Tensor>& dst, int index) {
 }
 bool initTensors(std::vector<std::shared_ptr<Tensor>>& tensors, const Net* net, const int* oplists, size_t opListSize) {
     bool valid    = true;
+    if (nullptr == net || nullptr == net->oplists()) {
+        return false;
+    }
     auto describes = net->extraTensorDescribe();
     if (nullptr != oplists) {
-        for (int i=0; i<opListSize; ++i) {
+        for (size_t i = 0; i < opListSize; ++i) {
+            if (oplists[i] < 0 || static_cast<size_t>(oplists[i]) >= net->oplists()->size()) {
+                valid = false;
+                continue;
+            }
             auto op = net->oplists()->GetAs<Op>(oplists[i]);
+            if (nullptr == op) {
+                valid = false;
+                continue;
+            }
             if (nullptr != op->inputIndexes()) {
-                for (int v=0; v<op->inputIndexes()->size(); ++v) {
+                for (flatbuffers::uoffset_t v = 0; v < op->inputIndexes()->size(); ++v) {
                     auto index = op->inputIndexes()->data()[v];
+                    if (index < 0 || static_cast<size_t>(index) >= tensors.size()) {
+                        valid = false;
+                        continue;
+                    }
                     _createTensor(tensors[index], index);
                 }
             }
             if (nullptr != op->outputIndexes()) {
-                for (int v=0; v<op->outputIndexes()->size(); ++v) {
+                for (flatbuffers::uoffset_t v = 0; v < op->outputIndexes()->size(); ++v) {
                     auto index = op->outputIndexes()->data()[v];
+                    if (index < 0 || static_cast<size_t>(index) >= tensors.size()) {
+                        valid = false;
+                        continue;
+                    }
                     _createTensor(tensors[index], index);
                 }
             }
         }
     } else {
-        for (int i=0; i<tensors.size(); ++i) {
+        for (size_t i = 0; i < tensors.size(); ++i) {
             // Init all tensor except for const
-            _createTensor(tensors[i], i);
+            _createTensor(tensors[i], static_cast<int>(i));
         }
     }
     if (describes) {
-        for (int i = 0; i < describes->size(); i++) {
+        for (flatbuffers::uoffset_t i = 0; i < describes->size(); i++) {
             auto des = describes->GetAs<TensorDescribe>(i);
+            if (nullptr == des) {
+                valid = false;
+                continue;
+            }
             int index = des->index();
+            if (index < 0 || static_cast<size_t>(index) >= tensors.size()) {
+                valid = false;
+                continue;
+            }
             if (tensors[index].get() != nullptr && des->quantInfo()) {
                 TensorUtils::getDescribe(tensors[index].get())->quantAttr.reset(new QuantAttr);
                 auto quant   = TensorUtils::getDescribe(tensors[index].get())->quantAttr.get();
@@ -175,20 +275,39 @@ bool initTensors(std::vector<std::shared_ptr<Tensor>>& tensors, const Net* net, 
         }
     }
     // Set Input Tensor, if the type of input is not the same with ExtraTensorDescribe, use input parameter
-    for (int opIndex = 0; opIndex < net->oplists()->size(); ++opIndex) {
+    for (flatbuffers::uoffset_t opIndex = 0; opIndex < net->oplists()->size(); ++opIndex) {
         auto op = net->oplists()->GetAs<Op>(opIndex);
+        if (nullptr == op) {
+            valid = false;
+            continue;
+        }
         if (OpType_Input == op->type()) {
-            MNN_ASSERT(nullptr != op->outputIndexes());
-            MNN_ASSERT(op->outputIndexes()->size() == 1);
+            if (nullptr == op->outputIndexes() || op->outputIndexes()->size() == 0) {
+                valid = false;
+                continue;
+            }
             auto index      = op->outputIndexes()->data()[0];
+            if (index < 0 || static_cast<size_t>(index) >= tensors.size()) {
+                valid = false;
+                continue;
+            }
             if (tensors[index].get() == nullptr) {
                 continue;
             }
             auto tensor     = tensors[index].get();
             auto& tb        = tensor->buffer();
             auto inputParam = op->main_as_Input();
+            if (nullptr == inputParam) {
+                valid = false;
+                continue;
+            }
             if (auto idims = inputParam->dims()) {
-                for (int i = 0; i < idims->size(); ++i) {
+                if (idims->size() > static_cast<size_t>(MNN_MAX_TENSOR_DIM)) {
+                    MNN_ERROR("Invalid input dims %u (max %d)\n", idims->size(), MNN_MAX_TENSOR_DIM);
+                    valid = false;
+                    continue;
+                }
+                for (flatbuffers::uoffset_t i = 0; i < idims->size(); ++i) {
                     int extent = idims->data()[i];
                     // dim-0 is batch(when input batch is -1, set it to be 1, ignore other dim)
                     if (i == 0 && extent == -1) {
@@ -199,7 +318,7 @@ bool initTensors(std::vector<std::shared_ptr<Tensor>>& tensors, const Net* net, 
                     }
                     tb.dim[i].extent = extent;
                 }
-                tb.dimensions = idims->size();
+                tb.dimensions = static_cast<int>(idims->size());
             } else {
                 tb.dimensions = 0;
             }
@@ -208,13 +327,24 @@ bool initTensors(std::vector<std::shared_ptr<Tensor>>& tensors, const Net* net, 
             TensorUtils::setLinearLayout(tensor);
         }
     }
-    if (net->usage() != Usage_INFERENCE_STATIC) {
+    if (net->usage() != Usage_INFERENCE_STATIC || nullptr == describes) {
         return valid;
     }
     // static model will set all tensors' shape
-    for (int v = 0; v < describes->size(); v++) {
+    for (flatbuffers::uoffset_t v = 0; v < describes->size(); v++) {
         auto des = describes->GetAs<TensorDescribe>(v);
+        if (nullptr == des) {
+            valid = false;
+            continue;
+        }
         int index = des->index();
+        if (index < 0 || static_cast<size_t>(index) >= tensors.size()) {
+            valid = false;
+            continue;
+        }
+        if (tensors[index].get() == nullptr) {
+            continue;
+        }
         auto tensorDes = TensorUtils::getDescribe(tensors[index].get());
         if (tensorDes->usage != Tensor::InsideDescribe::NORMAL) {
             // Const / Trainable Shape has been inited
@@ -226,10 +356,15 @@ bool initTensors(std::vector<std::shared_ptr<Tensor>>& tensors, const Net* net, 
             continue;
         }
         if (auto idims = blob->dims()) {
-            for (int d = 0; d < idims->size(); d++) {
+            if (idims->size() > static_cast<size_t>(MNN_MAX_TENSOR_DIM)) {
+                MNN_ERROR("Invalid static tensor dims %u (max %d)\n", idims->size(), MNN_MAX_TENSOR_DIM);
+                valid = false;
+                continue;
+            }
+            for (flatbuffers::uoffset_t d = 0; d < idims->size(); d++) {
                 tb.dim[d].extent = idims->Get(d);
             }
-            tb.dimensions = idims->size();
+            tb.dimensions = static_cast<int>(idims->size());
         } else {
             tb.dimensions = 0;
         }
@@ -240,8 +375,16 @@ bool initTensors(std::vector<std::shared_ptr<Tensor>>& tensors, const Net* net, 
             tensorDes->memoryType = Tensor::InsideDescribe::MEMORY_BACKEND;
             regs.clear();
             regs.reserve(regions->size());
-            for (int r = 0; r < regions->size(); r++) {
+            for (flatbuffers::uoffset_t r = 0; r < regions->size(); r++) {
                 auto region = regions->GetAs<Region>(r);
+                if (nullptr == region || region->origin() < 0 ||
+                    static_cast<size_t>(region->origin()) >= tensors.size() || nullptr == region->src() ||
+                    nullptr == region->dst() || nullptr == region->size() || region->size()->size() < 3 ||
+                    nullptr == region->src()->stride() || region->src()->stride()->size() < 3 ||
+                    nullptr == region->dst()->stride() || region->dst()->stride()->size() < 3) {
+                    valid = false;
+                    continue;
+                }
                 Tensor::InsideDescribe::Region reg;
                 reg.origin     = tensors[region->origin()].get();
                 reg.src.offset = region->src()->offset();
