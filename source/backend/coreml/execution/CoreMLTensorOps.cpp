@@ -143,7 +143,9 @@ public:
             float value = 0.0f;
             auto owner = TensorUtils::getDescribeOrigin(inputs[index])->getBackend();
             if (owner && owner->type() == MNN_FORWARD_NN) {
+#if defined(__ANDROID__) || defined(__aarch64__)
                 MNNDequantizeFP16(inputs[index]->host<int16_t>(), &value, 1);
+#endif
             } else {
                 value = inputs[index]->host<float>()[0];
             }

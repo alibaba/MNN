@@ -37,7 +37,9 @@ ErrorCode CoreMLInterp::onResize(const std::vector<Tensor*>& inputs, const std::
             std::vector<float> scales(TensorUtils::getRawSize(inputs[1]));
             auto owner = TensorUtils::getDescribeOrigin(inputs[1])->getBackend();
             if (owner && owner->type() == MNN_FORWARD_NN) {
+#if defined(__ANDROID__) || defined(__aarch64__)
                 MNNDequantizeFP16(inputs[1]->host<int16_t>(), scales.data(), scales.size());
+#endif
             } else {
                 std::copy(inputs[1]->host<float>(), inputs[1]->host<float>() + scales.size(), scales.begin());
             }
