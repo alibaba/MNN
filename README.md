@@ -168,6 +168,8 @@ Hexagon uses FP16 device tensors even with normal-precision host input.
 
 ARMv9 can use ARMv8 paths; SME2 acceleration requires a supported CPU and build configuration. BF16 uses the existing ARM path and requires `MNN_SUPPORT_BF16`. RISC-V IME2 optimizations target SpacemiT K3.
 
+On RVV targets, `-DMNN_USE_RVV=ON -DMNN_RVV_TORQ_TILE=ON` enables the FP32 elementwise add kernel from [XuanTie TORQ-Tile](https://github.com/XUANTIE-RV/torq-tile) for two inputs that do not require broadcasting. The option is off by default. For offline builds, point `TORQ_TILE_SRC_DIR` at a local checkout of the pinned revision.
+
 INT8 / INT4 ratings cover supported quantized model paths, including weight-only quantization; they do not imply full integer execution for every operator. Hexagon LLM currently documents symmetric INT4 weights with FP16 activations. QNN support depends on the target and quantization configuration.
 
 

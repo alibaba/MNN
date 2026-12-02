@@ -116,6 +116,8 @@ Hexagon 即使接收 Normal 精度的主机输入，设备端张量仍使用 FP1
 
 ARMv9 可使用 ARMv8 路径；SME2 加速需要 CPU 和构建配置支持。BF16 使用已有 ARM 路径，需启用 `MNN_SUPPORT_BF16`。RISC-V IME2 优化针对 SpacemiT K3。
 
+在 RVV 目标上，启用 `-DMNN_USE_RVV=ON -DMNN_RVV_TORQ_TILE=ON` 后，两个输入无需广播的 FP32 逐元素加法可使用[玄铁 TORQ-Tile](https://github.com/XUANTIE-RV/torq-tile) 的计算内核。该选项默认关闭。离线构建时，可用 `TORQ_TILE_SRC_DIR` 指向指定版本的本地源码目录。
+
 INT8 / INT4 评级包含仅量化权重的模型路径，不表示所有算子均使用整数计算。Hexagon 的 LLM 文档目前要求对称 INT4 权重和 FP16 激活；QNN 的支持范围取决于目标设备和量化配置。
 
 
