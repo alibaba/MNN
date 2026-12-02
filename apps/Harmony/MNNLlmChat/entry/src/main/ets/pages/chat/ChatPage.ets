@@ -748,7 +748,11 @@ export struct ChatPage {
       this.messages.push(assistantMessage);
       this.metrics = `${tr('图片生成完成 · 耗时 ')}${(result.totalMs / 1000).toFixed(1)}s`;
       this.modelStatus = tr('图像生成模型已就绪');
-      setTimeout(() => this.scrollToBottom(), 50);
+      setTimeout(() => {
+        if (this.followsLatest) {
+          this.scrollToBottom();
+        }
+      }, 50);
     } catch (error) {
       this.error = (error as Error).message;
       this.modelStatus = tr('图片生成失败');
@@ -1679,8 +1683,17 @@ export struct ChatPage {
       .width('100%')
       .padding({ left: 16, right: 16, top: 18, bottom: 12 })
       .backgroundColor($r('app.color.background'))
-      .onScrollIndex((start: number, end: number) => {
-        this.followsLatest = end >= this.messages.length - 1;
+      // Release auto-follow on ANY upward scroll frame: onScrollIndex's visible-end
+      // index stays at the last (tall, streaming) item for small up-scrolls, which
+      // kept yanking the reader back to the bottom during generation.
+      .onScrollFrameBegin((offset: number, state: ScrollState) => {
+        if (offset < 0) {
+          this.followsLatest = false;
+        }
+        return { offsetRemain: offset };
+      })
+      .onReachEnd(() => {
+        this.followsLatest = true;
       })
 
       if (!this.followsLatest && this.messages.length > 0) {
