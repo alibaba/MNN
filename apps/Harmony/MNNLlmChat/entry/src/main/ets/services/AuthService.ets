@@ -23,7 +23,13 @@ export class AuthService {
     if (AuthService.loaded) {
       return AuthService.account;
     }
-    const json = await SettingsStore.getInstance().getString(ACCOUNT_KEY, '');
+    let json = '';
+    try {
+      json = await SettingsStore.getInstance().getString(ACCOUNT_KEY, '');
+    } catch (e) {
+      // SettingsStore may not be initialized yet on first launch; treat as signed out.
+      json = '';
+    }
     if (json) {
       try {
         const acc = JSON.parse(json) as HuaweiAccount;

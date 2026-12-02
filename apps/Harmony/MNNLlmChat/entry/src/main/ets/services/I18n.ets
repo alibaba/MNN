@@ -11,6 +11,8 @@ const ENGLISH: Record<string, string> = {
   '华为账号（实名核验）': 'Huawei Account (identity verification)',
   '按监管要求，AI 生成内容前需登录华为账号完成实名核验': 'Per regulation, sign in with a Huawei account to verify your identity before AI-generated content',
   '登录': 'Sign in',
+  '实名核验': 'Identity verification',
+  '暂不': 'Not now',
   '已登录': 'Signed in',
   '未登录': 'Not signed in',
   '已核验账号 ': 'Verified account ',

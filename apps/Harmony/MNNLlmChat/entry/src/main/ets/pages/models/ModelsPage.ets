@@ -62,10 +62,33 @@ export struct ModelsPage {
   @State private busy: boolean = false;
   @State private menuModelId: string = '';
   @State private accountLoggedIn: boolean = false;
+  private static loginPromptShown: boolean = false;
 
   private refreshAccount(): void {
     AuthService.load().then((acc) => {
       this.accountLoggedIn = acc !== undefined;
+      // Pop the Huawei account authorization once per cold start when signed out,
+      // so real-identity verification is upfront rather than hidden in settings.
+      if (acc === undefined && !ModelsPage.loginPromptShown) {
+        ModelsPage.loginPromptShown = true;
+        setTimeout(() => {
+          console.info('[realname] auto login prompt');
+          this.getUIContext().showAlertDialog({
+            title: tr('实名核验'),
+            message: tr('按监管要求，AI 生成内容前需登录华为账号完成实名核验'),
+            primaryButton: {
+              value: tr('登录华为账号'),
+              action: () => {
+                this.doHuaweiLogin();
+              }
+            },
+            secondaryButton: {
+              value: tr('暂不'),
+              action: () => {}
+            }
+          });
+        }, 800);
+      }
     }).catch(() => {
       this.accountLoggedIn = false;
     });
@@ -82,7 +105,11 @@ export struct ModelsPage {
   }
 
   aboutToAppear(): void {
+    this.refreshAccount();
     this.refresh(true);
+  }
+
+  onPageShow(): void {
     this.refreshAccount();
     DownloadManager.getInstance().addOnSettledListener(this.settledListener);
   }
