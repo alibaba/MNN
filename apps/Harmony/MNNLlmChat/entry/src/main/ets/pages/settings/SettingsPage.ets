@@ -13,6 +13,7 @@ import {
   RuntimeSamplerType
 } from '../../domain/AppTypes';
 import { mnnVersion } from '../../services/GenerationCoordinator';
+import { AuthService } from '../../services/AuthService';
 import {
   API_AUTH_ENABLED_KEY,
   API_BIND_ALL_KEY,
@@ -68,6 +69,8 @@ export struct SettingsPage {
   @State private busy: boolean = false;
   @State private appVersion: string = '';
   @State private engineVersion: string = '';
+  @State private accountLoggedIn: boolean = false;
+  @State private accountLabel: string = '';
   @State private storage: StorageSnapshot = new StorageSnapshot();
   @StorageLink('showMetrics') private showMetrics: boolean = true;
   @StorageLink('audioReply') private audioReply: boolean = false;
@@ -80,9 +83,34 @@ export struct SettingsPage {
   @State private apiRunning: boolean = false;
   private loadSequence: number = 0;
 
+  private refreshAccount(): void {
+    AuthService.load().then((acc) => {
+      this.accountLoggedIn = acc !== undefined;
+      this.accountLabel = acc !== undefined ? (acc.unionID || acc.openID).slice(0, 8) + '…' : '';
+    }).catch(() => {
+      this.accountLoggedIn = false;
+    });
+  }
+
+  private async doHuaweiLogin(): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await AuthService.login(context);
+      this.refreshAccount();
+    } catch (e) {
+      this.error = (e as Error).message;
+    }
+  }
+
+  private async doHuaweiLogout(): Promise<void> {
+    await AuthService.logout();
+    this.refreshAccount();
+  }
+
   aboutToAppear(): void {
     this.loadSettings();
     this.refreshAppInfo();
+    this.refreshAccount();
     this.apiRunning = ApiServer.getInstance().getStatus().running;
     SettingsStore.getInstance().getBoolean(APP_SHOW_METRICS_KEY, true).then((value: boolean) => {
       this.showMetrics = value;
@@ -609,6 +637,38 @@ export struct SettingsPage {
 
       Scroll() {
         Column({ space: 16 }) {
+          Column({ space: 8 }) {
+            Row() {
+              Text(tr('华为账号（实名核验）'))
+                .fontSize(15)
+                .fontColor($r('app.color.text_primary'))
+              Blank()
+              Text(this.accountLoggedIn ? tr('已登录') : tr('未登录'))
+                .fontSize(13)
+                .fontColor($r('app.color.text_secondary'))
+            }
+            .width('100%')
+            Text(this.accountLoggedIn
+              ? tr('已核验账号 ') + this.accountLabel + tr('；AI 生成内容前需保持登录')
+              : tr('按监管要求，使用 AI 生成内容前需登录华为账号完成实名核验'))
+              .fontSize(12)
+              .fontColor($r('app.color.text_hint'))
+              .width('100%')
+            Button(this.accountLoggedIn ? tr('退出登录') : tr('登录华为账号'))
+              .fontSize(14)
+              .height(36)
+              .onClick(() => {
+                if (this.accountLoggedIn) {
+                  this.doHuaweiLogout();
+                } else {
+                  this.doHuaweiLogin();
+                }
+              })
+          }
+          .width('100%')
+          .padding(16)
+          .borderRadius(12)
+          .backgroundColor($r('app.color.surface'))
           if (this.isDiffusion) {
             Column({ space: 8 }) {
               Row() {

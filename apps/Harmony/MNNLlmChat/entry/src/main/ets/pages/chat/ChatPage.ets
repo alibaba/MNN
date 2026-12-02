@@ -38,6 +38,7 @@ import { AudioPlaybackService } from '../../services/AudioPlaybackService';
 import { ReasoningParser } from '../../services/ReasoningParser';
 import { AgentRunner } from '../../services/agent/AgentRunner';
 import { AgentStore } from '../../services/agent/AgentStore';
+import { AuthService } from '../../services/AuthService';
 import { ToolStep } from '../../services/agent/AgentTypes';
 import { SplitFileMerger } from '../../services/SplitFileMerger';
 import { VideoFrameExtractor } from '../../services/VideoFrameExtractor';
@@ -870,10 +871,31 @@ export struct ChatPage {
     }
   }
 
+  // Real-identity gate: require a verified Huawei account before AI generation.
+  private async ensureHuaweiLogin(): Promise<boolean> {
+    await AuthService.load();
+    if (AuthService.isLoggedIn()) {
+      return true;
+    }
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await AuthService.login(context);
+      return true;
+    } catch (e) {
+      this.error = tr('使用 AI 生成内容前需登录华为账号完成实名核验');
+      return false;
+    }
+  }
+
   private async runInference(onDone?: (answer: string) => void): Promise<void> {
     const input = this.prompt.trim();
     const attachments = this.pendingAttachments.slice();
     if ((!input && attachments.length === 0) || !this.isModelReady || this.isGenerating || !this.currentSessionId) {
+      return;
+    }
+    // AppGallery compliance: real-identity (Huawei account) verification is required
+    // before serving AI-generated content. Covers chat, agent and diffusion paths.
+    if (!(await this.ensureHuaweiLogin())) {
       return;
     }
     if (this.modelCapabilities.diffusion) {

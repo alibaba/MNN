@@ -10,6 +10,15 @@
     "deliveryWithInstall": true,
     "installationFree": false,
     "pages": "$profile:main_pages",
+    "metadata": [
+      {
+        // Account Kit (Huawei account real-identity login). Fill with the OAuth 2.0
+        // client_id from AppGallery Connect for this bundle name, and enable the
+        // Account Kit capability in AGC before release.
+        "name": "client_id",
+        "value": ""
+      }
+    ],
     "requestPermissions": [
       {
         "name": "ohos.permission.INTERNET"

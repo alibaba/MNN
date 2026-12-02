@@ -8,6 +8,15 @@ import { TRADITIONAL } from './TraditionalMap';
  * service layers where no UI context is available.
  */
 const ENGLISH: Record<string, string> = {
+  '华为账号（实名核验）': 'Huawei Account (identity verification)',
+  '已登录': 'Signed in',
+  '未登录': 'Not signed in',
+  '已核验账号 ': 'Verified account ',
+  '；AI 生成内容前需保持登录': '; stay signed in before AI-generated content',
+  '按监管要求，使用 AI 生成内容前需登录华为账号完成实名核验': 'Per regulation, sign in with a Huawei account to verify your identity before using AI-generated content',
+  '退出登录': 'Sign out',
+  '登录华为账号': 'Sign in with Huawei Account',
+  '使用 AI 生成内容前需登录华为账号完成实名核验': 'Sign in with a Huawei account to verify your identity before using AI-generated content',
   '智能体': 'Agent',
   '工具调用': 'Tool calls',
   '联网搜索': 'Web search',

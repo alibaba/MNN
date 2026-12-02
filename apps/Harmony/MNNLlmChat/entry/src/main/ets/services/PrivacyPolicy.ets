@@ -2,7 +2,7 @@ import { I18n } from './I18n';
 
 export const PRIVACY_POLICY_KEY: string = 'privacy_policy_version';
 // Bump this whenever the policy text changes, so existing users must agree again.
-export const PRIVACY_POLICY_VERSION: number = 3;
+export const PRIVACY_POLICY_VERSION: number = 4;
 export const PRIVACY_CONTACT_EMAIL: string = 'qianxinyu.qxy@taobao.com';
 
 const PRIVACY_POLICY_ZH: string =
@@ -32,12 +32,15 @@ const PRIVACY_POLICY_ZH: string =
   '您可以在系统设置中随时关闭上述权限。\n\n' +
   '七、第三方 SDK 与共享\n' +
   '应用使用华为 HMS Core 提供的系统能力（离线语音识别、系统分享、保存图片），' +
-  '相关数据在设备内或由系统处理。应用不含广告、统计或崩溃上报 SDK，不出售您的个人信息。' +
+  '相关数据在设备内或由系统处理。应用另接入华为 Account Kit（华为账号登录），' +
+  '仅用于提供 AI 生成内容服务前的实名核验；仅获取并在本机保存账号标识（openid/unionID），' +
+  '不收集姓名、身份证件号码等敏感信息。应用不含广告、统计或崩溃上报 SDK，不出售您的个人信息。' +
   '除模型平台与排行榜服务外，我们不会向第三方提供您的个人信息。\n\n' +
   '八、您的权利\n' +
   '您可以查看和复制聊天记录与配置，重命名会话、修改排行榜用户 ID，删除会话、模型或清理缓存；' +
   '卸载应用会删除全部本地数据。您可以关闭麦克风权限或停止使用排行榜来撤回同意。' +
-  '本应用没有账号体系，不涉及账户注销。\n\n' +
+  '本应用通过华为账号登录完成实名核验，账号由华为管理；您可在设置中退出登录，' +
+  '退出后即清除本机保存的账号标识。本应用不自建账户体系，不涉及自建账户注销。\n\n' +
   '九、存储地点与期限\n' +
   '本地数据保存在您的设备上，直至您删除或卸载；排行榜数据保存在中国境内服务器，' +
   '保留至您申请删除或服务停止（最长不超过 24 个月）。除您主动使用 HuggingFace 来源外，' +
@@ -79,15 +82,20 @@ const PRIVACY_POLICY_EN: string =
   'these permissions in system settings.\n\n' +
   '7. Third-party SDKs and sharing\n' +
   'The app uses Huawei HMS Core system capabilities (offline speech recognition, system share, ' +
-  'saving images), which process data on the device or within the system. The app contains no ' +
+  'saving images), which process data on the device or within the system. The app also integrates ' +
+  'Huawei Account Kit (Huawei Account sign-in) solely for real-identity verification before serving ' +
+  'AI-generated content; only the account identifier (openid/unionID) is obtained and stored on this ' +
+  'device, and no name or ID-document number is collected. The app contains no ' +
   'advertising, analytics or crash-reporting SDK and never sells your personal information. Apart ' +
   'from model platforms and the leaderboard service, we do not provide your information to third ' +
   'parties.\n\n' +
   '8. Your rights\n' +
   'You can view and copy chats and configuration, rename sessions, edit the leaderboard user ID, ' +
   'delete sessions or models, and clear caches. Uninstalling the app removes all local data. You ' +
-  'can withdraw consent by revoking microphone permission or stopping use of the leaderboard. The ' +
-  'app has no account system, so account deletion does not apply.\n\n' +
+  'can withdraw consent by revoking microphone permission or stopping use of the leaderboard. ' +
+  'Identity verification uses Huawei Account sign-in managed by Huawei; you can sign out in Settings, ' +
+  'which clears the locally stored account identifier. There is no self-hosted account system or ' +
+  'account-deletion flow.\n\n' +
   '9. Storage and retention\n' +
   'Local data stays on your device until you delete it or uninstall the app. Leaderboard data is ' +
   'stored on servers in China until you request deletion or the service ends (at most 24 months). ' +
