@@ -99,6 +99,7 @@ export struct ChatPage {
   @StorageLink('showMetrics') private showMetrics: boolean = true;
   @StorageLink('audioReply') private audioReply: boolean = false;
   @StorageLink('agentMode') private agentMode: boolean = false;
+  @State private accountLoggedIn: boolean = false;
   @StorageLink('liveAudio') private liveAudio: boolean = true;
   @State private voiceChatOn: boolean = false;
   @State private voiceChatState: string = '';
@@ -124,6 +125,26 @@ export struct ChatPage {
 
   aboutToAppear(): void {
     this.initialize();
+    this.refreshAccount();
+  }
+
+  private refreshAccount(): void {
+    AuthService.load().then((acc) => {
+      this.accountLoggedIn = acc !== undefined;
+    }).catch(() => {
+      this.accountLoggedIn = false;
+    });
+  }
+
+  private async doHuaweiLogin(): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await AuthService.login(context);
+      this.accountLoggedIn = true;
+      this.error = '';
+    } catch (e) {
+      this.error = tr('使用 AI 生成内容前需登录华为账号完成实名核验');
+    }
   }
 
   aboutToDisappear(): void {
@@ -880,6 +901,7 @@ export struct ChatPage {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       await AuthService.login(context);
+      this.accountLoggedIn = true;
       return true;
     } catch (e) {
       this.error = tr('使用 AI 生成内容前需登录华为账号完成实名核验');
@@ -1592,6 +1614,24 @@ export struct ChatPage {
       .width('100%')
       .padding({ left: 6, right: 6, top: 8, bottom: 8 })
       .backgroundColor($r('app.color.background'))
+
+      if (!this.accountLoggedIn) {
+        Row({ space: 8 }) {
+          Text('🔐')
+            .fontSize(14)
+          Text(tr('按监管要求，AI 生成内容前需登录华为账号完成实名核验'))
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .layoutWeight(1)
+          Button(tr('登录'))
+            .fontSize(12)
+            .height(28)
+            .onClick(() => this.doHuaweiLogin())
+        }
+        .width('100%')
+        .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+        .backgroundColor($r('app.color.brand_tint'))
+      }
 
       if (!this.isModelReady) {
         Text(`${this.activeModelName || this.activeModelId} · ${this.modelStatus}`)
