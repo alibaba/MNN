@@ -129,6 +129,9 @@ ErrorCode VulkanSoftmax::onEncodeBuffer(const std::vector<Tensor*>& inputs, cons
     if (axis < 0) {
         axis += input->dimensions();
     }
+    if (axis < 0 || axis >= input->dimensions()) {
+        return INVALID_VALUE;
+    }
     int inside = 1;
     int outside = 1;
     int mid = input->length(axis);
@@ -186,8 +189,12 @@ public:
         }
 
         // Work out the reduce axis, taking various formats and dimensions into account.
+        auto axisParam = op->main_as_Axis();
+        if (axisParam == nullptr) {
+            return nullptr;
+        }
         MNN_DATA_FORMAT format = VulkanImageConverter::getTensorLinearFormat(input);
-        int axis = op->main_as_Axis()->axis();
+        int axis = axisParam->axis();
         if (axis < 0) {
             axis = input->dimensions() + axis;
         }
@@ -210,6 +217,9 @@ public:
         } else if (dimension == 1) {
             axisMap.assign({3});
         } else {
+            return nullptr;
+        }
+        if (axis < 0 || axis >= static_cast<int>(axisMap.size())) {
             return nullptr;
         }
         uint32_t axisIndex = axisMap[axis];

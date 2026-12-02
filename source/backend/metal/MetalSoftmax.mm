@@ -27,6 +27,9 @@ ErrorCode MetalSoftmax::onResize(const std::vector<Tensor *> &inputs, const std:
     auto input = inputs[0], output = outputs[0];
     auto dimensions    = input->buffer().dimensions;
     auto realAxis      = mAxis < 0 ? dimensions + mAxis : mAxis;
+    if (realAxis < 0 || realAxis >= dimensions) {
+        return INVALID_VALUE;
+    }
     auto c4 = TensorUtils::getDescribe(input)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4; // even dims != 4
     auto reorder       = realAxis == 1 && c4;
     // shape
@@ -81,6 +84,9 @@ class MetalSoftmaxCreator : public MetalBackend::Creator {
 public:
     virtual Execution *onCreate(const std::vector<Tensor *> &inputs, const MNN::Op *op, Backend *backend, const std::vector<Tensor *> &outputs) const {
         auto softmax = op->main_as_Axis();
+        if (softmax == nullptr) {
+            return nullptr;
+        }
         return new MetalSoftmax(backend, softmax->axis());
     }
 };
