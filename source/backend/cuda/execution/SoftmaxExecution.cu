@@ -154,6 +154,9 @@ ErrorCode SoftmaxExecution::onResize(const std::vector<Tensor *> &inputs, const 
     if (axis < 0) {
         axis += dimensions;
     }
+    if (axis < 0 || axis >= dimensions) {
+        return INVALID_VALUE;
+    }
 
     const auto layout = TensorUtils::getDescribe(input)->dimensionFormat;
     mNeedUnpackC4     = layout == MNN_DATA_FORMAT_NC4HW4;
@@ -265,7 +268,11 @@ public:
             MNN_PRINT("softmax data type:%s not support", type.code);
             return nullptr;
         }
-        auto axis = op->main_as_Axis()->axis();
+        auto axisParam = op->main_as_Axis();
+        if (axisParam == nullptr) {
+            return nullptr;
+        }
+        auto axis = axisParam->axis();
         return new SoftmaxExecution(axis, backend);
     }
 };

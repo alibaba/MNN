@@ -54,6 +54,9 @@ ErrorCode VulkanSoftmax::onEncode(const std::vector<Tensor*>& inputs, const std:
     if (axis < 0) {
         axis = input->dimensions() + axis;
     }
+    if (axis < 0 || axis >= input->dimensions()) {
+        return INVALID_VALUE;
+    }
     if (inputFormat == MNN_DATA_FORMAT_NC4HW4) {
         mConvert.reset(new ConvertComponent);
         mConvert->mTempInputTensor.reset(new Tensor(input, Tensor::CAFFE, false));
@@ -117,6 +120,9 @@ class VulkanSoftmaxCreator : public VulkanBackend::Creator {
 public:
     virtual VulkanBasicExecution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs, const MNN::Op* op,
                                 Backend* backend) const override {
+        if (op->main_as_Axis() == nullptr) {
+            return nullptr;
+        }
         return new VulkanSoftmax(op, backend);
     }
 };

@@ -48,6 +48,9 @@ void SoftmaxBufExecution::prebuildOpenCLPrograms(const std::vector<Tensor*>& inp
     const auto maxLocalSize =
         std::min(std::min(runtime->getMaxWorkItemSizes()[0], mMaxWorkGroupSize), static_cast<uint32_t>(256));
     int inside = 1;
+    if (mAxis < 0 || mAxis >= input->dimensions()) {
+        return;
+    }
     int channel = input->length(mAxis);
     for (int i = mAxis + 1; i < input->dimensions(); ++i) {
         inside *= input->length(i);
@@ -85,6 +88,9 @@ ErrorCode SoftmaxBufExecution::onEncode(const std::vector<Tensor *> &inputs, con
     Tensor *output = outputs[0];
     
     const auto dims = input->buffer().dimensions;
+    if (mAxis < 0 || mAxis >= dims) {
+        return INVALID_VALUE;
+    }
     auto runtime       = mOpenCLBackend->getOpenCLRuntime();
 
     auto MaxLocalSize = std::min(std::min(runtime->getMaxWorkItemSizes()[0], mMaxWorkGroupSize), static_cast<uint32_t>(256));
@@ -242,12 +248,19 @@ public:
         for (int i = 0; i < outputs.size(); ++i) {
             TensorUtils::setTensorSupportPack(outputs[i], false);
         }
+        auto axisParam = op->main_as_Axis();
+        if (axisParam == nullptr) {
+            return nullptr;
+        }
         auto dimType = inputs[0]->getDimensionType();
         if (dimType == Tensor::TENSORFLOW && inputs[0]->dimensions() == 4) {
             int index[4] = {0, 2, 3, 1};
-            auto axis = op->main_as_Axis()->axis();
+            auto axis = axisParam->axis();
             if (axis < 0) {
                 axis = inputs[0]->dimensions() + axis;
+            }
+            if (axis < 0 || axis >= 4) {
+                return nullptr;
             }
 
             axis = index[axis];
@@ -255,9 +268,12 @@ public:
             if (1 == axis || 2 == axis || 3 == axis) OPENCL_CREATOR_CHECK(new SoftmaxBufExecution(inputs, axis, op, backend));
             return nullptr;
         } else {
-            auto axis = op->main_as_Axis()->axis();
+            auto axis = axisParam->axis();
             if (axis < 0) {
                 axis = inputs[0]->dimensions() + axis;
+            }
+            if (axis < 0 || axis >= inputs[0]->dimensions()) {
+                return nullptr;
             }
 
             if (1 == axis || 2 == axis || 3 == axis) OPENCL_CREATOR_CHECK(new SoftmaxBufExecution(inputs, axis, op, backend));

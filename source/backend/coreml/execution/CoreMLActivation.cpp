@@ -19,9 +19,22 @@ ErrorCode CoreMLActivation::onResize(const std::vector<Tensor*>& inputs, const s
     auto inputName = mCoreMLBackend->getTensorName(inputs[0]);
     auto opType = mOp->type();
     switch (opType) {
-        case OpType_Softmax:
-            operation("softmax").input("x", inputs[0]).scalar("axis", mOp->main_as_Axis()->axis()).output(outputs);
+        case OpType_Softmax: {
+            auto axisParam = mOp->main_as_Axis();
+            if (axisParam == nullptr) {
+                return INVALID_VALUE;
+            }
+            int dimensions = inputs[0]->dimensions();
+            int axis = axisParam->axis();
+            if (axis < 0) {
+                axis += dimensions;
+            }
+            if (axis < 0 || axis >= dimensions) {
+                return INVALID_VALUE;
+            }
+            operation("softmax").input("x", inputs[0]).scalar("axis", axis).output(outputs);
             break;
+        }
         case OpType_ReLU: {
             float slope = mOp->main_as_Relu()->slope();
             auto builder = operation(slope == 0.0f ? "relu" : "leaky_relu");

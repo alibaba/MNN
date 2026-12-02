@@ -40,7 +40,7 @@ ErrorCode GLSoftmax::onResize(const std::vector<Tensor *> &inputs, const std::ve
     } else if (3 == mAxis) { //width
         mProgram = mGLBackend->getProgram("softmax_width", glsl_softmaxWidth_glsl, prefix);
     } else {
-        MNN_ASSERT(false);
+        return INVALID_VALUE;
     }
     return NO_ERROR;
 }
@@ -102,6 +102,9 @@ public:
             return nullptr;
         }else if(inputs[0]->dimensions() == 3 || outputs[0]->dimensions() == 3){
             MNN_PRINT("softmax not support dimensions == 3 \n");
+            return nullptr;
+        }
+        if (op->main_as_Axis() == nullptr) {
             return nullptr;
         }
         return new GLSoftmax(inputs, op, backend);

@@ -59,7 +59,7 @@ ErrorCode SoftmaxExecution::onEncode(const std::vector<Tensor *> &inputs, const 
     const auto dims = input->buffer().dimensions;
     if (mAxis < 0 || mAxis >= dims) {
         MNN_ERROR("SoftmaxExecution: invalid axis %d for dims %d\n", mAxis, dims);
-        return NOT_SUPPORT;
+        return INVALID_VALUE;
     }
     int inside  = 1;
     int outside = 1;
@@ -142,12 +142,19 @@ class SoftmaxCreator : public OpenCLBackend::Creator {
 public:
     virtual Execution *onCreate(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs,
                                 const MNN::Op *op, Backend *backend) const override {
+        auto axisParam = op->main_as_Axis();
+        if (axisParam == nullptr) {
+            return nullptr;
+        }
         auto dimType = inputs[0]->getDimensionType();
         if (dimType == Tensor::TENSORFLOW && inputs[0]->dimensions() == 4) {
             int index[4] = {0, 2, 3, 1};
-            auto axis = op->main_as_Axis()->axis();
+            auto axis = axisParam->axis();
             if (axis < 0) {
                 axis = inputs[0]->dimensions() + axis;
+            }
+            if (axis < 0 || axis >= 4) {
+                return nullptr;
             }
 
             axis = index[axis];
@@ -157,9 +164,12 @@ public:
             }
             return nullptr;
         } else {
-            auto axis = op->main_as_Axis()->axis();
+            auto axis = axisParam->axis();
             if (axis < 0) {
                 axis = inputs[0]->dimensions() + axis;
+            }
+            if (axis < 0 || axis >= inputs[0]->dimensions()) {
+                return nullptr;
             }
 
             if (1 == axis || 2 == axis || 3 == axis) {
