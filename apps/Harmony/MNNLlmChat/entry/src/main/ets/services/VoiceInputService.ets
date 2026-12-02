@@ -8,6 +8,22 @@ const SAMPLE_RATE: number = 16000;
 // The offline recognizer accepts exactly 640 or 1280 bytes per writeAudio call (20/40 ms).
 const CHUNK_BYTES: number = 1280;
 
+/** Creates the zh-CN recognizer; OS builds differ in which `online` flag they accept. */
+export async function createAsrEngine(): Promise<speechRecognizer.SpeechRecognitionEngine> {
+  const extraParams: Record<string, Object> = {
+    'recognitionMode': 0,
+    'vadBegin': 2000,
+    'vadEnd': 3000,
+    'maxAudioDuration': 20000
+  };
+  try {
+    return await speechRecognizer.createEngine({ language: 'zh-CN', online: 1, extraParams: extraParams });
+  } catch (error) {
+    console.error(`[VoiceInput] online=1 engine failed: ${(error as Error).message}; retrying with online=0`);
+    return await speechRecognizer.createEngine({ language: 'zh-CN', online: 0, extraParams: extraParams });
+  }
+}
+
 export class VoiceInputCallbacks {
   onPartial: (text: string) => void = () => {
   };
@@ -54,7 +70,7 @@ export class VoiceInputService {
     if (permissionResult.authResults.length === 0 || permissionResult.authResults[0] !== 0) {
       throw new Error(tr('麦克风权限未授予'));
     }
-    const engine = await speechRecognizer.createEngine({ language: 'zh-CN', online: 1 });
+    const engine = await createAsrEngine();
     engine.setListener({
       onStart: (sessionId: string, eventMessage: string) => {
       },

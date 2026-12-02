@@ -105,7 +105,14 @@ export struct ModelsPage {
   }
 
   aboutToAppear(): void {
-    this.refreshAccount();
+    // Account state must be read after SettingsStore init, otherwise a signed-in user
+    // is mistaken for signed-out on cold start (banner + login popup regressions).
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    AppInitializer.initialize(context).then(() => {
+      this.refreshAccount();
+    }).catch(() => {
+      this.refreshAccount();
+    });
     this.refresh(true);
   }
 

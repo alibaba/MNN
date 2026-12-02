@@ -1477,7 +1477,8 @@ export struct ChatPage {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const record: systemShare.SharedRecord = {
       utd: uniformTypeDescriptor.UniformDataType.PLAIN_TEXT,
-      content: text
+      // Shared AI text keeps its explicit generation label outside the app too.
+      content: `【${tr('AI 生成')}】${text}`
     };
     const controller = new systemShare.ShareController(new systemShare.SharedData(record));
     controller.show(context, {
@@ -1920,7 +1921,7 @@ export struct ChatPage {
         .backgroundColor($r('app.color.surface'))
 
         Text(this.voiceListening ? (this.voicePartial ? `${tr('语音：')}${this.voicePartial}` : tr('正在听…')) :
-          (this.voiceStatus === tr('正在识别…') ? tr('正在识别…') : tr('内容仅在设备本地处理')))
+          (this.voiceStatus === tr('正在识别…') ? tr('正在识别…') : tr('内容由 AI 生成，仅供参考；仅在设备本地处理')))
           .fontSize(11)
           .fontColor(this.voiceListening ? $r('app.color.brand') : $r('app.color.text_tertiary'))
           .width('100%')

@@ -1,6 +1,7 @@
 import { tr } from './I18n';
 import { common } from '@kit.AbilityKit';
 import { fileIo, fileUri } from '@kit.CoreFileKit';
+import { image } from '@kit.ImageKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { systemShare } from '@kit.ShareKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
@@ -8,11 +9,14 @@ import { uniformTypeDescriptor } from '@kit.ArkData';
 /**
  * Save and share actions for chat images, mirroring the Android client's image menu.
  * Saving goes through the system "save to gallery" confirmation, so no media permission is needed.
+ * AI-generated images carry an explicit "AI 生成" watermark in the exported file itself.
  */
 export class ImageActions {
-  static async saveToGallery(context: common.UIAbilityContext, path: string): Promise<void> {
-    const extension = ImageActions.extensionOf(path);
-    const uri = fileUri.getUriFromPath(path);
+  static async saveToGallery(context: common.UIAbilityContext, path: string,
+    aiGenerated: boolean = false): Promise<void> {
+    const sourcePath = aiGenerated ? await ImageActions.watermarkedCopy(context, path) : path;
+    const extension = aiGenerated ? 'png' : ImageActions.extensionOf(path);
+    const uri = fileUri.getUriFromPath(sourcePath);
     const config: photoAccessHelper.PhotoCreationConfig = {
       title: `MNN_Chat_${Date.now()}`,
       fileNameExtension: extension,
@@ -23,16 +27,18 @@ export class ImageActions {
     if (targets.length === 0) {
       throw new Error(tr('未选择保存位置'));
     }
-    ImageActions.copyFile(path, targets[0]);
+    ImageActions.copyFile(sourcePath, targets[0]);
   }
 
-  static async share(context: common.UIAbilityContext, path: string): Promise<void> {
-    const extension = ImageActions.extensionOf(path);
+  static async share(context: common.UIAbilityContext, path: string,
+    aiGenerated: boolean = false): Promise<void> {
+    const sourcePath = aiGenerated ? await ImageActions.watermarkedCopy(context, path) : path;
+    const extension = aiGenerated ? 'png' : ImageActions.extensionOf(path);
     const record: systemShare.SharedRecord = {
       utd: extension === 'png' ? uniformTypeDescriptor.UniformDataType.PNG :
         (extension === 'jpg' ? uniformTypeDescriptor.UniformDataType.JPEG :
           uniformTypeDescriptor.UniformDataType.IMAGE),
-      uri: fileUri.getUriFromPath(path),
+      uri: fileUri.getUriFromPath(sourcePath),
       title: path.substring(path.lastIndexOf('/') + 1)
     };
     const controller = new systemShare.ShareController(new systemShare.SharedData(record));
@@ -40,6 +46,50 @@ export class ImageActions {
       selectionMode: systemShare.SelectionMode.SINGLE,
       previewMode: systemShare.SharePreviewMode.DETAIL
     });
+  }
+
+  /** Renders the source image plus a visible "AI 生成" badge into a cached PNG copy. */
+  private static async watermarkedCopy(context: common.UIAbilityContext, path: string): Promise<string> {
+    const source = image.createImageSource(path);
+    const info = await source.getImageInfo();
+    const pixelMap = await source.createPixelMap();
+    const width = info.size.width;
+    const height = info.size.height;
+    const canvas = new OffscreenCanvas(width, height);
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(pixelMap, 0, 0);
+    const fontSize = Math.max(18, Math.round(width / 28));
+    ctx.font = `${fontSize}px sans-serif`;
+    const label = tr('AI 生成');
+    const pad = Math.round(fontSize * 0.5);
+    const boxWidth = ctx.measureText(label).width + pad * 2;
+    const boxHeight = fontSize + pad * 2;
+    const x = width - boxWidth - pad;
+    const y = height - boxHeight - pad;
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(x, y, boxWidth, boxHeight);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, x + pad, y + boxHeight / 2);
+    const labeled = ctx.getPixelMap(0, 0, width, height);
+    const packer = image.createImagePacker();
+    const buffer = await packer.packing(labeled, { format: 'image/png', quality: 100 });
+    const directory = `${context.cacheDir}/ai_label`;
+    if (!fileIo.accessSync(directory)) {
+      fileIo.mkdirSync(directory);
+    }
+    const outPath = `${directory}/labeled_${Date.now()}.png`;
+    const file = fileIo.openSync(outPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+    try {
+      fileIo.writeSync(file.fd, buffer);
+    } finally {
+      fileIo.closeSync(file);
+    }
+    packer.release();
+    labeled.release();
+    pixelMap.release();
+    source.release();
+    return outPath;
   }
 
   private static extensionOf(path: string): string {

@@ -149,7 +149,6 @@ export class ModelRuntimeSettings {
 }
 
 export class MarketSources {
-  HuggingFace?: string;
   ModelScope?: string;
   Modelers?: string;
 }

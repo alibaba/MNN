@@ -27,8 +27,9 @@ export class AuthService {
     try {
       json = await SettingsStore.getInstance().getString(ACCOUNT_KEY, '');
     } catch (e) {
-      // SettingsStore may not be initialized yet on first launch; treat as signed out.
-      json = '';
+      // SettingsStore may not be initialized yet on first launch; stay unloaded so a
+      // later call retries instead of caching a false "signed out" state.
+      return undefined;
     }
     if (json) {
       try {

@@ -58,10 +58,10 @@ export struct MessageBubble {
   onToggleMetrics: () => void = () => {};
   onShare: (text: string) => void = () => {};
 
-  private openImage(path: string): void {
+  private openImage(path: string, aiGenerated: boolean): void {
     let controller: CustomDialogController | null = null;
     controller = new CustomDialogController({
-      builder: ImagePreviewDialog({ path: path }),
+      builder: ImagePreviewDialog({ path: path, aiGenerated: aiGenerated }),
       autoCancel: true,
       alignment: DialogAlignment.Center,
       customStyle: true,
@@ -126,13 +126,27 @@ export struct MessageBubble {
       FlexAlign.End : FlexAlign.Start }) {
       ForEach(this.message.attachments, (attachment: AttachmentRecord) => {
         if (attachment.mediaType === 'image') {
-          Image(`file://${attachment.localPath}`)
-            .width(92)
-            .height(92)
-            .objectFit(ImageFit.Cover)
-            .borderRadius(8)
-            .margin({ right: 6, bottom: 6 })
-            .onClick(() => this.openImage(attachment.localPath))
+          Stack({ alignContent: Alignment.BottomEnd }) {
+            Image(`file://${attachment.localPath}`)
+              .width(92)
+              .height(92)
+              .objectFit(ImageFit.Cover)
+              .borderRadius(8)
+            if (this.message.role !== MessageRole.USER) {
+              // Explicit AI-generated-content label (regulatory requirement).
+              Text(tr('AI 生成'))
+                .fontSize(9)
+                .fontColor(Color.White)
+                .padding({ left: 4, right: 4, top: 1, bottom: 1 })
+                .borderRadius(4)
+                .backgroundColor('rgba(0,0,0,0.55)')
+                .margin({ right: 4, bottom: 4 })
+            }
+          }
+          .width(92)
+          .height(92)
+          .margin({ right: 6, bottom: 6 })
+          .onClick(() => this.openImage(attachment.localPath, this.message.role !== MessageRole.USER))
         } else {
           Row({ space: 8 }) {
             Text(attachment.mediaType === 'audio' ? `${tr('音频 · ')}${attachment.displayName}` :
@@ -224,6 +238,16 @@ export struct MessageBubble {
             Text(tr('未生成内容'))
               .fontSize(15)
               .fontColor($r('app.color.text_secondary'))
+          }
+          if (this.message.content || this.message.attachments.length > 0 ||
+            this.message.state === GenerationState.GENERATING) {
+            // Explicit AI-generated-content label (regulatory requirement).
+            Text(tr('AI 生成'))
+              .fontSize(10)
+              .fontColor($r('app.color.text_tertiary'))
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(4)
+              .backgroundColor($r('app.color.surface_muted'))
           }
           if (this.showMetrics) {
             MetricsPanel({ metrics: this.message.metrics, state: this.message.state })

@@ -1,7 +1,6 @@
 import { tr } from '../../services/I18n';
 import { common, Want } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
-import { http } from '@kit.NetworkKit';
 import pasteboard from '@ohos.pasteboard';
 import bundleManager from '@ohos.bundle.bundleManager';
 import { ModelRepository } from '../../data/ModelRepository';
@@ -29,7 +28,6 @@ import { MarketAuth } from '../../services/MarketAuth';
 import { privacyPolicyText } from '../../services/PrivacyPolicy';
 import { StorageEntry, StorageService, StorageSnapshot } from '../../services/StorageService';
 import {
-  PROVIDER_HUGGING_FACE,
   PROVIDER_MODEL_SCOPE,
   PROVIDER_MODELERS
 } from '../../services/ProviderAdapters';
@@ -44,16 +42,15 @@ import {
 } from '../../services/SettingsStore';
 
 class MarketTokenForm {
-  huggingFace: string = '';
   modelScope: string = '';
   modelers: string = '';
 }
 
-interface GitHubReleaseDoc {
-  tag_name?: string;
-  name?: string;
-  html_url?: string;
+interface SettingTitleParam {
+  title: string;
+  value: string;
 }
+
 
 @Component
 export struct SettingsPage {
@@ -63,7 +60,7 @@ export struct SettingsPage {
   onOpenApi: () => void = () => {};
   onOpenDebug: () => void = () => {};
   @State private modelName: string = '';
-  @State private settings: ModelRuntimeSettings = new ModelRuntimeSettings();
+  @Watch('onSettingsEdited') @State private settings: ModelRuntimeSettings = new ModelRuntimeSettings();
   @State private status: string = '';
   @State private error: string = '';
   @State private busy: boolean = false;
@@ -82,6 +79,8 @@ export struct SettingsPage {
   @State private defaultProvider: string = PROVIDER_MODEL_SCOPE;
   @State private apiRunning: boolean = false;
   private loadSequence: number = 0;
+  private settingsWatchSuppressed: boolean = false;
+  private autoSaveTimerId: number = -1;
 
   private refreshAccount(): void {
     AuthService.load().then((acc) => {
@@ -128,7 +127,8 @@ export struct SettingsPage {
       this.error = error.message;
     });
     SettingsStore.getInstance().getString(APP_DEFAULT_PROVIDER_KEY, PROVIDER_MODEL_SCOPE).then((value: string) => {
-      this.defaultProvider = value || PROVIDER_MODEL_SCOPE;
+      // Older installs may persist the retired overseas source; fall back to ModelScope.
+      this.defaultProvider = value && value !== 'HuggingFace' ? value : PROVIDER_MODEL_SCOPE;
     }).catch((error: Error) => {
       this.error = error.message;
     });
@@ -148,7 +148,6 @@ export struct SettingsPage {
 
   private copyTokens(): MarketTokenForm {
     const next = new MarketTokenForm();
-    next.huggingFace = this.tokens.huggingFace;
     next.modelScope = this.tokens.modelScope;
     next.modelers = this.tokens.modelers;
     return next;
@@ -156,14 +155,12 @@ export struct SettingsPage {
 
   private loadTokens(): void {
     Promise.all([
-      MarketAuth.getToken(PROVIDER_HUGGING_FACE),
       MarketAuth.getToken(PROVIDER_MODEL_SCOPE),
       MarketAuth.getToken(PROVIDER_MODELERS)
     ]).then((values: string[]) => {
       const next = new MarketTokenForm();
-      next.huggingFace = values[0];
-      next.modelScope = values[1];
-      next.modelers = values[2];
+      next.modelScope = values[0];
+      next.modelers = values[1];
       this.tokens = next;
     }).catch((error: Error) => {
       this.error = error.message;
@@ -172,7 +169,6 @@ export struct SettingsPage {
 
   private saveTokens(): void {
     Promise.all([
-      MarketAuth.saveToken(PROVIDER_HUGGING_FACE, this.tokens.huggingFace),
       MarketAuth.saveToken(PROVIDER_MODEL_SCOPE, this.tokens.modelScope),
       MarketAuth.saveToken(PROVIDER_MODELERS, this.tokens.modelers)
     ]).then(() => {
@@ -200,31 +196,26 @@ export struct SettingsPage {
   }
 
   private checkForUpdate(): void {
-    // Mirrors Android's update check: query the latest GitHub release and compare tags.
-    const request = http.createHttp();
-    request.request('https://api.github.com/repos/alibaba/MNN/releases/latest', {
-      method: http.RequestMethod.GET,
-      header: { 'Accept': 'application/vnd.github+json', 'User-Agent': 'MNNChat-Harmony' },
-      connectTimeout: 10000,
-      readTimeout: 10000
-    }).then((response: http.HttpResponse) => {
-      request.destroy();
-      if (response.responseCode === 200 && typeof response.result === 'string') {
-        const doc = JSON.parse(response.result) as GitHubReleaseDoc;
-        const tag = doc.tag_name || '';
-        const current = this.appVersion;
-        const message = tag ?
-          `${tr('仓库最新发布 ')}${tag}\n${tr('当前版本 ')}${current}\n\n` +
-          tr('鸿蒙客户端随 MNN 仓库一起发布，请到 GitHub Releases 查看最新版本与更新说明。') :
-          `${tr('当前版本 ')}${current}\n\n` +
-          tr('鸿蒙客户端随 MNN 仓库一起发布，请到 GitHub Releases 查看最新版本与更新说明。');
-        this.showUpdateDialog(message);
-      } else {
-        this.showUpdateDialog(tr('检查更新失败，请稍后重试'));
-      }
-    }).catch(() => {
-      request.destroy();
-      this.showUpdateDialog(tr('检查更新失败，请稍后重试'));
+    // Releases are delivered through AppGallery, so the check never depends on a
+    // network probe (GitHub is unreachable on many domestic networks).
+    const message = `${tr('当前版本 ')}${this.appVersion}\n\n` +
+      tr('新版本通过华为应用市场分发，请前往应用市场检查更新。');
+    this.showUpdateDialog(message);
+  }
+
+  private openAppGallery(): void {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    let bundleName = 'com.alibaba.mnn.chat';
+    try {
+      bundleName = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).name;
+    } catch (error) {
+    }
+    const want: Want = {
+      action: 'ohos.want.action.appdetail',
+      uri: `store://appgallery.huawei.com/app/detail?id=${bundleName}`
+    };
+    context.startAbility(want).catch(() => {
+      this.openWebPage(`https://appgallery.huawei.com/app/detail?id=${bundleName}`);
     });
   }
 
@@ -283,8 +274,8 @@ export struct SettingsPage {
       title: tr('检查更新'),
       message: message,
       primaryButton: {
-        value: tr('打开 Releases'),
-        action: () => this.openWebPage('https://github.com/alibaba/MNN/releases')
+        value: tr('打开应用市场'),
+        action: () => this.openAppGallery()
       },
       secondaryButton: {
         value: tr('关闭'),
@@ -429,7 +420,9 @@ export struct SettingsPage {
       }
       this.modelName = modelName;
       this.isDiffusion = capabilities.diffusion;
+      this.settingsWatchSuppressed = true;
       this.settings = settings;
+      this.settingsWatchSuppressed = false;
       this.status = '';
       this.error = '';
     }).catch((error: Error) => {
@@ -489,13 +482,52 @@ export struct SettingsPage {
   }
 
   private save(): void {
+    this.clearAutoSaveTimer();
+    this.persistSettings(tr('设置已保存，将在下次生成前应用'));
+  }
+
+  /** Every edit auto-persists (debounced) so changes survive leaving the page. */
+  private onSettingsEdited(): void {
+    if (this.settingsWatchSuppressed) {
+      return;
+    }
+    this.clearAutoSaveTimer();
+    this.autoSaveTimerId = setTimeout(() => {
+      this.autoSaveTimerId = -1;
+      this.persistSettings(tr('设置已自动保存，将在下次生成前应用'));
+    }, 600);
+  }
+
+  private clearAutoSaveTimer(): void {
+    if (this.autoSaveTimerId >= 0) {
+      clearTimeout(this.autoSaveTimerId);
+      this.autoSaveTimerId = -1;
+    }
+  }
+
+  aboutToDisappear(): void {
+    if (this.autoSaveTimerId >= 0) {
+      this.clearAutoSaveTimer();
+      this.persistSettings(tr('设置已自动保存，将在下次生成前应用'));
+    }
+  }
+
+  private persistSettings(message: string): void {
+    if (!this.activeModelId) {
+      return;
+    }
     if (this.busy) {
+      // A previous write is still in flight; retry shortly so the edit is not lost.
+      this.autoSaveTimerId = setTimeout(() => {
+        this.autoSaveTimerId = -1;
+        this.persistSettings(message);
+      }, 200);
       return;
     }
     this.busy = true;
     SettingsStore.getInstance().putModelRuntimeSettings(this.activeModelId, this.settings).then((revision: number) => {
       this.settingsRevision = revision;
-      this.status = tr('设置已保存，将在下次生成前应用');
+      this.status = message;
       this.error = '';
     }).catch((error: Error) => {
       this.error = error.message;
@@ -592,14 +624,16 @@ export struct SettingsPage {
     return mode === 1 ? 2 : 1;
   }
 
+  // By-reference object param: by-value @Builder params never refresh on state change,
+  // which froze the displayed numbers while sliders moved (AppGallery review finding).
   @Builder
-  private settingTitle(title: string, value: string) {
+  private settingTitle($$: SettingTitleParam) {
     Row() {
-      Text(title)
+      Text($$.title)
         .fontSize(15)
         .fontWeight(FontWeight.Medium)
         .layoutWeight(1)
-      Text(value)
+      Text($$.value)
         .fontSize(13)
         .fontColor($r('app.color.text_secondary'))
     }
@@ -825,7 +859,7 @@ export struct SettingsPage {
 
           if (!this.isDiffusion) {
           Column({ space: 8 }) {
-            this.settingTitle(tr('后端'), this.settings.backendType === RuntimeBackendType.OPENCL ? 'OpenCL' : 'CPU')
+            this.settingTitle({ title: tr('后端'), value: this.settings.backendType === RuntimeBackendType.OPENCL ? 'OpenCL' : 'CPU' })
             Select([
               { value: 'CPU' },
               { value: 'OpenCL' }
@@ -843,7 +877,7 @@ export struct SettingsPage {
           .borderRadius(12)
 
           Column({ space: 8 }) {
-            this.settingTitle(tr('线程数'), this.settings.threadNum.toString())
+            this.settingTitle({ title: tr('线程数'), value: this.settings.threadNum.toString() })
             Slider({ value: this.settings.threadNum, min: 1, max: 16, step: 1 })
               .onChange((value: number) => {
                 const next = this.copySettings();
@@ -857,7 +891,7 @@ export struct SettingsPage {
           .borderRadius(12)
 
           Column({ space: 8 }) {
-            this.settingTitle(tr('精度'), this.settings.precision)
+            this.settingTitle({ title: tr('精度'), value: this.settings.precision })
             Select([
               { value: tr('低精度') },
               { value: tr('标准精度') },
@@ -878,7 +912,7 @@ export struct SettingsPage {
           .borderRadius(12)
 
           Column({ space: 8 }) {
-            this.settingTitle(tr('内存模式'), this.settings.memory)
+            this.settingTitle({ title: tr('内存模式'), value: this.settings.memory })
             Select([
               { value: tr('低内存') },
               { value: tr('标准') },
@@ -947,7 +981,7 @@ export struct SettingsPage {
           .borderRadius(12)
 
           Column({ space: 8 }) {
-            this.settingTitle(tr('最大生成 Token'), this.settings.maxTokens.toString())
+            this.settingTitle({ title: tr('最大生成 Token'), value: this.settings.maxTokens.toString() })
             Slider({ value: this.settings.maxTokens, min: 64, max: 2048, step: 64 })
               .onChange((value: number) => {
                 const next = this.copySettings();
@@ -961,7 +995,7 @@ export struct SettingsPage {
           .borderRadius(12)
 
           Column({ space: 8 }) {
-            this.settingTitle(tr('采样器'), this.settings.samplerType)
+            this.settingTitle({ title: tr('采样器'), value: this.settings.samplerType })
             Select([
               { value: tr('混合采样') },
               { value: tr('贪心') },
@@ -991,7 +1025,7 @@ export struct SettingsPage {
           .borderRadius(12)
 
           Column({ space: 8 }) {
-            this.settingTitle('Temperature', this.settings.temperature.toFixed(2))
+            this.settingTitle({ title: 'Temperature', value: this.settings.temperature.toFixed(2) })
             Slider({ value: this.settings.temperature, min: 0.05, max: 2, step: 0.05 })
               .enabled(this.settings.samplerType !== RuntimeSamplerType.GREEDY &&
                 this.settings.samplerType !== RuntimeSamplerType.TOP_K &&
@@ -1001,7 +1035,7 @@ export struct SettingsPage {
                 next.temperature = value;
                 this.settings = next;
               })
-            this.settingTitle('Top-P', this.settings.topP.toFixed(2))
+            this.settingTitle({ title: 'Top-P', value: this.settings.topP.toFixed(2) })
             Slider({ value: this.settings.topP, min: 0, max: 1, step: 0.05 })
               .enabled(this.settings.samplerType === RuntimeSamplerType.MIXED ||
                 this.settings.samplerType === RuntimeSamplerType.TOP_P)
@@ -1010,7 +1044,7 @@ export struct SettingsPage {
                 next.topP = value;
                 this.settings = next;
               })
-            this.settingTitle('Top-K', this.settings.topK.toString())
+            this.settingTitle({ title: 'Top-K', value: this.settings.topK.toString() })
             Slider({ value: this.settings.topK, min: 1, max: 200, step: 1 })
               .enabled(this.settings.samplerType === RuntimeSamplerType.MIXED ||
                 this.settings.samplerType === RuntimeSamplerType.TOP_K)
@@ -1019,7 +1053,7 @@ export struct SettingsPage {
                 next.topK = Math.round(value);
                 this.settings = next;
               })
-            this.settingTitle('Min-P', this.settings.minP.toFixed(2))
+            this.settingTitle({ title: 'Min-P', value: this.settings.minP.toFixed(2) })
             Slider({ value: this.settings.minP, min: 0, max: 1, step: 0.01 })
               .enabled(this.settings.samplerType === RuntimeSamplerType.MIXED)
               .onChange((value: number) => {
@@ -1027,7 +1061,7 @@ export struct SettingsPage {
                 next.minP = value;
                 this.settings = next;
               })
-            this.settingTitle('TFS-Z', this.settings.tfsZ.toFixed(2))
+            this.settingTitle({ title: 'TFS-Z', value: this.settings.tfsZ.toFixed(2) })
             Slider({ value: this.settings.tfsZ, min: 0, max: 1, step: 0.01 })
               .enabled(this.settings.samplerType === RuntimeSamplerType.MIXED)
               .onChange((value: number) => {
@@ -1035,7 +1069,7 @@ export struct SettingsPage {
                 next.tfsZ = value;
                 this.settings = next;
               })
-            this.settingTitle('Typical', this.settings.typical.toFixed(2))
+            this.settingTitle({ title: 'Typical', value: this.settings.typical.toFixed(2) })
             Slider({ value: this.settings.typical, min: 0, max: 1, step: 0.01 })
               .enabled(this.settings.samplerType === RuntimeSamplerType.MIXED)
               .onChange((value: number) => {
@@ -1043,7 +1077,7 @@ export struct SettingsPage {
                 next.typical = value;
                 this.settings = next;
               })
-            this.settingTitle(tr('重复惩罚'), this.settings.penalty.toFixed(2))
+            this.settingTitle({ title: tr('重复惩罚'), value: this.settings.penalty.toFixed(2) })
             Slider({ value: this.settings.penalty, min: 1, max: 2, step: 0.01 })
               .enabled(this.settings.samplerType === RuntimeSamplerType.PENALTY)
               .onChange((value: number) => {
@@ -1051,7 +1085,7 @@ export struct SettingsPage {
                 next.penalty = value;
                 this.settings = next;
               })
-            this.settingTitle('N-Gram', this.settings.nGram.toString())
+            this.settingTitle({ title: 'N-Gram', value: this.settings.nGram.toString() })
             Slider({ value: this.settings.nGram, min: 0, max: 16, step: 1 })
               .enabled(this.settings.samplerType === RuntimeSamplerType.PENALTY)
               .onChange((value: number) => {
@@ -1059,7 +1093,7 @@ export struct SettingsPage {
                 next.nGram = Math.round(value);
                 this.settings = next;
               })
-            this.settingTitle('N-Gram Factor', this.settings.nGramFactor.toFixed(2))
+            this.settingTitle({ title: 'N-Gram Factor', value: this.settings.nGramFactor.toFixed(2) })
             Slider({ value: this.settings.nGramFactor, min: 0, max: 2, step: 0.01 })
               .enabled(this.settings.samplerType === RuntimeSamplerType.PENALTY)
               .onChange((value: number) => {
@@ -1103,13 +1137,6 @@ export struct SettingsPage {
               .lineHeight(17)
               .fontColor($r('app.color.text_tertiary'))
               .width('100%')
-            TextInput({ text: this.tokens.huggingFace, placeholder: 'HuggingFace token（hf_…）' })
-              .type(InputType.Password)
-              .onChange((value: string) => {
-                const next = this.copyTokens();
-                next.huggingFace = value;
-                this.tokens = next;
-              })
             TextInput({ text: this.tokens.modelScope, placeholder: 'ModelScope access token' })
               .type(InputType.Password)
               .onChange((value: string) => {
@@ -1162,7 +1189,7 @@ export struct SettingsPage {
               Text(tr('默认下载源'))
                 .fontSize(15)
                 .layoutWeight(1)
-              ForEach([PROVIDER_MODEL_SCOPE, PROVIDER_HUGGING_FACE, PROVIDER_MODELERS], (provider: string) => {
+              ForEach([PROVIDER_MODEL_SCOPE, PROVIDER_MODELERS], (provider: string) => {
                 Button(provider)
                   .height(30)
                   .fontSize(11)
@@ -1228,7 +1255,7 @@ export struct SettingsPage {
                   .fontSize(13)
                   .fontColor($r('app.color.text_body'))
                   .width('100%')
-                Text(tr('提供 OpenAI 兼容接口；在控制台启动服务、查看地址与请求日志'))
+                Text(tr('提供本地对话接口；在控制台启动服务、查看地址与请求日志'))
                   .fontSize(11)
                   .lineHeight(17)
                   .fontColor($r('app.color.text_tertiary'))
