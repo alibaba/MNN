@@ -549,6 +549,8 @@ export struct ChatPage {
     this.modelLoading = true;
     this.error = '';
     this.isModelReady = false;
+    // Drop any residual TextArea focus so the IME cannot keep feeding a disabled input.
+    this.getUIContext().getFocusController().clearFocus();
     this.modelCapabilities = new ModelCapabilities();
     this.modelStatus = tr('正在加载模型');
     try {
@@ -912,7 +914,11 @@ export struct ChatPage {
   private async runInference(onDone?: (answer: string) => void): Promise<void> {
     const input = this.prompt.trim();
     const attachments = this.pendingAttachments.slice();
-    if ((!input && attachments.length === 0) || !this.isModelReady || this.isGenerating || !this.currentSessionId) {
+    if (!this.isModelReady) {
+      promptAction.showToast({ message: tr('模型加载中，请稍候再提交') });
+      return;
+    }
+    if ((!input && attachments.length === 0) || this.isGenerating || !this.currentSessionId) {
       return;
     }
     // AppGallery compliance: real-identity (Huawei account) verification is required
@@ -1772,6 +1778,25 @@ export struct ChatPage {
           .width('100%')
         }
 
+        if (!this.isModelReady) {
+          // Unmissable loading prompt right above the composer (the top status line alone
+          // is easy to miss while the list is scrolled to the bottom).
+          Row({ space: 8 }) {
+            LoadingProgress()
+              .width(16)
+              .height(16)
+              .color($r('app.color.brand'))
+            Text(`${this.activeModelName || this.activeModelId} · ${this.modelStatus}`)
+              .fontSize(12)
+              .fontColor($r('app.color.text_secondary'))
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .width('100%')
+          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+        }
+
         // Android-style composer: rounded surface card holding the input, with the thinking
         // pill toggle and a circular send/stop button on its bottom row.
         Column({ space: 4 }) {
@@ -1900,11 +1925,13 @@ export struct ChatPage {
             .borderRadius(22)
             .backgroundColor($r('app.color.surface'))
             .border({ width: 2, color: $r('app.color.text_primary') })
-            .enabled(this.isGenerating ||
-              (this.isModelReady && (this.prompt.trim().length > 0 || this.pendingAttachments.length > 0)))
+            .opacity(this.isModelReady || this.isGenerating ? 1 : 0.45)
             .onClick(() => {
               if (this.isGenerating) {
                 this.stopGeneration();
+              } else if (!this.isModelReady) {
+                // Explicit feedback instead of a silently dead button while loading.
+                promptAction.showToast({ message: tr('模型加载中，请稍候再提交') });
               } else {
                 this.runInference().catch((error: Error) => {
                   this.error = error.message;

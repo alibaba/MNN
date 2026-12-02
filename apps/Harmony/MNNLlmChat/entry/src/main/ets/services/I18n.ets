@@ -497,6 +497,7 @@ const ENGLISH: Record<string, string> = {
   '内容由 AI 生成，仅供参考': 'Content is AI-generated; for reference only.',
   '内容由 AI 生成，仅供参考；仅在设备本地处理': 'Content is AI-generated, for reference only; processed on-device.',
   '排行榜服务暂不可用': 'Leaderboard service is temporarily unavailable',
+  '模型加载中，请稍候再提交': 'Model is loading; please submit again shortly.',
 };
 
 export class I18n {
