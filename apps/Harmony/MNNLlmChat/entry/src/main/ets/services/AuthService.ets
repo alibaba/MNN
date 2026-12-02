@@ -4,6 +4,7 @@
 // The identity is stored locally only; no server is involved.
 import { authentication } from '@kit.AccountKit';
 import { common } from '@kit.AbilityKit';
+import { util } from '@kit.ArkTS';
 import { SettingsStore } from './SettingsStore';
 
 const ACCOUNT_KEY = 'hw_account_identity';
@@ -51,7 +52,7 @@ export class AuthService {
     const request = provider.createAuthorizationWithHuaweiIDRequest();
     request.scopes = ['openid', 'profile'];
     request.forceAuthorization = true;
-    request.state = 'mnn-llm-chat';
+    request.state = util.generateRandomUUID();
     const controller = new authentication.AuthenticationController(context);
     const response = await controller.executeRequest(request) as authentication.AuthorizationWithHuaweiIDResponse;
     const unionID = response.data?.unionID ?? '';

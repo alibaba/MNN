@@ -16,7 +16,7 @@
         // client_id from AppGallery Connect for this bundle name, and enable the
         // Account Kit capability in AGC before release.
         "name": "client_id",
-        "value": ""
+        "value": "6917621511738412495"
       }
     ],
     "requestPermissions": [
