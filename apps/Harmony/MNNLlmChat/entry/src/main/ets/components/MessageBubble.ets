@@ -106,7 +106,11 @@ export struct MessageBubble {
   private messageMenu() {
     Menu() {
       MenuItem({ content: tr('复制文本') })
-        .onClick(() => this.copyText(this.message.content || this.message.rawContent, tr('文本')))
+        .onClick(() => {
+          const text = this.message.content || this.message.rawContent;
+          // Copied AI text must carry the explicit label too (export/copy rule).
+          this.copyText(this.message.role === MessageRole.USER ? text : `【${tr('AI 生成')}】${text}`, tr('文本'));
+        })
       if (this.message.role === MessageRole.USER) {
         if (this.message.attachments.some((attachment: AttachmentRecord) =>
           attachment.mediaType === 'audio')) {
