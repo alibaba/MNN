@@ -50,7 +50,9 @@ export class AuthService {
   static async login(context: common.UIAbilityContext): Promise<HuaweiAccount> {
     const provider = new authentication.HuaweiIDProvider();
     const request = provider.createAuthorizationWithHuaweiIDRequest();
-    request.scopes = ['openid', 'profile'];
+    // openid only: real-identity proof needs just the account identifier; the
+    // profile scope would force the user to set a Huawei avatar/nickname first.
+    request.scopes = ['openid'];
     request.forceAuthorization = true;
     request.state = util.generateRandomUUID();
     const controller = new authentication.AuthenticationController(context);
