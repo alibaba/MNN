@@ -111,6 +111,7 @@ extern void MNNSiLuLowp_RVV(float* dst, const float* src, size_t dataSize);
 namespace MNN {
 void MNNRvvInitializeFastPathFunctions(CoreFunctions* core);
 #ifdef MNN_USE_TORQ_TILE
+void MNNTorqTilePackForMatMulB(float* dst, const float* src, size_t h, size_t kernelsize, size_t ic, bool transpose);
 MNNBinaryExecute MNNTorqTileSelectBinaryFunctionForFloat(int opType);
 #endif
 }
@@ -5435,6 +5436,7 @@ void MNNCoreFunctionInit() {
 
         MNNRvvInitializeFastPathFunctions(gCoreFunction);
 #ifdef MNN_USE_TORQ_TILE
+        gCoreFunction->MNNPackForMatMul_B = MNNTorqTilePackForMatMulB;
         gCoreFunction->MNNSelectBinaryFunctionForFloat = MNNTorqTileSelectBinaryFunctionForFloat;
 #endif
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE

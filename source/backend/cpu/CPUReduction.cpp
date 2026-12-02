@@ -7,6 +7,9 @@
 //
 
 #include "backend/cpu/CPUReduction.hpp"
+#ifdef MNN_USE_TORQ_TILE
+#include "backend/cpu/riscv/xuantie/torq-tile/MNNTorqTileOps.hpp"
+#endif
 #include "backend/cpu/compute/CommonOptFunction.h"
 #include "backend/cpu/compute/ConvOpt.h"
 #include "core/Concurrency.h"
@@ -72,10 +75,21 @@ public:
 protected:
     virtual void onReduce(const float* src, float* dst, int inside, int outside, int axisSize) const override {
         auto numberThread = ((CPUBackend*)backend())->threadNumber();
+#ifdef MNN_USE_TORQ_TILE
+        const auto core = static_cast<CPUBackend*>(backend())->functions();
+        const bool useTorq =
+            core->supportRVV && core->bytes == sizeof(float) && src != dst && axisSize > 0 && inside > 1;
+#endif
         MNN_CONCURRENCY_BEGIN(tId, numberThread) {
             for (int oi = tId; oi < outside; oi+=numberThread) {
                 auto srcOutSide = src + oi * axisSize * inside;
                 auto dstOutSide = dst + oi * inside;
+#ifdef MNN_USE_TORQ_TILE
+                if (useTorq) {
+                    MNNTorqTileReduceColumns(srcOutSide, dstOutSide, inside, axisSize, true);
+                    continue;
+                }
+#endif
                 if (inside % 4 == 0) {
                     ::memcpy(dstOutSide, srcOutSide, inside * sizeof(float));
                     for (int a = 1; a < axisSize; ++a) {
@@ -130,10 +144,20 @@ protected:
     virtual void onReduce(const float* src, float* dst, int inside, int outside, int axisSize) const override {
         auto numberThread = ((CPUBackend*)backend())->threadNumber();
         auto core = static_cast<CPUBackend*>(backend())->functions();
+#ifdef MNN_USE_TORQ_TILE
+        const bool useTorq =
+            core->supportRVV && core->bytes == sizeof(float) && src != dst && axisSize > 0 && inside > 1;
+#endif
         MNN_CONCURRENCY_BEGIN(tId, numberThread) {
             for (int oi = tId; oi < outside; oi+=numberThread) {
                 auto srcOutSide = src + oi * axisSize * inside;
                 auto dstOutSide = dst + oi * inside;
+#ifdef MNN_USE_TORQ_TILE
+                if (useTorq) {
+                    MNNTorqTileReduceColumns(srcOutSide, dstOutSide, inside, axisSize, false);
+                    continue;
+                }
+#endif
                 if (inside == 1) {
                     float summer = 0.0f;
                     core->MNNAccumulateSequenceNumber(&summer, srcOutSide, axisSize);
