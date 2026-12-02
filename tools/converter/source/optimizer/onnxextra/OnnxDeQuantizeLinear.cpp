@@ -81,6 +81,16 @@ public:
                 return output->expr().first;
             }
         }
+        // Non-constant 8-bit input: Int8ToFloat expects NC4HW4-packed data, but
+        // graph inputs and outputs of Gather/Concat/Reshape are row-major, so the
+        // kernel reads the right values in the wrong positions. Compute the
+        // dequantization element-wise instead, as the constant path does. (#5212)
+        if (input->getInfo() && input->getInfo()->type.bits == 8 && input->readMap<int8_t>() == nullptr) {
+            auto floatinput = _Cast<float>(input);
+            auto output = (floatinput - zeropoint) * scale;
+            output->expr().first->setName(expr->name());
+            return output->expr().first;
+        }
         auto offset = _Const(0.f);
         if (dataType == halide_type_uint) {
             offset = _Const(128.f);
@@ -90,6 +100,19 @@ public:
 
         if (input->getInfo() && input->getInfo()->dim.size() == 4 &&
             input->readMap<int8_t>() != nullptr) { // convolution weight
+            // Per-tensor (scalar) scale: the weight is a constant, so dequantize
+            // it element-wise to a float constant in the original [oc,ic,kx,ky]
+            // layout. Do not lower it to Int8ToFloat: that op expects
+            // NC4HW4-packed data, and the permute to [ic,oc,kx,ky] that
+            // Int8ToFloat used to need makes ConstantFolding emit the folded
+            // weight with the permuted shape, so Conv reads the weight in the
+            // wrong order (only oc=0 is right). (#5212)
+            if (scale->getInfo() && scale->getInfo()->size == 1) {
+                auto floatinput = _Cast<float>(input);
+                auto output = (floatinput - zeropoint) * scale;
+                output->expr().first->setName(expr->name());
+                return output->expr().first;
+            }
             auto shape_ = input->getInfo()->dim;
             int size = scale->getInfo()->dim[0];
             // [oc,ic,kx,ky] -> [ic,oc,kx,ky]
