@@ -268,6 +268,7 @@ export struct ChatPage {
     if (!session) {
       throw new Error(tr('会话不存在'));
     }
+    await GenerationCoordinator.getInstance().resetSession();
     const records = await ChatRepository.getInstance().getMessages(sessionId);
     const restored: ChatMessageView[] = [];
     for (let index = 0; index < records.length; index++) {
@@ -521,6 +522,9 @@ export struct ChatPage {
     );
     this.currentSessionId = session.id;
     this.requestedSessionId = session.id;
+    // The native session is a singleton: without an explicit reset the previous
+    // conversation's KV cache / cached prompt would leak into the new one.
+    await GenerationCoordinator.getInstance().resetSession();
     this.messages = [new ChatMessageView(
       this.nextMessageId++, greeting.id, greeting.role, greeting.displayContent, greeting.state
     )];
