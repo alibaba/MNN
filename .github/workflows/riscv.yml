@@ -1,0 +1,73 @@
+name: RISC-V CPU
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_jobs:
+        description: Parallel compiler jobs on the RISC-V board
+        type: choice
+        default: '8'
+        options: ['4', '6', '8']
+  push:
+    branches: [master, 'feature/riscv-*']
+    paths:
+      - '.github/workflows/riscv.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - '3rd_party/**'
+      - 'include/**'
+      - 'schema/current/**'
+      - 'source/**'
+      - 'express/**'
+      - 'test/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: riscv64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rvv:
+    name: riscv64 / RVV
+    if: github.repository == 'alibaba/MNN'
+    runs-on: [self-hosted, linux, riscv64, mnn-riscv]
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build CPU tests
+        env:
+          BUILD_JOBS: ${{ inputs.build_jobs || '8' }}
+        run: |
+          test "$(uname -m)" = riscv64
+          echo "Building on $(nproc) CPUs with $BUILD_JOBS parallel jobs"
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMNN_BUILD_TEST=ON \
+            -DMNN_BUILD_SHARED_LIBS=OFF \
+            -DMNN_USE_RVV=ON \
+            -DMNN_RVV_SPACEMIT_IME2=OFF \
+            -DMNN_LOW_MEMORY=ON
+          cmake --build build --target run_test.out --parallel "$BUILD_JOBS"
+
+      - name: Run RVV kernel and operator tests
+        working-directory: build
+        run: |
+          set -euo pipefail
+          run_suite() {
+            local filter=$1 marker=$2 log="${1//\//_}.log"
+            ./run_test.out "$filter" 0 1 2 | tee "$log"
+            # Empty filters and some scalar fallbacks can return success.
+            grep -Eq '^TEST_CASE=.*"failed":0,"passed":[1-9][0-9]*}' "$log"
+            grep -Eq "$marker" "$log"
+          }
+          run_suite backend/cpu/rvv/ 'RVV image-process: .*cases passed \(supportRVV=1\)'
+          run_suite op/matmul 'E=1 GEMV dispatch: .*cases passed, RVV=1'
+          run_suite op/unary/abs 'RVV abs-max: .*comparisons per worker passed, RVV=1'
