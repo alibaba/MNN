@@ -2,6 +2,7 @@ import { tr } from './I18n';
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 import { audio } from '@kit.AudioKit';
 import { speechRecognizer } from '@kit.CoreSpeechKit';
+import { createAsrEngine } from './VoiceInputService';
 
 const MICROPHONE_PERMISSION: Permissions = 'ohos.permission.MICROPHONE';
 const SAMPLE_RATE: number = 16000;
@@ -78,7 +79,7 @@ export class VoiceChatService {
     if (permissionResult.authResults.length === 0 || permissionResult.authResults[0] !== 0) {
       throw new Error(tr('麦克风权限未授予'));
     }
-    const engine = await speechRecognizer.createEngine({ language: 'zh-CN', online: 1 });
+    const engine = await createAsrEngine();
     engine.setListener({
       onStart: (sessionId: string, eventMessage: string) => {
       },
