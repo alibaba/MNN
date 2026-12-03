@@ -411,7 +411,92 @@ public:
         return true;
     }
 };
+class SoftmaxInvalidAxisTest : public MNNTestCase {
+public:
+    virtual ~SoftmaxInvalidAxisTest() = default;
+    virtual bool run(int precision) {
+        auto runInvalidAxis = [&](const std::vector<int>& dims, int axis, bool useConstInput,
+                                  bool addAxisParam = true) {
+            std::unique_ptr<MNN::NetT> net(new MNN::NetT);
+            net->tensorName = {"input", "output"};
+
+            std::unique_ptr<MNN::OpT> srcOp(new MNN::OpT);
+            srcOp->name = "input";
+            srcOp->outputIndexes = {0};
+            if (useConstInput) {
+                srcOp->type = MNN::OpType_Const;
+                srcOp->main.type = MNN::OpParameter_Blob;
+                auto* blob = new MNN::BlobT;
+                blob->dataFormat = MNN::MNN_DATA_FORMAT_NCHW;
+                blob->dataType = MNN::DataType_DT_FLOAT;
+                blob->dims = dims;
+                int total = 1;
+                for (int d : dims) {
+                    total *= d;
+                }
+                blob->float32s.assign(total, 1.0f);
+                srcOp->main.value = blob;
+            } else {
+                srcOp->type = MNN::OpType_Input;
+                srcOp->main.type = MNN::OpParameter_Input;
+                auto* inputParam = new MNN::InputT;
+                inputParam->dims = dims;
+                inputParam->dtype = MNN::DataType_DT_FLOAT;
+                inputParam->dformat = MNN::MNN_DATA_FORMAT_NCHW;
+                srcOp->main.value = inputParam;
+            }
+            net->oplists.emplace_back(std::move(srcOp));
+
+            std::unique_ptr<MNN::OpT> softmaxOp(new MNN::OpT);
+            softmaxOp->type = MNN::OpType_Softmax;
+            softmaxOp->name = "softmax";
+            softmaxOp->inputIndexes = {0};
+            softmaxOp->outputIndexes = {1};
+            if (addAxisParam) {
+                softmaxOp->main.type = MNN::OpParameter_Axis;
+                auto* axisParam = new MNN::AxisT;
+                axisParam->axis = axis;
+                softmaxOp->main.value = axisParam;
+            }
+            net->oplists.emplace_back(std::move(softmaxOp));
+
+            flatbuffers::FlatBufferBuilder builder(256);
+            builder.Finish(MNN::Net::Pack(builder, net.get()));
+            std::unique_ptr<MNN::Interpreter, void (*)(MNN::Interpreter*)> interp(
+                MNN::Interpreter::createFromBuffer(builder.GetBufferPointer(), builder.GetSize()),
+                MNN::Interpreter::destroy);
+            if (!interp) {
+                return false;
+            }
+            MNN::BackendConfig backendConfig;
+            backendConfig.precision = (MNN::BackendConfig::PrecisionMode)precision;
+            MNN::ScheduleConfig config;
+            config.type = MNN_FORWARD_CPU;
+            config.backendConfig = &backendConfig;
+            MNN::Session* session = interp->createSession(config);
+            if (session == nullptr) {
+                return true;
+            }
+            MNN::ErrorCode rc = interp->runSession(session);
+            interp->releaseSession(session);
+            return rc != MNN::NO_ERROR;
+        };
+
+        // Const-folded Softmax (GeometryComputerUtils path) with out-of-range positive and negative axes.
+        MNNTEST_ASSERT(runInvalidAxis({1, 4}, 4, true));
+        MNNTEST_ASSERT(runInvalidAxis({1, 4}, -3, true));
+        // Runtime Softmax (Pipeline resize path) with out-of-range axes and 0-D scalar input.
+        MNNTEST_ASSERT(runInvalidAxis({1, 4}, 2, false));
+        MNNTEST_ASSERT(runInvalidAxis({1, 4}, -3, false));
+        MNNTEST_ASSERT(runInvalidAxis({}, 0, false));
+        // Softmax op missing its Axis parameter (CPUSoftmax::create null guard).
+        MNNTEST_ASSERT(runInvalidAxis({1, 4}, 0, true, false));
+        MNNTEST_ASSERT(runInvalidAxis({1, 4}, 0, false, false));
+        return true;
+    }
+};
 MNNTestSuiteRegister(SoftmaxTest, "op/softmax");
 MNNTestSuiteRegister(SoftmaxLargeImageTest, "op/softmax/largeImage");
 MNNTestSuiteRegister(SoftmaxResizeAxisTest, "op/softmax/resizeAxis");
+MNNTestSuiteRegister(SoftmaxInvalidAxisTest, "op/softmax/invalidAxis");
 MNNTestSuiteRegister(SoftmaxInt8Test, "op/softmaxInt8");
