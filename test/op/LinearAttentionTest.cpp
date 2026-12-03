@@ -243,7 +243,7 @@ static std::shared_ptr<Module> _makeLinearAttentionModule(
     int numKHeads, int numVHeads, int headKDim, int headVDim, bool useL2Norm,
     const std::string& attnType = "gated_delta_rule", bool forceOpenCLBuffer = false,
     bool gateFold = false, const std::vector<float>& gateCoef = std::vector<float>(),
-    const std::vector<float>& gateBias = std::vector<float>())
+    const std::vector<float>& gateBias = std::vector<float>(), int numThread = 1)
 {
     auto qkv      = _Input();
     auto gate     = _Input();
@@ -278,7 +278,7 @@ static std::shared_ptr<Module> _makeLinearAttentionModule(
     config.backendConfig = &bnConfig;
     config.numThread = forceOpenCLBuffer && status.forwardType == MNN_FORWARD_OPENCL
                            ? MNN_GPU_MEMORY_BUFFER | MNN_GPU_TUNING_WIDE
-                           : 1;
+                           : numThread;
 
     std::shared_ptr<Executor::RuntimeManager> rtmgr(Executor::RuntimeManager::createRuntimeManager(config));
     std::shared_ptr<Module> m(Module::load({}, {}, (uint8_t*)buffer.data(), buffer.size(), rtmgr));
@@ -3378,5 +3378,85 @@ public:
     }
 };
 MNNTestSuiteRegister(LinearAttentionC4ModelShapeTest, "op/linear_attention_c4_model_shape");
+
+// CPU prefill splits heads across threads; every other case here runs one thread. Output must not depend on the
+// thread count, including uneven splits, GQA, more threads than heads, batch 2, and state carried into a 2nd call.
+class LinearAttentionPrefillThreadsTest : public MNNTestCase {
+    struct Case {
+        int B, numK, numV, dk, dv, L, threads;
+    };
+    // Runs two prefill calls (L, then 5) on one module and returns both outputs back to back.
+    static std::vector<float> runModule(const Case& c, int threads, int precision) {
+        const int K = 4;
+        const int D = 2 * c.numK * c.dk + c.numV * c.dv;
+        MNN::BackendConfig bnConfig;
+        bnConfig.precision = (MNN::BackendConfig::PrecisionMode)precision;
+        // The shared executor keeps its first thread count; a private one makes `threads` real.
+        auto exe = Executor::newExecutor(MNN_FORWARD_CPU, bnConfig, threads);
+        ExecutorScope scope(exe);
+        auto module = _makeLinearAttentionModule(c.numK, c.numV, c.dk, c.dv, true, "gated_delta_rule", false, false,
+                                                 std::vector<float>(), std::vector<float>(), threads);
+        std::vector<float> result;
+        if (!module) {
+            return result;
+        }
+        const int lens[2] = {c.L, 5};
+        for (int step = 0; step < 2; ++step) {
+            const int L = lens[step];
+            auto qkv   = _Input({c.B, D, L}, NCHW, halide_type_of<float>());
+            auto gate  = _Input({c.B, L, c.numV}, NCHW, halide_type_of<float>());
+            auto beta  = _Input({c.B, L, c.numV}, NCHW, halide_type_of<float>());
+            auto convW = _Input({D, 1, K}, NCHW, halide_type_of<float>());
+            fillDeterministic(qkv->writeMap<float>(), c.B * D * L, 0.1f, 0.01f * step);
+            fillGate(gate->writeMap<float>(), c.B * L * c.numV);
+            fillBeta(beta->writeMap<float>(), c.B * L * c.numV);
+            fillConvWeight(convW->writeMap<float>(), D * K);
+            auto outputs = module->onForward({qkv, gate, beta, convW});
+            if (outputs.empty()) {
+                return std::vector<float>();
+            }
+            const int size = c.B * L * c.numV * c.dv;
+            const float* ptr = outputs[0]->readMap<float>();
+            result.insert(result.end(), ptr, ptr + size);
+        }
+        return result;
+    }
+
+public:
+    virtual ~LinearAttentionPrefillThreadsTest() = default;
+    virtual bool run(int precision) {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_CPU) {
+            return true;
+        }
+        const Case cases[] = {
+            {1, 6, 6, 32, 32, 40, 4},  // 6 heads over 4 threads
+            {1, 2, 6, 32, 32, 40, 4},  // GQA
+            {1, 3, 3, 16, 16, 9, 8},   // more threads than heads
+            {2, 4, 4, 16, 16, 17, 3},  // batch 2
+        };
+        for (int i = 0; i < (int)(sizeof(cases) / sizeof(cases[0])); ++i) {
+            const Case& c = cases[i];
+            auto ref = runModule(c, 1, precision);
+            auto got = runModule(c, c.threads, precision);
+            if (ref.empty() || ref.size() != got.size()) {
+                MNN_PRINT("PrefillThreads case %d: empty or size mismatch (%d vs %d)\n", i, (int)ref.size(),
+                          (int)got.size());
+                return false;
+            }
+            if (::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) != 0) {
+                float maxDiff = 0.0f;
+                for (size_t j = 0; j < ref.size(); ++j) {
+                    maxDiff = ALIMAX(maxDiff, fabsf(ref[j] - got[j]));
+                }
+                MNN_PRINT("PrefillThreads case %d (%d threads): output differs from 1 thread, max diff %g\n", i,
+                          c.threads, maxDiff);
+                return false;
+            }
+        }
+        MNN_PRINT("LinearAttention prefill thread-count invariance PASSED\n");
+        return true;
+    }
+};
+MNNTestSuiteRegister(LinearAttentionPrefillThreadsTest, "op/linear_attention_prefill_threads");
 
 #endif // MNN_SUPPORT_TRANSFORMER_FUSE
