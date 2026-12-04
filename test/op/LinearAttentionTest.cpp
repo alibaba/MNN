@@ -2629,7 +2629,7 @@ public:
                     int resultIdx = c4 ? (((d / 4) * tokens + token) * 4 + d % 4) : (token * dv + d);
                     float exp = expected[token * dv + d];
                     float diff = fabs(result[resultIdx] - exp);
-                    if (diff > tol + 0.02f * fabs(exp)) {
+                    if (!std::isfinite(diff) || diff > tol + 0.02f * fabs(exp)) {
                         MNN_PRINT("%s: %s mismatch at token=%d dim=%d: expected=%f actual=%f diff=%f\n", tag, phase,
                                   token, d, exp, result[resultIdx], diff);
                         return false;
@@ -2777,7 +2777,7 @@ public:
                     int resultIdx = c4 ? (((h / 4) * tokens + token) * 4 + h % 4) : (token * H + h);
                     float exp = expected[token * H + h];
                     float diff = fabs(result[resultIdx] - exp);
-                    if (diff > tol + 0.02f * fabs(exp)) {
+                    if (!std::isfinite(diff) || diff > tol + 0.02f * fabs(exp)) {
                         MNN_PRINT("%s: %s mismatch at token=%d head=%d: expected=%f actual=%f diff=%f\n", tag, phase,
                                   token, h, exp, result[resultIdx], diff);
                         return false;
