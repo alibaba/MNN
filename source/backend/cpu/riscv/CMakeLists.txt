@@ -65,6 +65,11 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64" OR ARCHS STREQUAL "riscv64")
     endif()
     if (MNN_RVV_FAST_MATH)
         target_compile_options(MNNRVV PRIVATE -ffast-math)
+        if (MNN_RVV_TORQ_TILE)
+            # Match CPUReduction's division rounding and preserve the depthwise infinity checks.
+            set_property(SOURCE ${CMAKE_CURRENT_LIST_DIR}/xuantie/torq-tile/MNNTorqTileOps.cpp
+                         APPEND PROPERTY COMPILE_OPTIONS -fno-fast-math)
+        endif()
     endif()
     list(APPEND MNN_OBJECTS_TO_LINK $<TARGET_OBJECTS:MNNRVV>)
     list(APPEND MNN_TARGETS MNNRVV)
