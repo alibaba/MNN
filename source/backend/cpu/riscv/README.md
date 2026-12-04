@@ -4,7 +4,7 @@
 | --- | --- |
 | `common/` | Shared helpers without RVV intrinsics or vendor instructions. |
 | `rvv/` | Standard RVV kernels, execution implementations, and fallback registration. |
-| [`xuantie/`](xuantie/README.md) | Optional TORQ-Tile microkernels for supported FP32 operations on RVV CPUs. |
+| [`xuantie/`](xuantie/README.md) | TORQ-Tile integration for RVV CPUs. See the [supported FP32 operations](xuantie/README.md#适配范围) and [regression tests](xuantie/README.md#回归验证). |
 | `spacemit_ime2/` | SpacemiT IME2 kernels, execution implementations, and vendor registration. |
 
 The IME2 implementation can reuse RVV kernels and execution interfaces. Keep vendor instructions and

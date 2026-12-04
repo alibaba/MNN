@@ -1,6 +1,17 @@
 # 玄铁 TORQ-Tile · MNN RISC-V CPU
 
-[TORQ-Tile](https://github.com/XUANTIE-RV/torq-tile) 提供面向 RISC-V CPU 的微内核。MNN 在运行时检测到 RVV 后，可将 FP32 逐元素运算、列求和与均值、部分 C4 深度卷积和矩阵乘的 B 矩阵打包交给 TORQ-Tile。具体选择取决于算子、形状和数据布局，其余情况走 MNN 原有路径。[内核适配范围](torq-tile/README.md#mnn-execution-paths)
+[玄铁 TORQ-Tile](https://github.com/XUANTIE-RV/torq-tile) 提供面向 RISC-V CPU 的微内核。MNN 在运行时检测到 RVV 后，按算子、形状和内存布局选择以下 FP32 路径。
+
+## 适配范围
+
+| MNN 运算 | TORQ-Tile 的调用条件 |
+| --- | --- |
+| 逐元素加、减、乘、除 | 输入、输出为连续片段。标量广播仅在操作数顺序和除法舍入与 MNN 一致时使用向量与标量内核。 |
+| 深度卷积 | 单个 C4 平面的步长、卷积核形状和裁剪边界满足内核要求。裁剪范围为 `[-Inf, +Inf]` 时使用原有 RVV 内核，以保留 NaN 的处理方式。 |
+| 矩阵乘的 B 矩阵打包 | 输出通道数为 4 的倍数时，两种权重排列均可打包。矩阵乘本身由 MNN 内核执行。 |
+| 列求和与均值 | 内侧维度连续，按 MNN 原有顺序累加。满足舍入要求的两行归约可直接使用上游列归约内核。 |
+
+其他形状走 MNN 原有路径。[固定版本的上游内核目录](https://github.com/XUANTIE-RV/torq-tile/tree/e3fccdf5464c91ba0e2a59bc29b6b912247a81f2/src) 还包含稠密和量化 GEMM、普通卷积、激活、低精度与 Ztt 内核。MNN 要调用这些内核，还需适配相应的数据布局、打包格式、浮点语义和运行时指令集检测。
 
 下面用同一个 MobileNetV2 模型和同一张图片对照两个 CPU 构建。示例使用标准 RVV 1.0。A210 上使用 NPU 执行预编译大模型的入口另见 [A210 TORQ delegate](../../../../../transformers/llm/engine/delegates/torq/README.md)。
 
@@ -27,6 +38,8 @@ for mode in OFF ON; do
   cmake --build "build-torq-$mode" --target pictureRecognition.out -j2
 done
 ```
+
+TORQ-Tile 的测试和基准程序无需参与 MNN 构建。上游 CMake 根据 `MNN_RVV_MARCH` 选择内核组。默认的 `rv64gcv` 适用于标准 RVV 1.0 目标，选择额外扩展时，部署设备也须支持这些扩展。
 
 `MNN_RVV_TORQ_TILE` 默认关闭。开启时 CMake 获取并校验固定版本的源码。离线构建可预先检出[对应提交](https://github.com/XUANTIE-RV/torq-tile/tree/e3fccdf5464c91ba0e2a59bc29b6b912247a81f2)，并在开启配置时传入 `-DTORQ_TILE_SRC_DIR=/绝对路径/torq-tile`。
 
@@ -67,3 +80,32 @@ gdb -q -batch \
 以运行后出现的 `Temporary breakpoint 1,` 和栈顶的 `tqt_run_dwconv_…` 为命中证据。也可将断点改成 `tqt_run_addvv_f32_f32_f32_8vl_rvv` 检查逐元素加法。只看到设置断点的地址或程序直接退出时，尚未证明内核执行。可检查 CPU 的 RVV 能力、构建开关和模型是否包含适配的形状。
 
 在上述两种 QEMU 配置下，执行轨迹均命中了深度卷积、逐元素加法、标量乘法和矩阵 B 打包。这些结果验证了模型输出和内核选择。板端耗时需要在目标设备上测量。
+
+## 回归验证
+
+在 RVV 1.0 Linux 目标机上运行 MNN 的归约和深度卷积测试。启用 fast-math 后，列均值用例检查 32 列与 33 列的 FP32 舍入，深度卷积用例检查含 NaN 的输入在有限、无限两种裁剪范围下的结果。
+
+```sh
+cmake -S . -B build-torq-tests -DMNN_BUILD_TEST=ON -DMNN_USE_RVV=ON \
+  -DMNN_RVV_TORQ_TILE=ON -DMNN_RVV_FAST_MATH=ON -DMNN_BUILD_SHARED_LIBS=OFF -DMNN_SEP_BUILD=OFF
+cmake --build build-torq-tests --target run_test.out -j2
+(cd build-torq-tests && ./run_test.out op/reduction 0 1 1 && ./run_test.out op/convolution/depthwise_conv 0 1 1)
+```
+
+以下 CMake 回归均从仓库根目录运行，使用固定版本的 TORQ-Tile 源码。交叉编译时给配置命令加上 `-DCMAKE_TOOLCHAIN_FILE`。
+
+[Release 指令集回归](../../../../../test/backend/riscv/torq_release/CMakeLists.txt) 为普通 C++ 代码设置 `-march=rv64gc`，并构建指定使用 `rv64gcv` 的 TORQ 目标。
+
+```sh
+cmake -S test/backend/riscv/torq_release -B build-torq-release -DCMAKE_BUILD_TYPE=Release \
+  -DTORQ_TILE_SRC_DIR=/absolute/path/to/pinned/torq-tile
+cmake --build build-torq-release --config Release --target torq_tile -j2
+```
+
+[父工程集成回归](../../../../../test/backend/riscv/torq_parent/CMakeLists.txt) 先创建上游目标，再引入 MNN，检查内核适配是否启用以及父目标的编译选项是否保留。在 ELF 共享库构建中，父工程使用自己的 version script 给 MNN 的公开接口加上版本标记。测试检查该标记，并确认动态符号表中没有导出 `tqt_*`。
+
+```sh
+cmake -S test/backend/riscv/torq_parent -B build-torq-parent -DMNN_BUILD_SHARED_LIBS=ON \
+  -DPARENT_TORQ_SOURCE=/absolute/path/to/pinned/torq-tile
+cmake --build build-torq-parent --target check_torq_parent -j2
+```

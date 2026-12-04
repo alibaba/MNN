@@ -168,7 +168,7 @@ Hexagon uses FP16 device tensors even with normal-precision host input.
 
 ARMv9 can use ARMv8 paths; SME2 acceleration requires a supported CPU and build configuration. BF16 uses the existing ARM path and requires `MNN_SUPPORT_BF16`. RISC-V IME2 optimizations target SpacemiT K3.
 
-On RISC-V, MNN can build the [XuanTie TORQ-Tile](https://github.com/XUANTIE-RV/torq-tile) microkernel library with `-DMNN_USE_RVV=ON -DMNN_RVV_TORQ_TILE=ON` (off by default). The upstream project selects kernels for the target ISA. MNN uses selected FP32 kernels for elementwise arithmetic, reductions, depthwise convolution and MatMul weight packing; see [build, model and kernel verification guide](source/backend/cpu/riscv/xuantie/README.md).
+On RISC-V, `-DMNN_USE_RVV=ON -DMNN_RVV_TORQ_TILE=ON` enables [XuanTie TORQ-Tile](https://github.com/XUANTIE-RV/torq-tile), which is off by default. MNN uses selected FP32 kernels for elementwise arithmetic, column reductions, depthwise convolution and MatMul weight packing. The [XuanTie CPU guide (Chinese)](source/backend/cpu/riscv/xuantie/README.md) covers kernel selection, build options, MobileNetV2 inference and kernel verification.
 
 INT8 / INT4 ratings cover supported quantized model paths, including weight-only quantization; they do not imply full integer execution for every operator. Hexagon LLM currently documents symmetric INT4 weights with FP16 activations. QNN support depends on the target and quantization configuration.
 

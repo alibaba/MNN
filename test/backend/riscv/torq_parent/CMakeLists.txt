@@ -28,6 +28,10 @@ if (NOT "MNN_USE_TORQ_TILE" IN_LIST rvv_defines)
 endif()
 
 if (MNN_BUILD_SHARED_LIBS AND CMAKE_EXECUTABLE_FORMAT STREQUAL "ELF")
+    # The enclosing application controls the exported MNN ABI.
+    set(parent_map "${CMAKE_CURRENT_SOURCE_DIR}/Parent.map")
+    target_link_options(MNN PRIVATE "LINKER:--version-script=${parent_map}")
+    set_property(TARGET MNN APPEND PROPERTY LINK_DEPENDS "${parent_map}")
     add_custom_target(check_torq_parent
         COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}" "-DMNN_LIB=$<TARGET_FILE:MNN>"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckExports.cmake"
