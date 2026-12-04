@@ -145,6 +145,17 @@ static inline ushort fatc_acc_index(ushort i) {
 static inline ushort fatc_left_index(ushort i, ushort k) {
     return k == 32 ? fatc_acc_index(i) : i;
 }
+#ifdef QUANT_K
+#define FATC_K_TYPE char
+#else
+#define FATC_K_TYPE ftype
+#endif
+#ifdef QUANT_V
+#define FATC_V_TYPE char
+#else
+#define FATC_V_TYPE ftype
+#endif
+
 static inline ftype4 fatc_load4(const device ftype* p) {
 #ifdef MNN_METAL_COOP_PRE_G17
     return ftype4(p[0], p[1], p[8], p[9]);
@@ -152,16 +163,31 @@ static inline ftype4 fatc_load4(const device ftype* p) {
     return *(const device ftype4*)p;
 #endif
 }
+#ifdef QUANT_V
+static inline float4 fatc_load_v_char4(const device char* p) {
+#ifdef MNN_METAL_COOP_PRE_G17
+    return float4(p[0], p[1], p[8], p[9]);
+#else
+    return float4(*(const device char4*)p);
+#endif
+}
+#endif
 
 kernel void prefill_flash_attn_tc(
-    const device ftype* Q       [[buffer(0)]],
-    device ftype* O             [[buffer(1)]],
-    const device ftype* K       [[buffer(2)]],
-    const device ftype* V       [[buffer(3)]],
-    constant FaParam& param     [[buffer(4)]],
-    constant int& seq_idx       [[buffer(5)]],
+    const device ftype* Q         [[buffer(0)]],
+    device ftype* O               [[buffer(1)]],
+    const device FATC_K_TYPE* K   [[buffer(2)]],
+    const device FATC_V_TYPE* V   [[buffer(3)]],
+    constant FaParam& param       [[buffer(4)]],
+    constant int& seq_idx         [[buffer(5)]],
 #ifdef HAS_MASK
-    const device ftype* Mask    [[buffer(8)]],
+    const device ftype* Mask      [[buffer(8)]],
+#endif
+#if defined(QUANT_K) && defined(DYNAMIC_QUANT_K)
+    const device ftype* k_scales  [[buffer(9)]],
+#endif
+#if defined(QUANT_V) && defined(DYNAMIC_QUANT_V)
+    const device ftype* v_scales  [[buffer(10)]],
 #endif
     uint3 tgpig  [[threadgroup_position_in_grid]],
     ushort tiisg [[thread_index_in_simdgroup]],
@@ -253,16 +279,13 @@ kernel void prefill_flash_attn_tc(
     float run_max[2] = {FATC_NEG, FATC_NEG};
     float run_sum[2] = {0.0f, 0.0f};
 
-    // exp2-based softmax wants logits in log2 units; fold scale*log2(e) into Q.
-    const float qscale = param.scale * M_LOG2E_F;
-
     const int q_row_stride = param.head_num * param.head_dim;
     const int k_row_stride = param.batch * kv_heads * param.head_dim;
     const int v_row_stride = param.batch * kv_heads * param.head_dim;
     const device ftype* q_lane = Q + ((long)b * seq_q * param.head_num + h) * param.head_dim
                                   + (long)(q_row_base + int(fm)) * q_row_stride + int(fn) + d_base;
-    const device ftype* k_head = K + ((long)b * kv_heads + kh) * param.head_dim + int(fn) + d_base;
-    const device ftype* v_head = V + ((long)b * kv_heads + kh) * param.head_dim + int(fn);
+    const device FATC_K_TYPE* k_head = K + ((long)b * kv_heads + kh) * param.head_dim + int(fn) + d_base;
+    const device FATC_V_TYPE* v_head = V + ((long)b * kv_heads + kh) * param.head_dim + int(fn);
 
     // Tile-level causal bounds: blocks fully above the diagonal never run, and
     // blocks fully below it skip masking entirely.
@@ -295,7 +318,7 @@ kernel void prefill_flash_attn_tc(
                 const bool row_ok = (int(fm) + g * 8) < q_valid_rows;                              \
                 ftype4 qv = row_ok ? fatc_load4(qp + g * 8 * q_row_stride) : ftype4(0);             \
                 for (ushort j = 0; j < 4; j++) {                                                   \
-                    ctq[fatc_left_index(h * 8 + g * 4 + j, FATC_QK_K)] = ftype(float(qv[j]) * qscale); \
+                    ctq[fatc_left_index(h * 8 + g * 4 + j, FATC_QK_K)] = qv[j]; \
                 }                                                                                  \
             }                                                                                      \
         }                                                                                          \
@@ -306,7 +329,7 @@ kernel void prefill_flash_attn_tc(
     FATC_Q_FOREACH(FATC_FILL_Q)
 #undef FATC_FILL_Q
 #elif defined(FATC_Q_REG) && !defined(MNN_METAL_COOP_PRE_G17)
-    // Load and pre-scale Q for this q-tile once; reuse across every kv0 tile.
+    // Load Q for this q-tile once; reuse across every kv0 tile.
     // Footprint per lane is FATC_HEADDIM_TILE16_COUNT*8 halves = HEAD_DIM/2 bytes: 128 B at
     // HEAD_DIM=128, 256 B at HEAD_DIM=256. Watch occupancy if HEAD_DIM grows.
     ftype q_reg[FATC_HEADDIM_TILE16_COUNT][8];
@@ -316,7 +339,7 @@ kernel void prefill_flash_attn_tc(
             const bool row_ok = (int(fm) + g * 8) < q_valid_rows;
             ftype4 qv = row_ok ? fatc_load4(qp + g * 8 * q_row_stride) : ftype4(0);
             for (ushort j = 0; j < 4; j++) {
-                q_reg[dd][g * 4 + j] = ftype(float(qv[j]) * qscale);
+                q_reg[dd][g * 4 + j] = qv[j];
             }
         }
     }
@@ -376,7 +399,7 @@ kernel void prefill_flash_attn_tc(
                     const bool row_ok = (int(fm) + g * 8) < q_valid_rows;
                     ftype4 qv = row_ok ? fatc_load4(qp + g * 8 * q_row_stride) : ftype4(0);
                     for (ushort j = 0; j < 4; j++) {
-                        ct_a[fatc_left_index(h * 8 + g * 4 + j, FATC_QK_K)] = ftype(float(qv[j]) * qscale);
+                        ct_a[fatc_left_index(h * 8 + g * 4 + j, FATC_QK_K)] = qv[j];
                     }
                 }
             }
@@ -385,22 +408,66 @@ kernel void prefill_flash_attn_tc(
             // no B fill: matmul2d reads the K tile directly
 #else
 #ifdef MNN_METAL_COOP_PRE_G17
+            const long headOffset = ((long)b * kv_heads + kh) * param.head_dim;
+#if defined(QUANT_K) && defined(DYNAMIC_QUANT_K)
+            // Share each token's scale and bias across its D slices. Loading them per slot
+            // in flattened operand order produces incorrect results on G16 at HEAD_DIM=64.
+            #pragma unroll
+            for (ushort j = 0; j < 8; ++j) {
+                const int kv = kv0 + fn + (j & 1) + (j >> 1) * 8;
+                const int k_tok = kv * param.batch + b;
+                const bool validKv = kv < seq_k;
+                const float ks = validKv ? float(k_scales[k_tok * 2]) : 0.0f;
+                const float kb = validKv ? float(k_scales[k_tok * 2 + 1]) : 0.0f;
+                #pragma unroll
+                for (ushort i = 0; i < FATC_QK_K / 8; ++i) {
+                    const int d = d_base + dd * FATC_QK_K + fm + i * 8;
+                    ftype kval = ftype(0);
+                    if (validKv) {
+                        kval = ftype(float(K[headOffset + (long)kv * k_row_stride + d]) * ks + kb);
+                    }
+                    ct_b[i * 8 + j] = kval;
+                }
+            }
+#else
             // Keep cooperative operand indices static on older GPU compilers.
             #pragma unroll
             for (ushort i = 0; i < FATC_QK_K; ++i) {
                 const int d = d_base + dd * FATC_QK_K + fm + (i >> 3) * 8;
                 const int kv = kv0 + fn + (i & 1) + ((i >> 1) & 3) * 8;
-                const long headOffset = ((long)b * kv_heads + kh) * param.head_dim;
-                ct_b[i] = kv < seq_k ? K[headOffset + (long)kv * k_row_stride + d] : ftype(0);
+                ftype kval = ftype(0);
+                if (kv < seq_k) {
+#ifdef QUANT_K
+                    kval = ftype(float(K[headOffset + (long)kv * k_row_stride + d]) * param.k_scale);
+#else
+                    kval = K[headOffset + (long)kv * k_row_stride + d];
+#endif
+                }
+                ct_b[i] = kval;
             }
+#endif
 #else
             // B stored [n=kv][k=d]: k = fn + (j&3) + h*16, n = fm + g*8 + f*16
             for (ushort h = 0; h < FATC_NH; h++) {
-                const device ftype* kp = k_head + (dd * FATC_NH + h) * 16;
+                const device FATC_K_TYPE* kp = k_head + (dd * FATC_NH + h) * 16;
                 for (ushort f = 0; f < 2; f++) {
                 for (ushort g = 0; g < 2; g++) {
                         const int kv = kv0 + int(fm) + g * 8 + f * 16;
-                        ftype4 kvv = (kv < seq_k) ? *(const device ftype4*)(kp + kv * k_row_stride) : ftype4(0);
+                        ftype4 kvv = ftype4(0);
+                        if (kv < seq_k) {
+#ifdef QUANT_K
+#ifdef DYNAMIC_QUANT_K
+                            const int k_tok = kv * param.batch + b;
+                            const float ks = float(k_scales[k_tok * 2]);
+                            const float kb = float(k_scales[k_tok * 2 + 1]);
+                            kvv = ftype4(float4(*(const device char4*)(kp + kv * k_row_stride)) * ks + kb);
+#else
+                            kvv = ftype4(float4(*(const device char4*)(kp + kv * k_row_stride)) * param.k_scale);
+#endif
+#else
+                            kvv = *(const device ftype4*)(kp + kv * k_row_stride);
+#endif
+                        }
                     for (ushort j = 0; j < 4; j++) {
                             ct_b[h * 16 + f * 8 + g * 4 + j] = kvv[j];
                         }
@@ -438,6 +505,12 @@ kernel void prefill_flash_attn_tc(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 #endif
+
+        // Scale the complete FP32 dot product (including all head-dim shards).
+        // Scaling FP16 Q first can overflow even when the final score is finite.
+        for (ushort i = 0; i < FATC_SCAP; i++) {
+            s_acc[i] = (s_acc[i] * param.scale) * M_LOG2E_F;
+        }
 
         // ---- mask, in the scalar score layout ----
         const bool tile_all_valid = (kv0 + FATC_KV_SEQ_TILE_SIZE - 1) <= kv_no_mask_end && (kv0 + FATC_KV_SEQ_TILE_SIZE) <= seq_k;
@@ -519,6 +592,17 @@ kernel void prefill_flash_attn_tc(
                 mm_pv.run(ct_a, ct_b, CT_O); \
             }
 #else
+#ifdef QUANT_V
+#ifdef DYNAMIC_QUANT_V
+            const device ftype* batch_v_scales = v_scales + (long)b * param.max_kv_len * 2;
+#define FATC_LOAD_V4(ptr, kv_idx) \
+    ftype4(fatc_load_v_char4(ptr) * float(batch_v_scales[(kv_idx) * 2]) + float(batch_v_scales[(kv_idx) * 2 + 1]))
+#else
+#define FATC_LOAD_V4(ptr, kv_idx) ftype4(fatc_load_v_char4(ptr) * param.v_scale)
+#endif
+#else
+#define FATC_LOAD_V4(ptr, kv_idx) fatc_load4(ptr)
+#endif
 #define FATC_PV_ONE(T_IDX, CT_O) \
             { \
                 auto ct_b = mm_pv.get_right_input_cooperative_tensor<float, ftype, float>(); \
@@ -526,7 +610,7 @@ kernel void prefill_flash_attn_tc(
                 for (ushort f = 0; f < 2; f++) { \
                     for (ushort g = 0; g < 2; g++) { \
                         const int kv = kv0 + (ik * FATC_PV_NH + hh) * 16 + int(fm) + g * 8; \
-                        ftype4 vv = fatc_load4(v_head + (long)kv * v_row_stride + d_base + (T_IDX) * 32 + f * 16); \
+                        ftype4 vv = (kv < seq_k) ? FATC_LOAD_V4(v_head + (long)kv * v_row_stride + d_base + (T_IDX) * 32 + f * 16, kv) : ftype4(0); \
                         for (ushort j = 0; j < 4; j++) { \
                             const ushort i = hh * 16 + f * 8 + g * 4 + j; \
                             ct_b[fatc_acc_index(i)] = vv[j]; \
@@ -661,9 +745,11 @@ static inline thread half2& fasg_elems_h(thread simdgroup_half8x8& m) {
 }
 
 // BQ is FASG_NSG * 8: 8 q rows per simdgroup times the simdgroup count. 8
-// simdgroups (256 threads) give a 64-row q tile, which halves how many times the
-// device K/V stream is re-read without touching per-lane register pressure.
+// simdgroups (256 threads) give a 64-row q tile for head_dim <= 128; head_dim=256
+// uses 4 simdgroups (32-row q tile) to stay well within 32 KB smem and register budget.
+#ifndef FASG_NSG
 #define FASG_NSG    8
+#endif
 #define FASG_PAD    8
 #define FASG_BQ     (FASG_NSG * 8)
 #if HEAD_DIM < 128
@@ -682,10 +768,33 @@ static inline thread half2& fasg_elems_h(thread simdgroup_half8x8& m) {
 #define FASG_VB     4
 #endif
 
+#ifdef QUANT_K
+#define FASG_K_TYPE char
+#define FASG_K4_TYPE char4
+#else
+#define FASG_K_TYPE ftype
+#define FASG_K4_TYPE ftype4
+#endif
+
+#ifdef QUANT_V
+#define FASG_V_TYPE char
+#define FASG_V4_TYPE char4
+#else
+#define FASG_V_TYPE ftype
+#define FASG_V4_TYPE ftype4
+#endif
+
 // Stage one kv tile into smem, coalesced along head_dim. Rows past seq_k are
 // zero-filled; the softmax masks them out regardless.
 static inline void fasg_stage_kv(threadgroup half* Ks, threadgroup half* Vs,
-                                 const device ftype* k_head, const device ftype* v_head,
+                                 const device FASG_K_TYPE* k_head, const device FASG_V_TYPE* v_head,
+#if defined(QUANT_K) && defined(DYNAMIC_QUANT_K)
+                                 const device ftype* k_scales,
+#endif
+#if defined(QUANT_V) && defined(DYNAMIC_QUANT_V)
+                                 const device ftype* v_scales,
+#endif
+                                 constant FaParam& param, int b,
                                  int kv_block, int seq_k, int k_row_stride, int tid) {
     for (int i = tid; i < FASG_BK * (HEAD_DIM / 4); i += FASG_NSG * 32) {
         int kv_local = i / (HEAD_DIM / 4);
@@ -695,8 +804,30 @@ static inline void fasg_stage_kv(threadgroup half* Ks, threadgroup half* Vs,
         half4 v4 = half4(0.0h);
         if (kv_abs < seq_k) {
             const long row = (long)kv_abs * k_row_stride + d;
-            k4 = half4(*(const device ftype4*)(k_head + row));
-            v4 = half4(*(const device ftype4*)(v_head + row));
+#ifdef QUANT_K
+#ifdef DYNAMIC_QUANT_K
+            int k_tok = kv_abs * param.batch + b;
+            float ks = float(k_scales[k_tok * 2]);
+            float kb = float(k_scales[k_tok * 2 + 1]);
+            k4 = half4(float4(*(const device FASG_K4_TYPE*)(k_head + row)) * ks + kb);
+#else
+            k4 = half4(float4(*(const device FASG_K4_TYPE*)(k_head + row)) * param.k_scale);
+#endif
+#else
+            k4 = half4(*(const device FASG_K4_TYPE*)(k_head + row));
+#endif
+#ifdef QUANT_V
+#ifdef DYNAMIC_QUANT_V
+            long v_tok = (long)b * param.max_kv_len + kv_abs;
+            float vs = float(v_scales[v_tok * 2]);
+            float vb = float(v_scales[v_tok * 2 + 1]);
+            v4 = half4(float4(*(const device FASG_V4_TYPE*)(v_head + row)) * vs + vb);
+#else
+            v4 = half4(float4(*(const device FASG_V4_TYPE*)(v_head + row)) * param.v_scale);
+#endif
+#else
+            v4 = half4(*(const device FASG_V4_TYPE*)(v_head + row));
+#endif
         }
         *((threadgroup half4*)&Ks[kv_local * FASG_LDV + d]) = k4;
         *((threadgroup half4*)&Vs[kv_local * FASG_LDV + d]) = v4;
@@ -704,16 +835,22 @@ static inline void fasg_stage_kv(threadgroup half* Ks, threadgroup half* Vs,
 }
 
 kernel void prefill_flash_attn_sg(
-    const device ftype* Q     [[buffer(0)]],
-    device ftype* O           [[buffer(1)]],
-    const device ftype* K     [[buffer(2)]],
-    const device ftype* V     [[buffer(3)]],
-    constant FaParam& param   [[buffer(4)]],
-    constant int& seq_idx     [[buffer(5)]],
-    constant int& kv_start_arg [[buffer(6)]],
-    constant int& kv_len_arg  [[buffer(7)]],
+    const device ftype* Q           [[buffer(0)]],
+    device ftype* O                 [[buffer(1)]],
+    const device FASG_K_TYPE* K     [[buffer(2)]],
+    const device FASG_V_TYPE* V     [[buffer(3)]],
+    constant FaParam& param         [[buffer(4)]],
+    constant int& seq_idx           [[buffer(5)]],
+    constant int& kv_start_arg      [[buffer(6)]],
+    constant int& kv_len_arg        [[buffer(7)]],
 #ifdef HAS_MASK
-    const device ftype* Mask  [[buffer(8)]],
+    const device ftype* Mask        [[buffer(8)]],
+#endif
+#if defined(QUANT_K) && defined(DYNAMIC_QUANT_K)
+    const device ftype* k_scales    [[buffer(9)]],
+#endif
+#if defined(QUANT_V) && defined(DYNAMIC_QUANT_V)
+    const device ftype* v_scales    [[buffer(10)]],
 #endif
     uint3 tgpig [[threadgroup_position_in_grid]],
     ushort tiisg [[thread_index_in_simdgroup]],
@@ -735,14 +872,21 @@ kernel void prefill_flash_attn_sg(
     const int fn = int(fcoord.x);
     const int fm = int(fcoord.y);
 
-    threadgroup half Qs[FASG_BQ * FASG_LDQ];
-    threadgroup half Ks[FASG_BK * FASG_LDV];
-    threadgroup half Vs[FASG_BK * FASG_LDV];
+    // Qs is dead once mQreg is loaded, so Ks/Vs reuse the same threadgroup storage.
+    threadgroup union {
+        half Qs[FASG_BQ * FASG_LDQ];
+        struct {
+            half Ks[FASG_BK * FASG_LDV];
+            half Vs[FASG_BK * FASG_LDV];
+        } kv;
+    } smem;
+    threadgroup half* Qs = smem.Qs;
+    threadgroup half* Ks = smem.kv.Ks;
+    threadgroup half* Vs = smem.kv.Vs;
 
-    const float qscale = param.scale * 1.4426950408889634f;
     const int k_row_stride = param.batch * kv_heads * HEAD_DIM;
 
-    // Cooperative Q load, coalesced along head_dim. Scale folded in (log2e).
+    // Cooperative Q load, coalesced along head_dim.
     for (int i = tid; i < FASG_BQ * (HEAD_DIM / 4); i += FASG_NSG * 32) {
         int row = i / (HEAD_DIM / 4);
         int col = (i % (HEAD_DIM / 4)) * 4;
@@ -750,8 +894,7 @@ kernel void prefill_flash_attn_sg(
         half4 v = half4(0.0h);
         if (q_abs < seq_q) {
             long q_off = ((long)(b * seq_q + q_abs) * param.head_num + h) * param.head_dim + col;
-            float4 qv = float4(*(const device ftype4*)(Q + q_off));
-            v = half4(qv * qscale);
+            v = half4(*(const device ftype4*)(Q + q_off));
         }
         *((threadgroup half4*)&Qs[row * FASG_LDQ + col]) = v;
     }
@@ -771,11 +914,12 @@ kernel void prefill_flash_attn_sg(
     for (int dd = 0; dd < FASG_ND; dd++) {
         simdgroup_load(mQreg[dd], Qs + q_row_sg * FASG_LDQ + dd * 8, FASG_LDQ);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const int kv_lo = kv_start_arg;
     const int kv_hi = kv_start_arg + kv_len_arg;
-    const device ftype* k_head = K + ((long)b * kv_heads + kh) * HEAD_DIM;
-    const device ftype* v_head = V + ((long)b * kv_heads + kh) * HEAD_DIM;
+    const device FASG_K_TYPE* k_head = K + ((long)b * kv_heads + kh) * HEAD_DIM;
+    const device FASG_V_TYPE* v_head = V + ((long)b * kv_heads + kh) * HEAD_DIM;
     // Last kv column any q row in this tile can attend to.
     const int max_attend_k = q_row_base + FASG_BQ - 1 + kv_valid_offset;
 
@@ -784,7 +928,14 @@ kernel void prefill_flash_attn_sg(
             break;
         }
 
-        fasg_stage_kv(Ks, Vs, k_head, v_head, kv_block, seq_k, k_row_stride, tid);
+        fasg_stage_kv(Ks, Vs, k_head, v_head,
+#if defined(QUANT_K) && defined(DYNAMIC_QUANT_K)
+                      k_scales,
+#endif
+#if defined(QUANT_V) && defined(DYNAMIC_QUANT_V)
+                      v_scales,
+#endif
+                      param, b, kv_block, seq_k, k_row_stride, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 mS[FASG_NK];
@@ -826,7 +977,8 @@ kernel void prefill_flash_attn_sg(
             float ev[FASG_NK][2];
             float rmax = M;
             for (int kf = 0; kf < FASG_NK; kf++) {
-                float2 sp = fasg_elems(mS[kf]);
+                // Keep Q unscaled in half; apply scale in the FP32 score domain.
+                float2 sp = (fasg_elems(mS[kf]) * param.scale) * M_LOG2E_F;
                 ev[kf][0] = sp.x;
                 ev[kf][1] = sp.y;
                 for (int j = 0; j < 2; j++) {
@@ -839,7 +991,7 @@ kernel void prefill_flash_attn_sg(
 #ifdef HAS_MASK
                     else {
                         ev[kf][j] += float(Mask[fasg_mask_offset(param, b, h, q_abs, kv_col)]) *
-                                     1.4426950408889634f;
+                                     M_LOG2E_F;
                     }
 #endif
                 }

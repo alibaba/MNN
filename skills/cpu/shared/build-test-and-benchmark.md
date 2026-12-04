@@ -74,7 +74,7 @@ argv 全是**位置**参数，无名字、错位不报错（`test/main.cpp`）�
 | `op/lowMemory/lowBitScale` | `test/speed/HybridConvSpeedTest.cpp` | — （w2/w3 + block64，贴 LLM 量化尺寸） |
 | `speed/HybridConv` | `test/speed/HybridConvSpeedTest.cpp` | — |
 | `op/int4Ptq` | `test/speed/HybridConvSpeedTest.cpp` | **`MNN_LOW_MEMORY`** |
-| `op/attention` / `op/attention_nocache_mask` / `speed/attention_threads` / `op/attention_kvblock` / `op/attention_c4` / `op/attention_c4_tail` / `speed/attention` | `test/op/AttentionTest.cpp` | **`MNN_SUPPORT_TRANSFORMER_FUSE`** |
+| `op/attention` / `op/attention_nocache_mask` / `op/attention_kvblock` / `op/attention_c4` / `op/attention_c4_tail` | `test/op/AttentionTest.cpp` | **`MNN_SUPPORT_TRANSFORMER_FUSE`** |
 | `op/linear_attention` `_c4_tail` `_decode` `_rollback` `_chunked_layer_index` `_pending_write_unsynced` `_gate_fold` | `test/op/LinearAttentionTest.cpp` | **`MNN_SUPPORT_TRANSFORMER_FUSE`** |
 | `speed/LinearAttentionSpeed` | `test/speed/LinearAttentionSpeed.cpp` | **`MNN_SUPPORT_TRANSFORMER_FUSE`** |
 | `speed/GemvBW` | `test/speed/GemvBWTest.cpp` | — （低 bit GEMV roofline，★ 见下） |
