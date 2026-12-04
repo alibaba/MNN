@@ -10,6 +10,7 @@
 
 #import "backend/metal/MetalBackend.hpp"
 #import "backend/metal/MNNMetalContext.h"
+#import "core/TensorUtils.hpp"
 #import "MetalKVCacheManager.hpp"
 #import "MetalExecution.hpp"
 #include <algorithm>
@@ -19,6 +20,50 @@
 namespace MNN {
 
 namespace {
+// Own the standalone buffer while keeping the deviceId format expected by MetalBackend.
+class KVMemObj final : public Backend::MemObj {
+public:
+    explicit KVMemObj(id<MTLBuffer> buffer) : mBuffer(buffer) {}
+    MemChunk chunk() override {
+        return MemChunk(&mBuffer, 0);
+    }
+
+private:
+    MetalRuntimeAllocator::MetalBufferAlloc mBuffer;
+};
+
+std::unique_ptr<Tensor> allocateKVBuffer(MetalBackend* backend, id<MTLDevice> device,
+                                        const std::vector<int>& shape) {
+    std::unique_ptr<Tensor> tensor(Tensor::createDevice<int8_t>(shape));
+    const size_t size = backend->getTensorSizeInBytes(tensor.get());
+    if (size == 0) {
+        return nullptr;
+    }
+    auto buffer = [device newBufferWithLength:size options:MTLCPUCacheModeDefaultCache];
+    if (buffer == nil && backend->getRuntime()->hint().weightMemoryPath.empty()) {
+        // Drop pool ownership only for whole free chunks; a pending command buffer
+        // retains the underlying MTLBuffer. Do not trim an mmap-backed weight pool
+        // here, since dropping its ownership can also unmap the backing storage.
+        auto pool = backend->getStaticBufferPool();
+        const size_t before = pool->totalSize();
+        pool->release(false);
+        if (pool->totalSize() < before) {
+            buffer = [device newBufferWithLength:size options:MTLCPUCacheModeDefaultCache];
+        }
+    }
+    if (buffer == nil) {
+        MNN_ERROR("MNN::Metal: OUT_OF_MEMORY allocating kv cache of %zu bytes\n", size);
+        return nullptr;
+    }
+    auto mem = new KVMemObj(buffer);
+    auto desc = TensorUtils::getDescribeOrigin(tensor.get());
+    tensor->buffer().device = reinterpret_cast<uint64_t>(mem->chunk().first);
+    desc->offset = 0;
+    desc->mem = mem;
+    desc->setBackend(backend);
+    return tensor;
+}
+
 // Prefix files are only read during onAlloc; close them on every exit path, failures included.
 struct ScopedPrefixFile {
     file_t fd;
@@ -230,22 +275,18 @@ ErrorCode MetalKVCacheManager::onAlloc(KVMeta* meta, int seq_len) {
         const int neededLength = ROUND_UP(kv_seq_len + mConfig.mExpandChunk, mConfig.mKvAlignNum);
         std::unique_ptr<Tensor> new_key, new_value;
         auto acquireKV = [&](int length) {
-            new_key.reset(Tensor::createDevice<int8_t>({length, mBatch * mKvNumHead, mHeadDim * keyByte}));
-            new_value.reset(Tensor::createDevice<int8_t>({length, mBatch * mKvNumHead, mHeadDim * valueByte}));
-            const bool keyAcquired = mBackend->onAcquireBuffer(new_key.get(), Backend::STATIC);
-            const bool valueAcquired = keyAcquired && mBackend->onAcquireBuffer(new_value.get(), Backend::STATIC);
-            if (valueAcquired && nil != MetalBackend::getBuffer(new_key.get()).first &&
-                nil != MetalBackend::getBuffer(new_value.get()).first) {
-                mMaxLength = length;
-                return true;
+            auto key = allocateKVBuffer(mtbn, [context device], {length, mBatch * mKvNumHead, mHeadDim * keyByte});
+            if (!key) {
+                return false;
             }
-            if (valueAcquired) {
-                mBackend->onReleaseBuffer(new_value.get(), Backend::STATIC);
+            auto value = allocateKVBuffer(mtbn, [context device], {length, mBatch * mKvNumHead, mHeadDim * valueByte});
+            if (!value) {
+                return false;
             }
-            if (keyAcquired) {
-                mBackend->onReleaseBuffer(new_key.get(), Backend::STATIC);
-            }
-            return false;
+            new_key = std::move(key);
+            new_value = std::move(value);
+            mMaxLength = length;
+            return true;
         };
         if (!acquireKV(reservedLength) && (reservedLength == neededLength || !acquireKV(neededLength))) {
             // No buffer was committed, so the capacity claim must not outlive the attempt.
@@ -268,15 +309,11 @@ ErrorCode MetalKVCacheManager::onAlloc(KVMeta* meta, int seq_len) {
             int scaleByte = mtbn->useFp16InsteadFp32() ? 2 : 4;
             const size_t scaleBytes = (size_t)mBatch * mMaxLength * scaleByte * 2;
             newKScale = [[context device] newBufferWithLength:scaleBytes options:MTLResourceStorageModeShared];
-            newVScale = [[context device] newBufferWithLength:scaleBytes options:MTLResourceStorageModeShared];
-            if (nil == newKScale || nil == newVScale) {
+            if (newKScale != nil) {
+                newVScale = [[context device] newBufferWithLength:scaleBytes options:MTLResourceStorageModeShared];
+            }
+            if (newVScale == nil) {
                 MNN_ERROR("MNN::Metal: OUT_OF_MEMORY allocating kv scale buffers for %d tokens, keep old cache\n", mMaxLength);
-                // Only the K/V reservation was taken; the scale buffers were
-                // never created, so ARC has nothing to release here.
-                mBackend->onReleaseBuffer(new_key.get(), Backend::STATIC);
-                mBackend->onReleaseBuffer(new_value.get(), Backend::STATIC);
-                new_key.reset();
-                new_value.reset();
                 mMaxLength = prevMaxLength;
                 mCurrentKeySize = prevKeySize;
                 mCurrentValueSize = prevValueSize;
@@ -474,33 +511,17 @@ bool MetalKVCacheManager::expandKVCacheInMem(size_t oldSize, int copy_len, bool 
     auto mtbn = static_cast<MetalBackend *>(mBackend);
     int keyByte = mQuantKey ? 1 : (mtbn->useFp16InsteadFp32() ? 2 : 4);
     int valueByte = mQuantValue ? 1 : (mtbn->useFp16InsteadFp32() ? 2 : 4);
-    // past_key: [maxlen, batch * kvNumhead, headdim]
-    std::unique_ptr<Tensor> new_key(Tensor::createDevice<int8_t>({mMaxLength, mBatch * mKvNumHead, mHeadDim * keyByte}));
-    // past_value: [maxlen, batch * kvNumhead, headdim] (row-major, same as key)
-    std::unique_ptr<Tensor> new_value(Tensor::createDevice<int8_t>({mMaxLength, mBatch * mKvNumHead, mHeadDim * valueByte}));
-
-    const bool keyAcquired = mBackend->onAcquireBuffer(new_key.get(), Backend::STATIC);
-    const bool valueAcquired = keyAcquired && mBackend->onAcquireBuffer(new_value.get(), Backend::STATIC);
-    auto releaseAcquired = [&]() {
-        if (valueAcquired) {
-            mBackend->onReleaseBuffer(new_value.get(), Backend::STATIC);
-        }
-        if (keyAcquired) {
-            mBackend->onReleaseBuffer(new_key.get(), Backend::STATIC);
-        }
-    };
-    if (!valueAcquired) {
-        MNN_ERROR("MNN::Metal: OUT_OF_MEMORY expanding kv cache to %d, keep old cache\n", mMaxLength);
-        releaseAcquired();
+    auto context = (__bridge MNNMetalContext *)mtbn->context();
+    auto new_key = allocateKVBuffer(mtbn, [context device], {mMaxLength, mBatch * mKvNumHead, mHeadDim * keyByte});
+    if (!new_key) {
+        return false;
+    }
+    auto new_value = allocateKVBuffer(mtbn, [context device], {mMaxLength, mBatch * mKvNumHead, mHeadDim * valueByte});
+    if (!new_value) {
         return false;
     }
     auto newKeyBuf = MetalBackend::getBuffer(new_key.get());
     auto newValueBuf = MetalBackend::getBuffer(new_value.get());
-    if (nil == newKeyBuf.first || nil == newValueBuf.first) {
-        MNN_ERROR("MNN::Metal: OUT_OF_MEMORY expanding kv cache to %d, keep old cache\n", mMaxLength);
-        releaseAcquired();
-        return false;
-    }
 
     // memset for qkv matmul mad, in case dirty data
     auto new_key_ptr = (uint8_t*)[newKeyBuf.first contents] + newKeyBuf.second;
@@ -519,26 +540,18 @@ bool MetalKVCacheManager::expandKVCacheInMem(size_t oldSize, int copy_len, bool 
         ::memcpy(new_value_ptr, value_ptr, (size_t)mBatch * copy_len * mKvNumHead * mHeadDim * valueByte);
     }
 
-    auto context = (__bridge MNNMetalContext *)mtbn->context();
     id<MTLBuffer> newKScale = nil, newVScale = nil;
     if (useDynamicScaleBuffer()) {
         int scaleByte = mtbn->useFp16InsteadFp32() ? 2 : 4;
         const size_t scaleBytes = (size_t)mBatch * mMaxLength * scaleByte * 2;
         newKScale = [[context device] newBufferWithLength:scaleBytes options:MTLResourceStorageModeShared];
-        newVScale = [[context device] newBufferWithLength:scaleBytes options:MTLResourceStorageModeShared];
-        if (nil == newKScale || nil == newVScale) {
+        if (newKScale != nil) {
+            newVScale = [[context device] newBufferWithLength:scaleBytes options:MTLResourceStorageModeShared];
+        }
+        if (newVScale == nil) {
             MNN_ERROR("MNN::Metal: OUT_OF_MEMORY expanding kv scale to %d, keep old cache\n", mMaxLength);
-            releaseAcquired();
             return false;
         }
-    }
-
-    mPastKey.reset(new_key.release());
-    mPastValue.reset(new_value.release());
-
-    if (useDynamicScaleBuffer()) {
-        int scaleByte = mtbn->useFp16InsteadFp32() ? 2 : 4;
-        const size_t scaleBytes = (size_t)mBatch * mMaxLength * scaleByte * 2;
         // Zero before the copy so the grown tail past copy_len is not left
         // uninitialized (padded tokens must dequantize to 0, see onAlloc).
         ::memset([newKScale contents], 0, scaleBytes);
@@ -551,12 +564,11 @@ bool MetalKVCacheManager::expandKVCacheInMem(size_t oldSize, int copy_len, bool 
                          (size_t)copy_len * scaleByte * 2);
             }
         }
-        mKScaleBuffer = newKScale;
-        mVScaleBuffer = newVScale;
-    } else {
-        mKScaleBuffer = nil;
-        mVScaleBuffer = nil;
     }
+    mPastKey.reset(new_key.release());
+    mPastValue.reset(new_value.release());
+    mKScaleBuffer = newKScale;
+    mVScaleBuffer = newVScale;
     return true;
 }
 

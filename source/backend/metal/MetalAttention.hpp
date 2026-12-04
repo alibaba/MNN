@@ -112,17 +112,30 @@ private:
     };
     // Re-snapshotted per resolve: kvLen changes per token.
     struct AttnFacts {
-        int seqLen = 0, kvLen = 0, kvMaxLen = 0;
+        int seqLen = 0;
+        int kvLen = 0;
+        int kvMaxLen = 0;
         bool decode = false;
-        bool simdReduce = false, simdMatrix = false, tensorApi = false, fp16 = false;
+        bool deviceSupportsSimdReduce = false;
+        bool deviceSupportsSimdMatrix = false;
+        bool deviceSupportsTensorApi = false;
+        bool useFp16 = false;
         bool highBandwidth = false;
         int gpuGen = 0;
-        bool kvCache = true, kvInDisk = false;
-        bool causal = false, bidirectionalMask = false;
+        bool kvCache = true;
+        bool kvInDisk = false;
+        bool causal = false;
+        bool bidirectionalMask = false;
         bool sinks = false;
         bool trivialDecodeMask = false;
-        bool quantKey = false, quantValue = false, dynamicScaleBuffer = false;
-        int batch = 1, numHead = 1, kvNumHead = 1, headDim = 1, groupSize = 1;
+        bool quantKey = false;
+        bool quantValue = false;
+        bool dynamicScaleBuffer = false;
+        int batch = 1;
+        int numHead = 1;
+        int kvNumHead = 1;
+        int headDim = 1;
+        int groupSize = 1;
         bool groupDivides = false;
     };
     struct AttnPlan {
@@ -137,20 +150,27 @@ private:
         bool isFusedPrefill() const {
             return route == AttnRoute::PrefillFaTc || route == AttnRoute::PrefillFaSg;
         }
-        bool qkSimdReduce = false, qkSimdMatrix = false, qkTensorMatrix = false;
-        bool qkvSimdReduce = false, qkvSimdMatrix = false;
-        bool softmaxSimdReduce = false, copySimdReduce = false;
+        bool qkSimdMatrix = false;
+        bool qkTensorMatrix = false;
+        bool qkvSimdReduce = false;
+        bool qkvSimdMatrix = false;
+        bool copySimdReduce = false;
         // Staged prefill: QK dispatches the causal trapezoid, softmax/AV only the valid row prefix.
-        bool causalTri = false, causalBound = false;
+        bool causalTri = false;
+        bool causalBound = false;
         // Power of two; bounds mTempQK + mTempSoftMax bytes, changes dispatch only.
         int seqLenSplitCount = 1;
         // sdpaNsg/sdpaTwoPass are compile outcomes, so they stay out of the route key.
-        int sdpaNsg = 8, sdpaKvTokensPerIter = 1, sdpaQHeadsPerTg = 1, sdpaKvBlocks = 0;
+        int sdpaNsg = 8;
+        int sdpaKvTokensPerIter = 1;
+        int sdpaQHeadsPerTg = 1;
+        int sdpaKvBlocks = 0;
         bool sdpaTwoPass = false;
         bool qkQsplit = false;
         int faTcQueryNsg = 4; // Query row-groups per threadgroup (BQ = faTcQueryNsg * 16).
         int faTcHeadDimNsg = 1; // Head-dimension SIMD-groups per query tile.
-        int faSgSeqLenPerTg = 64, faSgNsg = 8;
+        int faSgSeqLenPerTg = 64;
+        int faSgNsg = 8;
     };
 
     void _init();
@@ -236,7 +256,7 @@ private:
     // Prefix-cache disk use is resolved per forward, not from this flag.
     bool mKvDirOnDisk = false;
     bool _predictKvInDisk() const;
-    void _resolveKvFormat();
+    ErrorCode _resolveKvFormat();
 
     std::shared_ptr<KVQuantParameter> mKVQuantParameter = nullptr;
     bool mQuantValue = false;
