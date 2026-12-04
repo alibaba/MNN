@@ -86,6 +86,31 @@ public:
         // kernel reads the right values in the wrong positions. Compute the
         // dequantization element-wise instead, as the constant path does. (#5212)
         if (input->getInfo() && input->getInfo()->type.bits == 8 && input->readMap<int8_t>() == nullptr) {
+            auto scaleInfo = scale->getInfo();
+            if (scaleInfo && scaleInfo->dim.size() == 1 && scaleInfo->size != 1) {
+                int64_t axis = 1; // ONNX defaults to axis 1.
+                if (auto attrs = op->main_as_Extra()->attr()) {
+                    for (auto attr : *attrs) {
+                        if (attr->key()->str() == "axis") {
+                            axis = attr->i();
+                            break;
+                        }
+                    }
+                }
+                const auto rank = static_cast<int64_t>(inputDim.size());
+                axis = axis < 0 ? axis + rank : axis;
+                if (axis < 0 || axis >= rank) {
+                    MNN_ERROR("Onnx DequantizeLinear axis out of range.\n");
+                    return nullptr;
+                }
+                // Shape per-axis parameters before binary ops broadcast them.
+                std::vector<int> paramShape(inputDim.size(), 1);
+                paramShape[axis] = -1;
+                scale = _Reshape(scale, paramShape);
+                if (inputs.size() > 2) {
+                    zeropoint = _Reshape(zeropoint, paramShape);
+                }
+            }
             auto floatinput = _Cast<float>(input);
             auto output = (floatinput - zeropoint) * scale;
             output->expr().first->setName(expr->name());
