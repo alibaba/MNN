@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdlib> // for getenv
 #include <fstream>
+#include <limits>
 #include <random>
 #include <regex>
 #include <unordered_map>
@@ -504,6 +505,32 @@ void MNNSupertonicTTSImpl::loadVoiceStyle(const std::string &voice_name)
             dp_vector.push_back(val.get<float>());
           dp_vectors.push_back(dp_vector);
         }
+      }
+      // Synthesis uses a rectangular matrix indexed by the first row's width.
+      // Reject unusable styles before SetSpeakerId can select them.
+      auto validMatrix = [](const std::vector<std::vector<float>>& matrix) {
+        if (matrix.empty() || matrix.front().empty() ||
+            matrix.size() > std::numeric_limits<int>::max() / matrix.front().size())
+        {
+          return false;
+        }
+        const auto width = matrix.front().size();
+        return std::all_of(matrix.begin(), matrix.end(), [width](const std::vector<float>& row) {
+          return row.size() == width && std::all_of(row.begin(), row.end(), [](float value) {
+            return std::isfinite(value);
+          });
+        });
+      };
+      if (!validMatrix(ttl_vectors) || !validMatrix(dp_vectors))
+      {
+        PLOG(WARNING, "Invalid tensor data for voice style: " + voice_name);
+        return;
+      }
+      // The vector estimator views the flattened TTL data as 256-wide vectors.
+      if ((ttl_vectors.size() * ttl_vectors.front().size()) % 256 != 0)
+      {
+        PLOG(WARNING, "Invalid TTL tensor size for voice style: " + voice_name);
+        return;
       }
       voice_styles_[voice_name] = VoiceStyle(ttl_vectors, dp_vectors);
       PLOG(INFO, "Loaded voice style: " + voice_name);
