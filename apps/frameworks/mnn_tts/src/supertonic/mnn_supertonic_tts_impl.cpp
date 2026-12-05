@@ -439,6 +439,23 @@ MNNSupertonicTTSImpl::MNNSupertonicTTSImpl(
   // Load Voice Styles
   loadVoiceStyles();
 
+  if (voice_styles_.empty())
+  {
+    throw std::runtime_error("No usable Supertonic voice styles found");
+  }
+  if (voice_styles_.find(speaker_id_) == voice_styles_.end())
+  {
+    for (const auto &id : voice_ids_)
+    {
+      if (voice_styles_.find(id) != voice_styles_.end())
+      {
+        PLOG(WARNING, "Voice style " + speaker_id_ + " unavailable; using " + id);
+        speaker_id_ = id;
+        break;
+      }
+    }
+  }
+
   PLOG(INFO, "Supertonic TTS initialized successfully");
 }
 

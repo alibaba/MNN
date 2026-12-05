@@ -38,12 +38,16 @@ Java_com_taobao_meta_avatar_tts_TtsService_nativeLoadResourcesFromFile(JNIEnv *e
     const char *modelNameCStr = env->GetStringUTFChars(modelName, nullptr);
     const char *cacheDirCStr = env->GetStringUTFChars(cacheDir, nullptr);
     bool result = false;
-    if (ttsService) {
-        result = ttsService->LoadTtsResources(resourceDirCStr, modelNameCStr, cacheDirCStr);
+    try {
+        if (ttsService && resourceDirCStr && modelNameCStr && cacheDirCStr) {
+            result = ttsService->LoadTtsResources(resourceDirCStr, modelNameCStr, cacheDirCStr);
+        }
+    } catch (const std::exception &e) {
+        MH_ERROR("TTS initialization failed: ", e.what());
     }
-    env->ReleaseStringUTFChars(modelName, modelNameCStr);
-    env->ReleaseStringUTFChars(resourceDir, resourceDirCStr);
-    env->ReleaseStringUTFChars(cacheDir, cacheDirCStr);
+    if (modelNameCStr) env->ReleaseStringUTFChars(modelName, modelNameCStr);
+    if (resourceDirCStr) env->ReleaseStringUTFChars(resourceDir, resourceDirCStr);
+    if (cacheDirCStr) env->ReleaseStringUTFChars(cacheDir, cacheDirCStr);
     return result ? JNI_TRUE : JNI_FALSE;
 }
 
