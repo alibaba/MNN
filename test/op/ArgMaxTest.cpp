@@ -10,6 +10,7 @@
 #include <MNN/expr/ExprCreator.hpp>
 #include "MNNTestSuite.h"
 #include "TestUtils.h"
+#include <limits>
 using namespace MNN::Express;
 class ArgMaxTest : public MNNTestCase {
 public:
@@ -144,3 +145,47 @@ public:
     }
 };
 MNNTestSuiteRegister(ArgExtremaTieTest, "op/arg_ties");
+
+
+// Exercise the scalar and vector OpenCL buffer kernels at serial and parallel widths.
+class ArgExtremaFloatLimitsTest : public MNNTestCase {
+public:
+    bool run(int) override {
+        const auto& status = MNNTestSuite::get()->pStaus;
+        if (status.forwardType != MNN_FORWARD_OPENCL || status.precision != MNN::BackendConfig::Precision_High ||
+            !(status.thread & MNN_GPU_MEMORY_BUFFER)) {
+            return true;
+        }
+        const float inf = std::numeric_limits<float>::infinity();
+        const float max = std::numeric_limits<float>::max();
+        for (int length : {2, 5}) {
+            for (int inside : {1, 4, 8}) {
+                for (bool argmin : {false, true}) {
+                    auto input = _Input({1, length, inside}, NCHW);
+                    auto data = input->writeMap<float>();
+                    // Finite inputs at width 8 isolate writes from the second vector group.
+                    const float limit = inside == 8 ? 0.f : (argmin ? inf : -inf);
+                    const float last = inside == 8 ? (argmin ? -1.f : 1.f) : (argmin ? max : -max);
+                    for (int j = 0; j < length * inside; ++j) {
+                        data[j] = limit;
+                    }
+                    for (int j = (length - 1) * inside; j < length * inside; ++j) {
+                        data[j] = last;
+                    }
+                    input->unMap();
+                    auto output = argmin ? _ArgMin(input, 1) : _ArgMax(input, 1);
+                    const auto indices = output->readMap<int>();
+                    for (int j = 0; j < inside; ++j) {
+                        if (indices[j] != length - 1) {
+                            MNN_ERROR("Arg extrema float limits failed: length=%d inside=%d argmin=%d got=%d\n",
+                                      length, inside, argmin, indices[j]);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(ArgExtremaFloatLimitsTest, "op/arg_float_limits");

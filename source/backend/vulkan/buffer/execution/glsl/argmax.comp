@@ -55,17 +55,16 @@ void main()
         int maxIndex = local_index[lidx * uConst.size.w];
         for (int t=1; t<uConst.size.w && t < uConst.size.y; ++t) {
             FLOAT next = local_buffer[t + lidx * uConst.size.w];
+            // Strided lane order does not imply axis-index order.
+            int nextIndex = local_index[t + lidx * uConst.size.w];
 #ifndef ARGMIN
-            if (next > maxValue) {
-                maxValue = next;
-                maxIndex = local_index[t + lidx * uConst.size.w];
-            }
+            if (next > maxValue || (next == maxValue && nextIndex < maxIndex)) {
 #else
-            if (next < maxValue) {
-                maxValue = next;
-                maxIndex = local_index[t + lidx * uConst.size.w];
-            }
+            if (next < maxValue || (next == maxValue && nextIndex < maxIndex)) {
 #endif
+                maxValue = next;
+                maxIndex = nextIndex;
+            }
         }
         uOutput.data[index] = maxIndex;
     }
