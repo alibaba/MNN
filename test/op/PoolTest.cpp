@@ -241,6 +241,59 @@ public:
 
 MNNTestSuiteRegister(MaxPoolExplicitPadsTest, "op/MaxPoolExplicitPads");
 
+class AvgPoolOpenCLExplicitPadsTest : public MNNTestCase {
+    bool runCase(int channels, int height, int width, const std::vector<int>& pads, bool ceilMode,
+                 AvgPoolCountType countType, const std::vector<int>& outputShape, const std::vector<float>& expected) {
+        auto input = _Input({1, channels, height, width}, NCHW, halide_type_of<float>());
+        std::fill_n(input->writeMap<float>(), channels * height * width, 1.0f);
+        input->unMap();
+
+        OpT op;
+        op.type = OpType_Pooling;
+        op.main.type = OpParameter_Pool;
+        auto pool = new PoolT;
+        op.main.value = pool;
+        pool->type = PoolType_AVEPOOL;
+        pool->padType = PoolPadType_CAFFE;
+        pool->pads = pads;
+        pool->countType = countType;
+        pool->kernelX = pool->kernelY = pool->strideX = pool->strideY = 2;
+        pool->ceilModel = ceilMode;
+        auto output = _Convert(Variable::create(Expr::create(&op, {_Convert(input, NC4HW4)})), NCHW);
+        auto outputInfo = output->getInfo();
+        MNNTEST_ASSERT(outputInfo != nullptr && outputInfo->dim == outputShape);
+        auto result = output->readMap<float>();
+        MNNTEST_ASSERT(result != nullptr);
+        for (int channel = 0; channel < channels; ++channel) {
+            if (!checkVector(result + channel * expected.size(), expected.data(), expected.size(), 0.001f)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+public:
+    bool run(int) override {
+        if (getCurrentType() != MNN_FORWARD_OPENCL) {
+            ++MNNTestSuite::get()->skipped;
+            return true;
+        }
+        const bool ceilInclude = runCase(1, 2, 4, {0, 1, 0, 0}, true, AvgPoolCountType_INCLUDE_PADDING, {1, 1, 1, 3},
+                                         {0.5f, 1.0f, 1.0f});
+        const bool floorInclude = runCase(16, 3, 3, {0, 0, 1, 1}, false, AvgPoolCountType_INCLUDE_PADDING,
+                                          {1, 16, 2, 2}, {1.0f, 0.5f, 0.5f, 0.25f});
+        const bool floorExclude = runCase(16, 3, 3, {0, 0, 1, 1}, false, AvgPoolCountType_EXCLUDE_PADDING,
+                                          {1, 16, 2, 2}, {1.0f, 1.0f, 1.0f, 1.0f});
+        const bool leftInclude = runCase(1, 3, 3, {0, 1, 0, 0}, false, AvgPoolCountType_INCLUDE_PADDING,
+                                         {1, 1, 1, 2}, {0.5f, 1.0f});
+        const bool topInclude = runCase(1, 3, 3, {1, 0, 0, 0}, false, AvgPoolCountType_INCLUDE_PADDING,
+                                        {1, 1, 2, 1}, {0.5f, 1.0f});
+        return ceilInclude && floorInclude && floorExclude && leftInclude && topInclude;
+    }
+};
+
+MNNTestSuiteRegister(AvgPoolOpenCLExplicitPadsTest, "op/AvgPoolOpenCLExplicitPads");
+
 class AvgPoolAccumulationTest : public MNNTestCase {
     bool runCase(int size, int kernel, int pad, AvgPoolCountType countType) {
         const int batch = 2, channels = 13;
