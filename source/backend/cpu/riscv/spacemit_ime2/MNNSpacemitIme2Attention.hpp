@@ -23,6 +23,7 @@ protected:
     bool tryExecuteFastPath(const int8_t* query, int8_t* output, int seqLen, int kvSeqLen, int paddingLength,
                             float qScale, float attentionScale, bool lowerTriangular, bool hasSinks, bool outputC4,
                             bool directC4Output) override;
+    bool tryRunW8AttentionTasks(const W8AttentionTask& task, bool decode) override;
     CPUAttention* createClone(Backend* backend) const override;
 };
 

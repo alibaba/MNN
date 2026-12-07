@@ -790,7 +790,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                                  ? ALIMIN(headUnitCount, ALIMAX(1, (headUnitCount * smeWeight + totalWeight / 2) / totalWeight))
                                  : 0;
 #endif
-    std::function<void(int)> mCompute = [=, &nextSplitItem, &splitNextNeon](int tId) {
+    const W8AttentionTask compute = [=, &nextSplitItem, &splitNextNeon](int tId, Int8Gemm int8Gemm) {
         int8_t* qReordered = nullptr;
         auto qkPacked = mTempQKBlock->host<int8_t>() + tId * mTempQKBlock->stride(0);
         auto qkSoftmax = softmMaxQ->host<float>() + tId * softmMaxQ->stride(0);
@@ -1105,8 +1105,8 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                     gemmParam4QxK.srcKernelSum = qSumAddr;
                     while (eRemain > 0) {
                         auto eSize = ALIMIN(eP8, eRemain);
-                        mInt8GemmKernel(dstInt8, srcInt8, keyPtr, UP_DIV(mHeadDim, lP8), mBytes * seqLen * mPack,
-                                        UP_DIV(curKvBlockSize, mPack), &gemmParam4QxK, eSize);
+                        int8Gemm(dstInt8, srcInt8, keyPtr, UP_DIV(mHeadDim, lP8), mBytes * seqLen * mPack,
+                                 UP_DIV(curKvBlockSize, mPack), &gemmParam4QxK, eSize);
                         eRemain -= eP8;
                         gemmParam4QxK.inputScale += eP8;
                         gemmParam4QxK.inputBias += eP8;
@@ -1375,8 +1375,8 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                         // mSumQK
                         gcore->MNNSumByAxisLForMatmul_A(gemmParam4QKxV.srcKernelSum, qkReordered,
                                                          (float*)mQKScale.ptr(), eSize, sumParams4QKxV);
-                        mInt8GemmKernel(qkvFloat, qkReordered, valuePtr, UP_DIV(MNN_FLASH_ATTENTION_BLOCK_SIZE, lP8),
-                                        dstStep, UP_DIV(mHeadDim, mPack), &gemmParam4QKxV, eSize);
+                        int8Gemm(qkvFloat, qkReordered, valuePtr, UP_DIV(MNN_FLASH_ATTENTION_BLOCK_SIZE, lP8), dstStep,
+                                 UP_DIV(mHeadDim, mPack), &gemmParam4QKxV, eSize);
 
                         eRemain -= eSize;
                         qkPtr += (eSize * mPack * mBytes);
@@ -1469,10 +1469,13 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
         }
     };
 
-    MNN_CONCURRENCY_BEGIN(tId, mThreadNum) {
-        mCompute((int)tId);
+    const bool useW8 = mBytes == 4 && (mKeyQuantMode == KVQuantMode::Int8 || mValueQuantMode == KVQuantMode::Int8);
+    if (!useW8 || !tryRunW8AttentionTasks(compute, seqLen == 1)) {
+        MNN_CONCURRENCY_BEGIN(tId, mThreadNum) {
+            compute((int)tId, mInt8GemmKernel);
+        }
+        MNN_CONCURRENCY_END();
     }
-    MNN_CONCURRENCY_END();
 
     if (kvSplitsPerUnit > 1) {
         // Merge split partials per unit: O = sum_c( w_c * O_c ), w_c = sum_c*exp(max_c - max) / sum_c(...)
@@ -1617,6 +1620,10 @@ CPUAttention::CPUAttention(Backend* backend, bool kvCache) : Execution(backend),
 bool CPUAttention::tryExecuteFastPath(const int8_t* query, int8_t* output, int seqLen, int kvSeqLen, int paddingLength,
                                       float qScale, float attentionScale, bool lowerTriangular, bool hasSinks,
                                       bool outputC4, bool directC4Output) {
+    return false;
+}
+
+bool CPUAttention::tryRunW8AttentionTasks(const W8AttentionTask&, bool) {
     return false;
 }
 
