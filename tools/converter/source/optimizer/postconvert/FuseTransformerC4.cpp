@@ -708,6 +708,36 @@ private:
         return PostConvertMatch();
     }
 
+    // Same as matchLinearPostThroughViews, plus the case where the post chain is
+    // already gone: FuseDecomposedRoPE rewires RoPE onto the projection's C4
+    // output and leaves the Convert/Reshape pair dead. The projection is then the
+    // direct producer of the tensor RoPE reads.
+    PostConvertMatch matchProjectionOutput(int tensor) const {
+        auto post = matchLinearPostThroughViews(tensor);
+        if (post.valid) {
+            return post;
+        }
+        int convIdx = producerOf(tensor);
+        if (convIdx < 0) {
+            return PostConvertMatch();
+        }
+        auto conv = mOps[convIdx].get();
+        if (!isConvolution(conv) || conv->outputIndexes.size() != 1 || conv->outputIndexes[0] != tensor) {
+            return PostConvertMatch();
+        }
+        int channel = convolutionOutputCount(conv);
+        if (channel <= 0) {
+            return PostConvertMatch();
+        }
+        PostConvertMatch match;
+        match.valid = true;
+        match.convIdx = convIdx;
+        match.convOut = tensor;
+        match.reshapeOut = tensor;
+        match.channel = channel;
+        return match;
+    }
+
     // Morph the group into one FusedLinear on the earliest member, so the op
     // stays after its own pre chain and before every member's post chain.
     // outputs[i] must carry the value convs[i] produces. Validates everything
@@ -826,8 +856,8 @@ private:
             if (rope == nullptr || rope->type != OpType_RoPE || rope->inputIndexes.size() < 2) {
                 continue;
             }
-            auto qPost = matchLinearPostThroughViews(rope->inputIndexes[0]);
-            auto kPost = matchLinearPostThroughViews(rope->inputIndexes[1]);
+            auto qPost = matchProjectionOutput(rope->inputIndexes[0]);
+            auto kPost = matchProjectionOutput(rope->inputIndexes[1]);
             auto vPost = matchLinearPostThroughViews(attention->inputIndexes[2]);
             if (!qPost.valid || !kPost.valid || !vPost.valid) {
                 continue;
