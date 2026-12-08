@@ -420,3 +420,58 @@ public:
 
 };
 MNNTestSuiteRegister(TransposeC4Test, "op/transpose_c4");
+
+class Transpose5DC4Test : public MNNTestCase {
+public:
+    virtual ~Transpose5DC4Test() = default;
+    bool runCase(int C, int D, int H, int W) {
+        int total = C * D * H * W;
+        auto input = _Input({1, C, D, H, W}, NCHW);
+        auto inputPtr = input->writeMap<float>();
+        std::vector<float> srcData(total);
+        for (int i = 0; i < total; ++i) {
+            float v = (float)((i % 113) + 1) * 0.0625f;
+            inputPtr[i] = v;
+            srcData[i] = v;
+        }
+        input->unMap();
+
+        // 5D [1, C, D, H, W] (NC4HW4) -> Transpose {0,2,1,3,4} -> Reshape [D, C, H, W] (NC4HW4).
+        // Both src and dst have channel = C, so canBlitFast passes; when D % 8 == 0 and C % 8 != 0,
+        // region.size = {C, D, H*W} with dst.stride[1] = C*H*W != size[2], which must not take
+        // CUDA _directBlitC4 fast path.
+        auto x = _Convert(input, NC4HW4);
+        x = _Relu(x);
+        x = _Transpose(x, {0, 2, 1, 3, 4});
+        x = _Reshape(x, {D, C, H, W}, NCHW);
+        x = _Relu(x);
+        auto out = _Convert(x, NCHW);
+        auto outPtr = out->readMap<float>();
+
+        std::vector<float> expected(total);
+        for (int c = 0; c < C; ++c) {
+            for (int d = 0; d < D; ++d) {
+                for (int h = 0; h < H; ++h) {
+                    for (int w = 0; w < W; ++w) {
+                        int srcIdx = ((c * D + d) * H + h) * W + w;
+                        int dstIdx = ((d * C + c) * H + h) * W + w;
+                        expected[dstIdx] = srcData[srcIdx];
+                    }
+                }
+            }
+        }
+        if (!checkVector<float>(outPtr, expected.data(), total, 0.01f)) {
+            MNN_ERROR("Transpose5DC4Test failed for C=%d, D=%d, H=%d, W=%d!\n", C, D, H, W);
+            return false;
+        }
+        return true;
+    }
+    virtual bool run(int precision) {
+        // C % 8 != 0 with D % 8 == 0 (Convolution3DTurn2D pattern), plus odd and aligned channels.
+        if (!runCase(4, 16, 8, 8)) return false;
+        if (!runCase(3, 8, 6, 6)) return false;
+        if (!runCase(8, 8, 4, 4)) return false;
+        return true;
+    }
+};
+MNNTestSuiteRegister(Transpose5DC4Test, "op/transpose_5d_c4");
