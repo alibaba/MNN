@@ -6,6 +6,7 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 
+#include <MNN/expr/ExecutorScope.hpp>
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 #include <cmath>
@@ -765,6 +766,51 @@ public:
         return true;
     }
 };
+class DeconvolutionLargeOutputTest : public MNNTestCase {
+public:
+    virtual ~DeconvolutionLargeOutputTest() = default;
+    virtual bool run(int precision) {
+        if (MNN_FORWARD_CPU != getCurrentType() || sizeof(size_t) < 8) {
+            return true;
+        }
+        BackendConfig config;
+        config.precision = static_cast<BackendConfig::PrecisionMode>(precision);
+        auto exe = Executor::newExecutor(MNN_FORWARD_CPU, config, 4);
+        ExecutorScope scope(exe);
+
+        // With 4 threads and stride < kernel (sharedOutput = false),
+        // (threadNumber - 1) * outputSize = 3 * (1 * 64 * 1024 * 2736 * 4) > INT32_MAX.
+        const int n = 1, ic = 1, oc = 64, ih = 1024, iw = 2736;
+        const int kh = 3, kw = 3, stride = 1, pad = 1;
+        auto input = _Input({n, ic, ih, iw}, NCHW, halide_type_of<float>());
+        auto inputPtr = input->writeMap<float>();
+        if (nullptr == inputPtr) {
+            return false;
+        }
+        ::memset(inputPtr, 0, static_cast<size_t>(n) * ic * ih * iw * sizeof(float));
+
+        std::vector<float> weight(ic * oc * kh * kw, 0.0f);
+        std::vector<float> bias(oc, 1.0f);
+        auto output = _Deconv(std::move(weight), std::move(bias), _Convert(input, NC4HW4), {ic, oc}, {kw, kh}, CAFFE,
+                              {stride, stride}, {1, 1}, 1, {pad, pad}, false, false);
+        auto outPtr = output->readMap<float>();
+        if (nullptr == outPtr) {
+            MNN_ERROR("DeconvolutionLargeOutputTest failed: output readMap returned nullptr\n");
+            return false;
+        }
+        const size_t total = static_cast<size_t>(n) * oc * ih * iw;
+        const size_t indices[] = {0, total / 2, total - 1};
+        for (size_t idx : indices) {
+            if (std::fabs(outPtr[idx] - 1.0f) > 1e-3f) {
+                MNN_ERROR("DeconvolutionLargeOutputTest failed at %zu: got %f, expected 1.0\n", idx, outPtr[idx]);
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+MNNTestSuiteRegister(DeconvolutionLargeOutputTest, "op/DeconvolutionLargeOutput");
 MNNTestSuiteRegister(DeconvolutionSharedOutputTest, "op/DeconvolutionSharedOutput");
 MNNTestSuiteRegister(DeconvolutionFullTest, "op/Deconvolutionfull");
 MNNTestSuiteRegister(DeconvolutionTest, "op/Deconvolution");
