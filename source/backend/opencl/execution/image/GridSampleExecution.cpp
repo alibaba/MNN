@@ -66,9 +66,9 @@ ErrorCode GridSampleExecution::onEncode(const std::vector<Tensor *> &inputs, con
         ret |= unit.kernel->get().setArg(idx++, mGlobalWorkSize[0]);
         ret |= unit.kernel->get().setArg(idx++, mGlobalWorkSize[1]);
         ret |= unit.kernel->get().setArg(idx++, mGlobalWorkSize[2]);
-        ret |= unit.kernel->get().setArg(idx++, openCLBuffer(inputTensor));
-        ret |= unit.kernel->get().setArg(idx++, openCLBuffer(gridTensor));
-        ret |= unit.kernel->get().setArg(idx++, openCLBuffer(outputTensor));
+        ret |= unit.kernel->get().setArg(idx++, openCLImage(inputTensor));
+        ret |= unit.kernel->get().setArg(idx++, openCLImage(gridTensor));
+        ret |= unit.kernel->get().setArg(idx++, openCLImage(outputTensor));
         ret |= unit.kernel->get().setArg(idx++, static_cast<uint32_t>(inH));
         ret |= unit.kernel->get().setArg(idx++, static_cast<uint32_t>(inW));
         ret |= unit.kernel->get().setArg(idx++, static_cast<uint32_t>(inD));
