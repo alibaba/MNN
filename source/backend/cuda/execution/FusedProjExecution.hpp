@@ -6,8 +6,8 @@
 //  Mirrors the OpenCL FusedProjBufExecution: the member conv1x1 / binary
 //  RMSNorm / MUL_SILU ops are driven as child executions inside one execution,
 //  which is byte-for-byte the work the geometry decomposition would have
-//  emitted. Keeping the op whole is what lets a later change collapse those
-//  dispatches.
+//  emitted. Shared-input INT4 decode projections use one GEMV grid;
+//  other shapes keep the member executions.
 //
 
 #ifndef FusedProjExecution_hpp
@@ -15,6 +15,9 @@
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
+#ifdef MNN_LOW_MEMORY
+#include "weight_only_quant/GemmW4A16.cuh"
+#endif
 #include "core/Execution.hpp"
 #include "core/AutoStorage.h"
 #include "MNN_generated.h"
@@ -40,6 +43,7 @@ public:
     bool valid() const {
         return mValid;
     }
+    ErrorCode creationError() const { return mCreationError; }
     virtual ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     virtual ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override;
@@ -50,7 +54,14 @@ private:
     ErrorCode _resize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
 
     const FusedLinearParam* mParam = nullptr;
-    bool mValid    = true;
+    ErrorCode mCreationError = NO_ERROR;
+#ifdef MNN_LOW_MEMORY
+    W4A16GateUp mPrefillWeights = {};
+    bool mUsePrefillGateUp = false;
+    bool mUseCachedQkv = false;
+    bool mUseCachedGateUp = false;
+#endif
+    bool mCanGroup = false;
     bool mIsGateUp = false;
     bool mHasLn    = false;
     int mNumConvs   = 0;

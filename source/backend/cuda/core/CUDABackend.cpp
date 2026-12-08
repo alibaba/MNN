@@ -8,7 +8,17 @@
 
 #include "backend/cuda/core/CUDABackend.hpp"
 #include "MNN_generated.h"
+#include "CUDASmallUploadBytes.hpp"
+#include "CUDADenseWeightCache.hpp"
+#include <limits>
+#if defined(__linux__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define MNN_CUDA_X86_HALF_UPLOAD
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
+#include <algorithm>
 
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include "core/Macro.h"
@@ -35,21 +45,238 @@ std::map<OpType, CUDABackend::Creator*>* gCreator() {
     std::call_once(gOnce, [&]() { creators = new std::map<OpType, CUDABackend::Creator*>; });
     return creators;
 };
+#ifdef MNN_CUDA_X86_HALF_UPLOAD
+static bool supportsHalfUpload() {
+    static const bool available = [] {
+        unsigned a, b, c, d;
+        return __builtin_cpu_supports("avx") && __get_cpuid(1, &a, &b, &c, &d) && (c & bit_F16C);
+    }();
+    return available && (_mm_getcsr() & _MM_MASK_MASK) == _MM_MASK_MASK;
+}
+
+__attribute__((target("avx,f16c")))
+static void packHalfUpload(const float* src, uint16_t* dst, size_t count) {
+    const unsigned control = _mm_getcsr();
+    const auto magnitude = _mm_set1_epi16(0x7fff), inf = _mm_set1_epi16(0x7c00);
+    for (size_t i = 0; i < count; i += 8) {
+        const auto h = _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT);
+        // cvt.rn.f16.f32 on CUDA produces 0x7fff for every NaN, including negative NaNs.
+        const auto nan = _mm_cmpgt_epi16(_mm_and_si128(h, magnitude), inf);
+        const auto bits = _mm_or_si128(_mm_and_si128(nan, magnitude), _mm_andnot_si128(nan, h));
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i), bits);
+    }
+    _mm_sfence();
+    _mm_setcsr(control);
+}
+#endif
+
+class CUDADeviceScope {
+public:
+    explicit CUDADeviceScope(int device) {
+        mStatus = cudaGetDevice(&mPreviousDevice);
+        if (mStatus == cudaSuccess && mPreviousDevice != device) {
+            mStatus = cudaSetDevice(device);
+            mChanged = mStatus == cudaSuccess;
+        }
+    }
+    ~CUDADeviceScope() {
+        if (mChanged) {
+            const auto error = cudaSetDevice(mPreviousDevice);
+            if (error != cudaSuccess) {
+                MNN_ERROR("CUDA copy device restoration failed: %s\n", cudaGetErrorString(error));
+            }
+        }
+    }
+    cudaError_t status() const { return mStatus; }
+private:
+    int mPreviousDevice = -1;
+    bool mChanged = false;
+    cudaError_t mStatus = cudaSuccess;
+};
 class CUDARuntimeAllocator : public BufferAllocator::Allocator {
 public:
-    CUDARuntimeAllocator(CUDARuntime* rt) : mRuntime(rt) {
+    CUDARuntimeAllocator(std::shared_ptr<CUDARuntime> rt) : mRuntime(std::move(rt)) {
         // Do nothing
     }
-    virtual ~ CUDARuntimeAllocator() = default;
+    virtual ~ CUDARuntimeAllocator() {
+        CUDADeviceScope device(mRuntime->device_id());
+        mRuntime.reset();
+    }
     virtual MemChunk onAlloc(size_t size, size_t align) override {
         return MemChunk(mRuntime->alloc(size), 0);
     }
     virtual void onRelease(MemChunk ptr) override {
+        CUDADeviceScope device(mRuntime->device_id());
+        if (device.status() != cudaSuccess) {
+            MNN_ERROR("CUDA allocator device selection failed: %s\n", cudaGetErrorString(device.status()));
+            return;
+        }
         mRuntime->free(ptr.first);
     }
 private:
-    CUDARuntime* mRuntime;
+    std::shared_ptr<CUDARuntime> mRuntime;
 };
+class CUDACopyStaging {
+public:
+    explicit CUDACopyStaging(std::shared_ptr<CUDARuntime> runtime) : runtime(std::move(runtime)) {}
+    ~CUDACopyStaging() {
+        CUDADeviceScope device(runtime->device_id());
+        if (device.status() != cudaSuccess) {
+            MNN_ERROR("CUDA copy staging device selection failed: %s\n", cudaGetErrorString(device.status()));
+            return;
+        }
+#ifdef MNN_CUDA_X86_HALF_UPLOAD
+        if (hostHalf != nullptr) {
+            cudaFreeHost(hostHalf);
+        }
+#endif
+        if (storage != nullptr) {
+            runtime->free(storage);
+        }
+        if (srcStorage != nullptr) {
+            runtime->free(srcStorage);
+        }
+        runtime.reset();
+    }
+    std::shared_ptr<CUDARuntime> runtime;
+    std::mutex mutex;
+    uint8_t* storage = nullptr;
+    size_t capacity = 0;
+    uint8_t* srcStorage = nullptr;
+    size_t srcCapacity = 0;
+    CUDASmallUploadBytes srcBytes;
+#ifdef MNN_CUDA_X86_HALF_UPLOAD
+    uint16_t* hostHalf = nullptr;
+    size_t hostHalfCapacity = 0;
+
+    cudaError_t uploadHalf(const float* src, uint16_t* dst, size_t count) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (count > hostHalfCapacity) {
+            uint16_t* buffer = nullptr;
+            const auto status = cudaHostAlloc(reinterpret_cast<void**>(&buffer), count * sizeof(uint16_t),
+                                              cudaHostAllocWriteCombined);
+            if (status != cudaSuccess) {
+                return status;
+            }
+            if (hostHalf) {
+                cudaFreeHost(hostHalf);
+            }
+            hostHalf = buffer;
+            hostHalfCapacity = count;
+        }
+        // Stream 0 copies one stripe while F16C packs the next. Wait before releasing the shared buffer.
+        constexpr size_t stripe = 128 * 1024;
+        cudaError_t copied = cudaSuccess;
+        for (size_t i = 0; i < count; i += stripe) {
+            const size_t n = std::min(stripe, count - i);
+            packHalfUpload(src + i, hostHalf + i, n);
+            copied = cudaMemcpyAsync(dst + i, hostHalf + i, n * sizeof(uint16_t), cudaMemcpyHostToDevice, 0);
+            if (copied != cudaSuccess) {
+                break;
+            }
+        }
+        const auto completed = cudaStreamSynchronize(0);
+        return completed == cudaSuccess ? copied : completed;
+    }
+#endif
+    // POD-only optional policy: no default-path cache allocation or registry.
+    bool denseCacheConfigured = false;
+    bool denseCacheConfigValid = false;
+    bool denseCachePoisoned = false;
+    size_t denseCacheLimit = 0;
+    size_t denseCacheUsed = 0;
+    cudaError_t denseCacheFirstError = cudaSuccess;
+};
+
+bool CUDABackend::retainDenseWeightCacheOwners(DenseWeightCacheOwners* owners) const {
+    if (!owners || !mStaticBufferPool || !mCUDARuntime || !mCopyStaging) {
+        return false;
+    }
+    owners->staticPool = mStaticBufferPool;
+    owners->runtime = mCUDARuntime;
+    owners->state = mCopyStaging;
+    owners->device = mCUDARuntime->device_id();
+    return true;
+}
+
+DenseWeightCacheAdmission reserveDenseWeightCache(const DenseWeightCacheOwners& owners,
+                                                  size_t bytes, size_t freeBytes, size_t totalBytes) {
+    if (!owners.state || !owners.runtime || !owners.staticPool || bytes == 0 || totalBytes == 0) {
+        return DenseWeightCacheAdmission::Declined;
+    }
+    auto& state = *owners.state;
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.denseCachePoisoned) {
+        return DenseWeightCacheAdmission::Poisoned;
+    }
+    if (!state.denseCacheConfigured) {
+        state.denseCacheConfigured = true;
+        const char* value = std::getenv("MNN_CUDA_DENSE_WEIGHT_CACHE_MB");
+        if (!value) {
+            const size_t eightGiB = size_t(8) * 1024 * 1024 * 1024;
+            state.denseCacheLimit = std::min(eightGiB, totalBytes / 3);
+            state.denseCacheConfigValid = true;
+        } else if (value[0] != '\0') {
+            size_t megabytes = 0;
+            bool valid = true;
+            for (const char* digit = value; *digit; ++digit) {
+                if (*digit < '0' || *digit > '9' ||
+                    megabytes > (std::numeric_limits<size_t>::max() - size_t(*digit - '0')) / 10) {
+                    valid = false;
+                    break;
+                }
+                megabytes = megabytes * 10 + size_t(*digit - '0');
+            }
+            const size_t mib = size_t(1024) * 1024;
+            if (valid && megabytes <= std::numeric_limits<size_t>::max() / mib) {
+                state.denseCacheLimit = megabytes * mib;
+                state.denseCacheConfigValid = true;
+            }
+        }
+    }
+    if (!state.denseCacheConfigValid) {
+        return DenseWeightCacheAdmission::InvalidConfiguration;
+    }
+    // This is logical aligned Tensor storage, not a bound on allocator fragmentation.
+    if (state.denseCacheUsed > state.denseCacheLimit ||
+        bytes > state.denseCacheLimit - state.denseCacheUsed ||
+        bytes > freeBytes || freeBytes - bytes < totalBytes / 3) {
+        return DenseWeightCacheAdmission::Declined;
+    }
+    state.denseCacheUsed += bytes;
+    return DenseWeightCacheAdmission::Reserved;
+}
+
+void releaseDenseWeightCache(const DenseWeightCacheOwners& owners, size_t bytes) {
+    if (!owners.state || bytes == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(owners.state->mutex);
+    MNN_ASSERT(bytes <= owners.state->denseCacheUsed);
+    if (bytes <= owners.state->denseCacheUsed) {
+        owners.state->denseCacheUsed -= bytes;
+    }
+}
+
+void poisonDenseWeightCache(const DenseWeightCacheOwners& owners, cudaError_t firstError) {
+    if (!owners.state) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(owners.state->mutex);
+    owners.state->denseCachePoisoned = true;
+    if (owners.state->denseCacheFirstError == cudaSuccess && firstError != cudaSuccess) {
+        owners.state->denseCacheFirstError = firstError;
+    }
+}
+
+bool denseWeightCachePoisoned(const DenseWeightCacheOwners& owners) {
+    if (!owners.state) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(owners.state->mutex);
+    return owners.state->denseCachePoisoned;
+}
+
 CUDARuntimeWrapper::CUDARuntimeWrapper(BackendConfig::PrecisionMode precision, BackendConfig::PowerMode power, BackendConfig::MemoryMode memory, int deviceId) {
     // TODO: Search CUDA Device info and use best one
     mCUDARuntime.reset(new CUDARuntime(deviceId));
@@ -61,18 +288,30 @@ CUDARuntimeWrapper::CUDARuntimeWrapper(BackendConfig::PrecisionMode precision, B
             mIsCreateError = true;
             return;
         }
-        std::shared_ptr<BufferAllocator::Allocator> allocator(new CUDARuntimeAllocator(mCUDARuntime.get()));
-        mBufferPool.reset(new EagerBufferAllocator(allocator));
+        std::shared_ptr<BufferAllocator::Allocator> allocator(new CUDARuntimeAllocator(mCUDARuntime));
+        const char* coalesce = std::getenv("MNN_CUDA_COALESCE_ALLOCATIONS");
+        const bool coalesceEnabled = !coalesce || (coalesce[0] == '1' && coalesce[1] == '\0');
+        const size_t minimumBlock = memory == BackendConfig::Memory_Low && coalesceEnabled
+            ? size_t(8) * 1024 * 1024 : 0;
+        mBufferPool.reset(new EagerBufferAllocator(allocator, MNN_MEMORY_ALIGN_DEFAULT, minimumBlock));
+        mCopyStaging.reset(new CUDACopyStaging(mCUDARuntime));
+        mSharedWorkspace.reset(new CUDASharedWorkspace(mCUDARuntime, mCUDARuntime->device_id()));
     }
     mDefaultPrecision = precision;
     mDefaultMemory = memory;
 }
 CUDARuntimeWrapper::~CUDARuntimeWrapper() {
-    // Do nothing
+    mCopyStaging.reset();
+    mSharedWorkspace.reset();
 }
 float CUDARuntimeWrapper::onGetMemoryInMB() {
-    auto staticMemoryInMB = mBufferPool->totalSize() / 1024.0f / 1024.0f;
-    return staticMemoryInMB;
+    size_t copyCapacity = 0;
+    if (mCopyStaging) {
+        std::lock_guard<std::mutex> lock(mCopyStaging->mutex);
+        copyCapacity = mCopyStaging->capacity + mCopyStaging->srcCapacity;
+    }
+    const size_t workspaceCapacity = mSharedWorkspace ? mSharedWorkspace->capacity() : 0;
+    return (mBufferPool->totalSize() + copyCapacity + workspaceCapacity) / 1024.0f / 1024.0f;
 }
 
 std::pair<const void*, size_t> CUDARuntimeWrapper::onGetCache() {//make Cache
@@ -145,6 +384,9 @@ CUDABackend::CUDABackend(const Runtime* runtime,
     mRuntime = runtime;
     mStaticBufferPool = st;
     mCUDARuntime      = rt;
+    const auto* wrapper = static_cast<const CUDARuntimeWrapper*>(runtime);
+    mCopyStaging = wrapper->mCopyStaging;
+    mSharedWorkspace = wrapper->mSharedWorkspace;
     mUseFp16AsFp32 = (precision == 2);
     mPrecision = precision;
     mMemory = memory;
@@ -154,6 +396,9 @@ CUDABackend::~CUDABackend() {
 #ifdef LOG_VERBOSE
     MNN_PRINT("enter CUDABackend::~CUDABackend \n");
 #endif
+    // Return child arena chunks while the shared static parent still exists.
+    mCache.release();
+    mBufferPool.reset();
 }
 
 CUDARuntime* CUDABackend::getCUDARuntime() {
@@ -437,6 +682,12 @@ static PackInfo _computePackInfo(MNN_DATA_FORMAT srcDimensionFormat, int batch, 
 }
 
 void CUDABackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTensor) const {
+    CUDADeviceScope device(mCUDARuntime->device_id());
+    if (device.status() != cudaSuccess) {
+        MNN_ERROR("CUDA copy device selection failed: %s\n", cudaGetErrorString(device.status()));
+        return;
+    }
+
 
     auto srcDimensionFormat = TensorUtils::getDescribe(srcTensor)->dimensionFormat;
     auto dstDimensionFormat = TensorUtils::getDescribe(dstTensor)->dimensionFormat;
@@ -516,23 +767,142 @@ void CUDABackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTensor)
         }
         return;
     }
+    const auto& copyStaging = mCopyStaging;
+#ifdef MNN_CUDA_X86_HALF_UPLOAD
+    if (!srcDevice && dstDevice && mPrecision == 2 && type == halide_type_of<float>() &&
+        dstTensor->getType() == type && bytes == sizeof(uint16_t) && getBytes(dstTensor) == sizeof(uint16_t) &&
+        srcDimensionFormat == dstDimensionFormat &&
+        (srcDimensionFormat == MNN_DATA_FORMAT_NCHW || srcDimensionFormat == MNN_DATA_FORMAT_NHWC)) {
+        const size_t count = realSize(srcTensor);
+        if (count >= 65536 && count <= 4 * 1024 * 1024 && count % 8 == 0 && count == realSize(dstTensor) &&
+            count * sizeof(float) == srcTensor->usize()) {
+            const char* enabled = std::getenv("MNN_CUDA_FP16_HOST_UPLOAD");
+            if (enabled && enabled[0] == '1' && supportsHalfUpload()) {
+                const auto status = copyStaging->uploadHalf(srcTensor->host<float>(),
+                                                            reinterpret_cast<uint16_t*>(dstTensor->deviceId()), count);
+                if (status == cudaSuccess) {
+                    return;
+                }
+                if (status != cudaErrorMemoryAllocation && status != cudaErrorNotSupported) {
+                    MNN_ERROR("CUDA FP16 host upload failed: %s\n", cudaGetErrorString(status));
+                    cuda_check(status);
+                    return;
+                }
+                // With insufficient pinned memory, use the device-side conversion below.
+                cudaGetLastError();
+            }
+        }
+    }
+#endif
+    std::unique_lock<std::mutex> copySrcLock(copyStaging->mutex, std::defer_lock);
+    bool cachedSrc = false;
     if (!srcDevice) {
-        auto cpuSize = srcTensor->size();
-        tempSrcStorage = mStaticBufferPool->alloc(cpuSize);
-        if (nullptr == tempSrcStorage.first) { MNN_ERROR("CUDA alloc failed\n"); return; }
-        srcPtr = tempSrcStorage.ptr();
-        mCUDARuntime->memcpy(srcPtr, srcTensor->host<void>(), cpuSize, MNNMemcpyHostToDevice,
-                             true);
+        const auto cpuSize = srcTensor->size();
+        constexpr size_t kCopySrcCacheLimit = 4 * 1024 * 1024;
+        if (dstDevice && cpuSize > 0 && cpuSize <= kCopySrcCacheLimit) {
+            // Upload and conversion both use the legacy stream. Keep their enqueue order shared across backends.
+            copySrcLock.lock();
+            if (copyStaging->srcStorage == nullptr || cpuSize > copyStaging->srcCapacity) {
+                size_t capacity = std::max<size_t>(copyStaging->srcCapacity, 1);
+                while (capacity < cpuSize) {
+                    capacity *= 2;
+                }
+                uint8_t* storage = nullptr;
+                const auto error = cudaMalloc(reinterpret_cast<void**>(&storage), capacity);
+                if (error == cudaSuccess) {
+                    if (copyStaging->srcStorage != nullptr) {
+                        // cudaFree completes earlier legacy-stream conversions before replacing their input.
+                        mCUDARuntime->free(copyStaging->srcStorage);
+                    }
+                    copyStaging->srcBytes.invalidate();
+                    copyStaging->srcStorage = storage;
+                    copyStaging->srcCapacity = capacity;
+                } else if (error == cudaErrorMemoryAllocation) {
+                    // The old pool may still have a reusable chunk when a new allocation fails.
+                    cudaGetLastError();
+                } else {
+                    MNN_ERROR("CUDA H2D staging alloc failed: %s\n", cudaGetErrorString(error));
+                    cudaGetLastError();
+                    return;
+                }
+            }
+            if (copyStaging->srcStorage != nullptr && cpuSize <= copyStaging->srcCapacity) {
+                srcPtr = copyStaging->srcStorage;
+                cachedSrc = true;
+            } else {
+                copySrcLock.unlock();
+            }
+        }
+        if (!cachedSrc) {
+            tempSrcStorage = mStaticBufferPool->alloc(cpuSize);
+            if (nullptr == tempSrcStorage.first) { MNN_ERROR("CUDA alloc failed\n"); return; }
+            srcPtr = tempSrcStorage.ptr();
+        }
+        const char* reuseUpload = std::getenv("MNN_CUDA_REUSE_SMALL_UPLOAD");
+        const bool reuseSmall = cachedSrc && (!reuseUpload || reuseUpload[0] == '1') && cpuSize <= 64;
+        if (reuseSmall) {
+            const auto pendingError = cudaPeekAtLastError();
+            if (pendingError != cudaSuccess) {
+                copyStaging->srcBytes.invalidate();
+                MNN_ERROR("CUDA small upload pending error: %s\n", cudaGetErrorString(pendingError));
+                cuda_check(pendingError);
+                return;
+            }
+            if (!copyStaging->srcBytes.matches(srcTensor->host<void>(), cpuSize)) {
+                copyStaging->srcBytes.invalidate();
+                const auto copyError = cudaMemcpy(srcPtr, srcTensor->host<void>(), cpuSize, cudaMemcpyHostToDevice);
+                if (copyError != cudaSuccess) {
+                    MNN_ERROR("CUDA small upload failed: %s\n", cudaGetErrorString(copyError));
+                    cuda_check(copyError);
+                    return;
+                }
+                copyStaging->srcBytes.remember(srcTensor->host<void>(), cpuSize);
+            }
+            checkKernelErrors;
+        } else {
+            if (cachedSrc) {
+                copyStaging->srcBytes.invalidate();
+            }
+            mCUDARuntime->memcpy(srcPtr, srcTensor->host<void>(), cpuSize, MNNMemcpyHostToDevice, true);
+        }
     } else {
         srcPtr = (uint8_t*)srcTensor->deviceId();
     }
     uint8_t* dstPtr = nullptr;
     MemChunk tempDstStorage;
+    bool cachedDst = false;
+    std::unique_lock<std::mutex> copyDstLock(copyStaging->mutex, std::defer_lock);
     if (!dstDevice) {
-        auto cpuSize = dstTensor->size();
-        tempDstStorage = mStaticBufferPool->alloc(cpuSize);
-        if (nullptr == tempDstStorage.first) { MNN_ERROR("CUDA alloc failed\n"); return; }
-        dstPtr = tempDstStorage.ptr();
+        const auto cpuSize = dstTensor->size();
+        constexpr size_t kCopyDstCacheLimit = 4 * 1024 * 1024;
+        if (cpuSize <= kCopyDstCacheLimit) {
+            copyDstLock.lock();
+            if (copyStaging->storage == nullptr || cpuSize > copyStaging->capacity) {
+                size_t capacity = std::max<size_t>(copyStaging->capacity, 1);
+                while (capacity < cpuSize) {
+                    capacity *= 2;
+                }
+                uint8_t* storage = nullptr;
+                const auto error = cudaMalloc(reinterpret_cast<void**>(&storage), capacity);
+                if (error != cudaSuccess) {
+                    MNN_ERROR("CUDA copy staging alloc failed: %s\n", cudaGetErrorString(error));
+                    cudaGetLastError();
+                    return;
+                }
+                if (copyStaging->storage != nullptr) {
+                    mCUDARuntime->free(copyStaging->storage);
+                }
+                copyStaging->storage = storage;
+                copyStaging->capacity = capacity;
+            }
+            // One live staging block per runtime survives resize GC; DtoH below synchronizes its use.
+            dstPtr = copyStaging->storage;
+            cachedDst = true;
+        } else {
+            tempDstStorage = mStaticBufferPool->alloc(cpuSize);
+            if (nullptr == tempDstStorage.first) { MNN_ERROR("CUDA alloc failed\n"); return; }
+            dstPtr = tempDstStorage.ptr();
+        }
     } else {
         dstPtr = (uint8_t*)dstTensor->deviceId();
     }
@@ -602,14 +972,16 @@ void CUDABackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTensor)
             plane, batch, channel, srcTensor, \
             mPrecision, srcDevice, dstDevice);
 
-    if (!srcDevice) {
+    if (!srcDevice && !cachedSrc) {
         mStaticBufferPool->free(tempSrcStorage);
     }
     if (!dstDevice) {
         auto cpuSize = dstTensor->size();
         mCUDARuntime->memcpy(dstTensor->host<void>(), dstPtr, cpuSize, MNNMemcpyDeviceToHost,
                              true);
-        mStaticBufferPool->free(tempDstStorage);
+        if (!cachedDst) {
+            mStaticBufferPool->free(tempDstStorage);
+        }
     }
     NVTX_POP();
     return;

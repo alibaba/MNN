@@ -7,6 +7,8 @@
 //
 
 #include "CutlassConvCommonExecution.hpp"
+#include <cstdlib>
+#include <cstring>
 
 namespace MNN {
 namespace CUDA {
@@ -14,6 +16,22 @@ ErrorCode CutlassConvCommonExecution::callCutlassGemmTensorCore(const std::vecto
     auto input = inputs[0];
     auto output = outputs[0];
     ElementInput_F16 *inputA_ptr = mNeedIm2Col ? (ElementInput_F16 *)mIm2ColBuffer : (ElementInput_F16 *)input->deviceId();
+
+
+    mGemmAmpere.reset();
+    const char* ampereSetting = std::getenv("MNN_CUDA_PREFILL_AMPERE");
+    const bool useAmpere = !ampereSetting || std::strcmp(ampereSetting, "0") != 0;
+    if (useAmpere && !mIsTuned && mGpuComputeCap >= 80 && mFp16Infer && mActivationType == 0 &&
+        mIsConv1x1S1D1P0 && mGemmInfo.elh[0] >= 128 && mGemmInfo.elh[0] % 8 == 0) {
+        const int rows = mGemmInfo.elh[0], columns = mGemmInfo.elhPad[2], depth = mGemmInfo.elhPad[1];
+        std::unique_ptr<GemmAmpere> ampere(new GemmAmpere);
+        if (ampere->initialize(inputA_ptr, mFilterAddr, mBiasAddr,
+                               reinterpret_cast<void*>(output->deviceId()),
+                               rows, columns, depth)) {
+            mGemmAmpere = std::move(ampere);
+            return NO_ERROR;
+        }
+    }
 
     ElementComputeEpilogue alpha = ElementComputeEpilogue(1);
     ElementComputeEpilogue beta = ElementComputeEpilogue(1);
