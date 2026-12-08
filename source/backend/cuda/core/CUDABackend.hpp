@@ -9,11 +9,13 @@
 #ifndef CUDABackend_hpp
 #define CUDABackend_hpp
 
+#include <mutex>
 #include <set>
 #include <vector>
 #include <MNN/ErrorCode.hpp>
 #include "MNN_generated.h"
 #include "backend/cuda/core/runtime/CUDARuntime.hpp"
+#include "backend/cuda/core/runtime/CUDASharedWorkspace.hpp"
 #include "core/Backend.hpp"
 #include "core/Macro.h"
 #include "core/ConvolutionCommon.hpp"
@@ -27,6 +29,8 @@
 
 namespace MNN {
 namespace CUDA {
+class CUDACopyStaging;
+struct DenseWeightCacheOwners;
 class MNN_PUBLIC CUDARuntimeWrapper : public Runtime {
 public:
     CUDARuntimeWrapper(BackendConfig::PrecisionMode precision, BackendConfig::PowerMode power, BackendConfig::MemoryMode memory, int deviceId = 0);
@@ -45,6 +49,9 @@ public:
     virtual int onGetRuntimeStatus(RuntimeStatus statusEnum) const override;
 
 private:
+    friend class CUDABackend;
+    std::shared_ptr<CUDACopyStaging> mCopyStaging;
+    std::shared_ptr<CUDASharedWorkspace> mSharedWorkspace;
     std::shared_ptr<EagerBufferAllocator> mBufferPool;
     std::shared_ptr<CUDARuntime> mCUDARuntime;
     bool mIsCreateError{false};
@@ -58,6 +65,11 @@ public:
     ~CUDABackend();
 
     CUDARuntime *getCUDARuntime();
+#if defined(MNN_LOW_MEMORY) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+    ErrorCode getHalfSiluTable(const void*& table);
+#endif
+    bool retainDenseWeightCacheOwners(DenseWeightCacheOwners* owners) const;
+    CUDASharedWorkspace* sharedWorkspace() const { return mSharedWorkspace.get(); }
     virtual const Runtime* getRuntime() override;
     virtual Backend::MemObj* onAcquire(const Tensor *nativeTensor, StorageType storageType) override;
     virtual bool onClearBuffer() override;
@@ -103,6 +115,12 @@ private:
     std::shared_ptr<BufferAllocator> mBufferPool;
     std::shared_ptr<BufferAllocator> mStaticBufferPool;
     std::shared_ptr<CUDARuntime> mCUDARuntime;
+    std::shared_ptr<CUDACopyStaging> mCopyStaging;
+    std::shared_ptr<CUDASharedWorkspace> mSharedWorkspace;
+#if defined(MNN_LOW_MEMORY) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+    std::mutex mSiluTableMutex;
+    std::shared_ptr<Tensor> mSiluTable;
+#endif
     const Runtime* mRuntime;
     CPUResizeCache mCache;
     bool mUseFp16AsFp32 = false;

@@ -330,14 +330,18 @@ __global__ void binary_layernorm_c4(T* sumOut, T* normOut, const T* input0, cons
     float localSquareSum = 0.0f;
     for (int i = tid; i < inside; i += blockDim.x) {
         float value = (float)input0[base + i] + (float)input1[base + i];
-        localSum += value;
+        if (!RMSNorm) {
+            localSum += value;
+        }
         localSquareSum += value * value;
     }
-    float sum = blockReduceSum<float>(localSum);
-    if (tid == 0) {
-        sMean = RMSNorm ? 0.0f : sum / inside;
+    if (!RMSNorm) {
+        float sum = blockReduceSum<float>(localSum);
+        if (tid == 0) {
+            sMean = sum / inside;
+        }
+        __syncthreads();
     }
-    __syncthreads();
     float squareSum = blockReduceSum<float>(localSquareSum);
     if (tid == 0) {
         float squareMean = squareSum / inside;
@@ -348,12 +352,49 @@ __global__ void binary_layernorm_c4(T* sumOut, T* normOut, const T* input0, cons
     float invStd = rsqrtf(sVariance);
     for (int i = tid; i < inside; i += blockDim.x) {
         float value = (float)input0[base + i] + (float)input1[base + i];
-        float result = (value - sMean) * invStd;
+        float result = (value - (RMSNorm ? 0.0f : sMean)) * invStd;
         if (gamma != nullptr && beta != nullptr) {
             result = result * __ldg(gamma + i) + __ldg(beta + i);
         }
         sumOut[base + i] = (T)value;
         normOut[base + i] = (T)result;
+    }
+}
+
+// Keep each thread's residual sum live through the reduction. The runtime divisor and
+// original thread count retain the generic kernel's FP32 accumulation and division order.
+template <int Parts>
+__global__ void binaryRMSNormCached(half* sumOut, half* normOut, const half* input0, const half* input1,
+                                    const float* gamma, const float* beta, int inside, int rowStride, float epsilon) {
+    const int tid = threadIdx.x;
+    const int base = blockIdx.x * rowStride;
+    float values[Parts];
+    float localSquareSum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < Parts; ++j) {
+        const int i = tid + j * blockDim.x;
+        if (i < inside) {
+            const float value = float(input0[base + i]) + float(input1[base + i]);
+            values[j] = value;
+            localSquareSum += value * value;
+        }
+    }
+    const float squareSum = blockReduceSum<float>(localSquareSum);
+    __shared__ float variance;
+    if (tid == 0) {
+        variance = squareSum / inside + epsilon;
+    }
+    __syncthreads();
+    const float invStd = rsqrtf(variance);
+#pragma unroll
+    for (int j = 0; j < Parts; ++j) {
+        const int i = tid + j * blockDim.x;
+        if (i < inside) {
+            float result = (values[j] - 0.0f) * invStd;
+            result = result * __ldg(gamma + i) + __ldg(beta + i);
+            sumOut[base + i] = half(values[j]);
+            normOut[base + i] = half(result);
+        }
     }
 }
 
@@ -369,14 +410,18 @@ __global__ void layernorm_c4(T* output, const T* input, const float* gamma, cons
     float localSquareSum = 0.0f;
     for (int i = tid; i < inside; i += blockDim.x) {
         float value = (float)input[base + i];
-        localSum += value;
+        if (!RMSNorm) {
+            localSum += value;
+        }
         localSquareSum += value * value;
     }
-    float sum = blockReduceSum<float>(localSum);
-    if (tid == 0) {
-        sMean = RMSNorm ? 0.0f : sum / inside;
+    if (!RMSNorm) {
+        float sum = blockReduceSum<float>(localSum);
+        if (tid == 0) {
+            sMean = sum / inside;
+        }
+        __syncthreads();
     }
-    __syncthreads();
     float squareSum = blockReduceSum<float>(localSquareSum);
     if (tid == 0) {
         float squareMean = squareSum / inside;
@@ -386,7 +431,7 @@ __global__ void layernorm_c4(T* output, const T* input, const float* gamma, cons
 
     float invStd = rsqrtf(sVariance);
     for (int i = tid; i < inside; i += blockDim.x) {
-        float result = ((float)input[base + i] - sMean) * invStd;
+        float result = ((float)input[base + i] - (RMSNorm ? 0.0f : sMean)) * invStd;
         if (gamma != nullptr && beta != nullptr) {
             result = result * __ldg(gamma + i) + __ldg(beta + i);
         }
@@ -524,6 +569,20 @@ ErrorCode LayerNormExecution::onExecute(const std::vector<Tensor *> &inputs, con
 
     if (mBinaryC4) {
         int threads = mInside > 4096 ? 1024 : (mInside > 2048 ? 512 : 256);
+        if (RMSNorm && mDeviceGamma && mDeviceBeta && static_cast<CUDABackend*>(backend())->useFp16()) {
+            auto sum = reinterpret_cast<half*>(outputs[0]->deviceId());
+            auto normalized = reinterpret_cast<half*>(outputs[1]->deviceId());
+            auto input0 = reinterpret_cast<const half*>(inputs[0]->deviceId());
+            auto input1 = reinterpret_cast<const half*>(inputs[1]->deviceId());
+            auto gamma = reinterpret_cast<const float*>(mDeviceGamma);
+            auto beta = reinterpret_cast<const float*>(mDeviceBeta);
+            constexpr int maxParts = 8;
+            if (mInside <= threads * maxParts) {
+                binaryRMSNormCached<maxParts><<<mOutside, threads>>>(
+                    sum, normalized, input0, input1, gamma, beta, mInside, rowStride, mEps);
+                return NO_ERROR;
+            }
+        }
         if (static_cast<CUDABackend*>(backend())->useFp16()) {
             binary_layernorm_c4<half><<<mOutside, threads>>>(
                 (half*)outputs[0]->deviceId(), (half*)outputs[1]->deviceId(),
