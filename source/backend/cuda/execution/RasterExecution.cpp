@@ -56,6 +56,17 @@ static bool _directBlitC4(const Tensor::InsideDescribe::Region& slice0, const Te
             return false;
         }
     }
+    if (tensor->channel() % PACK_NUMBER != 0) {
+        return false;
+    }
+    if ((slice0.origin != nullptr && slice0.origin->channel() % PACK_NUMBER != 0) ||
+        (slice1.origin != nullptr && slice1.origin->channel() % PACK_NUMBER != 0)) {
+        return false;
+    }
+    if (slice0.src.stride[1] != slice0.size[2] || slice0.dst.stride[1] != slice0.size[2] ||
+        slice1.src.stride[1] != slice1.size[2] || slice1.dst.stride[1] != slice1.size[2]) {
+        return false;
+    }
     if(slice0.size[1] % PACK_NUMBER != 0) {
         return false;
     }
