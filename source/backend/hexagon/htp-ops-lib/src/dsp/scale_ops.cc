@@ -26,38 +26,43 @@ typedef struct {
   const uint8_t* bias;
   int plane;
   int pack;
-  int c_begin;
-  int c_end;
+  int planeChunks;   // plane is split into this many chunks; unit u = (c = u/planeChunks, chunk = u%planeChunks)
+  int u_begin;
+  int u_end;
   int has_bias;
   worker_synctoken_t* sync;
 } ScaleTask;
 
-static inline void htp_ops_scale_c_range(const ScaleTask* task) {
+static inline void htp_ops_scale_unit_range(const ScaleTask* task) {
   const int plane = task->plane;
   const int pack = task->pack;
   const size_t c_stride = (size_t)plane * pack * sizeof(int16_t);
   const size_t param_stride = (size_t)pack * sizeof(int16_t);
-  for (int c = task->c_begin; c < task->c_end; ++c) {
-    HVX_Vector v_scale = *(HVX_Vector*)(task->scale + (size_t)c * param_stride);
+  const int grain = (plane + task->planeChunks - 1) / task->planeChunks;
+  for (int u = task->u_begin; u < task->u_end; ++u) {
+    const int c = u / task->planeChunks;
+    const int pc = u - c * task->planeChunks;
+    const int p0 = pc * grain;
+    int p1 = p0 + grain;
+    if (p1 > plane) {
+      p1 = plane;
+    }
+    if (p0 >= p1) {
+      continue;
+    }
+    const HVX_Vector v_scale = *(HVX_Vector*)(task->scale + (size_t)c * param_stride);
     HVX_Vector* __restrict src_v = (HVX_Vector*)(task->src + (size_t)c * c_stride);
     HVX_Vector* __restrict dst_v = (HVX_Vector*)(task->dst + (size_t)c * c_stride);
 
-    if (plane == 128) {
-      if (c == task->c_begin) {
-        l2fetch(src_v, VLEN, VLEN, 128, 0);
-      }
-      if (c + 1 < task->c_end) {
-        l2fetch(src_v + 128, VLEN, VLEN, 128, 0);
-      }
-    } else if (plane > PREFETCH_N_VECS) {
-      int prefetch_n_vecs = Q6_R_min_RR(plane - PREFETCH_N_VECS, PREFETCH_N_VECS);
-      l2fetch(src_v + PREFETCH_N_VECS, VLEN, VLEN, prefetch_n_vecs, 0);
+    if (p1 - p0 > PREFETCH_N_VECS) {
+      int prefetch_n_vecs = Q6_R_min_RR(p1 - p0 - PREFETCH_N_VECS, PREFETCH_N_VECS);
+      l2fetch(src_v + p0 + PREFETCH_N_VECS, VLEN, VLEN, prefetch_n_vecs, 0);
     }
 
-    int i = 0;
+    int i = p0;
     if (task->has_bias) {
-      HVX_Vector v_bias = *(HVX_Vector*)(task->bias + (size_t)c * param_stride);
-      for (; i <= plane - 4; i += 4) {
+      const HVX_Vector v_bias = *(HVX_Vector*)(task->bias + (size_t)c * param_stride);
+      for (; i <= p1 - 4; i += 4) {
         HVX_Vector v0 = Q6_Vhf_vmpy_VhfVhf(src_v[i], v_scale);
         HVX_Vector v1 = Q6_Vhf_vmpy_VhfVhf(src_v[i + 1], v_scale);
         HVX_Vector v2 = Q6_Vhf_vmpy_VhfVhf(src_v[i + 2], v_scale);
@@ -67,24 +72,19 @@ static inline void htp_ops_scale_c_range(const ScaleTask* task) {
         dst_v[i + 2] = Q6_Vhf_vadd_VhfVhf(v2, v_bias);
         dst_v[i + 3] = Q6_Vhf_vadd_VhfVhf(v3, v_bias);
       }
-      for (; i < plane; ++i) {
+      for (; i < p1; ++i) {
         HVX_Vector v_out = Q6_Vhf_vmpy_VhfVhf(src_v[i], v_scale);
         dst_v[i] = Q6_Vhf_vadd_VhfVhf(v_out, v_bias);
       }
     } else {
-      for (; i <= plane - 4; i += 4) {
-        HVX_Vector v0 = src_v[i];
-        HVX_Vector v1 = src_v[i + 1];
-        HVX_Vector v2 = src_v[i + 2];
-        HVX_Vector v3 = src_v[i + 3];
-        dst_v[i] = Q6_Vhf_vmpy_VhfVhf(v0, v_scale);
-        dst_v[i + 1] = Q6_Vhf_vmpy_VhfVhf(v1, v_scale);
-        dst_v[i + 2] = Q6_Vhf_vmpy_VhfVhf(v2, v_scale);
-        dst_v[i + 3] = Q6_Vhf_vmpy_VhfVhf(v3, v_scale);
+      for (; i <= p1 - 4; i += 4) {
+        dst_v[i] = Q6_Vhf_vmpy_VhfVhf(src_v[i], v_scale);
+        dst_v[i + 1] = Q6_Vhf_vmpy_VhfVhf(src_v[i + 1], v_scale);
+        dst_v[i + 2] = Q6_Vhf_vmpy_VhfVhf(src_v[i + 2], v_scale);
+        dst_v[i + 3] = Q6_Vhf_vmpy_VhfVhf(src_v[i + 3], v_scale);
       }
-      for (; i < plane; ++i) {
-        HVX_Vector v = src_v[i];
-        dst_v[i] = Q6_Vhf_vmpy_VhfVhf(v, v_scale);
+      for (; i < p1; ++i) {
+        dst_v[i] = Q6_Vhf_vmpy_VhfVhf(src_v[i], v_scale);
       }
     }
   }
@@ -93,7 +93,7 @@ static inline void htp_ops_scale_c_range(const ScaleTask* task) {
 static void htp_ops_scale_worker(void* data, int worker_index) {
   (void)worker_index;
   ScaleTask* task = (ScaleTask*)data;
-  htp_ops_scale_c_range(task);
+  htp_ops_scale_unit_range(task);
   worker_pool_synctoken_jobdone(task->sync);
 }
 
@@ -108,21 +108,31 @@ AEEResult htp_ops_scale(uint8_t* dst, uint8_t* src,
 
   const uint8_t* scaleBase = scaleBias;
   const uint8_t* biasBase = scaleBias + (size_t)cPack * pack * sizeof(int16_t);
+
+  // 2D unit space (c, planeChunk): splitting the plane too keeps narrow-channel scales
+  // (cPack < workers) parallel instead of falling back to one serial worker.
   int task_count = 1;
-  if (cPack >= 4 && plane * cPack >= 512 && g_max_num_workers > 1) {
+  int planeChunks = 1;
+  const int64_t totalVecs = (int64_t)plane * cPack;
+  if (totalVecs >= 512 && g_max_num_workers > 1) {
     task_count = (int)g_max_num_workers;
-    if (task_count > cPack) {
-      task_count = cPack;
+    planeChunks = (task_count * 2) / cPack;
+    if (planeChunks < 1) {
+      planeChunks = 1;
     }
-    if (task_count > 4) {
-      task_count = 4;
+    if (planeChunks > plane) {
+      planeChunks = plane;
+    }
+    const int units = cPack * planeChunks;
+    if (task_count > units) {
+      task_count = units;
     }
   }
 
   if (task_count <= 1) {
     worker_synctoken_t unused_sync;
-    ScaleTask task = {dst, src, scaleBase, biasBase, plane, pack, 0, cPack, hasBias != 0, &unused_sync};
-    htp_ops_scale_c_range(&task);
+    ScaleTask task = {dst, src, scaleBase, biasBase, plane, pack, 1, 0, cPack, hasBias != 0, &unused_sync};
+    htp_ops_scale_unit_range(&task);
     return 0;
   }
 
@@ -131,21 +141,17 @@ AEEResult htp_ops_scale(uint8_t* dst, uint8_t* src,
   worker_pool_job_t job;
   job.fptr = htp_ops_scale_worker;
   worker_pool_synctoken_init(&sync, task_count);
-  const int c_per_task = (cPack + task_count - 1) / task_count;
+  const int units = cPack * planeChunks;
   for (int i = 0; i < task_count; ++i) {
-    int c_begin = i * c_per_task;
-    int c_end = c_begin + c_per_task;
-    if (c_end > cPack) {
-      c_end = cPack;
-    }
     tasks[i].dst = dst;
     tasks[i].src = src;
     tasks[i].scale = scaleBase;
     tasks[i].bias = biasBase;
     tasks[i].plane = plane;
     tasks[i].pack = pack;
-    tasks[i].c_begin = c_begin;
-    tasks[i].c_end = c_end;
+    tasks[i].planeChunks = planeChunks;
+    tasks[i].u_begin = (int)((int64_t)i * units / task_count);
+    tasks[i].u_end = (int)((int64_t)(i + 1) * units / task_count);
     tasks[i].has_bias = hasBias != 0;
     tasks[i].sync = &sync;
     job.dptr = tasks + i;

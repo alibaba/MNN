@@ -20,6 +20,7 @@
 #include "HexagonSoftmax.hpp"
 #include "HexagonReduction.hpp"
 #include "HexagonRelu.hpp"
+#include "HexagonInterp.hpp"
 #include "HexagonRelu6.hpp"
 #include "HexagonPRelu.hpp"
 #include "HexagonLSTM.hpp"
@@ -56,8 +57,12 @@ Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tenso
         case OpType_GatedRMSNorm:
             execution = HexagonGatedRMSNorm::create(backend, op, inputs, outputs);
             break;
-        case OpType_Convolution:
+        case OpType_Convolution: {
             if (inputs.size() > 1) {
+                break;
+            }
+            auto conv2d = op->main_as_Convolution2D();
+            if (conv2d == nullptr || conv2d->common() == nullptr || conv2d->common()->group() != 1) {
                 break;
             }
             if (auto exe = HexagonTMac::create(backend, op, inputs, outputs)) {
@@ -65,6 +70,7 @@ Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tenso
             }
             execution = HexagonConvolution::create(backend, op);
             break;
+        }
         case OpType_ConvolutionDepthwise:
             execution = HexagonConvolutionDepthwise::create(backend, op);
             break;
@@ -98,11 +104,20 @@ Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tenso
         case OpType_ReLU6:
             execution = HexagonRelu6::create(backend, op);
             break;
+        case OpType_Interp:
+            execution = HexagonInterp::create(backend, op, inputs, outputs);
+            break;
         case OpType_PReLU:
             execution = HexagonPRelu::create(backend, op, inputs, outputs);
             break;
         case OpType_BinaryOp:
             execution = HexagonBinary::create(backend, op);
+            break;
+        case OpType_Eltwise:
+            // The DSP path folds exactly two inputs; N-ary Eltwise stays on CPU.
+            if (inputs.size() == 2) {
+                execution = HexagonBinary::create(backend, op);
+            }
             break;
         case OpType_Cast:
             execution = HexagonCast::create(backend, op, inputs, outputs);
@@ -110,7 +125,7 @@ Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tenso
         case OpType_RoPE:
             return HexagonRoPE::create(backend, op);
         case OpType_Attention:
-            execution = HexagonAttention::create(backend, op);
+            execution = HexagonAttention::create(backend, op, inputs, outputs);
             break;
         case OpType_Select:
             execution = HexagonSelect::create(backend, op);

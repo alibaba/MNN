@@ -8,6 +8,9 @@ class HexagonConvolution : public HexagonExecution {
 public:
     struct Resource {
         MemChunk weight;
+        // Dense-K (kernelX*kernelY*ic, zero-padded to 32) HMX weight for the small-ic fp16 path
+        // that reads the NCHW upload staging directly; built when caps allow, gated per-tensor.
+        MemChunk denseWeight;
         MemChunk bias;
         bool hasBias = false;
         // Optional INT4 (W4A16) packed weight buffer (my_block_q4_0 sequence)
@@ -54,6 +57,8 @@ private:
     int mNp = 1;
     int mKp = 1;
     bool mUseIm2Col = false;
+    bool mDenseK = false;
+    std::pair<int, int> mDenseStaging = {-1, 0};
     int mKernelY = 1;
     int mKernelX = 1;
     int mStrideY = 1;

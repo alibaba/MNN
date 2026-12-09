@@ -74,6 +74,15 @@ typedef struct Im2ColParameter {
     int32_t destICStride;
     int32_t ic;
     int32_t icup4;
+    // Stride-2 deconvolution as conv over a virtual 2x zero-inserted source: even (sy, sx) taps
+    // read real (sy >> 1, sx >> 1), everything else is zero; ih/iw hold the virtual size while
+    // srcYStep/srcZStep/destICStride stay real. Must mirror ConvolutionCommon::Im2ColParameter.
+    int32_t srcZeroInsert2;
+    // Small-ic conv with dense K (kernelX*kernelY*ic, padded to 32): source is NCHW fp16 with
+    // 512B slack on both sides (the aligned 384B tap-window trio may overread a row end by ~380B);
+    // kernelCountUnit = dense K-tile count; destICStride = channel plane size (elements);
+    // srcYStep = iw. Must mirror ConvolutionCommon::Im2ColParameter.
+    int32_t denseKSmallIc;
 } Im2ColParameter;
 
 typedef struct HmxIm2ColConvParam {
@@ -87,6 +96,22 @@ typedef struct HmxIm2ColConvParam {
     int32_t outputBytes;
     int32_t         scaleBlockNum;
     int32_t         scaleAsymmetric;
+    // Parity-phase store for stride-2 deconvolution (DSP_CAP_DECONV_S2_PHASE). outPixStep 2 scatters
+    // each class pixel (yc, xc) to real (2yc + dy, 2xc + dx); 0/1 keeps the contiguous store.
+    // outMReal/outRealOw describe the real grid, outClassPlane/outClassOw the class grid.
+    int32_t outPixStep;
+    int32_t outRealOw;
+    int32_t outMReal;
+    int32_t outClassPlane;
+    int32_t outClassOw;
+    int32_t outPhaseDy;
+    int32_t outPhaseDx;
+    // Crouton tap-window conv (DSP_CAP_CONV_CROUTON): activations are staged once per (32-chunk,
+    // 32-position) tile over a virtual row space (SR = roundUp(ow + 2*padX, 32) positions per
+    // output row, zero slack absorbing the taps); HMX expands taps by windowed single-tile reads
+    // instead of a replicated im2col fill. np carries the oc-tile chunk count; mp is unused (the
+    // host sends 0).
+    int32_t croutonMode;
 } HmxIm2ColConvParam;
 
 typedef struct WeightReorderParam {
@@ -116,11 +141,45 @@ int hvx_pool2d_fp16(__fp16 *restrict dst, const __fp16 *restrict src,
                    int kernelY, int kernelX, int strideY, int strideX,
                    int padY, int padX, int padType, int countType, int poolType);
 
+// Same op over a flat (b, cb, oy) unit range, oy fastest; used to spread rows across worker pool jobs.
+void hvx_pool2d_fp16_unit_range(__fp16 *restrict dst, const __fp16 *restrict src,
+                                int batch, int ih, int iw, int oh, int ow, int c4,
+                                int kernelY, int kernelX, int strideY, int strideX,
+                                int padY, int padX, int padType, int countType, int poolType,
+                                int unit_start, int unit_end);
+
 int hvx_conv_depthwise2d_fp16(__fp16 *restrict dst, const __fp16 *restrict src,
                               const __fp16 *restrict weight, const __fp16 *restrict bias,
                               int batch, int ih, int iw, int oh, int ow, int c4,
                               int kernelY, int kernelX, int strideY, int strideX,
                               int padY, int padX, int dilateY, int dilateX, int relu, int relu6);
+
+// Same op over a flat (b, cb, oy) unit range, oy fastest; used to spread rows across worker pool jobs.
+void hvx_conv_depthwise2d_fp16_unit_range(__fp16 *restrict dst, const __fp16 *restrict src,
+                                          const __fp16 *restrict weight, const __fp16 *restrict bias,
+                                          int batch, int ih, int iw, int oh, int ow, int c4,
+                                          int kernelY, int kernelX, int strideY, int strideX,
+                                          int padY, int padX, int dilateY, int dilateX, int relu, int relu6,
+                                          int unit_start, int unit_end);
+
+// 3x3 stride-1 dilate-1 specialization with a column-blocked sliding register window.
+// Unit space is (b, cb, ox-block) with block width bx; bit-identical to the generic kernel.
+// Preconditions (void return, no validation): bx >= 1, batch/ih/iw/oh/ow/c4 > 0, and unit range
+// within [0, batch*c4*ceil(ow/bx)) -- the kernel divides by bx and by the ox-block count.
+void hvx_conv_depthwise2d_fp16_k3s1_unit_range(__fp16 *restrict dst, const __fp16 *restrict src,
+                                               const __fp16 *restrict weight, const __fp16 *restrict bias,
+                                               int batch, int ih, int iw, int oh, int ow, int c4,
+                                               int padY, int padX, int relu, int relu6, int bx,
+                                               int unit_start, int unit_end);
+
+// 7x7 stride-1 dilate-1 specialization staging a 7 x (bx+6) column window in L1 per output row.
+// Same unit space, preconditions and bit-exactness contract as the k3s1 kernel above; bx is
+// internally sub-blocked to at most 8 columns, so any bx >= 1 is accepted.
+void hvx_conv_depthwise2d_fp16_k7s1_unit_range(__fp16 *restrict dst, const __fp16 *restrict src,
+                                               const __fp16 *restrict weight, const __fp16 *restrict bias,
+                                               int batch, int ih, int iw, int oh, int ow, int c4,
+                                               int padY, int padX, int relu, int relu6, int bx,
+                                               int unit_start, int unit_end);
 #endif
 
 #ifdef __cplusplus

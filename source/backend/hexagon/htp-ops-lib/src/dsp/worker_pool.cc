@@ -298,6 +298,10 @@ void worker_pool_synctoken_init(worker_synctoken_t *token, unsigned int njobs) {
 
 void worker_pool_synctoken_jobdone(worker_synctoken_t *token) {
   MNNWorkerSyncToken *sync = (MNNWorkerSyncToken *)token;
+  // Defensive drain of this thread's outstanding stores/cache ops before signaling completion:
+  // consumers can include the HMX (a separate memory agent reading VTCM), for which the scalar
+  // atomic release alone was not sufficient on v81.
+  asm volatile("syncht" ::: "memory");
   if (worker_pool_atomic_dec_return(&sync->state.remaining) == 0) {
     (void)qurt_sem_up(&sync->state.done);
   }

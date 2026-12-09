@@ -11,8 +11,13 @@ class HexagonDeconvolution : public HexagonExecution {
 public:
     struct Resource {
         MemChunk weight;
+        MemChunk phaseWeight;   // four parity-phase sub-weights, phaseBytes each (phaseOK only)
         MemChunk bias;
         bool hasBias = false;
+        bool phaseOK = false;   // stride-2 split into 4 k/2 sub-convs with scattered store
+        int phaseBytes = 0;
+        int phasePadX = 0;
+        int phasePadY = 0;
         int inputChannels = 0;
         int outputChannels = 0;
         int kernelX = 1;

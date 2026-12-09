@@ -171,13 +171,15 @@ ErrorCode HexagonLinearAttention::onBuildCmd(const std::vector<Tensor*>& inputs,
         return OUT_OF_MEMORY;
     }
     if (mParam.gateFold && mState->gateConst == nullptr) {
-        mState->gateConst.reset(Tensor::createDevice<float>({(int)mGateConstHost.size()}));
+        // HexagonBackend::getBytes() treats halide_type_float tensors as fp16 (2 bytes), so size
+        // this fp32 constant buffer explicitly in int8_t bytes (matching convState/rnnState above).
+        const size_t gateBytes = mGateConstHost.size() * sizeof(float);
+        mState->gateConst.reset(Tensor::createDevice<int8_t>({(int)gateBytes}));
         if (!backend()->onAcquireBuffer(mState->gateConst.get(), Backend::STATIC)) {
             mState->gateConst.reset();
             return OUT_OF_MEMORY;
         }
-        ::memcpy(HexagonBackend::getPtr(mState->gateConst.get()), mGateConstHost.data(),
-                 mGateConstHost.size() * sizeof(float));
+        ::memcpy(HexagonBackend::getPtr(mState->gateConst.get()), mGateConstHost.data(), gateBytes);
         hexBackend->markHostInput(mState->gateConst.get());
         mState->allocBackend = backend();
     }
