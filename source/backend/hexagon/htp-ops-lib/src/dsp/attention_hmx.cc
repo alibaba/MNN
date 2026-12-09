@@ -57,7 +57,8 @@ static inline void attn_hmx_start_weight_dma(dma_desc_2d_t* descs, const uint8_t
 
 void attn_hmx_matmul(uint8_t * c, const uint8_t * a, const uint8_t * b, int M, int K, int N, int max_K,
                             int a_stride, int outputLayoutType, float outputScale,
-                            int weightLayoutType, int kv_head, int n_kv_heads, int output_stride, int output_row_offset) {
+                            int weightLayoutType, int kv_head, int n_kv_heads, int output_stride, int output_row_offset,
+                            uint8_t * vtcm_base) {
   int np_chunk = ATTN_HMX_KV_BLOCK_TILES;
   int pack = 64;
   int act_src_stride = a_stride > 0 ? a_stride : pack;
@@ -75,15 +76,29 @@ void attn_hmx_matmul(uint8_t * c, const uint8_t * a, const uint8_t * b, int M, i
     FARF(ERROR, "attn_hmx_matmul kp overflow: %d", kp);
     return;
   }
+  // The activation row stride lands in a uint16 descriptor field; refuse instead of truncating.
+  if ((uint32_t)act_src_stride * (uint32_t)sizeof(int16_t) > 65535u) {
+    FARF(ERROR, "attn_hmx_matmul act stride overflow: %d", act_src_stride);
+    return;
+  }
+  // Per-oy V-weight descriptor budget; the host gates dispatchable shapes to this.
+  if (((kp + ATTN_HMX_KV_BLOCK_TILES - 1) / ATTN_HMX_KV_BLOCK_TILES) * (np < np_chunk ? np : np_chunk) >
+      ATTN_HMX_MAX_WEIGHT_DESCS) {
+    FARF(ERROR, "attn_hmx_matmul v-desc overflow: kp=%d np=%d", kp, np);
+    return;
+  }
 
-  uint8_t *vtcm_ptr        = (uint8_t *) vtcm_manager_get_vtcm_base();
+  // Bump from the caller's base, not the region start: a caller that parked its score buffer at the
+  // bottom of VTCM hands the kernel the space above it. NULL keeps the old whole-region behaviour.
+  uint8_t *vtcm_ptr        = vtcm_base != NULL ? vtcm_base : (uint8_t *) vtcm_manager_get_vtcm_base();
   __fp16  *vtcm_weight     = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, 2 * (size_t)np_chunk * 32 * kp * 32 * sizeof(int16_t));
   __fp16  *vtcm_activation_raw = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, (size_t)pair_packs * 32 * 64 * sizeof(int16_t));
   __fp16  *vtcm_activation = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, kp * 32 * 32 * sizeof(int16_t));
   __fp16  *vtcm_output     = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, 32 * 32 * np_chunk * sizeof(int16_t));
   __fp16  *vtcm_scales     = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, 256);
 
-  if (outputLayoutType == ATTN_HMX_OUT_LINEAR_FP32_SCALED) {
+  if (outputLayoutType == ATTN_HMX_OUT_LINEAR_FP32_SCALED ||
+      outputLayoutType == ATTN_HMX_OUT_LINEAR_FP16_SCALED) {
     hmx_init_column_scales(vtcm_scales, attn_hmx_scale_splat(outputScale));
   } else {
     hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
@@ -118,6 +133,8 @@ void attn_hmx_matmul(uint8_t * c, const uint8_t * a, const uint8_t * b, int M, i
       attn_hmx_compute_output_tiles(vtcm_output, vtcm_activation, vtcm_weight_bufs[0], 0, np, kp);
       if (outputLayoutType == ATTN_HMX_OUT_PACKED_FP16) {
         attn_store_output_packed_fp16(c, vtcm_output, 0, np, ox, M, valid_xi, output_stride, output_row_offset);
+      } else if (outputLayoutType == ATTN_HMX_OUT_LINEAR_FP16_SCALED) {
+        attn_store_output_linear_fp16(c, vtcm_output, 0, np, ox, N, valid_xi, output_stride, output_row_offset);
       } else {
         attn_store_output_linear_fp32(c, vtcm_output, 0, np, ox, N, valid_xi, output_stride, output_row_offset);
       }
@@ -165,6 +182,9 @@ void attn_hmx_matmul(uint8_t * c, const uint8_t * a, const uint8_t * b, int M, i
       attn_hmx_compute_output_tiles(vtcm_output, vtcm_activation, vtcm_weight_current, oy_start, oy_end, kp);
       if (outputLayoutType == ATTN_HMX_OUT_PACKED_FP16) {
         attn_store_output_packed_fp16(c, vtcm_output, oy_start, oy_end, ox, M, valid_xi, output_stride, output_row_offset);
+      } else if (outputLayoutType == ATTN_HMX_OUT_LINEAR_FP16_SCALED) {
+        attn_store_output_linear_fp16(c, vtcm_output, oy_start, oy_end, ox, N, valid_xi, output_stride,
+                                     output_row_offset);
       } else {
         attn_store_output_linear_fp32(c, vtcm_output, oy_start, oy_end, ox, N, valid_xi, output_stride, output_row_offset);
       }

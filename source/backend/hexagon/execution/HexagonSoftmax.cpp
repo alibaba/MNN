@@ -29,8 +29,19 @@ HexagonSoftmax* HexagonSoftmax::create(Backend* backend, const Op* op,
     }
     auto inputDes = TensorUtils::getDescribe(inputs[0]);
     auto outputDes = TensorUtils::getDescribe(outputs[0]);
-    if (inputDes->dimensionFormat != MNN_DATA_FORMAT_NCHW ||
-        outputDes->dimensionFormat != MNN_DATA_FORMAT_NCHW) {
+    const bool nchw = inputDes->dimensionFormat == MNN_DATA_FORMAT_NCHW &&
+                      outputDes->dimensionFormat == MNN_DATA_FORMAT_NCHW;
+    // Packed NC4HW4 [1, C, 1, 1] axis=1 is physically flat [C]; onBuildCmd zeroes the pack tail.
+    const int dims = inputs[0]->dimensions();
+    int axisValue = axis->axis();
+    if (axisValue < 0) {
+        axisValue += dims;
+    }
+    const bool packedFlat = inputDes->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 &&
+                            outputDes->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 &&
+                            dims == 4 && axisValue == 1 && inputs[0]->length(0) == 1 &&
+                            inputs[0]->height() == 1 && inputs[0]->width() == 1;
+    if (!nchw && !packedFlat) {
         return nullptr;
     }
     if (inputs[0]->getType().code != halide_type_float || outputs[0]->getType().code != halide_type_float) {
@@ -87,15 +98,51 @@ ErrorCode HexagonSoftmax::onBuildCmd(const std::vector<Tensor*>& inputs, const s
         return NOT_SUPPORT;
     }
 
+    // Re-validate tensor formats on resize: NC4HW4 is physically flat ONLY for [1, C, 1, 1] axis=1.
+    const auto inDes = TensorUtils::getDescribe(input);
+    const auto outDes = TensorUtils::getDescribe(output);
+    const bool nchw = inDes != nullptr && outDes != nullptr &&
+                      inDes->dimensionFormat == MNN_DATA_FORMAT_NCHW &&
+                      outDes->dimensionFormat == MNN_DATA_FORMAT_NCHW;
+    const bool packedFlat = inDes != nullptr && outDes != nullptr &&
+                            inDes->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 &&
+                            outDes->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 &&
+                            dimensions == 4 && axis == 1 && outside == 1 && inside == 1;
+    if (!nchw && !packedFlat) {
+        return NOT_SUPPORT;
+    }
+
     auto srcDev = HexagonBackend::getDevicePtr(input);
     auto dstDev = HexagonBackend::getDevicePtr(output);
     if (srcDev.first <= 0 || dstDev.first <= 0) {
         return NOT_SUPPORT;
     }
 
-    int32_t params[4] = {outside, channel, inside, 2};
+    // 5th param: packed-flat [1,C,1,1] padded lane count for in-kernel tail zeroing (0 otherwise).
+    int32_t params[5] = {outside, channel, inside, 2, 0};
     std::vector<std::pair<int, int>> inputFds = {srcDev};
     std::vector<std::pair<int, int>> outputFds = {dstDev};
+
+    if (packedFlat) {
+        auto hexBackend = static_cast<HexagonBackend*>(backend());
+        auto runtime = static_cast<const HexagonRuntime*>(hexBackend->getRuntime());
+        const int pack = runtime->info().vectorSize;
+        const int padded = (channel + pack - 1) / pack * pack;
+        if (padded > channel) {
+            if ((runtime->info().capabilities & DSP_CAP_SOFTMAX_PADZERO) != 0) {
+                params[4] = padded;
+            } else {
+                // Pre-PADZERO skel: emit DSP_OP_ZERO before DSP_OP_SOFTMAX to zero pack tail in order.
+                if (input == output || srcDev == dstDev) {
+                    return NOT_SUPPORT;
+                }
+                int32_t zeroBytes = padded * 2;
+                dst.emplace_back();
+                dst.back().build(hexBackend, DSP_OP_ZERO, &zeroBytes, sizeof(zeroBytes),
+                                 {}, outputFds, {}, outputs);
+            }
+        }
+    }
 
     dst.emplace_back();
     dst.back().build(static_cast<HexagonBackend*>(backend()), DSP_OP_SOFTMAX, params, sizeof(params),

@@ -60,6 +60,26 @@ static bool _mapBinaryOp(int mnnOpType, int* dspOpType) {
     }
 }
 
+// Maps 2-input Eltwise to HtpOpsBinaryOpType (1=ADD, 2=SUB, 3=MUL, 5=MAX).
+static bool _mapEltwiseType(int eltwiseType, int* dspOpType) {
+    switch (eltwiseType) {
+        case EltwiseType_SUM:
+            *dspOpType = 1;
+            return true;
+        case EltwiseType_SUB:
+            *dspOpType = 2;
+            return true;
+        case EltwiseType_PROD:
+            *dspOpType = 3;
+            return true;
+        case EltwiseType_MAXIMUM:
+            *dspOpType = 5;
+            return true;
+        default:
+            return false;
+    }
+}
+
 static bool _buildBroadcastShape(const Tensor* input0, const Tensor* input1, const Tensor* output,
                                  int32_t outDims[8], int32_t in0Strides[8], int32_t in1Strides[8],
                                  int32_t* broadcastDims) {
@@ -132,23 +152,36 @@ HexagonBinary::HexagonBinary(Backend* backend, int dspOpType) : HexagonExecution
 
 
 HexagonBinary* HexagonBinary::create(Backend* backend, const Op* op) {
-    if (op->type() != OpType_BinaryOp) {
-        return nullptr;
-    }
-    auto binary = op->main_as_BinaryOp();
-    if (binary == nullptr) {
-        return nullptr;
-    }
     int dspOpType = 0;
-    if (!_mapBinaryOp(binary->opType(), &dspOpType)) {
-        return nullptr;
-    }
-    int activationType = binary->activationType();
-    if (activationType != 0) {
-        if (activationType != 1 || binary->opType() != BinaryOpOperation_ADD) {
+    if (op->type() == OpType_Eltwise) {
+        auto eltwise = op->main_as_Eltwise();
+        if (eltwise == nullptr) {
             return nullptr;
         }
-        dspOpType = kBinaryAddReluOpType;
+        // A coeff vector only has a CPU identity fast-path; leave those to CPU.
+        if (eltwise->coeff() != nullptr && eltwise->coeff()->size() >= 2) {
+            return nullptr;
+        }
+        if (!_mapEltwiseType(eltwise->type(), &dspOpType)) {
+            return nullptr;
+        }
+    } else if (op->type() == OpType_BinaryOp) {
+        auto binary = op->main_as_BinaryOp();
+        if (binary == nullptr) {
+            return nullptr;
+        }
+        if (!_mapBinaryOp(binary->opType(), &dspOpType)) {
+            return nullptr;
+        }
+        int activationType = binary->activationType();
+        if (activationType != 0) {
+            if (activationType != 1 || binary->opType() != BinaryOpOperation_ADD) {
+                return nullptr;
+            }
+            dspOpType = kBinaryAddReluOpType;
+        }
+    } else {
+        return nullptr;
     }
 
     auto functions = HexagonRuntime::getDstFunctions();

@@ -8,6 +8,7 @@
 #include "core/BufferAllocator.hpp"
 
 #include "MNN_generated.h"
+#include <map>
 #include <memory>
 #include <vector>
 #include <set>
@@ -58,13 +59,18 @@ public:
     void freeCommandSlot(const MemChunk& chunk) const;
     bool pushCommand(const MemChunk& cmdChunk, int cmdSize, bool needCopy, bool dirty) const;
     int commandSerial() const;
-    void flushCommand() const;
-    // Device ranges whose DSP-dirty lines we have already written back before a host upload. Once a range
-    // has been flushed it stays safe: any later DSP write to it goes through a declared command output,
-    // which the group-end flush cleans. Cleared whenever the dynamic allocator is reset (buffers move).
+    // Returns false and latches HexagonRuntime::dspFailed() on DSP submission/sync failure.
+    bool flushCommand() const;
+    // Keyed by (fd, offset, paddedSize, n, c, hw) so recycled slots with different shapes don't alias.
+    typedef std::tuple<int, int, int, int, int, int> UploadStagingKey;
+    UploadStagingKey stagingKey(const Tensor* tensor) const;
+    // Device ranges already flushed before host upload; cleared on dynamic allocator reset.
     mutable std::set<std::tuple<int, int, int>> mPreFlushedHostWrites;
     void markHostInput(const Tensor* tensor) const;
     void markHostInput(const MemChunk& chunk, int size) const;
+    // Persistent compact NCHW-fp16 staging (+512B slack each side) shared by stagedNchwUpload and dense-K conv.
+    MemChunk ensureUploadStaging(const Tensor* dstTensor, size_t dataBytes) const;
+    bool hasUploadStaging(const Tensor* dstTensor) const;
     void markHostOutput(const Tensor* tensor) const;
     void markHostOutput(const MemChunk& chunk, int size) const;
     void markHexagonOutput(const Tensor* tensor) const;
@@ -72,6 +78,15 @@ public:
 
 private:
     void markDynamicHostOutput() const;
+    // NCHW fp32 host -> pack64 fp16 upload via compact staging + DSP TENSOR_CONVERT.
+    bool stagedNchwUpload(const Tensor* srcTensor, const Tensor* dstTensor, int pack, const uint8_t* srcHost) const;
+    struct UploadStaging {
+        MemChunk raw;
+        MemChunk data;
+        size_t capacity = 0;
+        std::unique_ptr<HexagonCommand> cmd;
+    };
+    mutable std::map<UploadStagingKey, std::unique_ptr<UploadStaging>> mUploadStaging;
 #ifdef MNN_HEXAGON_ASAN
     void asanRegisterDynamicTensor(const Tensor* tensor, size_t requestedSize) const;
     void asanUnregisterDynamicTensor(const Tensor* tensor) const;

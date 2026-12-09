@@ -126,10 +126,12 @@ enum DSPOpType {
   DSP_OP_VISION_ATTENTION_FP16                = 43,
   DSP_OP_VISION_FLASH_ATTENTION_FP16          = 44,
   DSP_OP_MATMUL_W8A16_GEMV_I8                 = 45,
-  // 46 is reserved.
+  DSP_OP_INTERP                                   = 46,
   DSP_OP_MATMUL_Q4A16_GEMV_I8_FUSED           = 47,
   DSP_OP_LINEAR_ATTN                          = 48,
   DSP_OP_GATED_RMS_NORM                       = 49,
+  DSP_OP_CONCAT_C64                           = 50,
+  DSP_OP_TOPKV2_FP16                          = 51,
   DSP_OP_COMMAND_GROUP                        = 99,
   DSP_OP_MAX                                  = 100
 };
@@ -139,8 +141,16 @@ enum DSPCapability {
   DSP_CAP_GEMV_I8_FUSED  = 1u << 2,
   DSP_CAP_LINEAR_ATTN    = 1u << 3,
   DSP_CAP_GATED_RMS_NORM = 1u << 4,
-  // DSP_OP_MATMUL_Q4A16_BLOCK_FP16 reads params[11] / [12] as the row stride / first row of a row window.
-  DSP_CAP_Q4_ROW_WINDOW  = 1u << 5,
+  DSP_CAP_Q4_ROW_WINDOW  = 1u << 5,       // Q4A16 block matmul row-window params[11..12]
+  DSP_CAP_DECONV_S2_PHASE = 1u << 6,      // Stride-2 deconv parity-phase scattered store
+  DSP_CAP_CONV_DENSEK_SMALLIC = 1u << 7,  // Dense-K small-ic conv over NCHW fp16 staging (512B slack)
+  DSP_CAP_CONV_CROUTON = 1u << 8,         // Crouton tap-window fp16 conv
+  DSP_CAP_INTERP = 1u << 9,               // DSP_OP_INTERP (nearest-neighbour)
+  DSP_CAP_CONCAT_C64 = 1u << 10,          // DSP_OP_CONCAT_C64 (direct pack64 concat)
+  DSP_CAP_TOPKV2 = 1u << 11,              // DSP_OP_TOPKV2_FP16 (general largest-k)
+  DSP_CAP_IM2COL_ABI_V2 = 1u << 12,       // HmxIm2ColConvParam ABI v2 (srcZeroInsert2/denseKSmallIc)
+  DSP_CAP_ATTN_VFIX = 1u << 13,           // Vision flash attention fixes (kv>=993, causal, unaligned dim)
+  DSP_CAP_SOFTMAX_PADZERO = 1u << 14,     // DSP_OP_SOFTMAX optional padTo tail zeroing
 };
 
 #ifdef __cplusplus
@@ -154,4 +164,7 @@ static_assert(DSP_OP_LINEAR_ATTN == 48, "DSP_OP_LINEAR_ATTN must stay 48");
 static_assert(sizeof(DSPLinearAttnParam) == 40, "DSPLinearAttnParam ABI changed");
 static_assert(DSP_OP_GATED_RMS_NORM == 49, "DSP_OP_GATED_RMS_NORM must stay 49");
 static_assert(sizeof(DSPGatedRMSNormParam) == 16, "DSPGatedRMSNormParam ABI changed");
+static_assert(DSP_OP_INTERP == 46, "DSP_OP_INTERP must stay 46 (reused a reserved slot)");
+static_assert(DSP_OP_CONCAT_C64 == 50, "DSP_OP_CONCAT_C64 must stay 50");
+static_assert(DSP_OP_TOPKV2_FP16 == 51, "DSP_OP_TOPKV2_FP16 must stay 51");
 #endif

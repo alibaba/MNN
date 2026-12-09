@@ -107,7 +107,13 @@ void HexagonKVCacheManager::onClear() {
     // is nearly free. Release the sticky high-water pages physically here so a session reset
     // returns the memory; the per-response shrink inside onExecute (onRealloc) stays logical-only.
     const int oldPhysical = (int)mPastKeyPages.size();
+    auto hexBackend = static_cast<HexagonBackend*>(mBackend);
     while (!mPastKeyPages.empty()) {
+        // DSP_OP_FLASH_ATTN writes KV pages via mPageTable rather than command->outputs(); record
+        // them as dirty DSP outputs before returning them to mStaticAlloc so later host-written
+        // static allocations flush any stale DSP L2 cache lines first.
+        hexBackend->markHexagonOutput(mPastKeyPages.back().get());
+        hexBackend->markHexagonOutput(mPastValuePages.back().get());
         mBackend->onReleaseBuffer(mPastKeyPages.back().get(), Backend::STATIC);
         mBackend->onReleaseBuffer(mPastValuePages.back().get(), Backend::STATIC);
         mPastKeyPages.pop_back();

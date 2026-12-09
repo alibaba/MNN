@@ -12,9 +12,8 @@ public:
     HexagonAttention(Backend *backend, const Op *op);
     virtual ~HexagonAttention();
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override;
-    static Execution* create(Backend* backend, const Op* op) {
-        return new HexagonAttention(backend, op);
-    }
+    static Execution* create(Backend* backend, const Op* op, const std::vector<Tensor*>& inputs,
+                             const std::vector<Tensor*>& outputs);
 private:
     ErrorCode onBuildCmd(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs,
                          std::vector<HexagonCommand>& dst) override;
@@ -27,6 +26,7 @@ private:
     std::shared_ptr<Tensor> mPageTable;
     bool mUseGeneratedCausalMask = false;
     bool mVisionState = false;
+    bool mKvCache = true;
     std::shared_ptr<HexagonKVCacheManager> mKVCacheManager;
     KVMeta* mMeta = nullptr;
     int mPageTableCapacity = 0;

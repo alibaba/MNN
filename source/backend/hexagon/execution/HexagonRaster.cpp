@@ -6,6 +6,7 @@
 #include "core/OpCommonUtils.hpp"
 #include "backend/hexagon/htp-ops-lib/include/htp_command.h"
 #include <algorithm>
+#include <cstdint>
 namespace MNN {
 //#define HEXAGON_DEBUG
 
@@ -116,24 +117,13 @@ static bool turnArea1ChannelSliceToC4Regions(const Tensor::InsideDescribe::Regio
     return !segments.empty();
 }
 
-// A flat identity copy between two NC4HW4 views whose channel counts differ is a pure permutation of
-// pack-sized blocks, which canBlitFast cannot express -- it requires the two channel split components to be
-// equal (OpCommonUtils::canBlitFast). GatedRMSNorm's decomposition produces exactly this shape: the
-// linear-attention output is [L*Hv, head_v_dim] packed while the gate's view of the same bytes is
-// [L, Hv*head_v_dim] packed. Without this the raster falls back to unpack-to-NCHW / blit / repack, three
-// passes over the data for what is one permuted copy.
-//
-// Packed layout is [C/pack][B][pack], so in units of pack-sized blocks src is (cb, b1) -> cb*B1 + b1 and dst
-// is (p, b2) -> p*B2 + b2. The flat identity gives b1 = b2*(C2/C1) + p/(C1/pack) and cb = p % (C1/pack), so
-// splitting p into (ph = p/nb1, pl = p%nb1) makes both sides affine in three axes.
+// Flat identity copy between area-1 NC4HW4 views with C2 % C1 == 0 is a 3D affine permutation of pack blocks.
 static bool turnPackBlockPermuteRegion(const Tensor::InsideDescribe::Region& slice, const Tensor* output, int pack,
                                        Tensor::InsideDescribe::Region& region) {
     auto origin = slice.origin;
     if (origin == nullptr || pack <= 0) {
         return false;
     }
-    // Only the whole-tensor flat identity copy, and only with area 1. Anything else is a different problem
-    // and must keep taking the staging path.
     if (slice.size[0] != 1 || slice.size[1] != 1 || slice.src.offset != 0 || slice.dst.offset != 0 ||
         slice.src.stride[2] != 1 || slice.dst.stride[2] != 1) {
         return false;
@@ -261,6 +251,13 @@ ErrorCode HexagonRaster::onBuildCmd(const std::vector<Tensor*>& inputs, const st
     }
     mRegionCount = (int)des->regions.size();
     if (mRegionCount == 0) {
+        return NO_ERROR;
+    }
+
+    if (mBytes == 2 && pack == 64 && output->dimensions() == 4 &&
+        outputDes->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 && des->regions.size() >= 2 &&
+        tryBuildConcatC64(des, output, hexagonBackend, dst)) {
+        mRegionCount = 0;
         return NO_ERROR;
     }
 
@@ -425,7 +422,9 @@ ErrorCode HexagonRaster::onBuildCmd(const std::vector<Tensor*>& inputs, const st
                 mTempInputCopy.emplace_back(std::make_pair(origin, &slice));
                 continue;
             }
-            if (originDesc->dimensionFormat != MNN_DATA_FORMAT_NC4HW4) {
+            // Only 4-D NC4HW4 tensors are physically channel-packed; MNN stores >4-D "NC4HW4"
+            // tensors linearly, so blit them as-is instead of running a pack64<->NCHW convert.
+            if (originDesc->dimensionFormat != MNN_DATA_FORMAT_NC4HW4 || origin->dimensions() > 4) {
                 mTempInputCopy.emplace_back(std::make_pair(origin, &slice));
                 continue;
             }
@@ -709,6 +708,170 @@ HexagonRaster* HexagonRaster::create(Backend* backend, const Op* op) {
         return nullptr;
     }
     return new HexagonRaster(backend);
+}
+
+bool HexagonRaster::tryBuildConcatC64(const Tensor::InsideDescribe::NativeInsideDescribe* des, const Tensor* output,
+                                      HexagonBackend* hexBackend, std::vector<HexagonCommand>& dst) {
+    constexpr int pack = 64;
+    auto runtime = static_cast<const HexagonRuntime*>(hexBackend->getRuntime());
+    if (runtime == nullptr || (runtime->info().capabilities & DSP_CAP_CONCAT_C64) == 0) {
+        return false;  // skel predates DSP_OP_CONCAT_C64; use the generic staging raster path
+    }
+    const int dstC = output->channel();
+    const int batch = output->batch();
+    const int HW = output->height() * output->width();
+    // The merge kernel's [batch][group][HW][64] dst order only matches the backend's pack64
+    // readback ([group][batch][HW][64]) when batch == 1; reject otherwise.
+    if (dstC <= 0 || batch != 1 || HW <= 0 || (int)des->regions.size() < 2) {
+        return false;
+    }
+    const int groupCount = UP_DIV(dstC, pack);
+
+    struct RegInfo {
+        Tensor* origin;
+        int srcC0, dstC0, cW, srcC;
+        int srcIdx;
+    };
+    std::vector<RegInfo> regs;
+    regs.reserve(des->regions.size());
+    for (auto& slice : des->regions) {
+        auto origin = slice.origin;
+        if (origin == nullptr) {
+            return false;
+        }
+        auto oDes = TensorUtils::getDescribe(origin);
+        if (oDes->dimensionFormat != MNN_DATA_FORMAT_NC4HW4 || origin->dimensions() != 4) {
+            return false;
+        }
+        if (origin->batch() != batch || origin->height() != output->height() || origin->width() != output->width()) {
+            return false;
+        }
+        const int srcC = origin->channel();
+        const int cW = slice.size[1];
+        if (slice.size[0] != batch || slice.size[2] != HW || cW <= 0 || cW > dstC) {
+            return false;
+        }
+        if (slice.src.stride[0] != srcC * HW || slice.src.stride[1] != HW || slice.src.stride[2] != 1 ||
+            slice.dst.stride[0] != dstC * HW || slice.dst.stride[1] != HW || slice.dst.stride[2] != 1) {
+            return false;
+        }
+        if (slice.src.offset % HW != 0 || slice.dst.offset % HW != 0) {
+            return false;
+        }
+        // Explicit range check, not modulo: folding an out-of-range offset back into [0,C) would
+        // silently address the wrong batch.
+        const int srcC0 = (int)(slice.src.offset / HW);
+        const int dstC0 = (int)(slice.dst.offset / HW);
+        if (srcC0 < 0 || srcC0 >= srcC || dstC0 < 0 || dstC0 >= dstC) {
+            return false;
+        }
+        // Source lanes must sit inside one pack group so the kernel needs a single 128B line per pixel.
+        if (srcC0 % pack != 0 || srcC0 + cW > srcC) {
+            return false;
+        }
+        regs.push_back({origin, srcC0, dstC0, cW, srcC, -1});
+    }
+    std::sort(regs.begin(), regs.end(), [](const RegInfo& a, const RegInfo& b) { return a.dstC0 < b.dstC0; });
+    int acc = 0;
+    for (auto& r : regs) {
+        if (r.dstC0 != acc) {
+            return false;  // gap or overlap
+        }
+        acc += r.cW;
+    }
+    if (acc != dstC || regs.size() > 60) {
+        return false;
+    }
+
+    std::map<std::pair<int, int>, int> fdIndex;
+    std::vector<std::pair<int, int>> srcFds;
+    std::vector<Tensor*> srcTensors;
+    for (auto& r : regs) {
+        auto dev = HexagonBackend::getDevicePtr(r.origin);
+        if (dev.first <= 0) {
+            return false;
+        }
+        auto it = fdIndex.find(dev);
+        if (it == fdIndex.end()) {
+            r.srcIdx = (int)srcFds.size();
+            fdIndex[dev] = r.srcIdx;
+            srcFds.push_back(dev);
+            srcTensors.push_back(r.origin);
+        } else {
+            r.srcIdx = it->second;
+        }
+    }
+
+    // Per destination pack group: up to two source lines combined with one valign (see concat_ops.cc),
+    // plus one trailing int32 with the final group's valid byte count for pack64 tail zeroing.
+    std::vector<int32_t> params(4 + (size_t)groupCount * 9 + 1);
+    params[0] = groupCount;
+    params[1] = HW;
+    params[2] = batch;
+    params[3] = groupCount * HW;
+    size_t ri = 0;
+    for (int g = 0; g < groupCount; ++g) {
+        int32_t* e = &params[4 + (size_t)g * 9];
+        while (ri + 1 < regs.size() && regs[ri].dstC0 + regs[ri].cW <= g * pack) {
+            ++ri;
+        }
+        const RegInfo& A = regs[ri];
+        if (A.dstC0 > g * pack || A.dstC0 + A.cW <= g * pack) {
+            return false;
+        }
+        // Where the group starts inside region A, on both the dst and the src side.
+        const int laneA = g * pack - A.dstC0;
+        const int srcAbsA = A.srcC0 + laneA;
+        // The kernel shifts ONE 128B source line per pixel, so all lanes A contributes to this
+        // group must sit inside that line; reject straddling regions.
+        const int aTake = std::min(A.cW - laneA, pack);
+        if ((srcAbsA % pack) + aTake > pack) {
+            return false;
+        }
+        const int64_t planeA = (int64_t)(srcAbsA / pack) * HW * 128;
+        const int64_t batchA = (int64_t)UP_DIV(A.srcC, pack) * HW * 128;
+        if (planeA > INT32_MAX || batchA > INT32_MAX) {
+            return false;  // byte offsets must fit the int32 wire fields
+        }
+        e[0] = A.srcIdx;
+        e[1] = (int32_t)planeA;
+        e[2] = (int32_t)batchA;
+        e[3] = (int32_t)((srcAbsA % pack) * 2);
+        if (ri + 2 < regs.size() && regs[ri + 2].dstC0 < (g + 1) * pack) {
+            return false;  // three regions in one group: not supported by the merge kernel
+        }
+        int aLanes = pack;  // lanes of this group covered by region A
+        if (ri + 1 < regs.size() && regs[ri + 1].dstC0 < (g + 1) * pack) {
+            const RegInfo& B = regs[ri + 1];
+            const int64_t planeB = (int64_t)(B.srcC0 / pack) * HW * 128;
+            const int64_t batchB = (int64_t)UP_DIV(B.srcC, pack) * HW * 128;
+            if (planeB > INT32_MAX || batchB > INT32_MAX) {
+                return false;  // byte offsets must fit the int32 wire fields
+            }
+            e[4] = B.srcIdx;
+            e[5] = (int32_t)planeB;
+            e[6] = (int32_t)batchB;
+            e[7] = (int32_t)((B.srcC0 % pack) * 2);
+            aLanes = B.dstC0 - g * pack;
+        } else {
+            e[4] = -1;
+            e[5] = 0;
+            e[6] = 0;
+            e[7] = 0;
+        }
+        e[8] = (int32_t)(aLanes * 2);
+    }
+    const int tailLanes = dstC % pack;
+    params[4 + (size_t)groupCount * 9] = (tailLanes > 0) ? (tailLanes * 2) : 128;
+
+    std::vector<std::pair<int, int>> outputFds = {HexagonBackend::getDevicePtr(output)};
+    if (outputFds[0].first <= 0) {
+        return false;
+    }
+    dst.emplace_back();
+    dst.back().build(hexBackend, DSP_OP_CONCAT_C64, params.data(), (int)(params.size() * sizeof(int32_t)),
+                     srcFds, outputFds, srcTensors, {const_cast<Tensor*>(output)});
+    return true;
 }
 
 } // namespace MNN

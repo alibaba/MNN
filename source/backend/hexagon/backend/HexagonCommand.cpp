@@ -229,11 +229,12 @@ int HexagonCommand::execute(bool forceCopy) {
     const int serial = mBackend->commandSerial();
     const bool needCopy = forceCopy || mLastQueuedSerial == serial;
     const bool dirty = mDirty || needCopy;
-    for (const auto& output : mOutputTensorIndexes) {
-        mBackend->markHexagonOutput(output.first);
-    }
     if (!mBackend->pushCommand(mCommandChunk, (int)mCmdSize, needCopy, dirty)) {
         return -1;
+    }
+    // Record the DSP writes only once the command is actually queued.
+    for (const auto& output : mOutputTensorIndexes) {
+        mBackend->markHexagonOutput(output.first);
     }
     mDirty = false;
     mLastQueuedSerial = mBackend->commandSerial();
