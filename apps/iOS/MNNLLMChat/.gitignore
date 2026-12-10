@@ -1,2 +1,24 @@
 MNN
+
+# Preset-ASR assets are provisioned separately and must not enter Git.
+libsherpa-mnn.a
+MNNLLMiOS/LocalModel/preset_audio/
+MNNLLMiOS/LocalModel/xasr-mnn-int8/
+MNNLLMiOS/LocalModel/Qwen3.5-2B-MNN/
 .DS_Store
+MNNLLMiOS/LocalModel/Qwen3.5-2B/
+_model_holding/
+MNNLLMiOS/LocalModel/preset_images/*.png
+LocalModel/slm270M/
+
+# Local model weights parked outside the bundle; never commit.
+.model-stash/
+
+# Provisioned release weights and build output.
+MNNLLMiOS/LocalModel/
+Build/
+*.xcarchive
+*.ipa
+
+# Developer-specific signing overrides.
+Configuration/Local.xcconfig
