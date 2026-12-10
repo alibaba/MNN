@@ -2,9 +2,13 @@ name: Sync merged PR
 run-name: Sync merged PR
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [master]
+    paths-ignore:
+      - '.github/**'
+      - 'apps/**'
+      - 'schema/current/**'
+      - '.travis.yml'
   workflow_dispatch:
     inputs:
       pipeline_branch:
@@ -22,13 +26,14 @@ concurrency:
 jobs:
   trigger-reverse-sync:
     name: Trigger reverse sync
-    # Outbound sync PRs use same-repository sync/* branches and need no reverse sync.
+    # Skip outbound forward-sync pushes (commits carrying GitOrigin-RevId, plus
+    # any trailing generated public schema header commit from the same sync).
     if: >-
-      (github.event_name == 'pull_request_target' &&
-       github.event.pull_request.merged == true &&
-       !(github.event.pull_request.head.repo.full_name == github.repository &&
-         startsWith(github.event.pull_request.head.ref, 'sync/'))) ||
-      github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' &&
+       !contains(github.event.head_commit.message, 'GitOrigin-RevId: ') &&
+       !(startsWith(github.event.head_commit.message, '[Schema:Chore] Regenerate public headers') &&
+         contains(join(github.event.commits.*.message, ' '), 'GitOrigin-RevId: ')))
     runs-on: [self-hosted, aone-sync]
     timeout-minutes: 5
     env:
