@@ -27,6 +27,7 @@ private:
     bool mUseGeneratedCausalMask = false;
     bool mVisionState = false;
     bool mKvCache = true;
+    bool mOutputC4 = false;
     std::shared_ptr<HexagonKVCacheManager> mKVCacheManager;
     KVMeta* mMeta = nullptr;
     int mPageTableCapacity = 0;
