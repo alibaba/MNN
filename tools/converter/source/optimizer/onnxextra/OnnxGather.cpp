@@ -94,18 +94,15 @@ public:
             auto oneSize = _Fill(dims, _Scalar<int>(1));
             offset = _ReshapeF(offset, _Concat({totalSize, oneSize}, 0), MNN::MNN_DATA_FORMAT_NCHW);
 
-            // Compute Stride
-            auto lastDim = _Slice(indiceShape, rankIndice - delta, _Unsqueeze(delta, {0}));
             auto paramShape = _Shape(inputs[0], true);
             paramShape->setName(inputs[0]->name() + "_shape");
-            auto rankInput = _Unsqueeze(_Rank(inputs[0]), {0});
-            auto inputDimOffset = rankInput - batchV;
-            auto inputSDim = inputDimOffset - lastDim;
-            auto lastInputShapes = _Slice(paramShape, batchV, rankInput - batchV - inputSDim);
-            auto strideParameter = _ReduceProd(lastInputShapes);
-            strideParameter->setName(param->name() + "_stride");
-            offset = offset * strideParameter;
-            indice = indice + offset;
+            auto oneElement = _Unsqueeze(delta, {0});
+            auto firstIndexedSize = _Slice(paramShape, batchV, oneElement);
+            offset = offset * firstIndexedSize;
+            // Apply the batch offset only to the first coordinate of each index tuple.
+            auto tupleSize = _Slice(indiceShape, rankIndice - delta, oneElement);
+            auto coordinateMask = _Equal(_Range(start, tupleSize, delta), start);
+            indice = indice + offset * coordinateMask;
         }
         auto outputExpr = Expr::create(op.get(), {param, indice}, 1);
         outputExpr->setName(expr->name());
