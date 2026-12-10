@@ -95,11 +95,13 @@ jobs:
                   '{
                     branch: $branch,
                     params: {
-                      mode: "reverse",
+                      mode: "auto",
                       internal_branch: "master",
                       github_branch: "master",
                       github_sync_branch: "sync/ali-to-github",
-                      create_pr: "false",
+                      create_pr: "true",
+                      auto_merge: "true",
+                      auto_reconcile: "true",
                       incremental: "true",
                       max_deleted_files: "20"
                     }
