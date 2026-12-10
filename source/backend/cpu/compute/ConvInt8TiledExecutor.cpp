@@ -2208,6 +2208,13 @@ static void _onlineReorderWeightKernelSumH8ToH32(float* dst, float* src, int blo
     }
 }
 
+void DenseConvInt8TiledExecutor::runGemmTasks(int threads, int, int, GemmTask compute) {
+    MNN_CONCURRENCY_BEGIN(tId, threads) {
+        compute(static_cast<int>(tId), mGemmKernel);
+    }
+    MNN_CONCURRENCY_END();
+}
+
 ErrorCode DenseConvInt8TiledExecutor::onExecute(const std::vector<Tensor*>& inputs,
                                                 const std::vector<Tensor*>& outputs) {
     if (mResourceInt8->mWeightQuantInfoMode && !mResourceInt8->mCompactReady.load(std::memory_order_acquire)) {
@@ -2515,7 +2522,11 @@ ErrorCode DenseConvInt8TiledExecutor::onExecute(const std::vector<Tensor*>& inpu
     sumParams.inputBlock = (mInputBlockNum > 1) ? 1 : 0;
     std::vector<float> fakeInputScales(DST_XUNIT, 1.f);
 
-    auto tileSplitFunction = [&](int tId, int eStartIndex, int eEndIndex, int estep) {
+    auto tileSplitFunction = [&](int tId, GemmKernel gemm) {
+        const int eStartIndex = mDivides[tId], eEndIndex = mDivides[tId + 1];
+        if (eStartIndex >= eEndIndex) {
+            return;
+        }
         if (mResourceInt8->mWeightQuantInfoMode && !_compactFpEnvironment()) {
             compactFailure->store(true, std::memory_order_relaxed);
             return;
@@ -2584,7 +2595,7 @@ ErrorCode DenseConvInt8TiledExecutor::onExecute(const std::vector<Tensor*>& inpu
         info[1] = mIm2ColParamter.iw * mIm2ColParamter.ih * batch;
         info[2] = static_cast<int32_t>(unitColBufferSize);
         info[3] = mIm2ColParamter.strideX;
-        for (int tIndex = eStartIndex; tIndex < eEndIndex; tIndex += estep) {
+        for (int tIndex = eStartIndex; tIndex < eEndIndex; ++tIndex) {
             const int xIndexStart = tIndex * DST_XUNIT * mIm2ColCount;
             auto outputInTilePtr = outputDataPtr + xIndexStart * PackUnit * dstBytes;
             int realDstCount = ALIMIN(plane - xIndexStart, DST_XUNIT * mIm2ColCount);
@@ -2679,8 +2690,8 @@ ErrorCode DenseConvInt8TiledExecutor::onExecute(const std::vector<Tensor*>& inpu
                     quanParam.accumBuffer = accumbuff;
                 }
                 quanParam.srcKernelSum = ptrX;
-                mGemmKernel(outputInTilePtr, im2colDst, weightPtrTid, blockL, dstZStep * dstBytes, ocDivThread,
-                            &quanParam, step);
+                gemm(outputInTilePtr, im2colDst, weightPtrTid, blockL, dstZStep * dstBytes, ocDivThread, &quanParam,
+                     step);
                 ptrX += (step * mBlockNum);
                 realDstCount -= step;
                 outputInTilePtr += DST_XUNIT * PackUnit * dstBytes;
@@ -2824,17 +2835,14 @@ ErrorCode DenseConvInt8TiledExecutor::onExecute(const std::vector<Tensor*>& inpu
         // non-copyable; capture a pointer so the block references the original atomic.
         auto neonClaimPtr = &neonClaim;
 
-        auto ocGemmRange = [&](int tId, int rangeBegin, int rangeEnd, bool forceNeonKernel) {
+        auto ocGemmRange = [&](int tId, int rangeBegin, int rangeEnd, bool forceNeonKernel, GemmKernel gemmInt8) {
             int ocIndex = PackUnit * rangeBegin;
             auto ocDivThread = ALIMIN(rangeEnd - rangeBegin, ocDiv4 - rangeBegin);
             if (ocIndex >= ocUp4 || ocDivThread <= 0) {
                 return;
             }
-            decltype(mGemmKernel) gemmInt8;
             if (mMixedKernel) {
-                gemmInt8 = (tId < mSmeCores && !forceNeonKernel) ? mGemmKernels[0] : mGemmKernels[1];
-            } else {
-                gemmInt8 = mGemmKernel;
+                gemmInt8 = mGemmKernels[tId < mSmeCores && !forceNeonKernel ? 0 : 1];
             }
             auto im2colDstThread = im2colDst;
             float* ptrY = nullptr;
@@ -2929,13 +2937,13 @@ ErrorCode DenseConvInt8TiledExecutor::onExecute(const std::vector<Tensor*>& inpu
             } while (realDstCount > 0);
         };
 
-        MNN_CONCURRENCY_BEGIN(tId, threads) {
+        runGemmTasks(threads, plane, blockL, [&](int tId, GemmKernel gemm) {
             const bool compatibleFp = !mResourceInt8->mWeightQuantInfoMode || _compactFpEnvironment();
             if (!compatibleFp) {
                 compactFailure->store(true, std::memory_order_relaxed);
             } else if (dynamicNeonClaim) {
                 if (tId < mSmeCores) {
-                    ocGemmRange((int)tId, mDivides[tId], mDivides[tId + 1], false);
+                    ocGemmRange(tId, mDivides[tId], mDivides[tId + 1], false, gemm);
                 }
                 int cur = neonClaimPtr->load(std::memory_order_relaxed);
                 while (cur < neonClaimEnd) {
@@ -2944,24 +2952,18 @@ ErrorCode DenseConvInt8TiledExecutor::onExecute(const std::vector<Tensor*>& inpu
                     chunk = ALIMIN(chunk, neonClaimEnd - cur);
                     if (neonClaimPtr->compare_exchange_weak(cur, cur + chunk, std::memory_order_acq_rel,
                                                         std::memory_order_relaxed)) {
-                        ocGemmRange((int)tId, cur, cur + chunk, true);
+                        ocGemmRange(tId, cur, cur + chunk, true, gemm);
                         cur = neonClaimPtr->load(std::memory_order_relaxed);
                     }
                 }
             } else {
-                ocGemmRange((int)tId, mDivides[tId], mDivides[tId + 1], false);
+                ocGemmRange(tId, mDivides[tId], mDivides[tId + 1], false, gemm);
             }
-        }
-        MNN_CONCURRENCY_END();
+        });
 
     };
     if (!mSplitByOc) {
-        MNN_CONCURRENCY_BEGIN(tId, threads) {
-            if (mDivides[tId + 1] - mDivides[tId] > 0) {
-                tileSplitFunction((int)tId, mDivides[tId], mDivides[tId + 1], 1);
-            }
-        }
-        MNN_CONCURRENCY_END();
+        runGemmTasks(threads, plane, blockL, tileSplitFunction);
     } else {
         ocSplitFunction(threads);
     }
