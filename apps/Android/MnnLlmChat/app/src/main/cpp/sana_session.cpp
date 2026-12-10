@@ -78,7 +78,13 @@ bool SanaSession::Run(const std::string& prompt,
     }
     MNN_DEBUG("SanaSession::Run About to call diffusion_->load()");
 
-    diffusion_->load();
+    if (!diffusion_->load()) {
+        llm_out = nullptr;
+        sana_llm_.reset();
+        diffusion_.reset();
+        MNN_ERROR("SanaSession::Run diffusion_->load() failed.");
+        return false;
+    }
     MNN_DEBUG("SanaSession::Run diffusion_->load() completed");
 
     MNN_DEBUG("SanaSession::Run [Step 2] Running Diffusion...");

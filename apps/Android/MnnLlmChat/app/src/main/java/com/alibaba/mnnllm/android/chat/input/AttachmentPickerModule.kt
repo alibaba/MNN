@@ -23,11 +23,7 @@ import com.alibaba.mnnllm.android.R
 import com.alibaba.mnnllm.android.chat.ChatActivity
 import com.alibaba.mnnllm.android.utils.FileUtils
 import com.alibaba.mnnllm.android.utils.ImageUtils
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.*
 import com.alibaba.mnnllm.android.model.ModelTypeUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -53,10 +49,8 @@ class AttachmentPickerModule(
     private var imageUri: Uri? = null
     private var photoFile: File? = null
     private var callback: ImagePickCallback? = null
-    private var imageImportJob: Job? = null
-    private var videoPreviewJob: Job? = null
-    private var requestGeneration = 0L
-    private var disposed = false
+    private var imageImportJob: Job? = null; private var videoPreviewJob: Job? = null
+    private var requestGeneration = 0L; private var disposed = false
 
     private val imagePreviewRecycler: androidx.recyclerview.widget.RecyclerView
     private val imagePreviewAdapter: ImagePreviewAdapter
@@ -112,45 +106,30 @@ class AttachmentPickerModule(
     }
 
     private fun ownsPreview(generation: Long = requestGeneration): Boolean =
-        !disposed && generation == requestGeneration && isCurrentModule(this) &&
-            imagePreviewRecycler.adapter === imagePreviewAdapter
+        !disposed && generation == requestGeneration && isCurrentModule(this) && imagePreviewRecycler.adapter === imagePreviewAdapter
 
     private fun cancelPendingWork() {
         requestGeneration++
-        imageImportJob?.cancel()
-        imageImportJob = null
-        videoPreviewJob?.cancel()
-        videoPreviewJob = null
+        imageImportJob?.cancel(); imageImportJob = null
+        videoPreviewJob?.cancel(); videoPreviewJob = null
     }
 
     fun dispose() {
         if (disposed) return
-        disposed = true
-        callback = null
-        cancelPendingWork()
-        photoFile = null
-        imageUri = null
+        disposed = true; callback = null; cancelPendingWork(); photoFile = null; imageUri = null
         if (imagePreviewRecycler.adapter === imagePreviewAdapter) {
             imagePreviewRecycler.adapter = null
-            imagePreviewRecycler.visibility = View.GONE
-            imagePreviewLayout.visibility = View.GONE
-            imagePreviewDelete.visibility = View.GONE
-            selectAttachmentLayoutParent.visibility = View.GONE
+            listOf(imagePreviewRecycler, imagePreviewLayout, imagePreviewDelete, selectAttachmentLayoutParent).forEach { it.visibility = View.GONE }
             attachmentPreview.setImageDrawable(null)
-            takePhotoView.setOnClickListener(null)
-            chooseImageView.setOnClickListener(null)
-            chooseVideoView.setOnClickListener(null)
-            activity.findViewById<View>(R.id.more_item_audio).setOnClickListener(null)
-            imagePreviewDelete.setOnClickListener(null)
+            listOf(takePhotoView, chooseImageView, chooseVideoView, activity.findViewById<View>(R.id.more_item_audio), imagePreviewDelete)
+                .forEach { it.setOnClickListener(null) }
         }
         imagePreviewAdapter.clear()
     }
 
     private fun deletePreviewImage() {
         if (!ownsPreview()) return
-        cancelPendingWork()
-        photoFile = null
-        imageUri = null
+        cancelPendingWork(); photoFile = null; imageUri = null
         showAttachmentLayout()
         hidePreview()
     }
@@ -192,11 +171,15 @@ class AttachmentPickerModule(
         val intent = Intent(Intent.ACTION_GET_CONTENT)
         intent.setType("image/*")
         intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-        activity.startActivityForResult(
-            Intent.createChooser(intent, activity.getString(R.string.select_picture)),
-            REQUEST_CODE_SELECT_IMAGE,
-            null
-        )
+        try {
+            activity.startActivityForResult(
+                Intent.createChooser(intent, activity.getString(R.string.select_picture)),
+                REQUEST_CODE_SELECT_IMAGE,
+                null
+            )
+        } catch (ex: ActivityNotFoundException) {
+            Toast.makeText(this.activity, R.string.file_manager_required, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun chooseVideo() {
@@ -235,13 +218,9 @@ class AttachmentPickerModule(
     }
     
     private fun startCameraIntent() {
+        val sid = activity.sessionId ?: return
         val cameraIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
-        photoFile = File(
-            FileUtils.generateDestPhotoFilePath(
-                this.activity,
-                activity.sessionId!!
-            )
-        )
+        photoFile = File(FileUtils.generateDestPhotoFilePath(this.activity, sid))
         imageUri = Uri.fromFile(photoFile)
         val fileProviderUri = FileProvider.getUriForFile(
             this.activity,
@@ -298,36 +277,30 @@ class AttachmentPickerModule(
             }
         } else if (requestCode == REQUEST_CODE_SELECT_VIDEO) {
             if (resultCode == Activity.RESULT_OK) {
-                val videoUri = data!!.data
+                val videoUri = data?.data ?: return
+                val sid = activity.sessionId ?: return
                 try {
-                    val destVideoPath = FileUtils.generateDestVideoFilePath(
-                        this.activity,
-                        activity.sessionId!!
+                    val destFile = FileUtils.copyFileUriToPath(
+                        this.activity, videoUri, FileUtils.generateDestVideoFilePath(this.activity, sid)
                     )
-                    val destFile =
-                        FileUtils.copyFileUriToPath(this.activity, videoUri!!, destVideoPath)
                     showVideoPreview(Uri.fromFile(destFile))
                 } catch (e: IOException) {
                     Log.e(TAG, "get video file failed", e)
-                    Toast.makeText(this.activity, R.string.video_file_failed, Toast.LENGTH_SHORT)
-                        .show()
+                    Toast.makeText(this.activity, R.string.video_file_failed, Toast.LENGTH_SHORT).show()
                 }
             }
         } else if (requestCode == REQUEST_CODE_SELECT_WAV) {
             if (resultCode == Activity.RESULT_OK) {
-                val audioUri = data!!.data
+                val audioUri = data?.data ?: return
+                val sid = activity.sessionId ?: return
                 try {
-                    val destAudioPath = FileUtils.generateDestAudioFilePath(
-                        this.activity,
-                        activity.sessionId!!
+                    val destFile = FileUtils.copyFileUriToPath(
+                        this.activity, audioUri, FileUtils.generateDestAudioFilePath(this.activity, sid)
                     )
-                    val destFile =
-                        FileUtils.copyFileUriToPath(this.activity, audioUri!!, destAudioPath)
                     showAudioPreview(Uri.fromFile(destFile))
                 } catch (e: IOException) {
                     Log.e(TAG, "get audio file failed", e)
-                    Toast.makeText(this.activity, R.string.audio_file_failed, Toast.LENGTH_SHORT)
-                        .show()
+                    Toast.makeText(this.activity, R.string.audio_file_failed, Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -362,80 +335,49 @@ class AttachmentPickerModule(
     private fun showVideoPreview(videoUri: Uri) {
         if (!ownsPreview()) return
         cancelPendingWork()
-        val generation = requestGeneration
-        val context = activity.applicationContext
+        val generation = requestGeneration; val context = activity.applicationContext
         videoPreviewJob = activity.lifecycleScope.launch {
             var thumbnail: Bitmap? = null
             try {
                 withContext(ioDispatcher) {
-                    thumbnail = com.alibaba.mnnllm.android.utils.VideoThumbnailUtils.generateVideoThumbnail(
-                        context, videoUri, 200, 200
-                    )
+                    thumbnail = com.alibaba.mnnllm.android.utils.VideoThumbnailUtils.generateVideoThumbnail(context, videoUri, 200, 200)
                 }
                 ensureActive()
                 if (!ownsPreview(generation)) return@launch
-                if (thumbnail != null) {
-                    attachmentPreview.setImageBitmap(thumbnail)
-                    thumbnail = null
-                } else {
-                    attachmentPreview.setImageResource(R.drawable.ic_video)
-                }
+                if (thumbnail != null) { attachmentPreview.setImageBitmap(thumbnail); thumbnail = null }
+                else attachmentPreview.setImageResource(R.drawable.ic_video)
                 finishVideoPreview(videoUri)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (ownsPreview(generation)) {
-                    attachmentPreview.setImageResource(R.drawable.ic_video)
-                    finishVideoPreview(videoUri)
-                }
-            } finally {
-                thumbnail?.recycle()
-            }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (ownsPreview(generation)) { attachmentPreview.setImageResource(R.drawable.ic_video); finishVideoPreview(videoUri) }
+            } finally { thumbnail?.recycle() }
         }
     }
 
     private fun finishVideoPreview(videoUri: Uri) {
         if (!ownsPreview()) return
-        imagePreviewLayout.visibility = View.VISIBLE
-        imagePreviewDelete.visibility = View.VISIBLE
-        imagePreviewRecycler.visibility = View.GONE
-        hideAttachmentLayout()
+        imagePreviewLayout.visibility = View.VISIBLE; imagePreviewDelete.visibility = View.VISIBLE
+        imagePreviewRecycler.visibility = View.GONE; hideAttachmentLayout()
         callback?.onAttachmentPicked(listOf(videoUri), AttachmentType.Video)
     }
 
     private fun prepareImages(uris: List<Uri>) {
         if (!ownsPreview()) return
         cancelPendingWork()
-        val generation = requestGeneration
-        val sessionId = activity.sessionId ?: return
-        val context = activity.applicationContext
+        val generation = requestGeneration; val sessionId = activity.sessionId ?: return; val context = activity.applicationContext
         imageImportJob = activity.lifecycleScope.launch {
-            val files = mutableListOf<File>()
-            var delivered = false
+            val files = mutableListOf<File>(); var delivered = false
             try {
                 withContext(ioDispatcher) {
                     val directory = File(context.filesDir, "history/$sessionId")
-                    for (uri in uris) {
-                        ensureActive()
-                        ImageUtils.createImageAttachment(context, uri, directory)?.let(files::add)
-                    }
+                    for (uri in uris) { ensureActive(); ImageUtils.createImageAttachment(context, uri, directory)?.let(files::add) }
                 }
                 ensureActive()
                 if (!ownsPreview(generation)) return@launch
-                if (files.size != uris.size) {
-                    Toast.makeText(activity, R.string.failed_to_save_image, Toast.LENGTH_LONG).show()
-                }
-                if (files.isNotEmpty()) {
-                    imagePreviewAdapter.addImages(files.map(Uri::fromFile))
-                    delivered = true
-                    showImagePreview()
-                }
+                if (files.size != uris.size) Toast.makeText(activity, R.string.failed_to_save_image, Toast.LENGTH_LONG).show()
+                if (files.isNotEmpty()) { imagePreviewAdapter.addImages(files.map(Uri::fromFile)); delivered = true; showImagePreview() }
             } finally {
-                if (!delivered) {
-                    withContext(NonCancellable + ioDispatcher) {
-                        files.forEach { it.delete() }
-                    }
-                }
+                if (!delivered) withContext(NonCancellable + ioDispatcher) { files.forEach { it.delete() } }
             }
         }
     }
@@ -479,22 +421,18 @@ class AttachmentPickerModule(
     val isShowing: Boolean
         get() = selectAttachmentLayoutParent.visibility == View.VISIBLE
 
-    /** Puts the attachments of a message that was not sent back into the preview. */
     fun restoreAttachments(item: ChatDataItem) {
         if (!ownsPreview()) return
         val images = item.imageUris
         when {
-            !images.isNullOrEmpty() -> {
-                prepareImages(images)
-            }
+            !images.isNullOrEmpty() -> prepareImages(images)
             item.videoUri != null -> showVideoPreview(item.videoUri!!)
             item.audioUri != null -> showAudioPreview(item.audioUri!!)
         }
     }
 
     fun clearInput() {
-        imageImportJob?.cancel()
-        imageImportJob = null
+        cancelPendingWork()
         photoFile = null
         imageUri = null
         imagePreviewAdapter.clear()

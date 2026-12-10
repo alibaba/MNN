@@ -27,11 +27,8 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
     companion object {
         private const val TAG = "ModelMarketViewModel"
 
-        /** Featured models pinned to the top of the market list. Prefix-matched
-         *  so new Pocket releases (e.g. -DFlash) are pinned automatically. */
         @JvmStatic
-        internal fun isPinnedModel(item: ModelMarketItem): Boolean =
-            item.modelName.startsWith("MNN-Pocket", ignoreCase = true)
+        internal fun isPinnedModel(item: ModelMarketItem): Boolean = item.modelName.startsWith("MNN-Pocket", ignoreCase = true)
     }
 
     private val downloadManager = ModelDownloadManager.getInstance(application)
@@ -138,8 +135,6 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
             }
         }
 
-        // Featured models (MNN-Pocket family) stay on top; sortedBy is stable so
-        // everything else keeps its catalog order.
         filteredList = filteredList.sortedBy { if (isPinnedModel(it.modelMarketItem)) 0 else 1 }
 
         _models.postValue(filteredList)
@@ -153,24 +148,10 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
             try {
                 _loadError.postValue(null)
 
-                // Render immediately from cache/assets if available; the repository
-                // streams network updates (partial API catalog -> full catalog) through
-                // marketDataFlow, so the list grows instead of blocking on the crawl.
                 if (allModels.isEmpty()) {
-                    val cached = ModelRepository.loadCachedOrAssets()
-                    if (cached != null) {
-                        applyConfig(cached)
-                    } else {
-                        _isLoading.postValue(true)
-                    }
-                } else {
-                    // Source switch etc.: keep showing the current list while refreshing.
-                    _isLoading.postValue(false)
-                }
-
-                ModelRepository.subscribeToMarketData().collect { config ->
-                    applyConfig(config)
-                }
+                    ModelRepository.loadCachedOrAssets()?.let(::applyConfig) ?: _isLoading.postValue(true)
+                } else _isLoading.postValue(false)
+                ModelRepository.subscribeToMarketData().collect(::applyConfig)
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 Log.e(TAG, "Failed to load models", e)
@@ -181,20 +162,14 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     private fun applyConfig(config: ModelMarketConfig) {
-        modelMarketConfig = config
-        TagMapper.initializeFromConfig(config)
-
-        val marketItems = config.llmModels
-        allModels = marketItems.map {
-            val downloadInfo = downloadManager.getDownloadInfo(it.modelId)
-            if (downloadInfo.totalSize == 0L && it.fileSize > 0) {
-                downloadInfo.totalSize = it.fileSize
-            }
-            ModelMarketItemWrapper(it, downloadInfo)
+        modelMarketConfig = config; TagMapper.initializeFromConfig(config)
+        allModels = config.llmModels.map { item ->
+            val info = downloadManager.getDownloadInfo(item.modelId)
+            if (info.totalSize == 0L && item.fileSize > 0) info.totalSize = item.fileSize
+            ModelMarketItemWrapper(item, info)
         }
         Log.d(TAG, "applyConfig: ${allModels.size} models, version=${config.version}")
-        _isLoading.postValue(false)
-        applyCurrentFilters()
+        _isLoading.postValue(false); applyCurrentFilters()
     }
 
 
@@ -222,16 +197,10 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
 
     fun deleteModel(item: ModelMarketItem) {
         viewModelScope.launch(Dispatchers.IO) {
-            // Local models live outside the downloader's tree; route them through the same
-            // cleanup path as the model list so cache and chat sessions go with them.
             if (item.modelId?.startsWith("local/") == true) {
-                val result = ModelDeletionHelper.deleteModelWithCleanup(getApplication(), item.modelId)
-                if (!result.modelDeleted) {
-                    Log.w(TAG, "Local model deletion failed: ${result.errors.joinToString()}")
-                }
-            } else {
-                downloadManager.deleteModel(item.modelId)
-            }
+                val r = ModelDeletionHelper.deleteModelWithCleanup(getApplication(), item.modelId)
+                if (!r.modelDeleted) Log.w(TAG, "Local model deletion failed: ${r.errors.joinToString()}")
+            } else downloadManager.deleteModel(item.modelId)
         }
     }
 

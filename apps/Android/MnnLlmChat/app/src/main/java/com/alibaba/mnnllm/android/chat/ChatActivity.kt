@@ -247,9 +247,9 @@ class ChatActivity : AppCompatActivity() {
             } catch (e: OutOfMemoryError) {
                 if (!agentMode) chatPresenter.destroy()
                 onModelLoadFailed("Not enough memory to create the session")
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 if (!agentMode) chatPresenter.destroy()
-                onModelLoadFailed(e.message ?: "Model load failed")
+                onModelLoadFailed(t.message ?: "Model load failed")
             }
         }
     }
@@ -509,32 +509,25 @@ class ChatActivity : AppCompatActivity() {
     }
 
     fun onLoadingChanged(loading: Boolean, loaded: Boolean = !loading) {
+        if (isDestroyed) return
         modelLoadInProgress = loading
         isLoading = loading || !loaded
-        this.chatInputModule!!.onLoadingStatesChanged(isLoading)
-        layoutModelLoading!!.visibility =
-            if (loading) View.VISIBLE else View.GONE
+        chatInputModule?.onLoadingStatesChanged(isLoading)
+        layoutModelLoading?.visibility = if (loading) View.VISIBLE else View.GONE
         if (supportActionBar != null) {
-            supportActionBar!!.setDisplayHomeAsUpEnabled(true)
+            supportActionBar?.setDisplayHomeAsUpEnabled(true)
             binding.modelSwitcher.text = modelName
         }
         if (!loading && loaded) agentLoadFailed = false
         updateAgentControls()
         if (!agentMode && !loading && loaded && chatSession != null && !isFinishing && !isDestroyed) {
-            if (chatSession!!.supportOmni) {
-                setupOmni()
-            }
-            // Check API service settings and start service
-            if (isApiServiceEnabled(this)) {
-                ApiServiceManager.startApiService(this, modelId)
-            }
+            if (chatSession?.supportOmni == true) setupOmni()
+            if (isApiServiceEnabled(this)) ApiServiceManager.startApiService(this, modelId)
         }
     }
 
-    /**
-     * Called when model load fails (e.g. native init returned null). Shows error and finishes.
-     */
     fun onModelLoadFailed(errorMessage: String) {
+        if (isDestroyed) return
         onLoadingChanged(false, loaded = false)
         Log.e(TAG, "Model load failed: $errorMessage")
         Toast.makeText(this, getString(R.string.model_load_failed, errorMessage), Toast.LENGTH_LONG).show()
@@ -601,10 +594,12 @@ class ChatActivity : AppCompatActivity() {
         } else if (item.itemId == android.R.id.home) {
             finish()
         } else if (item.itemId == R.id.menu_item_model_settings) {
+            val currentModelId = modelId ?: return true
+            if (supportFragmentManager.isStateSaved) return true
             val session = chatSession
             if (session is LlmSession) {
                 SettingsBottomSheetFragment().apply {
-                    setModelId(modelId!!)
+                    setModelId(currentModelId)
                     setConfigPath(intent.getStringExtra("configFilePath"))
                     setSession(session)
                     setModelMaxContext(chatPresenter.contextUsage.value.modelMax)
@@ -619,7 +614,7 @@ class ChatActivity : AppCompatActivity() {
             } else {
                 // For Sana and other diffusion models
                 DiffusionSettingsBottomSheetFragment().apply {
-                    setModelId(modelId!!)
+                    setModelId(currentModelId)
                     setConfigPath(intent.getStringExtra("configFilePath"))
                     addOnSettingsDoneListener{needRecreate->
                         if (needRecreate) {
@@ -630,11 +625,12 @@ class ChatActivity : AppCompatActivity() {
             }
             return true
         } else if (item.itemId == R.id.menu_item_benchmark_test) {
-            chatSession!!.setKeepHistory(false)
+            val session = chatSession ?: return true
+            session.setKeepHistory(false)
             benchmarkModule.start(waitForLastCompleted = {
                 waitForGeneratingFinished()
             }, handleSendMessage = { message ->
-                chatSession!!.reset()
+                session.reset()
                 return@start handleSendMessage(createUserMessage(message))
             })
         } else if (item.itemId == R.id.menu_item_api_settings) {
@@ -654,28 +650,19 @@ class ChatActivity : AppCompatActivity() {
         if (!::binding.isInitialized || !::chatPresenter.isInitialized) return
         binding.btnAgentMode.visibility = if (agentSupported) View.VISIBLE else View.GONE
         val needsConsent = agentMode && !chatPresenter.agentChat.mode.value.authorized
-        binding.btnAgentMode.text = getString(
-            if (needsConsent) R.string.agent_mode_chip_confirm else R.string.agent_mode_chip
-        )
+        binding.btnAgentMode.text = getString(if (needsConsent) R.string.agent_mode_chip_confirm else R.string.agent_mode_chip)
         binding.btnAgentMode.isSelected = agentMode
-        binding.btnAgentMode.contentDescription = getString(when {
-            needsConsent -> R.string.agent_mode_confirm
-            agentMode -> R.string.agent_mode_on
-            else -> R.string.agent_mode_off
-        })
+        binding.btnAgentMode.contentDescription = getString(when { needsConsent -> R.string.agent_mode_confirm; agentMode -> R.string.agent_mode_on; else -> R.string.agent_mode_off })
         binding.btnAgentMode.isEnabled = !isGenerating && !isLoading && sessionId != null
         binding.btnToggleThinking.isEnabled = !isLoading && (!agentMode || !isGenerating)
         binding.btnToggleAudioOutput.isEnabled = !agentMode && !isLoading
-        binding.btSwitchAudio.isEnabled = !agentMode
-        binding.moreItemVoiceChat.isEnabled = !agentMode
+        binding.btSwitchAudio.isEnabled = !agentMode; binding.moreItemVoiceChat.isEnabled = !agentMode
         binding.modelSwitcher.isEnabled = !agentMode && !isGenerating && !isLoading
         if (isLoading && !isGenerating) binding.btnSend.isEnabled = false
         if (agentMode) {
-            binding.tvContextUsage.visibility = View.GONE
-            binding.btnToggleAudioOutput.visibility = View.GONE
+            binding.tvContextUsage.visibility = View.GONE; binding.btnToggleAudioOutput.visibility = View.GONE
         } else {
-            renderContextUsage(chatPresenter.contextUsage.value)
-            binding.agentStepsScroll.visibility = View.GONE
+            renderContextUsage(chatPresenter.contextUsage.value); binding.agentStepsScroll.visibility = View.GONE
             if (ModelTypeUtils.supportAudioOutput(modelName)) binding.btnToggleAudioOutput.visibility = View.VISIBLE
         }
         invalidateOptionsMenu()
@@ -686,9 +673,8 @@ class ChatActivity : AppCompatActivity() {
         val mode = chatPresenter.agentChat.mode.value
         when {
             mode.agent && !mode.authorized -> showAgentDisclosure(resuming = true)
-            !mode.canChange -> MaterialAlertDialogBuilder(this)
-                .setTitle(R.string.agent_mode_locked_title).setMessage(R.string.agent_mode_locked)
-                .setPositiveButton(android.R.string.ok, null).show()
+            !mode.canChange -> MaterialAlertDialogBuilder(this).setTitle(R.string.agent_mode_locked_title)
+                .setMessage(R.string.agent_mode_locked).setPositiveButton(android.R.string.ok, null).show()
             mode.agent -> changeAgentMode(false)
             else -> showAgentDisclosure(resuming = false)
         }
@@ -696,111 +682,68 @@ class ChatActivity : AppCompatActivity() {
 
     private fun showAgentDisclosure(resuming: Boolean) {
         if (agentDisclosure?.isShowing == true || isFinishing || isDestroyed) return
-        val view = layoutInflater.inflate(R.layout.dialog_agent_disclosure, null)
-        agentDisclosure = MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.agent_consent_title)
-            .setView(view)
+        agentDisclosure = MaterialAlertDialogBuilder(this).setTitle(R.string.agent_consent_title)
+            .setView(layoutInflater.inflate(R.layout.dialog_agent_disclosure, null))
             .setPositiveButton(R.string.agent_consent_enable) { _, _ ->
                 if (resuming) lifecycleScope.launch {
                     try { chatPresenter.confirmAgentConsent(); updateAgentControls() }
                     catch (e: kotlinx.coroutines.CancellationException) { throw e }
                     catch (_: Exception) { Toast.makeText(this@ChatActivity, R.string.agent_operation_failed, Toast.LENGTH_LONG).show() }
                 } else changeAgentMode(true)
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .create().also { it.show() }
+            }.setNegativeButton(android.R.string.cancel, null).create().also { it.show() }
     }
 
-    private fun changeAgentMode(enabled: Boolean) {
-        if (isLoading || isGenerating) return
+    private fun reloadAgentSession(action: suspend () -> ChatSession) {
         onLoadingChanged(true)
         lifecycleScope.launch {
             try {
-                chatSession = chatPresenter.changeAgentMode(enabled)
-                sessionId = chatSession!!.sessionId
-                intent.putExtra("chatSessionId", sessionId)
-                onSessionCreated()
-                updateAgentControls()
-                chatPresenter.load()
+                chatSession = action(); sessionId = chatSession!!.sessionId
+                intent.putExtra("chatSessionId", sessionId); CrashReportContext.setCurrentModel(modelId, sessionId)
+                onSessionCreated(); updateAgentControls(); chatPresenter.load()
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (_: OutOfMemoryError) { onModelLoadFailed(getString(R.string.agent_failed)) }
-            catch (_: Exception) { onModelLoadFailed(getString(R.string.agent_operation_failed)) }
+            catch (_: Throwable) { onModelLoadFailed(getString(R.string.agent_operation_failed)) }
         }
     }
 
-    private fun retryAgentModel() {
-        if (!agentMode || modelLoadInProgress || isGenerating) return
-        onLoadingChanged(true)
-        lifecycleScope.launch {
-            try {
-                chatSession = chatPresenter.retryAgentSession()
-                sessionId = chatSession!!.sessionId
-                intent.putExtra("chatSessionId", sessionId)
-                CrashReportContext.setCurrentModel(modelId, sessionId)
-                onSessionCreated()
-                chatPresenter.load()
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (_: OutOfMemoryError) { onModelLoadFailed(getString(R.string.agent_failed)) }
-            catch (_: Exception) { onModelLoadFailed(getString(R.string.agent_operation_failed)) }
-        }
-    }
+    private fun changeAgentMode(enabled: Boolean) { if (!isLoading && !isGenerating) reloadAgentSession { chatPresenter.changeAgentMode(enabled) } }
+    private fun retryAgentModel() { if (agentMode && !modelLoadInProgress && !isGenerating) reloadAgentSession { chatPresenter.retryAgentSession() } }
 
     private fun showAgentManagement() {
-        if (isGenerating || supportFragmentManager.isStateSaved) return
-        if (supportFragmentManager.findFragmentByTag(AgentManagementFragment.TAG) == null) {
-            AgentManagementFragment().apply {
-                arguments = Bundle().apply { putString(AgentManagementFragment.ARG_SESSION_ID, sessionId) }
-            }.show(supportFragmentManager, AgentManagementFragment.TAG)
-        }
+        if (isGenerating || supportFragmentManager.isStateSaved || supportFragmentManager.findFragmentByTag(AgentManagementFragment.TAG) != null) return
+        AgentManagementFragment().apply { arguments = Bundle().apply { putString(AgentManagementFragment.ARG_SESSION_ID, sessionId) } }
+            .show(supportFragmentManager, AgentManagementFragment.TAG)
     }
 
     internal fun onAgentState(state: AgentRunState) {
         val item = chatListComponent.recentItem ?: return
-        item.text = state.answer
-        item.displayText = state.answer
-        item.thinkingText = state.thinking
-        item.thinkingFinishedTime = if (state.thinking.isNotBlank() && state.phase != AgentPhase.RUNNING)
-            ChatViewHolders.THINKING_COMPLETE_WITHOUT_TIMING else -1
+        item.text = state.answer; item.displayText = state.answer; item.thinkingText = state.thinking
+        item.thinkingFinishedTime = if (state.thinking.isNotBlank() && state.phase != AgentPhase.RUNNING) ChatViewHolders.THINKING_COMPLETE_WITHOUT_TIMING else -1
         chatListComponent.updateAssistantResponse(item)
-        val phase = when (state.phase) {
-            AgentPhase.COMPLETED -> R.string.agent_completed
-            AgentPhase.CANCELLED -> R.string.agent_cancelled
-            AgentPhase.FAILED -> R.string.agent_failed
-            else -> R.string.agent_running
-        }
+        val phase = when (state.phase) { AgentPhase.COMPLETED -> R.string.agent_completed; AgentPhase.CANCELLED -> R.string.agent_cancelled; AgentPhase.FAILED -> R.string.agent_failed; else -> R.string.agent_running }
         binding.agentStepsScroll.visibility = View.VISIBLE
         binding.tvAgentSteps.text = buildString {
             append(getString(phase))
-            for (step in state.steps) {
-                val title = AgentStepUi.title(step.kind)
-                val status = AgentStepUi.status(step.status)
-                append("\n").append(getString(title)).append(" · ").append(getString(status))
-                if (step.detail.isNotBlank()) append("\n").append(step.detail.take(140))
-                if (step.result.isNotBlank()) append("\n").append(step.result.take(160))
+            state.steps.forEach { s ->
+                append("\n").append(getString(AgentStepUi.title(s.kind))).append(" · ").append(getString(AgentStepUi.status(s.status)))
+                if (s.detail.isNotBlank()) append("\n").append(s.detail.take(140))
+                if (s.result.isNotBlank()) append("\n").append(s.result.take(160))
             }
-        }
-        if (state.droppedHistoryMessages > 0 || state.droppedToolRounds > 0 || state.toolResultsTruncated) {
-            binding.tvAgentSteps.append("\n" + getString(R.string.agent_context_trimmed))
+            if (state.droppedHistoryMessages > 0 || state.droppedToolRounds > 0 || state.toolResultsTruncated) append("\n").append(getString(R.string.agent_context_trimmed))
         }
     }
 
     private fun finishAgentTurn(result: HashMap<String, Any>) {
         val state = result["agent_state"] as? AgentRunState ?: AgentRunState(phase = AgentPhase.FAILED)
-        onAgentState(state)
-        setIsGenerating(false)
+        onAgentState(state); setIsGenerating(false)
         val item = chatListComponent.recentItem ?: return
-        item.loading = false
-        item.forceShowLoadingWithText = false
-        item.hasOmniAudio = false
-        item.audioUri = null
+        item.loading = false; item.forceShowLoadingWithText = false; item.hasOmniAudio = false; item.audioUri = null
         if (state.phase == AgentPhase.FAILED) {
             Log.e(TAG, "Agent turn failed: ${state.error}")
-            item.text = getString(R.string.agent_failed)
-            item.displayText = item.text
+            item.text = getString(R.string.agent_failed); item.displayText = item.text
             if (result["session_invalid"] == true || state.metrics["session_invalid"] == true) agentLoadFailed = true
         } else if (state.phase == AgentPhase.CANCELLED && item.displayText.isNullOrBlank()) {
-            item.text = getString(R.string.agent_cancelled)
-            item.displayText = item.text
+            item.text = getString(R.string.agent_cancelled); item.displayText = item.text
         }
         (result["agent_assistant_id"] as? Long)?.takeIf { it >= 0 }?.let { item.dbId = it }
         (result["agent_assistant_time"] as? String)?.let { item.time = it }
@@ -808,9 +751,7 @@ class ChatActivity : AppCompatActivity() {
         chatListComponent.updateAssistantResponse(item)
         if (agentLoadFailed) onLoadingChanged(false, loaded = false)
         updateAgentControls()
-        if (result["agent_persistence_failed"] == true) {
-            Toast.makeText(this, R.string.agent_persistence_failed, Toast.LENGTH_LONG).show()
-        }
+        if (result["agent_persistence_failed"] == true) Toast.makeText(this, R.string.agent_persistence_failed, Toast.LENGTH_LONG).show()
     }
 
     private fun createUserMessage(text:String):ChatDataItem {
@@ -902,11 +843,7 @@ class ChatActivity : AppCompatActivity() {
                 launch { chatPresenter.agentChat.state.collect { if (agentMode && isGenerating) onAgentState(it) } }
                 launch {
                     chatPresenter.contextNotices.collect { notice ->
-                        val message = when (notice) {
-                            ContextNotice.TRUNCATED -> R.string.context_truncated_notice
-                            ContextNotice.COMPRESSED -> R.string.context_compressed_notice
-                        }
-                        Snackbar.make(binding.root, message, Snackbar.LENGTH_SHORT).show()
+                        Snackbar.make(binding.root, if (notice == ContextNotice.TRUNCATED) R.string.context_truncated_notice else R.string.context_compressed_notice, Snackbar.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -916,23 +853,13 @@ class ChatActivity : AppCompatActivity() {
     private fun renderContextUsage(state: ContextUsageState) {
         val view = binding.tvContextUsage
         view.visibility = if (state.visible || state.compressing) View.VISIBLE else View.GONE
-        if (state.compressing) {
-            view.text = getString(R.string.context_compressing)
-        } else if (state.visible) {
-            view.text = getString(
-                R.string.context_usage_format,
-                ContextUsageFormat.tokens(state.tokens),
-                ContextUsageFormat.tokens(state.limit)
-            )
+        if (state.compressing) view.text = getString(R.string.context_compressing)
+        else if (state.visible) {
+            view.text = getString(R.string.context_usage_format, ContextUsageFormat.tokens(state.tokens), ContextUsageFormat.tokens(state.limit))
             view.contentDescription = getString(R.string.context_usage_description, state.tokens, state.limit)
         }
-        val colorAttr = if (state.nearlyFull && !state.compressing) {
-            androidx.appcompat.R.attr.colorError
-        } else {
-            com.google.android.material.R.attr.colorOnSurfaceVariant
-        }
-        // The overload with a fallback never throws when a theme lacks the attribute.
-        view.setTextColor(MaterialColors.getColor(view, colorAttr, view.currentTextColor))
+        val attr = if (state.nearlyFull && !state.compressing) androidx.appcompat.R.attr.colorError else com.google.android.material.R.attr.colorOnSurfaceVariant
+        view.setTextColor(MaterialColors.getColor(view, attr, view.currentTextColor))
     }
 
     /** The message alone exceeds the context budget: keep the draft and explain why. */
@@ -1163,7 +1090,7 @@ class ChatActivity : AppCompatActivity() {
     }
 
     val sessionDebugInfo: String
-        get() = chatSession!!.debugInfo
+        get() = chatSession?.debugInfo ?: ""
 
     private fun showConfigInfo() {
         val session = chatSession
@@ -1265,10 +1192,12 @@ class ChatActivity : AppCompatActivity() {
             }
             this.sessionName = null
             chatPresenter.reset { newSessionId ->
+                if (isFinishing || isDestroyed || supportFragmentManager.isStateSaved) return@reset
+                val currentModelId = modelId ?: return@reset
                 sessionId = newSessionId
-                CrashReportContext.setCurrentModel(modelId, sessionId)
+                CrashReportContext.setCurrentModel(currentModelId, sessionId)
                 // Create voice chat fragment with the new session
-                val voiceChatFragment = VoiceChatFragment.newInstance(modelName, modelId!!, chatPresenter)
+                val voiceChatFragment = VoiceChatFragment.newInstance(modelName, currentModelId, chatPresenter)
                 supportFragmentManager.beginTransaction()
                     .replace(android.R.id.content, voiceChatFragment)
                     .addToBackStack(VoiceChatFragment.TAG)
@@ -1287,6 +1216,7 @@ class ChatActivity : AppCompatActivity() {
             return
         }
         lifecycleScope.launch {
+            if (isFinishing || isDestroyed || supportFragmentManager.isStateSaved) return@launch
             val availableModels = getAvailableModels()
             val modelFilter: (ModelItemWrapper) -> Boolean = { modelWrapper ->
                 !ModelTypeUtils.isDiffusionModel(modelWrapper.displayName)

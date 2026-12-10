@@ -48,17 +48,10 @@ class FilterDialogFragment : BaseBottomSheetDialogFragment() {
 
     override fun onStart() {
         super.onStart()
-        val bottomSheet = dialog?.findViewById<FrameLayout>(com.google.android.material.R.id.design_bottom_sheet)
-            ?: return
-        bottomSheet.layoutParams = bottomSheet.layoutParams.apply {
-            height = ViewGroup.LayoutParams.MATCH_PARENT
-        }
-        BottomSheetBehavior.from(bottomSheet).apply {
-            isFitToContents = true
-            skipCollapsed = true
-            state = BottomSheetBehavior.STATE_EXPANDED
-        }
-        view?.let { ViewCompat.requestApplyInsets(it) }
+        val sheet = dialog?.findViewById<FrameLayout>(com.google.android.material.R.id.design_bottom_sheet) ?: return
+        sheet.layoutParams = sheet.layoutParams.apply { height = ViewGroup.LayoutParams.MATCH_PARENT }
+        BottomSheetBehavior.from(sheet).apply { isFitToContents = true; skipCollapsed = true; state = BottomSheetBehavior.STATE_EXPANDED }
+        view?.let(ViewCompat::requestApplyInsets)
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -111,37 +104,22 @@ class FilterDialogFragment : BaseBottomSheetDialogFragment() {
     }
 
     private fun applyWindowInsets(view: View) {
-        val paddingLeft = view.paddingLeft
-        val paddingTop = view.paddingTop
-        val paddingRight = view.paddingRight
-        val paddingBottom = view.paddingBottom
+        val (pL, pT, pR, pB) = listOf(view.paddingLeft, view.paddingTop, view.paddingRight, view.paddingBottom)
         var windowInsets: WindowInsetsCompat? = null
-        val location = IntArray(2)
-        val windowLocation = IntArray(2)
-
+        val loc = IntArray(2); val winLoc = IntArray(2)
         fun updatePadding() {
-            val decorView = dialog?.window?.decorView ?: return
-            val insets = windowInsets?.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
-            ) ?: return
-            if (view.width == 0 || view.height == 0 || decorView.width == 0 || decorView.height == 0) return
-            view.getLocationInWindow(location)
-            decorView.getLocationInWindow(windowLocation)
-            val left = location[0] - windowLocation[0]
-            val top = location[1] - windowLocation[1]
+            val decor = dialog?.window?.decorView ?: return
+            val ins = windowInsets?.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()) ?: return
+            if (view.width == 0 || view.height == 0 || decor.width == 0 || decor.height == 0) return
+            view.getLocationInWindow(loc); decor.getLocationInWindow(winLoc)
+            val left = loc[0] - winLoc[0]; val top = loc[1] - winLoc[1]
             view.setPadding(
-                paddingLeft + (insets.left - left).coerceAtLeast(0),
-                paddingTop + (insets.top - top).coerceAtLeast(0),
-                paddingRight + (left + view.width - decorView.width + insets.right).coerceAtLeast(0),
-                paddingBottom + (top + view.height - decorView.height + insets.bottom).coerceAtLeast(0)
+                pL + (ins.left - left).coerceAtLeast(0), pT + (ins.top - top).coerceAtLeast(0),
+                pR + (left + view.width - decor.width + ins.right).coerceAtLeast(0),
+                pB + (top + view.height - decor.height + ins.bottom).coerceAtLeast(0)
             )
         }
-
-        ViewCompat.setOnApplyWindowInsetsListener(view) { _, insets ->
-            windowInsets = insets
-            updatePadding()
-            insets
-        }
+        ViewCompat.setOnApplyWindowInsetsListener(view) { _, insets -> windowInsets = insets; updatePadding(); insets }
         view.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updatePadding() }
     }
 

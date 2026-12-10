@@ -220,71 +220,37 @@ class ChatDataManager private constructor(context: Context) {
         return chatDataItemList
     }
 
-    // The helpers below keep the shared connection open: closing it would break any other
-    // thread that is using the same SQLiteOpenHelper connection at that moment.
-    /** Stored summary of a session's older turns, or null when there is none. */
-    fun getContextSummary(sessionId: String): StoredContextSummary? {
-        return try {
-            dbHelper.readableDatabase.let { db ->
-                db.query(
-                    ChatDatabaseHelper.TABLE_SESSION,
-                    arrayOf(ChatDatabaseHelper.COLUMN_CONTEXT_SUMMARY, ChatDatabaseHelper.COLUMN_CONTEXT_SUMMARY_ANCHOR),
-                    ChatDatabaseHelper.COLUMN_SESSION_ID + "=?",
-                    arrayOf(sessionId), null, null, null
-                ).use { cursor ->
-                    if (!cursor.moveToFirst() || cursor.isNull(0)) {
-                        return null
-                    }
-                    val summary = cursor.getString(0)
-                    val anchor = if (cursor.isNull(1)) -1L else cursor.getLong(1)
-                    if (summary.isNullOrEmpty() || anchor < 0) null else StoredContextSummary(summary, anchor)
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "getContextSummary failed for sessionId=$sessionId", e)
-            null
+    // Keep the shared SQLiteOpenHelper connection open; closing it breaks concurrent readers.
+    fun getContextSummary(sessionId: String): StoredContextSummary? = try {
+        dbHelper.readableDatabase.query(
+            ChatDatabaseHelper.TABLE_SESSION,
+            arrayOf(ChatDatabaseHelper.COLUMN_CONTEXT_SUMMARY, ChatDatabaseHelper.COLUMN_CONTEXT_SUMMARY_ANCHOR),
+            "${ChatDatabaseHelper.COLUMN_SESSION_ID}=?", arrayOf(sessionId), null, null, null
+        ).use { c ->
+            if (!c.moveToFirst() || c.isNull(0)) return null
+            val summary = c.getString(0); val anchor = if (c.isNull(1)) -1L else c.getLong(1)
+            if (summary.isNullOrEmpty() || anchor < 0) null else StoredContextSummary(summary, anchor)
         }
-    }
+    } catch (e: Exception) { Log.e(TAG, "getContextSummary failed for sessionId=$sessionId", e); null }
 
-    /** Saves (or with a null [summary] clears) the summary of a session's older turns. */
     fun setContextSummary(sessionId: String, summary: String?, anchorId: Long) {
         try {
-            dbHelper.writableDatabase.let { db ->
-                val values = ContentValues()
-                values.put(ChatDatabaseHelper.COLUMN_CONTEXT_SUMMARY, summary)
-                values.put(ChatDatabaseHelper.COLUMN_CONTEXT_SUMMARY_ANCHOR, if (summary == null) -1L else anchorId)
-                db.update(
-                    ChatDatabaseHelper.TABLE_SESSION, values,
-                    ChatDatabaseHelper.COLUMN_SESSION_ID + "=?",
-                    arrayOf(sessionId)
-                )
+            val values = ContentValues().apply {
+                put(ChatDatabaseHelper.COLUMN_CONTEXT_SUMMARY, summary)
+                put(ChatDatabaseHelper.COLUMN_CONTEXT_SUMMARY_ANCHOR, if (summary == null) -1L else anchorId)
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "setContextSummary failed for sessionId=$sessionId", e)
-        }
+            dbHelper.writableDatabase.update(ChatDatabaseHelper.TABLE_SESSION, values, "${ChatDatabaseHelper.COLUMN_SESSION_ID}=?", arrayOf(sessionId))
+        } catch (e: Exception) { Log.e(TAG, "setContextSummary failed for sessionId=$sessionId", e) }
     }
 
-    /** Row ids of a session's user messages, oldest first. */
-    fun getUserMessageIds(sessionId: String): List<Long> {
-        val ids = ArrayList<Long>()
+    fun getUserMessageIds(sessionId: String): List<Long> = buildList {
         try {
-            dbHelper.readableDatabase.let { db ->
-                db.query(
-                    ChatDatabaseHelper.TABLE_CHAT,
-                    arrayOf(ChatDatabaseHelper.COLUMN_ID),
-                    ChatDatabaseHelper.COLUMN_SESSION_ID + "=? AND " + ChatDatabaseHelper.COLUMN_TYPE + "=?",
-                    arrayOf(sessionId, ChatViewHolders.USER.toString()),
-                    null, null, ChatDatabaseHelper.COLUMN_ID + " ASC"
-                ).use { cursor ->
-                    while (cursor.moveToNext()) {
-                        ids.add(cursor.getLong(0))
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "getUserMessageIds failed for sessionId=$sessionId", e)
-        }
-        return ids
+            dbHelper.readableDatabase.query(
+                ChatDatabaseHelper.TABLE_CHAT, arrayOf(ChatDatabaseHelper.COLUMN_ID),
+                "${ChatDatabaseHelper.COLUMN_SESSION_ID}=? AND ${ChatDatabaseHelper.COLUMN_TYPE}=?",
+                arrayOf(sessionId, ChatViewHolders.USER.toString()), null, null, "${ChatDatabaseHelper.COLUMN_ID} ASC"
+            ).use { c -> while (c.moveToNext()) add(c.getLong(0)) }
+        } catch (e: Exception) { Log.e(TAG, "getUserMessageIds failed for sessionId=$sessionId", e) }
     }
 
     fun updateSessionName(sessionId: String, newName: String?) {
@@ -368,13 +334,8 @@ class ChatDataManager private constructor(context: Context) {
         }
 
     fun deleteChatData(rowId: Long) {
-        try {
-            dbHelper.writableDatabase.let { db ->
-                db.delete(ChatDatabaseHelper.TABLE_CHAT, ChatDatabaseHelper.COLUMN_ID + "=?", arrayOf(rowId.toString()))
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "deleteChatData failed for rowId=$rowId", e)
-        }
+        try { dbHelper.writableDatabase.delete(ChatDatabaseHelper.TABLE_CHAT, "${ChatDatabaseHelper.COLUMN_ID}=?", arrayOf(rowId.toString())) }
+        catch (e: Exception) { Log.e(TAG, "deleteChatData failed for rowId=$rowId", e) }
     }
 
     fun deleteAllChatData(sessionId: String) {
