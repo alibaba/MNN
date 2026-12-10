@@ -1741,9 +1741,9 @@ ErrorCode DenseConvInt8TiledExecutor::onResize(const std::vector<Tensor*>& input
 
     if (mBlockNum > 1 && kernelCount > 1) {
         if (mSplitByOc) {
-            mReorderBuffer = bufferAlloc->alloc(UP_DIV(planeSize, DST_XUNIT) * unitColBufferSize);
+            mReorderBuffer = bufferAlloc->alloc(static_cast<size_t>(UP_DIV(planeSize, DST_XUNIT)) * unitColBufferSize);
         } else {
-            mReorderBuffer = bufferAlloc->alloc(threads * colBufferSize);
+            mReorderBuffer = bufferAlloc->alloc(static_cast<size_t>(threads) * colBufferSize);
         }
         if (mReorderBuffer.invalid()) {
             return OUT_OF_MEMORY;
@@ -1772,7 +1772,7 @@ ErrorCode DenseConvInt8TiledExecutor::onResize(const std::vector<Tensor*>& input
 
     // Additional Adjustments
     if (m4BitPtq) {
-        mTempOutput = bufferAlloc->alloc(ocUp4 * planeSize * gcore->bytes);
+        mTempOutput = bufferAlloc->alloc(static_cast<size_t>(ocUp4) * planeSize * gcore->bytes);
         if (mTempOutput.invalid()) {
             return OUT_OF_MEMORY;
         }
