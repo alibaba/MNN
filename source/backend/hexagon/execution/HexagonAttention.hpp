@@ -32,6 +32,7 @@ private:
     bool mUseGeneratedCausalMask = false;
     bool mVisionState = false;
     bool mKvCache = true;
+    bool mOutputC4 = false;
     std::shared_ptr<HexagonKVCache> mKVStorage;
     int mPageTableCapacity = 0;
     int mSyncedPageCount = 0;
