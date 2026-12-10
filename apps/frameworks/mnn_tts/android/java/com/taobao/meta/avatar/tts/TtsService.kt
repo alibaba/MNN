@@ -30,7 +30,6 @@ class TtsService {
                     modelDir,
                     "",
                     "")
-                true
             }
         }
         val result = initDeferred!!.await()
