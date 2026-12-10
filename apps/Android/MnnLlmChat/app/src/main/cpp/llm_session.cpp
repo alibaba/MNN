@@ -32,38 +32,26 @@ constexpr size_t kMaxTokenCacheEntries = 2048;
 constexpr size_t kMaxSummaryBytes = 4096;
 constexpr int kPeakSampleInterval = 16;
 
-// Anonymous resident memory: statm's resident minus shared, i.e. excluding the
-// file-backed pages of mmapped weights. GPU buffers are not part of it.
 long readAnonRssKb() {
     FILE* fp = fopen("/proc/self/statm", "r");
-    if (fp == nullptr) {
-        return 0;
-    }
+    if (!fp) return 0;
     long size = 0, resident = 0, shared = 0;
-    const int read = fscanf(fp, "%ld %ld %ld", &size, &resident, &shared);
+    const int n = fscanf(fp, "%ld %ld %ld", &size, &resident, &shared);
     fclose(fp);
-    if (read != 3 || resident <= shared) {
-        return 0;
-    }
+    if (n != 3 || resident <= shared) return 0;
     const long page_kb = sysconf(_SC_PAGESIZE) / 1024;
     return (resident - shared) * (page_kb > 0 ? page_kb : 4);
 }
 
-const char* fatalEngineError(const MNN::Transformer::LlmContext* context) {
-    if (!context) return "LLM context is unavailable";
+const char* fatalEngineError(const MNN::Transformer::LlmContext* ctx) {
+    if (!ctx) return "LLM context is unavailable";
     using MNN::Transformer::LlmStatus;
-    switch (context->status) {
-        case LlmStatus::RUNNING:
-        case LlmStatus::NORMAL_FINISHED:
-        case LlmStatus::MAX_TOKENS_FINISHED:
-        case LlmStatus::USER_CANCEL:
-            return nullptr;
-        case LlmStatus::NOT_LOADED:
-            return "LLM is not loaded";
-        case LlmStatus::INTERNAL_ERROR:
-            return "LLM internal error";
-        case LlmStatus::TIMEOUT:
-            return "LLM generation timed out";
+    switch (ctx->status) {
+        case LlmStatus::RUNNING: case LlmStatus::NORMAL_FINISHED:
+        case LlmStatus::MAX_TOKENS_FINISHED: case LlmStatus::USER_CANCEL: return nullptr;
+        case LlmStatus::NOT_LOADED: return "LLM is not loaded";
+        case LlmStatus::INTERNAL_ERROR: return "LLM internal error";
+        case LlmStatus::TIMEOUT: return "LLM generation timed out";
     }
     return "Unknown LLM status";
 }
@@ -116,7 +104,9 @@ struct AndroidSteppingStreamState {
         std::string response_result = response_buffer.str();
         MNN_DEBUG("%s %s", result_log_tag, response_result.c_str());
         response_string_for_debug = response_result;
-        on_response_complete(response_result);
+        if (on_response_complete) {
+            on_response_complete(response_result);
+        }
         if (on_progress) {
             stop_requested = stop_requested || on_progress("<eop>", true);
         }
@@ -203,16 +193,11 @@ std::string getR1AssistantString(std::string assistant_content) {
     return trimLeadingWhitespace(assistant_content) + "<|end_of_sentence|>";
 }
 
-// Flat user/assistant strings -> prompt items, shared by the constructor and ReplaceHistory
-// so a rebound conversation is formatted exactly like a freshly loaded one.
 void appendHistoryItems(std::vector<mls::PromptItem>& history, const std::vector<std::string>& items, bool is_r1) {
     for (size_t i = 0; i < items.size(); i++) {
         if (is_r1) {
-            if (i % 2 == 0) {
-                history.emplace_back("user", getUserString(items[i].c_str(), true, true));
-            } else {
-                history.emplace_back("assistant", getR1AssistantString(items[i]));
-            }
+            history.emplace_back(i % 2 == 0 ? "user" : "assistant",
+                                 i % 2 == 0 ? getUserString(items[i].c_str(), true, true) : getR1AssistantString(items[i]));
         } else {
             history.emplace_back(i % 2 == 0 ? "user" : "assistant",
                                  i % 2 == 0 ? items[i] : deleteThinkPart(items[i]));
@@ -228,32 +213,30 @@ mls::PromptProcessingResult processMultimodalPrompt(const std::string& prompt_te
 
 bool LlmSession::checkEngineStatusLocked() {
     if (last_engine_error_.load()) return false;
-    const char* error = isModelReady() ? fatalEngineError(llm_->getContext()) : "LLM is not loaded";
-    if (!error) return true;
-    last_engine_error_.store(error);
-    model_loaded_.store(false);
-    prepared_valid_ = false;
+    const char* err = isModelReady() ? fatalEngineError(llm_->getContext()) : "LLM is not loaded";
+    if (!err) return true;
+    last_engine_error_.store(err); model_loaded_.store(false); prepared_valid_ = false;
     return false;
 }
 
-void LlmSession::Reset() {
-    std::lock_guard<std::mutex> lock(session_mutex_);
-    if (!checkEngineStatusLocked()) return;
-    applyPendingConfigLocked();
-    if (!checkEngineStatusLocked()) return;
-    history_.resize(1);
-    context_summary_.clear();
-    rebuildSystemMessageLocked();
-    prepared_valid_ = false;
-    {
-        std::lock_guard<std::mutex> stats_lock(stats_mutex_);
-        last_stats_ = ResponseStats();
-        last_stats_.context_limit = context_limit_.load();
-    }
-    if (llm_) {
-        llm_->reset();
+bool LlmSession::checkStreamFailedLocked(const std::stringstream& buf, const std::ostream* out, const std::function<bool()>& should_abort) {
+    if (buf.bad() || (out && out->bad())) { last_engine_error_.store("LLM output stream failed"); model_loaded_.store(false); }
+    if (should_abort && should_abort()) { last_engine_error_.store("Native progress callback failed"); model_loaded_.store(false); return true; }
+    return !checkEngineStatusLocked();
+}
+
+void LlmSession::prefillMessagesLocked(const std::vector<PromptItem>& messages, const std::string& full_text, std::ostream& out, const char* tag) {
+    auto mm = processMultimodalPrompt(full_text);
+    restoreAndroidSteppingStatusIfNeeded(llm_, true);
+    if (mm.has_multimodal) {
+        if (!mm.error_message.empty()) MNN_ERROR("%s: Multimodal errors: %s", tag, mm.error_message.c_str());
+        llm_->response(mm.multimodal_prompt, &out, "<eop>", 0);
+    } else {
+        llm_->response(messages, &out, "<eop>", 0);
     }
 }
+
+void LlmSession::Reset() { ReplaceHistory({}, {}); }
 
 void LlmSession::ReplaceHistory(const std::vector<std::string>& history, const std::string& context_summary) {
     std::lock_guard<std::mutex> lock(session_mutex_);
@@ -261,47 +244,24 @@ void LlmSession::ReplaceHistory(const std::vector<std::string>& history, const s
     applyPendingConfigLocked();
     if (!checkEngineStatusLocked()) return;
     context_summary_ = context::sanitizeUtf8(context_summary);
-    history_.resize(1);
-    rebuildSystemMessageLocked();
-    appendHistoryItems(history_, history, is_r1_);
+    history_.clear(); rebuildSystemMessageLocked(); appendHistoryItems(history_, history, is_r1_);
     prepared_valid_ = false;
-    {
-        std::lock_guard<std::mutex> stats_lock(stats_mutex_);
-        last_stats_ = ResponseStats();
-        last_stats_.context_limit = context_limit_.load();
-    }
-    if (llm_) {
-        llm_->reset();
-    }
+    { std::lock_guard<std::mutex> sl(stats_mutex_); last_stats_ = ResponseStats(); last_stats_.context_limit = context_limit_.load(); }
+    if (llm_) llm_->reset();
 }
 
 void LlmSession::applyContextKeys(const json& cfg) {
-    if (!cfg.is_object()) {
-        return;
-    }
-    auto limit_it = cfg.find("context_token_limit");
-    if (limit_it != cfg.end() && limit_it->is_number_integer()) {
-        requested_limit_ = limit_it->get<int>();
-    }
-    auto compress_it = cfg.find("auto_compress_context");
-    if (compress_it != cfg.end() && compress_it->is_boolean()) {
-        auto_compress_.store(compress_it->get<bool>());
-    }
+    if (!cfg.is_object()) return;
+    if (auto it = cfg.find("context_token_limit"); it != cfg.end() && it->is_number_integer()) requested_limit_ = it->get<int>();
+    if (auto it = cfg.find("auto_compress_context"); it != cfg.end() && it->is_boolean()) auto_compress_.store(it->get<bool>());
     context_limit_.store(context::clampLimit(requested_limit_, model_max_context_.load()));
 }
 
 void LlmSession::rebuildSystemMessageLocked() {
     std::string base;
-    {
-        std::lock_guard<std::mutex> lock(pending_mutex_);
-        base = GetSystemPromptString(system_prompt_, is_r1_);
-    }
+    { std::lock_guard<std::mutex> lock(pending_mutex_); base = GetSystemPromptString(system_prompt_, is_r1_); }
     const std::string content = context::systemWithSummary(base, context_summary_);
-    if (history_.empty()) {
-        history_.emplace_back("system", content);
-    } else {
-        history_[0] = PromptItem("system", content);
-    }
+    if (history_.empty()) history_.emplace_back("system", content); else history_[0] = PromptItem("system", content);
 }
 
 void LlmSession::applyPendingConfigLocked() {
@@ -311,69 +271,35 @@ void LlmSession::applyPendingConfigLocked() {
     {
         std::lock_guard<std::mutex> lock(pending_mutex_);
         std::swap(config, pending_config_);
-        if (has_pending_system_prompt_) {
-            system_prompt_ = pending_system_prompt_;
-            has_pending_system_prompt_ = false;
-            has_prompt = true;
-        }
+        if (has_pending_system_prompt_) { system_prompt_ = pending_system_prompt_; has_pending_system_prompt_ = false; has_prompt = true; }
     }
-    if (has_prompt) {
-        rebuildSystemMessageLocked();
-        prepared_valid_ = false;
-    }
-    if (config.empty()) {
-        return;
-    }
-    for (auto& [key, value] : config.items()) {
-        current_config_[key] = value;
-    }
+    if (has_prompt) { rebuildSystemMessageLocked(); prepared_valid_ = false; }
+    if (config.empty()) return;
+    for (auto& [key, value] : config.items()) current_config_[key] = value;
     applyContextKeys(config);
     prepared_valid_ = false;
     if (isModelReady() && checkEngineStatusLocked()) {
         auto config_str = current_config_.dump();
-        if (!ReportLlmSetConfigToFirebase("update_config", config_str)) {
-            last_engine_error_.store("LLM config callback failed");
-            model_loaded_.store(false);
-            return;
-        }
+        if (!ReportLlmSetConfigToFirebase("update_config", config_str)) { last_engine_error_.store("LLM config callback failed"); model_loaded_.store(false); return; }
         llm_->set_config(config_str);
         refreshDumpedConfigLocked();
-        MNN_DEBUG("Updated config applied: %s", config_str.c_str());
     }
 }
 
 LlmSession::LlmSession(std::string model_path, json config, json extra_config, std::vector<std::string> history):
         model_path_(std::move(model_path)), config_(std::move(config)), extra_config_(std::move(extra_config)) {
-    // Typed lookups with defaults: a missing or mistyped field must not throw (that aborts).
-    if (!config_.is_object()) {
-        config_ = json::object();
-    }
-    if (!extra_config_.is_object()) {
-        extra_config_ = json::object();
-    }
-    auto read_int = [](const json& j, const char* key, int fallback) {
-        auto it = j.find(key);
-        return it != j.end() && it->is_number_integer() ? it->get<int>() : fallback;
-    };
-    auto read_bool = [](const json& j, const char* key, bool fallback) {
-        auto it = j.find(key);
-        return it != j.end() && it->is_boolean() ? it->get<bool>() : fallback;
-    };
-    auto read_string = [](const json& j, const char* key, const char* fallback) {
-        auto it = j.find(key);
-        return it != j.end() && it->is_string() ? it->get<std::string>() : std::string(fallback);
-    };
+    if (!config_.is_object()) config_ = json::object();
+    if (!extra_config_.is_object()) extra_config_ = json::object();
+    auto read_int = [](const json& j, const char* k, int fb) { auto it = j.find(k); return it != j.end() && it->is_number_integer() ? it->get<int>() : fb; };
+    auto read_bool = [](const json& j, const char* k, bool fb) { auto it = j.find(k); return it != j.end() && it->is_boolean() ? it->get<bool>() : fb; };
+    auto read_str = [](const json& j, const char* k, const char* fb) { auto it = j.find(k); return it != j.end() && it->is_string() ? it->get<std::string>() : std::string(fb); };
     max_new_tokens_ = std::max(1, read_int(config_, "max_new_tokens", 2048));
     keep_history_ = read_bool(extra_config_, "keep_history", true);
     is_r1_ = read_bool(extra_config_, "is_r1", false);
-    system_prompt_ = read_string(config_, "system_prompt", "You are a helpful assistant.");
+    system_prompt_ = read_str(config_, "system_prompt", "You are a helpful assistant.");
     applyContextKeys(config_);
-    auto summary_it = extra_config_.find("context_summary");
-    if (summary_it != extra_config_.end() && summary_it->is_string()) {
-        context_summary_ = context::sanitizeUtf8(summary_it->get<std::string>());
-    }
-    history_.emplace_back("system",
-                          context::systemWithSummary(GetSystemPromptString(system_prompt_, is_r1_), context_summary_));
+    context_summary_ = context::sanitizeUtf8(read_str(extra_config_, "context_summary", ""));
+    history_.emplace_back("system", context::systemWithSummary(GetSystemPromptString(system_prompt_, is_r1_), context_summary_));
     appendHistoryItems(history_, history, is_r1_);
 }
 
@@ -415,110 +341,76 @@ bool LlmSession::Load() {
         MNN_DEBUG("Model load() returned false: %s", last_load_error_.c_str());
         return model_loaded_;
     }
-    // The model window is only known once the config is loaded; it caps the user's limit.
     json dumped = json::parse(llm_->dump_config(), nullptr, false);
     if (dumped.is_object()) {
-        auto it = dumped.find("max_position_embeddings");
-        if (it != dumped.end() && it->is_number_integer() && it->get<int>() > 0) {
+        if (auto it = dumped.find("max_position_embeddings"); it != dumped.end() && it->is_number_integer() && it->get<int>() > 0)
             model_max_context_.store(it->get<int>());
-        }
     }
     context_limit_.store(context::clampLimit(requested_limit_, model_max_context_.load()));
     refreshDumpedConfigLocked();
-    MNN_DEBUG("context budget: limit=%d model_max=%d auto_compress=%d", context_limit_.load(),
-              model_max_context_.load(), auto_compress_.load() ? 1 : 0);
+    MNN_DEBUG("context budget: limit=%d model_max=%d auto_compress=%d", context_limit_.load(), model_max_context_.load(), auto_compress_.load() ? 1 : 0);
     return model_loaded_;
 }
 
 void LlmSession::samplePeakMemory() {
-    const long current = readAnonRssKb();
+    const long cur = readAnonRssKb();
     long peak = peak_anon_kb_.load();
-    while (current > peak && !peak_anon_kb_.compare_exchange_weak(peak, current)) {
-    }
+    while (cur > peak && !peak_anon_kb_.compare_exchange_weak(peak, cur)) {}
 }
 
 int LlmSession::messageTokensLocked(const PromptItem& message) {
-    auto it = token_cache_.find(message.second);
-    if (it != token_cache_.end()) {
-        return it->second;
-    }
-    // Qualified call: Omni overrides tokenizer_encode(string) to run the vision/audio
-    // encoders on media tags. Counting must never do that.
-    const int tokens =
-        static_cast<int>(llm_->Llm::tokenizer_encode(message.second).size()) + context::kTemplateOverheadPerMessage;
-    if (token_cache_.size() >= kMaxTokenCacheEntries) {
-        token_cache_.clear();
-    }
-    token_cache_.emplace(message.second, tokens);
-    return tokens;
+    if (auto it = token_cache_.find(message.second); it != token_cache_.end()) return it->second;
+    // Qualified call bypasses Omni's media encoder override during token counting.
+    const int tokens = static_cast<int>(llm_->Llm::tokenizer_encode(message.second).size()) + context::kTemplateOverheadPerMessage;
+    if (token_cache_.size() >= kMaxTokenCacheEntries) token_cache_.clear();
+    return token_cache_.emplace(message.second, tokens).first->second;
 }
 
 int LlmSession::mediaCountLocked(const std::vector<PromptItem>& messages) const {
     int count = 0;
-    for (const auto& message : messages) {
-        count += context::countMediaMarkers(message.second);
-    }
+    for (const auto& m : messages) count += context::countMediaMarkers(m.second);
     return count;
 }
 
 int LlmSession::estimateTokensLocked(const std::vector<PromptItem>& messages) {
     int total = mediaCountLocked(messages) * media_tokens_per_item_;
-    for (const auto& message : messages) {
-        total += messageTokensLocked(message);
-    }
+    for (const auto& m : messages) total += messageTokensLocked(m);
     return total;
 }
 
 int LlmSession::countPromptTokensLocked(const std::vector<PromptItem>& messages, bool include_media) {
-    if (llm_ == nullptr || messages.empty()) {
-        return 0;
-    }
-    const std::string prompt = llm_->apply_chat_template(messages);
-    const int text = static_cast<int>(llm_->Llm::tokenizer_encode(prompt).size());
+    if (!llm_ || messages.empty()) return 0;
+    const int text = static_cast<int>(llm_->Llm::tokenizer_encode(llm_->apply_chat_template(messages)).size());
     return include_media ? text + mediaCountLocked(messages) * media_tokens_per_item_ : text;
 }
 
 void LlmSession::refreshDumpedConfigLocked() {
-    std::string dumped = llm_ != nullptr ? llm_->dump_config() : std::string("{}");
+    std::string dumped = llm_ ? llm_->dump_config() : std::string("{}");
     std::lock_guard<std::mutex> lock(dumped_config_mutex_);
     dumped_config_ = std::move(dumped);
 }
 
-// Drops the oldest turns until the prompt fits `budget`. The per-message estimate picks
-// how far to cut (cheap, cached); the exact count then confirms, and only if the estimate
-// was too optimistic is one more turn dropped per exact recount.
 bool LlmSession::fitHistoryToBudgetLocked(int budget, int* exact_tokens) {
     bool trimmed = false;
-    auto cost = [this](const PromptItem& message) {
-        return messageTokensLocked(message) + context::countMediaMarkers(message.second) * media_tokens_per_item_;
-    };
+    auto cost = [this](const PromptItem& m) { return messageTokensLocked(m) + context::countMediaMarkers(m.second) * media_tokens_per_item_; };
     if (estimateTokensLocked(history_) > budget) {
-        const int low_water = budget * context::kTrimLowWaterPercent / 100;
-        trimmed = context::trimOldest(history_, low_water, cost) > 0;
+        trimmed = context::trimOldest(history_, budget * context::kTrimLowWaterPercent / 100, cost) > 0;
         *exact_tokens = countPromptTokensLocked(history_);
     }
     while (*exact_tokens > budget && history_.size() > 2) {
-        const int estimate = estimateTokensLocked(history_);
-        if (context::trimOldest(history_, estimate - 1, cost) == 0) {
-            break;
-        }
-        trimmed = true;
-        *exact_tokens = countPromptTokensLocked(history_);
+        if (context::trimOldest(history_, estimateTokensLocked(history_) - 1, cost) == 0) break;
+        trimmed = true; *exact_tokens = countPromptTokensLocked(history_);
     }
     return trimmed;
 }
 
-ResponseStats LlmSession::lastResponseStats() const {
-    std::lock_guard<std::mutex> lock(stats_mutex_);
-    return last_stats_;
-}
+ResponseStats LlmSession::lastResponseStats() const { std::lock_guard<std::mutex> l(stats_mutex_); return last_stats_; }
 
 int LlmSession::countContextTokens() {
     std::lock_guard<std::mutex> lock(session_mutex_);
     if (!checkEngineStatusLocked()) return 0;
     applyPendingConfigLocked();
-    if (!checkEngineStatusLocked()) return 0;
-    return countPromptTokensLocked(history_);
+    return checkEngineStatusLocked() ? countPromptTokensLocked(history_) : 0;
 }
 
 ContextCheck LlmSession::prepareContext(const std::string& prompt) {
@@ -530,36 +422,34 @@ ContextCheck LlmSession::prepareContext(const std::string& prompt) {
     check.limit = context_limit_.load();
     check.budget = context::promptBudget(check.limit, max_new_tokens_.load());
     if (!checkEngineStatusLocked()) return check;
+    if (history_.empty()) rebuildSystemMessageLocked();
     const PromptItem pending("user", getUserString(prompt.c_str(), false, is_r1_));
-    std::vector<PromptItem> candidate;
-    if (keep_history_) {
-        candidate = history_;
-    } else {
-        candidate.push_back(history_.front());
-    }
+    std::vector<PromptItem> candidate = keep_history_ ? history_ : std::vector<PromptItem>{history_.front()};
     candidate.push_back(pending);
-    pending_message_tokens_ =
-        messageTokensLocked(pending) + context::countMediaMarkers(pending.second) * media_tokens_per_item_;
+    pending_message_tokens_ = messageTokensLocked(pending) + context::countMediaMarkers(pending.second) * media_tokens_per_item_;
     check.tokens = countPromptTokensLocked(candidate);
-    if (check.tokens > check.budget) {
-        const std::vector<PromptItem> minimal{history_.front(), pending};
-        if (countPromptTokensLocked(minimal, media_calibrated_) > check.budget) {
-            check.action = ContextAction::TooLong;
-            prepared_valid_ = false;
-            return check;
-        }
+    if (check.tokens > check.budget && countPromptTokensLocked({history_.front(), pending}, media_calibrated_) > check.budget) {
+        check.action = ContextAction::TooLong; prepared_valid_ = false; return check;
     }
-    // Any completed turn is worth summarizing: compression keeps as many recent turns as
-    // fit, so nothing that would otherwise be trimmed is lost unsummarized.
     if (keep_history_ && !is_r1_ && auto_compress_.load() &&
-        check.tokens > check.budget * context::kCompressTriggerPercent / 100 &&
-        context::countUserTurns(history_) >= 1) {
+        check.tokens > check.budget * context::kCompressTriggerPercent / 100 && context::countUserTurns(history_) >= 1) {
         check.action = ContextAction::Compress;
     }
-    prepared_valid_ = true;
-    prepared_prompt_ = prompt;
-    prepared_tokens_ = check.tokens;
+    prepared_valid_ = true; prepared_prompt_ = prompt; prepared_tokens_ = check.tokens;
     return check;
+}
+
+void LlmSession::appendAssistantReplyLocked(const std::string& raw_response) {
+    std::string res = raw_response;
+    if (is_r1_) {
+        if (!history_.empty()) {
+            auto& last = history_.back().second;
+            if (auto pos = last.find("<think>\n"); pos != std::string::npos) last.erase(pos, 8);
+        }
+        res = getR1AssistantString(res);
+    }
+    res = trimLeadingWhitespace(deleteThinkPart(res));
+    if (!res.empty()) history_.emplace_back("assistant", std::move(res));
 }
 
 LlmSession::~LlmSession() {
@@ -575,28 +465,16 @@ const MNN::Transformer::LlmContext * LlmSession::Response(const std::string &pro
     std::lock_guard<std::mutex> lock(session_mutex_);
     std::stringstream response_buffer;
     const std::ostream* response_output = nullptr;
-    auto failed = [&]() {
-        if (response_buffer.bad() || (response_output && response_output->bad())) {
-            last_engine_error_.store("LLM output stream failed");
-            model_loaded_.store(false);
-        }
-        if (should_abort && should_abort()) {
-            last_engine_error_.store("Native progress callback failed");
-            model_loaded_.store(false);
-            return true;
-        }
-        return !checkEngineStatusLocked();
-    };
+    auto failed = [&]() { return checkStreamFailedLocked(response_buffer, response_output, should_abort); };
     if (failed()) return nullptr;
     applyPendingConfigLocked();
     if (failed()) return nullptr;
     peak_anon_kb_.store(0);
     ResponseStats stats;
     stats.context_limit = context_limit_.load();
-    auto publish_stats = [this, &stats]() {
+    auto publish_stats = [&]() {
         stats.peak_anon_kb = peak_anon_kb_.load();
-        std::lock_guard<std::mutex> stats_lock(stats_mutex_);
-        last_stats_ = stats;
+        std::lock_guard<std::mutex> sl(stats_mutex_); last_stats_ = stats;
     };
 
     if (!keep_history_) {
@@ -611,19 +489,7 @@ const MNN::Transformer::LlmContext * LlmSession::Response(const std::string &pro
             generate_text_end_,
             stop_requested_,
             response_string_for_debug,
-            [this](const std::string& raw_response) {
-                std::string response_result = raw_response;
-                if (is_r1_) {
-                    auto& last_message = history_.at(history_.size() - 1);
-                    std::size_t user_think_pos = last_message.second.find("<think>\n");
-                    if (user_think_pos != std::string::npos) {
-                        last_message.second.erase(user_think_pos, std::string("<think>\n").length());
-                    }
-                    response_result = getR1AssistantString(response_result);
-                }
-                response_result = trimLeadingWhitespace(deleteThinkPart(response_result));
-                history_.emplace_back("assistant", response_result);
-            },
+            [this](const std::string& raw_response) { appendAssistantReplyLocked(raw_response); },
             "submitNative Result"
     };
     mls::Utf8StreamProcessor processor([&stream_state](const std::string& utf8Char) {
@@ -643,95 +509,47 @@ const MNN::Transformer::LlmContext * LlmSession::Response(const std::string &pro
 #endif
     MNN_DEBUG("submitNative history count %zu", history_.size());
 
-    // Context budget: drop the oldest turns before prefill. Trimming history_ is enough;
-    // the engine sees the shorter prefix, drops the stale KV and re-prefills.
     const int context_limit = stats.context_limit;
     const int budget = context::promptBudget(context_limit, max_new_tokens_.load());
-    int prompt_tokens =
-        (prepared_valid_ && prepared_prompt_ == prompt) ? prepared_tokens_ : countPromptTokensLocked(history_);
+    int prompt_tokens = (prepared_valid_ && prepared_prompt_ == prompt) ? prepared_tokens_ : countPromptTokensLocked(history_);
     prepared_valid_ = false;
-    if (prompt_tokens > budget && history_.size() > 2) {
-        // Reject before trimming: if the request cannot fit even alone, trimming would
-        // throw away the conversation for nothing.
-        const std::vector<PromptItem> minimal{history_.front(), history_.back()};
-        if (countPromptTokensLocked(minimal, media_calibrated_) > budget) {
-            history_.pop_back();
-            stats.context_too_long = true;
-            publish_stats();
-            MNN_DEBUG("context_too_long: request alone exceeds budget %d", budget);
-            return llm_->getContext();
-        }
+    auto reject_too_long = [&]() {
+        history_.pop_back(); stats.context_too_long = true; publish_stats(); return llm_->getContext();
+    };
+    if (prompt_tokens > budget && history_.size() > 2 &&
+        countPromptTokensLocked({history_.front(), history_.back()}, media_calibrated_) > budget) {
+        return reject_too_long();
     }
-    if (prompt_tokens > budget) {
-        stats.truncated = fitHistoryToBudgetLocked(budget, &prompt_tokens);
-    }
+    if (prompt_tokens > budget) stats.truncated = fitHistoryToBudgetLocked(budget, &prompt_tokens);
     if (prompt_tokens > budget && !media_calibrated_ && mediaCountLocked(history_) > 0) {
-        // The media reserve is still a guess; let the real prefill decide (guarded below).
         prompt_tokens = countPromptTokensLocked(history_, false);
     }
-    if (prompt_tokens > budget) {
-        // Only the system message and this request are left. Back the request out so
-        // history_ matches what ran, and report instead of prefilling.
-        history_.pop_back();
-        stats.context_too_long = true;
-        publish_stats();
-        MNN_DEBUG("context_too_long: tokens=%d budget=%d", prompt_tokens, budget);
-        return llm_->getContext();
-    }
+    if (prompt_tokens > budget) return reject_too_long();
 
-    // Generate full prompt string using Prompt::applyTemplate
+    if (history_.empty()) rebuildSystemMessageLocked();
     std::string full_prompt_text;
-    prompt_string_for_debug.clear(); // per turn; appending forever grew without bound
+    prompt_string_for_debug.clear();
     for (auto & it : history_) {
         full_prompt_text += it.second;
         prompt_string_for_debug += it.second;
     }
 
-    MNN_DEBUG("submitNative prompt_string_for_debug count %s max_new_tokens_:%d", prompt_string_for_debug.c_str(),
-              max_new_tokens_.load());
-
-    // Check for multimodal content in the full prompt
-    auto multimodal_result = processMultimodalPrompt(full_prompt_text);
-    restoreAndroidSteppingStatusIfNeeded(llm_, true);
-    if (multimodal_result.has_multimodal) {
-        MNN_DEBUG("Detected multimodal content, using multimodal API prompt %s with %zu images",
-             multimodal_result.multimodal_prompt.prompt_template.c_str(),
-             multimodal_result.multimodal_prompt.images.size());
-        if (!multimodal_result.error_message.empty()) {
-            MNN_ERROR("Multimodal processing errors: %s", multimodal_result.error_message.c_str());
-        }
-        // Prefill only. Stepping decode one token at a time via llm_->generate(1) keeps
-        // streaming active without letting the engine mark the session as finished up front.
-        llm_->response(multimodal_result.multimodal_prompt, &output_ostream, "<eop>", 0);
-    } else {
-        MNN_DEBUG("No multimodal content detected, using regular text API");
-        llm_->response(history_, &output_ostream, "<eop>", 0);
-    }
+    MNN_DEBUG("submitNative prompt_string_for_debug count %s max_new_tokens_:%d", prompt_string_for_debug.c_str(), max_new_tokens_.load());
+    prefillMessagesLocked(history_, full_prompt_text, output_ostream, "submitNative");
     if (failed()) return nullptr;
     samplePeakMemory();
-    const int prefilled = llm_->getContext() != nullptr ? llm_->getContext()->all_seq_len : 0;
+    const int prefilled = llm_->getContext() ? llm_->getContext()->all_seq_len : 0;
     const int media_items = mediaCountLocked(history_);
     if (media_items > 0 && prefilled > 0) {
-        // Calibrate the per-media reserve from what the prefill really took.
         int text_tokens = 0;
-        for (const auto& message : history_) {
-            text_tokens += messageTokensLocked(message);
-        }
+        for (const auto& m : history_) text_tokens += messageTokensLocked(m);
         if (prefilled > text_tokens) {
             media_tokens_per_item_ = context::clampMediaTokens((prefilled - text_tokens) / media_items);
             media_calibrated_ = true;
         }
     }
     if (prefilled >= context_limit - context::kDecodeHeadroom) {
-        // Media turned out larger than estimated and the window is full. Undo the turn
-        // (KV included) rather than decode with no room left.
-        history_.pop_back();
-        llm_->reset();
-        stats.context_too_long = true;
-        stats.context_tokens = 0;
-        publish_stats();
-        MNN_DEBUG("context_too_long after prefill: all_seq_len=%d limit=%d", prefilled, context_limit);
-        return llm_->getContext();
+        llm_->reset(); stats.context_tokens = 0; return reject_too_long();
     }
     const int decode_limit = std::max(1, std::min(max_new_tokens_.load(), context_limit - prefilled));
     resolveAndroidSteppingEop(llm_, stream_state, current_size, decode_limit);
@@ -739,10 +557,7 @@ const MNN::Transformer::LlmContext * LlmSession::Response(const std::string &pro
     while (!stop_requested_ && !generate_text_end_ && current_size < decode_limit) {
         llm_->generate(1);
         if (failed()) return nullptr;
-        current_size++;
-        if (current_size % kPeakSampleInterval == 0) {
-            samplePeakMemory();
-        }
+        if (++current_size % kPeakSampleInterval == 0) samplePeakMemory();
         resolveAndroidSteppingEop(llm_, stream_state, current_size, decode_limit);
         if (failed()) return nullptr;
     }
@@ -751,43 +566,15 @@ const MNN::Transformer::LlmContext * LlmSession::Response(const std::string &pro
         llm_->generateWavform();
         if (failed()) return nullptr;
     }
-    if (llm_->getContext() != nullptr) {
-        stats.context_tokens = llm_->getContext()->all_seq_len;
-    }
-    // Two post-decode outcomes:
-    // 1. Natural <eop>: finalizePendingEop fires the on_response_complete
-    //    callback which adds the assistant reply to history_ — sync cache.
-    // 2. No <eop> (max-tokens truncation OR user cancel): the partial
-    //    response was streamed to the UI and the caller always persists
-    //    the assistant item, so add it to history_ and sync to keep
-    //    engine state aligned with the visible conversation.
-    size_t history_after = history_.size();
+    if (llm_->getContext()) stats.context_tokens = llm_->getContext()->all_seq_len;
     stream_state.finalizePendingEop();
     if (failed()) return nullptr;
-    if (history_.size() > history_after) {
-        // (1) Natural <eop> — callback already added the assistant reply
-        llm_->syncPromptCache(history_);
-    } else if (current_size > 0) {
-        // (2) No <eop> — add the partial response to history_ using the
-        //     same processing as the on_response_complete callback.
-        std::string response_result = response_buffer.str();
-        if (is_r1_) {
-            auto& last_message = history_.at(history_.size() - 1);
-            std::size_t user_think_pos = last_message.second.find("<think>\n");
-            if (user_think_pos != std::string::npos) {
-                last_message.second.erase(user_think_pos, std::string("<think>\n").length());
-            }
-            response_result = getR1AssistantString(response_result);
-        }
-        response_result = trimLeadingWhitespace(deleteThinkPart(response_result));
-        if (!response_result.empty()) {
-            history_.emplace_back("assistant", response_result);
-        }
-        llm_->syncPromptCache(history_);
-    }
+    if (!generate_text_end_ && current_size > 0) appendAssistantReplyLocked(response_buffer.str());
+    if (generate_text_end_ || current_size > 0) llm_->syncPromptCache(history_);
 
     if (failed()) return nullptr;
     auto context = llm_->getContext();
+    if (!context) return nullptr;
     float prefill_s = context->prefill_us / 1e6f;
     float decode_s = context->decode_us / 1e6f;
     float prefill_tps = (prefill_s > 0) ? context->prompt_len / prefill_s : 0;
@@ -801,41 +588,26 @@ const MNN::Transformer::LlmContext * LlmSession::Response(const std::string &pro
 }
 
 bool LlmSession::generateSummaryLocked(const std::string& request, int max_tokens, std::string* summary) {
-    const std::vector<PromptItem> messages{{"user", request}};
     std::stringstream output;
     auto failed = [&]() {
-        if (output.bad()) {
-            last_engine_error_.store("LLM summary stream failed");
-            model_loaded_.store(false);
-        }
+        if (output.bad()) { last_engine_error_.store("LLM summary stream failed"); model_loaded_.store(false); }
         return !checkEngineStatusLocked() || llm_->getContext()->status == MNN::Transformer::LlmStatus::USER_CANCEL;
     };
     restoreAndroidSteppingStatusIfNeeded(llm_, true);
-    // Step one token at a time so a stop request ends the summary within a token instead
-    // of after the whole batch. end_with must be explicit: nullptr keeps the last "<eop>".
-    llm_->response(messages, &output, "", 1);
-    if (failed()) {
-        return false;
-    }
-    int generated = 1;
-    while (generated < max_tokens && !cancel_context_work_.load() && !llm_->stoped()) {
+    // Explicit "" end_with avoids reusing "<eop>"; step by 1 so cancel exits promptly.
+    llm_->response({{"user", request}}, &output, "", 1);
+    if (failed()) return false;
+    for (int gen = 1; gen < max_tokens && !cancel_context_work_.load() && !llm_->stoped(); ++gen) {
         restoreAndroidSteppingStatusIfNeeded(llm_);
         llm_->generate(1);
-        if (failed()) {
-            return false;
-        }
-        ++generated;
+        if (failed()) return false;
     }
     restoreAndroidSteppingStatusIfNeeded(llm_);
-    if (cancel_context_work_.load()) {
-        return false; // a partial summary is not committed
-    }
-    std::string text = context::removeAll(output.str(), "<eop>");
-    text = context::trimWhitespace(context::removeThinking(std::move(text)));
-    text = context::utf8Prefix(context::sanitizeUtf8(text), kMaxSummaryBytes);
-    if (text.empty()) {
-        return false;
-    }
+    if (cancel_context_work_.load()) return false;
+    std::string text = context::utf8Prefix(
+        context::sanitizeUtf8(context::trimWhitespace(context::removeThinking(context::removeAll(output.str(), "<eop>")))),
+        kMaxSummaryBytes);
+    if (text.empty()) return false;
     *summary = std::move(text);
     return true;
 }
@@ -843,122 +615,61 @@ bool LlmSession::generateSummaryLocked(const std::string& request, int max_token
 CompressResult LlmSession::compressContext() {
     std::lock_guard<std::mutex> lock(session_mutex_);
     CompressResult result;
-    if (!checkEngineStatusLocked() || !keep_history_ || is_r1_) {
-        return result;
-    }
+    if (!checkEngineStatusLocked() || !keep_history_ || is_r1_) return result;
     applyPendingConfigLocked();
     if (!checkEngineStatusLocked()) return result;
-    const int limit = context_limit_.load();
-    const int summary_tokens = context::summaryTokens(limit);
-    // What remains after compression (summary + kept turns + the pending message) must sit
-    // under the trim low-water mark, or Response() would drop kept turns unsummarized.
+    if (history_.empty()) rebuildSystemMessageLocked();
+    const int limit = context_limit_.load(), summary_tokens = context::summaryTokens(limit);
     const int budget = context::promptBudget(limit, max_new_tokens_.load());
-    const int keep_target = budget * context::kTrimLowWaterPercent / 100 - summary_tokens - pending_message_tokens_ -
-                            messageTokensLocked(history_.front());
-    auto cost = [this](const PromptItem& message) {
-        return messageTokensLocked(message) + context::countMediaMarkers(message.second) * media_tokens_per_item_;
-    };
-    const size_t keep_from =
-        context::keepStartWithinBudget(history_, context::kKeepTurnsAfterCompress, keep_target, cost);
-    if (keep_from <= 1) {
-        return result;
-    }
+    const int keep_target = budget * context::kTrimLowWaterPercent / 100 - summary_tokens - pending_message_tokens_ - messageTokensLocked(history_.front());
+    auto cost = [this](const PromptItem& m) { return messageTokensLocked(m) + context::countMediaMarkers(m.second) * media_tokens_per_item_; };
+    const size_t keep_from = context::keepStartWithinBudget(history_, context::kKeepTurnsAfterCompress, keep_target, cost);
+    if (keep_from <= 1) return result;
     const int input_budget = limit - summary_tokens - context::kDecodeHeadroom;
 
-    // Summaries are written with thinking off (a reasoning trace would use up the whole
-    // summary budget). Config merging can add or overwrite but never delete a key, so the
-    // switch is only touched when it already exists; an absent key could not be restored
-    // and templates differ on what "absent" means. Any reasoning is stripped regardless.
-    bool has_thinking_switch = false;
-    bool thinking_was_on = false;
+    // Disable thinking during summary only if the switch already exists (merge cannot delete keys).
+    bool has_thinking = false, thinking_was_on = false;
     json dumped = json::parse(llm_->dump_config(), nullptr, false);
-    if (dumped.is_object()) {
-        auto jinja = dumped.find("jinja");
-        if (jinja != dumped.end() && jinja->is_object()) {
-            auto ctx = jinja->find("context");
-            if (ctx != jinja->end() && ctx->is_object()) {
-                auto flag = ctx->find("enable_thinking");
-                if (flag != ctx->end() && flag->is_boolean()) {
-                    has_thinking_switch = true;
-                    thinking_was_on = flag->get<bool>();
-                }
-            }
+    if (dumped.is_object() && dumped.contains("jinja") && dumped["jinja"].is_object() &&
+        dumped["jinja"].contains("context") && dumped["jinja"]["context"].is_object()) {
+        const auto& ctx = dumped["jinja"]["context"];
+        if (auto it = ctx.find("enable_thinking"); it != ctx.end() && it->is_boolean()) {
+            has_thinking = true; thinking_was_on = it->get<bool>();
         }
     }
-    auto set_thinking = [this, has_thinking_switch](bool enabled) {
-        if (!has_thinking_switch) {
-            return;
-        }
-        json patch;
-        patch["jinja"]["context"]["enable_thinking"] = enabled;
-        llm_->set_config(patch.dump());
+    auto set_thinking = [&](bool en) {
+        if (!has_thinking) return;
+        json patch; patch["jinja"]["context"]["enable_thinking"] = en; llm_->set_config(patch.dump());
     };
     set_thinking(false);
 
     std::string merged = context_summary_;
-    // Only the most recent windows of older history are summarized; older turns are
-    // dropped. Keeps the first send in a long pre-existing conversation bounded.
-    const size_t window_start =
-        context::summaryWindowStart(history_, keep_from, input_budget * context::kMaxSummaryWindows, cost);
+    const size_t window_start = context::summaryWindowStart(history_, keep_from, input_budget * context::kMaxSummaryWindows, cost);
     size_t cursor = window_start;
     while (cursor < keep_from && !cancel_context_work_.load()) {
-        const std::vector<size_t> ends = context::turnBoundaries(history_, cursor, keep_from);
-        auto request_for = [&](size_t end) {
-            return context::buildSummaryRequest(merged, context::buildTranscript(history_, cursor, end));
-        };
-        // Largest whole-turn batch whose request fits next to the summary output.
-        size_t low = 0, high = ends.size(), fit = 0;
-        while (low < high) {
-            const size_t mid = low + (high - low) / 2;
-            const std::vector<PromptItem> probe{{"user", request_for(ends[mid])}};
-            if (countPromptTokensLocked(probe) <= input_budget) {
-                fit = mid + 1;
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
+        const auto ends = context::turnBoundaries(history_, cursor, keep_from);
+        auto req_for = [&](size_t end) { return context::buildSummaryRequest(merged, context::buildTranscript(history_, cursor, end)); };
+        size_t lo = 0, hi = ends.size(), fit = 0;
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            if (countPromptTokensLocked({{"user", req_for(ends[mid])}}) <= input_budget) { fit = mid + 1; lo = mid + 1; } else hi = mid;
         }
-        std::string request;
-        size_t batch_end;
-        if (fit > 0) {
-            batch_end = ends[fit - 1];
-            request = request_for(batch_end);
-        } else {
-            // A single turn is larger than the window: summarize a prefix of it.
-            batch_end = ends.front();
-            const size_t max_bytes = static_cast<size_t>(std::max(256, input_budget)) * 2;
-            request = context::buildSummaryRequest(
-                merged, context::utf8Prefix(context::buildTranscript(history_, cursor, batch_end), max_bytes));
-        }
+        const size_t batch_end = fit > 0 ? ends[fit - 1] : ends.front();
+        const std::string request = fit > 0 ? req_for(batch_end) : context::buildSummaryRequest(
+            merged, context::utf8Prefix(context::buildTranscript(history_, cursor, batch_end), static_cast<size_t>(std::max(256, input_budget)) * 2));
         std::string piece;
-        if (!generateSummaryLocked(request, summary_tokens, &piece)) {
-            MNN_DEBUG("compressContext: empty summary for messages [%zu, %zu)", cursor, batch_end);
-            break;
-        }
-        merged = std::move(piece);
-        cursor = batch_end;
+        if (!generateSummaryLocked(request, summary_tokens, &piece)) break;
+        merged = std::move(piece); cursor = batch_end;
     }
 
     if (!checkEngineStatusLocked()) return result;
-    set_thinking(thinking_was_on);
-    refreshDumpedConfigLocked();
-    // Summary generation replaced the KV and the prompt cache text; start clean.
-    llm_->reset();
-    prepared_valid_ = false;
-
+    set_thinking(thinking_was_on); refreshDumpedConfigLocked(); llm_->reset(); prepared_valid_ = false;
     if (cursor > window_start) {
-        // Only completed batches are committed (turns before window_start are dropped with
-        // them), and every batch ends on a user message,
-        // so the kept history still starts with a user turn.
         context_summary_ = merged;
         history_.erase(history_.begin() + 1, history_.begin() + static_cast<long>(cursor));
         rebuildSystemMessageLocked();
-        result.success = true;
-        result.summary = merged;
-        result.kept_user_turns = context::countUserTurns(history_);
+        result.success = true; result.summary = merged; result.kept_user_turns = context::countUserTurns(history_);
     }
-    MNN_DEBUG("compressContext: success=%d kept_user_turns=%d summary_bytes=%zu", result.success ? 1 : 0,
-              result.kept_user_turns, result.summary.size());
     return result;
 }
 
@@ -1068,18 +779,7 @@ const MNN::Transformer::LlmContext * LlmSession::ResponseWithHistory(
     std::lock_guard<std::mutex> lock(session_mutex_);
     std::stringstream response_buffer;
     const std::ostream* response_output = nullptr;
-    auto failed = [&]() {
-        if (response_buffer.bad() || (response_output && response_output->bad())) {
-            last_engine_error_.store("LLM output stream failed");
-            model_loaded_.store(false);
-        }
-        if (should_abort && should_abort()) {
-            last_engine_error_.store("Native progress callback failed");
-            model_loaded_.store(false);
-            return true;
-        }
-        return !checkEngineStatusLocked();
-    };
+    auto failed = [&]() { return checkStreamFailedLocked(response_buffer, response_output, should_abort); };
     if (failed()) return nullptr;
     applyPendingConfigLocked();
     if (failed()) return nullptr;
@@ -1101,13 +801,7 @@ const MNN::Transformer::LlmContext * LlmSession::ResponseWithHistory(
             generate_text_end_,
             stop_requested_,
             response_string_for_debug,
-            [this](const std::string& raw_response) {
-                std::string response_result = raw_response;
-                if (is_r1_) {
-                    response_result = getR1AssistantString(response_result);
-                }
-                response_result = trimLeadingWhitespace(deleteThinkPart(response_result));
-            },
+            nullptr,
             "ResponseWithHistory Result"
     };
     mls::Utf8StreamProcessor processor([&stream_state](const std::string& utf8Char) {
@@ -1132,22 +826,8 @@ const MNN::Transformer::LlmContext * LlmSession::ResponseWithHistory(
         full_prompt_text += it.second;
     }
 
-    MNN_DEBUG("submitNative prompt_string_for_debug:\n%s\nmax_new_tokens_:%d", prompt_string_for_debug.c_str(),
-              max_new_tokens_.load());
-
-    // Check for multimodal content in the full prompt
-    auto multimodal_result = processMultimodalPrompt(full_prompt_text);
-    restoreAndroidSteppingStatusIfNeeded(llm_, true);
-    if (multimodal_result.has_multimodal) {
-        MNN_DEBUG("ResponseWithHistory: Detected multimodal content, using multimodal API");
-        if (!multimodal_result.error_message.empty()) {
-            MNN_ERROR("ResponseWithHistory: Multimodal processing errors: %s", multimodal_result.error_message.c_str());
-        }
-        llm_->response(multimodal_result.multimodal_prompt, &output_ostream, "<eop>", 0);
-    } else {
-        MNN_DEBUG("ResponseWithHistory: No multimodal content detected, using regular text API");
-        llm_->response(temp_history, &output_ostream, "<eop>", 0);
-    }
+    MNN_DEBUG("submitNative prompt_string_for_debug:\n%s\nmax_new_tokens_:%d", prompt_string_for_debug.c_str(), max_new_tokens_.load());
+    prefillMessagesLocked(temp_history, full_prompt_text, output_ostream, "ResponseWithHistory");
     if (failed()) return nullptr;
     size_t kv_before_decode = llm_->getCurrentHistory();
     resolveAndroidSteppingEop(llm_, stream_state, current_size, max_new_tokens_);
@@ -1254,6 +934,11 @@ LlmSession::BenchmarkResult LlmSession::runBenchmark(int backend, int threads, b
     if (aborted()) return result;
 
     // Run benchmark iterations
+    if (nRepeat < 0 || nPrompt < 0 || nGenerate < 0) {
+        result.error_message = "Invalid benchmark parameters";
+        if (callback.onError) callback.onError(result.error_message);
+        return result;
+    }
     MNN_DEBUG("BENCHMARK: Starting benchmark loop for %d iterations", nRepeat + 1);
     for (int i = 0; i < nRepeat + 1; ++i) {
         MNN_DEBUG("BENCHMARK: Starting iteration %d/%d", i, nRepeat);
@@ -1360,7 +1045,7 @@ void LlmSession::reportBenchmarkProgress(int iteration, int nRepeat, int nPrompt
             progressInfo.statusMessage = "Warming up...";
             progressInfo.progressType = ProgressType::WARMING_UP;
         } else {
-            progressInfo.progress = (iteration * 100) / nRepeat;
+            progressInfo.progress = nRepeat > 0 ? (iteration * 100) / nRepeat : 100;
             progressInfo.statusMessage = "Running test " + std::to_string(iteration) + "/" + std::to_string(nRepeat) + 
                                         " (prompt=" + std::to_string(nPrompt) + ", generate=" + std::to_string(nGenerate) + ")";
             progressInfo.progressType = ProgressType::RUNNING_TEST;
@@ -1382,15 +1067,12 @@ bool LlmSession::runKvCacheTest(int iteration, int nPrompt, int nGenerate,
                                 BenchmarkResult& result, const BenchmarkCallback& callback) {
     auto *llm = this->getLlm();
     const int tok = 16; // Same token ID as used in llm_bench.cpp
-    
-    std::vector<int> tokens(nPrompt, tok);
-    
-    // Validate token vector
-    if (tokens.empty() || nPrompt <= 0) {
+    if (nPrompt <= 0 || nGenerate < 0) {
         result.error_message = "Invalid token configuration for kv-cache test";
         if (callback.onError) callback.onError(result.error_message);
         return false;
     }
+    std::vector<int> tokens(static_cast<size_t>(nPrompt), tok);
     
     llm->response(tokens, nullptr, nullptr, nGenerate);
     
@@ -1418,15 +1100,13 @@ bool LlmSession::runLlamaBenchTest(int iteration, int nPrompt, int nGenerate,
     const int tok = 500;
     int64_t prefill_us = 0;
     int64_t decode_us = 0;
-    std::vector<int> tokens(nPrompt, tok);
-    std::vector<int> tokens1(1, tok);
-    
-    // Validate token vectors
-    if ((nPrompt > 0 && tokens.empty()) || tokens1.empty()) {
+    if (nPrompt < 0 || nGenerate < 0) {
         result.error_message = "Invalid token configuration for llama-bench test " + std::to_string(iteration);
         if (callback.onError) callback.onError(result.error_message);
         return false;
     }
+    std::vector<int> tokens(static_cast<size_t>(nPrompt), tok);
+    std::vector<int> tokens1(1, tok);
     MNN_DEBUG("runLlamaBenchTest nPrompt:%d, nGenerate:%d tokens:\n", nPrompt, nGenerate);
     if (nPrompt > 0) {
         MNN_DEBUG("runLlamaBenchTest prefill begin");
@@ -1495,7 +1175,7 @@ void LlmSession::processBenchmarkResults(int64_t prefillTime, int64_t decodeTime
     
     // Report detailed results with structured data
     BenchmarkProgressInfo detailedInfo;
-    detailedInfo.progress = (iteration * 100) / result.repeat_count;
+    detailedInfo.progress = result.repeat_count > 0 ? (iteration * 100) / result.repeat_count : 100;
     detailedInfo.progressType = ProgressType::RUNNING_TEST;
     detailedInfo.currentIteration = iteration;
     detailedInfo.totalIterations = result.repeat_count;

@@ -11,9 +11,7 @@ import com.alibaba.mnnllm.android.model.ModelTypeUtils
 import com.alibaba.mnnllm.android.modelsettings.ModelConfig.Companion.getExtraConfigFile
 import com.google.gson.Gson
 import java.io.File
-import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.Volatile
-import kotlin.concurrent.write
 import android.util.Pair
 import com.alibaba.mnnllm.android.utils.MmapUtils
 import android.content.Context
@@ -33,81 +31,18 @@ class LlmSession (
     var backendType: String? = null,
     private val useCustomConfig: Boolean = true
 ): ChatSession, ContextAwareSession {
-    @Volatile
-    private var currentSessionId: String = sessionId
+    @Volatile private var currentSessionId: String = sessionId
     override val sessionId: String get() = currentSessionId
     override var supportOmni: Boolean = false
-    @Volatile
-    private var nativePtr: Long = 0
-
-    // Quick native calls (config setters, getters) run on the UI thread outside the session
-    // monitor. They hold the read side so release() cannot free the native session under
-    // them; release() takes the write side. Native never blocks inside these calls.
-    private val nativeLock = ReentrantReadWriteLock()
-
-    private inline fun <T> withNative(fallback: T, block: (Long) -> T): T {
-        val lock = nativeLock.readLock()
-        if (!lock.tryLock()) return fallback
-        return try {
-            val ptr = nativePtr
-            if (ptr == 0L || releaseRequested || modelLoading) fallback else block(ptr)
-        } finally {
-            lock.unlock()
-        }
-    }
-
-    private fun <T> withSessionOperation(block: (Long) -> T): T {
-        val ptr = synchronized(this) {
-            check(!releaseRequested && nativePtr != 0L) { "Session is not available; reload the model" }
-            check(!modelLoading && !generating) { "Session is busy" }
-            generating = true
-            nativePtr
-        }
-        try {
-            return block(ptr)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            releaseRequested = true
-            throw e
-        } catch (e: OutOfMemoryError) {
-            releaseRequested = true
-            throw e
-        } finally {
-            synchronized(this) {
-                generating = false
-                (this as Object).notifyAll()
-            }
-            if (releaseRequested) release()
-        }
-    }
-
-    private fun consumeResult(result: HashMap<String, Any>): HashMap<String, Any> {
-        if (result["session_invalid"] == true) releaseRequested = true
-        return result
-    }
-
-    @Volatile
-    override var contextSummary: String? = null
-
-    @Volatile
-    override var contextAnchorId: Long = -1L
-
-    @Volatile
-    private var modelLoading = false
-
-    @Volatile
-    private var generating = false
-
-    @Volatile
-    private var releaseRequested = false
-    private var releaseStarted = false
-
+    internal val lifecycle = SessionLifecycle(this)
+    private inline fun <T> withNative(fallback: T, block: (Long) -> T): T = lifecycle.withNativeRead(fallback, block)
+    private fun <T> withSessionOperation(block: (Long) -> T): T = lifecycle.withOperation(::releaseNative, block)
+    private fun consumeResult(result: HashMap<String, Any>) = result.also { if (it["session_invalid"] == true) lifecycle.markReleaseRequested() }
+    @Volatile override var contextSummary: String? = null
+    @Volatile override var contextAnchorId: Long = -1L
     private var keepHistory = false
-    @Volatile
-    private var runtimeMaxNewTokens: Int? = null
-    @Volatile
-    private var runtimeAudioEnabled = false
+    @Volatile private var runtimeMaxNewTokens: Int? = null
+    @Volatile private var runtimeAudioEnabled = false
 
     private var isQnn = false
 
@@ -118,30 +53,19 @@ class LlmSession (
     override fun setHistory(history: List<ChatDataItem>?) {
     }
 
-    // Turns savedHistory into the flat native format. A restored summary only covers history
-    // up to its anchor row, so anything before the anchor is dropped; a missing anchor means
-    // the summary no longer matches and is discarded.
+    // Drops history before the restored summary's anchor row; missing anchor discards the stale summary.
     private fun historyForNative(): List<String>? {
-        var currentHistory = savedHistory
-        if (!contextSummary.isNullOrEmpty() && !currentHistory.isNullOrEmpty()) {
-            val anchorIndex = currentHistory.indexOfFirst { it.dbId == contextAnchorId }
-            if (anchorIndex >= 0) {
-                currentHistory = currentHistory.subList(anchorIndex, currentHistory.size)
-            } else {
-                contextSummary = null
-            }
+        var current = savedHistory
+        if (!contextSummary.isNullOrEmpty() && !current.isNullOrEmpty()) {
+            val anchor = current.indexOfFirst { it.dbId == contextAnchorId }
+            if (anchor >= 0) current = current.subList(anchor, current.size) else contextSummary = null
         }
-        return currentHistory?.takeIf { it.isNotEmpty() }?.let { NativeHistory.alternate(it) }
+        return current?.takeIf { it.isNotEmpty() }?.let(NativeHistory::alternate)
     }
 
-    /**
-     * Rebinds this loaded session to another chat conversation without reloading the model:
-     * engine KV is reset and the native history rebuilt from [history]. Worker thread only.
-     */
     fun rebind(newSessionId: String, history: List<ChatDataItem>?) {
         withSessionOperation { ptr ->
-            currentSessionId = newSessionId
-            savedHistory = history
+            currentSessionId = newSessionId; savedHistory = history
             replaceHistoryNative(ptr, historyForNative(), contextSummary ?: "")
         }
         provide().updateSessionId(this)
@@ -149,59 +73,21 @@ class LlmSession (
 
     override fun load() {
         Log.d(TAG, "MNN_DEBUG load begin modelId: $modelId backend: $backendType")
-        synchronized(this) {
-            check(!releaseRequested) { "Session has been released" }
-            check(!modelLoading && !generating) { "Session is busy" }
-            if (nativePtr != 0L) return
-            modelLoading = true
-        }
-        try {
-            provide().beforeLoad(this) { releaseRequested }
-            check(!releaseRequested) { "Session has been released" }
+        lifecycle.load(onInit = {
             isQnn = ModelTypeUtils.isQnnModel(modelId)
             checkAndMergeSplitFiles()
-            val historyStringList = historyForNative()
-            val llmConfig = if (useCustomConfig) {
-                ModelConfig.loadMergedConfig(configPath, getExtraConfigFile(modelId))!!
-            } else {
-                ModelConfig.loadDefaultConfig(configPath)!!
-            }
-            var rootCacheDir: String? = ""
-            if (llmConfig.useMmap == true) {
-                rootCacheDir = MmapUtils.getMmapDir(modelId)
-                File(rootCacheDir).mkdirs()
-            }
-            val configMap = HashMap<String, Any>().apply {
-                put("is_r1", ModelTypeUtils.isR1Model(modelId))
-                put("mmap_dir", rootCacheDir ?: "")
-                put("keep_history", keepHistory)
-                contextSummary?.takeIf { it.isNotEmpty() }?.let { put("context_summary", it) }
-            }
+            val llmConfig = (if (useCustomConfig) ModelConfig.loadMergedConfig(configPath, getExtraConfigFile(modelId))
+            else ModelConfig.loadDefaultConfig(configPath)) ?: error("Failed to load model config: $configPath")
+            val cacheDir = if (llmConfig.useMmap == true) MmapUtils.getMmapDir(modelId).also { File(it).mkdirs() } else ""
+            val configMap = hashMapOf<String, Any>("is_r1" to ModelTypeUtils.isR1Model(modelId), "mmap_dir" to cacheDir, "keep_history" to keepHistory)
+            contextSummary?.takeIf { it.isNotEmpty() }?.let { configMap["context_summary"] = it }
             if (backendType != null) llmConfig.backendType = backendType
             if (isQnn) llmConfig.visualModel = "visual_qnn_${QnnModule.modelMiddleName()}.mnn"
-            nativePtr = initNative(configPath, historyStringList, Gson().toJson(llmConfig), Gson().toJson(configMap))
-            check(nativePtr != 0L) { "Model load failed - the model module could not be loaded" }
-        } catch (e: Exception) {
-            releaseRequested = true
-            throw e
-        } catch (e: OutOfMemoryError) {
-            releaseRequested = true
-            throw e
-        } finally {
-            synchronized(this) {
-                modelLoading = false
-                (this as Object).notifyAll()
-            }
-            if (releaseRequested) release()
-        }
+            initNative(configPath, historyForNative(), Gson().toJson(llmConfig), Gson().toJson(configMap))
+        }, releaseNative = ::releaseNative)
     }
 
-    /**
-     * Check if the model is successfully loaded and ready for inference
-     */
-    fun isModelLoaded(): Boolean {
-        return nativePtr != 0L && !modelLoading && !releaseRequested
-    }
+    fun isModelLoaded(): Boolean = lifecycle.isLoaded
     
     /**
      * Check and merge split files for the current model
@@ -262,26 +148,7 @@ class LlmSession (
         generateNewSessionId().also { provide().updateSessionId(this) }
     }
 
-    override fun release() {
-        val ptr = synchronized(this) {
-            releaseRequested = true
-            if (generating || modelLoading || releaseStarted) return
-            releaseStarted = true
-            nativePtr.also { nativePtr = 0 }
-        }
-        var succeeded = false
-        try {
-            if (ptr != 0L) nativeLock.write { releaseNative(ptr) }
-            succeeded = true
-        } finally {
-            try {
-                provide().removeSession(this)
-            } finally {
-                provide().onNativeReleased(this, succeeded)
-                synchronized(this) { (this as Object).notifyAll() }
-            }
-        }
-    }
+    override fun release() = lifecycle.release(::releaseNative)
 
     private external fun initNative(
             configPath: String?,
@@ -356,30 +223,20 @@ class LlmSession (
         withNative(Unit) { updateConfigNative(it, configJson) }
     }
 
-    data class AgentConfigSnapshot(
-        val maxNewTokens: Int,
-        val audioEnabled: Boolean,
-        val jinja: String?,
-        val expectsThinking: Boolean,
-    )
+    data class AgentConfigSnapshot(val maxNewTokens: Int, val audioEnabled: Boolean, val jinja: String?, val expectsThinking: Boolean)
 
     fun captureAgentConfig(): AgentConfigSnapshot {
         check(isModelLoaded()) { "Agent model is not available" }
-        val config = JSONObject(dumpConfig())
-        val jinja = config.optJSONObject("jinja")
+        val config = JSONObject(dumpConfig()); val jinja = config.optJSONObject("jinja")
         val thinking = jinja?.optJSONObject("context")?.opt("enable_thinking") as? Boolean
-        return AgentConfigSnapshot(
-            runtimeMaxNewTokens ?: config.optInt("max_new_tokens", 2048).coerceAtLeast(1),
-            runtimeAudioEnabled, if (thinking != null) jinja.toString() else null, thinking == true
-        )
+        return AgentConfigSnapshot(runtimeMaxNewTokens ?: config.optInt("max_new_tokens", 2048).coerceAtLeast(1), runtimeAudioEnabled, if (thinking != null) jinja.toString() else null, thinking == true)
     }
 
     fun configureAgentPass(snapshot: AgentConfigSnapshot, outputTokenLimit: Int, allowThinking: Boolean) {
-        updateMaxNewTokens(outputTokenLimit)
-        setEnableAudioOutput(false)
+        updateMaxNewTokens(outputTokenLimit); setEnableAudioOutput(false)
         snapshot.jinja?.let {
             val jinja = JSONObject(it)
-            jinja.getJSONObject("context").put("enable_thinking", allowThinking)
+            (jinja.optJSONObject("context") ?: JSONObject().also { c -> jinja.put("context", c) }).put("enable_thinking", allowThinking)
             updateConfig(JSONObject().put("jinja", jinja).toString())
         }
     }
@@ -391,30 +248,19 @@ class LlmSession (
     }
 
     override fun checkContext(prompt: String): ContextCheck = withSessionOperation { ptr ->
-        val values = prepareContextNative(ptr, prompt)
-        if (values == null || values.size < 4) ContextCheck.NONE else
-            ContextCheck(values[0], values[1], values[2], ContextAction.fromCode(values[3]))
+        prepareContextNative(ptr, prompt)?.takeIf { it.size >= 4 }?.let { ContextCheck(it[0], it[1], it[2], ContextAction.fromCode(it[3])) } ?: ContextCheck.NONE
     }
 
     override fun compressContext(): ContextCompression = withSessionOperation { ptr ->
-        val result = consumeResult(compressContextNative(ptr))
-        ContextCompression(
-            success = result["success"] == true,
-            summary = result["summary"] as? String ?: "",
-            keptUserTurns = (result["kept_user_turns"] as? Number)?.toInt() ?: 0,
-        )
+        val r = consumeResult(compressContextNative(ptr))
+        ContextCompression(r["success"] == true, r["summary"] as? String ?: "", (r["kept_user_turns"] as? Number)?.toInt() ?: 0)
     }
 
     override fun countContextTokens(): Int = withSessionOperation { countContextTokensNative(it) }
-
     override fun contextLimits(): ContextLimits = withSessionOperation { ptr ->
-        val values = contextLimitsNative(ptr)
-        if (values == null || values.size < 2) ContextLimits(0, 0) else ContextLimits(values[0], values[1])
+        contextLimitsNative(ptr)?.takeIf { it.size >= 2 }?.let { ContextLimits(it[0], it[1]) } ?: ContextLimits(0, 0)
     }
-
-    override fun cancelContextWork() {
-        withNative(Unit) { cancelContextWorkNative(it) }
-    }
+    override fun cancelContextWork() { withNative(Unit) { cancelContextWorkNative(it) } }
 
     private external fun updateEnableAudioOutputNative(llmPtr: Long, enable: Boolean)
 
@@ -428,13 +274,9 @@ class LlmSession (
     private external fun updateConfigNative(llmPtr: Long, configJson: String)
 
     private external fun prepareContextNative(llmPtr: Long, prompt: String): IntArray?
-
     private external fun compressContextNative(llmPtr: Long): HashMap<String, Any>
-
     private external fun countContextTokensNative(llmPtr: Long): Int
-
     private external fun contextLimitsNative(llmPtr: Long): IntArray?
-
     private external fun cancelContextWorkNative(llmPtr: Long)
 
 
@@ -468,13 +310,11 @@ class LlmSession (
     private fun submitMockLatexHistory(progressListener: GenerateProgressListener): HashMap<String, Any> {
         val mockText = mockLatexContent ?: "Here is a math formula:\n\n\$E=mc^2$\n\nAnd a block formula:\n\n\$\$a^2 + b^2 = c^2\$\$\n\nEnd of mock."
         var index = 0
-        val chunkSize = 3
         while (index < mockText.length) {
             Thread.sleep(50)
-            val endIndex = Math.min(index + chunkSize, mockText.length)
-            val chunk = mockText.substring(index, endIndex)
-            if (progressListener.onProgress(chunk)) break
-            index = endIndex
+            val end = Math.min(index + 3, mockText.length)
+            if (progressListener.onProgress(mockText.substring(index, end))) break
+            index = end
         }
         progressListener.onProgress(null)
         val map = HashMap<String, Any>()
@@ -539,25 +379,12 @@ class LlmSession (
         return try {
             withSessionOperation { ptr ->
                 runBenchmarkNative(
-                    ptr,
-                    commandParams.backend,
-                    commandParams.threads,
-                    commandParams.useMmap,
-                    commandParams.power,
-                    commandParams.precision,
-                    commandParams.memory,
-                    commandParams.dynamicOption,
-                    commandParams.nPrompt,
-                    commandParams.nGenerate,
-                    commandParams.nRepeat,
-                    commandParams.kvCache == "true",
-                    testInstance,
-                    callback
+                    ptr, commandParams.backend, commandParams.threads, commandParams.useMmap, commandParams.power,
+                    commandParams.precision, commandParams.memory, commandParams.dynamicOption, commandParams.nPrompt,
+                    commandParams.nGenerate, commandParams.nRepeat, commandParams.kvCache == "true", testInstance, callback
                 )
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
             com.alibaba.mnnllm.android.benchmark.BenchmarkResult(
                 testInstance = testInstance,
                 success = false,

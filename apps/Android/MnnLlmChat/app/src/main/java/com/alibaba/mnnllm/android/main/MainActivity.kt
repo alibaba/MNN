@@ -535,30 +535,20 @@ class MainActivity : AppCompatActivity(), MainFragmentManager.FragmentLifecycleL
         }
     }
 
-    private val importModelFolderLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri: Uri? ->
-        treeUri?.let { importLocalModels(it) }
-    }
+    private val importModelFolderLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { it?.let(::importLocalModels) }
 
-    fun addLocalModels(view: View?) {
-        LocalImportSheet().show(supportFragmentManager, "local_import")
-    }
+    fun addLocalModels(view: View?) = LocalImportSheet().show(supportFragmentManager, "local_import")
 
     fun launchImportFolderPicker() {
-        importModelFolderLauncher.launch(null)
+        try { importModelFolderLauncher.launch(null) }
+        catch (_: android.content.ActivityNotFoundException) { Toast.makeText(this, R.string.file_manager_required, Toast.LENGTH_SHORT).show() }
     }
 
     fun copyImportText(label: String, text: String) {
-        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+        (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(label, text))
         Toast.makeText(this, R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show()
     }
 
-    /**
-     * Copies the picked folder into app storage and then tells the model list that its local roots
-     * changed. The copy runs off the main thread; only the progress text is posted back.
-     */
     private fun importLocalModels(treeUri: Uri) {
         val progressView = layoutInflater.inflate(R.layout.dialog_import_progress, null)
         val modelText = progressView.findViewById<android.widget.TextView>(R.id.tv_progress_model)
@@ -566,59 +556,33 @@ class MainActivity : AppCompatActivity(), MainFragmentManager.FragmentLifecycleL
         val detailText = progressView.findViewById<android.widget.TextView>(R.id.tv_progress_detail)
         modelText.text = getString(R.string.import_local_model_scanning)
         val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.add_local_models_title)
-            .setView(progressView)
-            .setCancelable(false)
-            .create()
+            .setTitle(R.string.add_local_models_title).setView(progressView).setCancelable(false).create()
         dialog.show()
         lifecycleScope.launch {
             var lastPercent = -1
-            val result = withContext(Dispatchers.IO) {
-                LocalModelImporter.import(this@MainActivity, treeUri) { progress ->
-                    val percent = if (progress.totalBytes > 0) {
-                        (progress.copiedBytes * 100 / progress.totalBytes).toInt()
-                    } else {
-                        0
-                    }
-                    // copyFile reports every 64 KiB; without this a large model would post tens of
-                    // thousands of dialog updates and starve the main thread.
-                    if (percent != lastPercent) {
-                        lastPercent = percent
-                        runOnUiThread {
-                            if (!isFinishing && !isDestroyed) {
-                                modelText.text = progress.modelName
-                                progressBar.progress = percent
-                                detailText.text = "$percent%  ${progress.fileName}"
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    LocalModelImporter.import(this@MainActivity, treeUri) { p ->
+                        val pct = if (p.totalBytes > 0) (p.copiedBytes * 100 / p.totalBytes).toInt() else 0
+                        if (pct != lastPercent) {
+                            lastPercent = pct
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed) {
+                                    modelText.text = p.modelName; progressBar.progress = pct; detailText.text = "$pct%  ${p.fileName}"
+                                }
                             }
                         }
                     }
                 }
+            } finally { if (dialog.isShowing) runCatching { dialog.dismiss() } }
+            if (isFinishing || isDestroyed) return@launch
+            val (msg, len) = when {
+                result.isEmpty -> getString(R.string.import_local_model_none) to Toast.LENGTH_LONG
+                result.failedNames.isNotEmpty() -> getString(R.string.import_local_model_failed, result.failedNames.joinToString(", ")) to Toast.LENGTH_LONG
+                else -> getString(R.string.import_local_model_done, result.importedPaths.size) to Toast.LENGTH_SHORT
             }
-            if (isFinishing || isDestroyed) {
-                return@launch
-            }
-            dialog.dismiss()
-            when {
-                result.isEmpty ->
-                    Toast.makeText(this@MainActivity, R.string.import_local_model_none, Toast.LENGTH_LONG).show()
-
-                result.failedNames.isNotEmpty() ->
-                    Toast.makeText(
-                        this@MainActivity,
-                        getString(R.string.import_local_model_failed, result.failedNames.joinToString(", ")),
-                        Toast.LENGTH_LONG
-                    ).show()
-
-                else ->
-                    Toast.makeText(
-                        this@MainActivity,
-                        getString(R.string.import_local_model_done, result.importedPaths.size),
-                        Toast.LENGTH_SHORT
-                    ).show()
-            }
-            if (result.importedPaths.isNotEmpty()) {
-                ModelListManager.notifyModelListMayChange(ModelListManager.ChangeReason.MODEL_DOWNLOADED)
-            }
+            Toast.makeText(this@MainActivity, msg, len).show()
+            if (result.importedPaths.isNotEmpty()) ModelListManager.notifyModelListMayChange(ModelListManager.ChangeReason.MODEL_DOWNLOADED)
         }
     }
 

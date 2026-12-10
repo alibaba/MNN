@@ -1,12 +1,7 @@
 package com.alibaba.mnnllm.android.chat.agent
 
-import com.google.gson.JsonArray
-import com.google.gson.JsonElement
-import com.google.gson.JsonNull
-import com.google.gson.JsonObject
-import com.google.gson.JsonPrimitive
-import com.google.gson.stream.JsonReader
-import com.google.gson.stream.JsonToken
+import com.google.gson.*
+import com.google.gson.stream.*
 import java.io.StringReader
 import java.util.Locale
 
@@ -32,13 +27,10 @@ data class AgentCall(val type: String, val arguments: Map<String, JsonElement> =
 
 data class AgentMemoryUpdate(val content: String, val category: String = "general")
 data class AgentResponse(
-    val reply: String? = null,
-    val calls: List<AgentCall> = emptyList(),
-    val memoryUpdates: List<AgentMemoryUpdate> = emptyList(),
-    val skillUpdates: List<AgentSkill> = emptyList(),
+    val reply: String? = null, val calls: List<AgentCall> = emptyList(),
+    val memoryUpdates: List<AgentMemoryUpdate> = emptyList(), val skillUpdates: List<AgentSkill> = emptyList(),
 ) {
-    val isEmpty: Boolean get() = reply.isNullOrEmpty() && calls.isEmpty() &&
-        memoryUpdates.isEmpty() && skillUpdates.isEmpty()
+    val isEmpty: Boolean get() = reply.isNullOrEmpty() && calls.isEmpty() && memoryUpdates.isEmpty() && skillUpdates.isEmpty()
 }
 
 data class ValidatedAgentCall(val tool: AgentTool, val value: String = "")
@@ -54,19 +46,12 @@ object AgentCallValidator {
             AgentTool.MEMORY -> setOf("content", "memory", "fact", "preference", "query")
         }
         require(call.arguments.keys.all { it in keys }) { "Unexpected parameter" }
-        if (tool == AgentTool.TIME) return ValidatedAgentCall(tool)
-        if (tool == AgentTool.SEARCH && call.arguments.isEmpty()) return ValidatedAgentCall(tool)
+        if (tool == AgentTool.TIME || (tool == AgentTool.SEARCH && call.arguments.isEmpty())) return ValidatedAgentCall(tool)
         require(call.arguments.size == 1) { "Specify exactly one string parameter" }
-        val element = call.arguments.values.single()
-        require(element.isJsonPrimitive && element.asJsonPrimitive.isString) { "Parameter must be a string" }
-        val value = element.asString.trim()
-        val limit = when (tool) {
-            AgentTool.CALCULATOR -> AgentCalculator.MAX_LENGTH
-            AgentTool.SEARCH -> 160
-            AgentTool.READ_PAGE -> 2048
-            AgentTool.MEMORY -> 1000
-            else -> 0
-        }
+        val el = call.arguments.values.single()
+        require(el.isJsonPrimitive && el.asJsonPrimitive.isString) { "Parameter must be a string" }
+        val value = el.asString.trim()
+        val limit = when (tool) { AgentTool.CALCULATOR -> AgentCalculator.MAX_LENGTH; AgentTool.SEARCH -> 160; AgentTool.READ_PAGE -> 2048; AgentTool.MEMORY -> 1000; else -> 0 }
         require((value.isNotEmpty() || tool == AgentTool.SEARCH) && value.length <= limit) { "Empty or oversized parameter" }
         require(value.none { it.code < 32 && it != '\n' && it != '\t' }) { "Control character in parameter" }
         if (tool == AgentTool.SEARCH) require(!value.contains('\n') && !value.contains('\t')) { "Use search keywords" }
@@ -85,10 +70,7 @@ object AgentOutputParser {
     private val functions = Regex("<function=([^>\\s]+)\\s*>([\\s\\S]*?)</function(?:\\s*>|(?=<)|$)")
     private val parameters = Regex("<parameter=([^>\\s]+)\\s*>([\\s\\S]*?)(?:</parameter>|(?=<parameter=)|$)")
 
-    fun parse(text: String): AgentResponse? {
-        if (text.length > MAX_OUTPUT_LENGTH) return null
-        return parseText(stripThinking(text), 0)
-    }
+    fun parse(text: String): AgentResponse? = if (text.length > MAX_OUTPUT_LENGTH) null else parseText(stripThinking(text), 0)
 
     private fun parseText(text: String, depth: Int): AgentResponse? {
         if (depth > MAX_DEPTH) return null
@@ -97,13 +79,11 @@ object AgentOutputParser {
         for (candidate in candidates(protocolText)) {
             var response = parseElement(strictJson(candidate) ?: continue, depth) ?: continue
             val reply = response.reply
-            if (response.calls.isEmpty() && reply != null) {
-                parseText(reply, depth + 1)?.let { response = it }
-            }
+            if (response.calls.isEmpty() && reply != null) parseText(reply, depth + 1)?.let { response = it }
             if (response.isEmpty) continue
             if (response.reply.isNullOrEmpty() && response.calls.isEmpty() && candidate != text) {
-                val prose = text.replace(candidate, "").replace("```json", "").replace("```", "").trim()
-                if (prose.isNotEmpty()) response = response.copy(reply = prose)
+                text.replace(candidate, "").replace("```json", "").replace("```", "").trim()
+                    .takeIf { it.isNotEmpty() }?.let { response = response.copy(reply = it) }
             }
             return response
         }
@@ -115,23 +95,22 @@ object AgentOutputParser {
         val protocolText = withoutOrdinaryFences(text)
         if (!protocolText.contains("<tool_call>") && !protocolText.contains("<function=")) return null
         val calls = mutableListOf<AgentCall>()
-        val blocks = if (protocolText.contains("<tool_call>")) {
+        val blocks = if (protocolText.contains("<tool_call>"))
             protocolText.split("<tool_call>").drop(1).take(MAX_PARSED_CALLS).map { it.substringBefore("</tool_call>") }
-        } else listOf(protocolText)
+        else listOf(protocolText)
         for (block in blocks) {
-            val function = functions.find(block)
-            if (function != null) {
+            val fn = functions.find(block)
+            if (fn != null) {
                 val args = linkedMapOf<String, JsonElement>()
-                for (parameter in parameters.findAll(function.groupValues[2]).take(16)) {
-                    val key = parameter.groupValues[1].lowercase(Locale.ROOT)
+                for (p in parameters.findAll(fn.groupValues[2]).take(16)) {
+                    val key = p.groupValues[1].lowercase(Locale.ROOT)
                     if (key in args) args["__duplicate_parameter"] = JsonPrimitive(true)
-                    args[key] = JsonPrimitive(parameter.groupValues[2].trim())
+                    args[key] = JsonPrimitive(p.groupValues[2].trim())
                 }
-                calls.add(AgentCall(function.groupValues[1], args))
+                calls.add(AgentCall(fn.groupValues[1], args))
             } else {
                 val candidate = firstJSONObject(block) ?: continue
-                val parsed = strictJson(candidate)?.let { parseElement(it, 0) }
-                calls.addAll(parsed?.calls.orEmpty().take(MAX_PARSED_CALLS - calls.size))
+                strictJson(candidate)?.let { parseElement(it, 0) }?.calls?.let { calls.addAll(it.take(MAX_PARSED_CALLS - calls.size)) }
             }
             if (calls.size >= MAX_PARSED_CALLS) break
         }
@@ -141,8 +120,7 @@ object AgentOutputParser {
     fun stripThinking(text: String): String {
         var result = text
         while (true) {
-            val start = result.indexOf("<think>")
-            if (start < 0) break
+            val start = result.indexOf("<think>"); if (start < 0) break
             val end = result.indexOf("</think>", start + 7)
             result = if (end < 0) result.substring(0, start) else result.removeRange(start, end + 8)
         }
@@ -151,9 +129,8 @@ object AgentOutputParser {
         return result.trim()
     }
 
-    fun visibleAnswer(partial: String): String? = answerText(partial, streaming = true).ifEmpty { null }
-
-    fun finalAnswerText(text: String): String = answerText(text, streaming = false)
+    fun visibleAnswer(partial: String): String? = answerText(partial, true).ifEmpty { null }
+    fun finalAnswerText(text: String): String = answerText(text, false)
 
     private fun answerText(raw: String, streaming: Boolean): String {
         if (raw.length > MAX_OUTPUT_LENGTH) return ""
@@ -162,91 +139,72 @@ object AgentOutputParser {
         return (if (boundary == null) text else text.take(boundary)).trim()
     }
 
-    private fun withoutOrdinaryFences(text: String): String = ordinaryFences.replace(text) { match ->
-        val language = match.groupValues[1].trim().lowercase(Locale.ROOT)
-        if (language.isNotEmpty() && language != "json") " ".repeat(match.value.length) else match.value
+    private fun withoutOrdinaryFences(text: String): String = ordinaryFences.replace(text) { m ->
+        val lang = m.groupValues[1].trim().lowercase(Locale.ROOT)
+        if (lang.isNotEmpty() && lang != "json") " ".repeat(m.value.length) else m.value
     }
 
     private fun protocolBoundary(text: String, streaming: Boolean, detectFences: Boolean = true): Int? {
-        var index = 0
-        while (index < text.length) {
-            if (detectFences && text.startsWith("```", index)) {
-                val headerEnd = text.indexOf('\n', index + 3)
-                if (headerEnd < 0) {
-                    if (protocolBoundary(text.substring(index + 3), streaming = false, detectFences = false) != null) return index
-                    return if (streaming) index else null
+        var i = 0
+        while (i < text.length) {
+            if (detectFences && text.startsWith("```", i)) {
+                val hdrEnd = text.indexOf('\n', i + 3)
+                if (hdrEnd < 0) {
+                    if (protocolBoundary(text.substring(i + 3), false, false) != null) return i
+                    return if (streaming) i else null
                 }
-                val language = text.substring(index + 3, headerEnd).trim().lowercase(Locale.ROOT)
-                val close = text.indexOf("```", headerEnd + 1)
-                val end = if (close < 0) text.length else close
-                val body = text.substring(headerEnd + 1, end)
-                if ((language.isEmpty() || language == "json") &&
-                    (streaming && close < 0 && body.isBlank() || protocolBoundary(body, streaming && close < 0, false) != null)) return index
-                index = if (close < 0) text.length else close + 3
-                continue
+                val lang = text.substring(i + 3, hdrEnd).trim().lowercase(Locale.ROOT)
+                val close = text.indexOf("```", hdrEnd + 1)
+                val body = text.substring(hdrEnd + 1, if (close < 0) text.length else close)
+                if ((lang.isEmpty() || lang == "json") && (streaming && close < 0 && body.isBlank() || protocolBoundary(body, streaming && close < 0, false) != null)) return i
+                i = if (close < 0) text.length else close + 3; continue
             }
-            if (detectFences && text[index] == '`') {
-                if (streaming && text.substring(index).all { it == '`' }) return index
-                val close = text.indexOf('`', index + 1)
-                if (close < 0) return if (streaming) index else null
-                if (protocolBoundary(text.substring(index + 1, close), streaming = false, detectFences = false) != null) return index
-                index = close + 1
-                continue
+            if (detectFences && text[i] == '`') {
+                if (streaming && text.substring(i).all { it == '`' }) return i
+                val close = text.indexOf('`', i + 1)
+                if (close < 0) return if (streaming) i else null
+                if (protocolBoundary(text.substring(i + 1, close), false, false) != null) return i
+                i = close + 1; continue
             }
-            if (text[index] == '<') {
-                val tail = text.substring(index)
+            if (text[i] == '<') {
+                val tail = text.substring(i)
                 if (tail.startsWith("<tool_call") || tail.startsWith("<function=") ||
-                    streaming && listOf("<tool_call>", "<function=", "<think>", "</think>").any { it.startsWith(tail) }) return index
+                    streaming && listOf("<tool_call>", "<function=", "<think>", "</think>").any { it.startsWith(tail) }) return i
             }
-            if (text[index] == '{' || text[index] == '[') {
-                val end = jsonEnd(text, index)
-                if (end == null) {
-                    if (looksLikeJson(text.substring(index))) return index
-                    index++
-                    continue
-                }
-                val candidate = text.substring(index, end)
-                val element = strictJson(candidate)
-                if (element == null && looksLikeJson(candidate) || element != null && isProtocolElement(element)) return index
-                index = end
-                continue
+            if (text[i] == '{' || text[i] == '[') {
+                val end = jsonEnd(text, i)
+                if (end == null) { if (looksLikeJson(text.substring(i))) return i; i++; continue }
+                val cand = text.substring(i, end); val el = strictJson(cand)
+                if (el == null && looksLikeJson(cand) || el != null && isProtocolElement(el)) return i
+                i = end; continue
             }
-            index++
+            i++
         }
         return null
     }
 
-    private fun isProtocolElement(element: JsonElement, depth: Int = 0): Boolean {
-        if (depth > MAX_DEPTH) return true
-        if (element.isJsonObject && wrapperKeys.any { element.asJsonObject.has(it) }) return true
-        if (element.isJsonArray && element.asJsonArray.any { isProtocolElement(it, depth + 1) }) return true
-        return parseElement(element, depth)?.isEmpty == false
-    }
+    private fun isProtocolElement(el: JsonElement, depth: Int = 0): Boolean =
+        depth > MAX_DEPTH || (el.isJsonObject && wrapperKeys.any { el.asJsonObject.has(it) }) ||
+            (el.isJsonArray && el.asJsonArray.any { isProtocolElement(it, depth + 1) }) || parseElement(el, depth)?.isEmpty == false
 
     private fun looksLikeJson(text: String): Boolean {
-        val tail = text.drop(1).trimStart()
-        val next = tail.firstOrNull() ?: return true
+        val tail = text.drop(1).trimStart(); val next = tail.firstOrNull() ?: return true
         if (text.first() == '{') return next == '"' || next == '}'
-        return next in "{[\"-0123456789]" || listOf("true", "false", "null").any {
-            tail.startsWith(it) || it.startsWith(tail)
-        }
+        return next in "{[\"-0123456789]" || listOf("true", "false", "null").any { tail.startsWith(it) || it.startsWith(tail) }
     }
 
     private fun jsonEnd(text: String, start: Int): Int? {
-        val stack = mutableListOf<Char>()
-        var quoted = false
-        var escaped = false
-        for (index in start until text.length) {
-            val ch = text[index]
+        val stack = mutableListOf<Char>(); var quoted = false; var escaped = false
+        for (i in start until text.length) {
+            val ch = text[i]
             if (escaped) escaped = false
             else if (quoted && ch == '\\') escaped = true
             else if (ch == '"') quoted = !quoted
             else if (!quoted) {
-                if (ch == '{' || ch == '[') stack.add(ch)
-                if (stack.size > MAX_DEPTH) return null
-                if (ch == '}' || ch == ']') {
+                if (ch == '{' || ch == '[') { stack.add(ch); if (stack.size > MAX_DEPTH) return null }
+                else if (ch == '}' || ch == ']') {
                     if (stack.isEmpty() || stack.removeAt(stack.lastIndex) != if (ch == '}') '{' else '[') return null
-                    if (stack.isEmpty()) return index + 1
+                    if (stack.isEmpty()) return i + 1
                 }
             }
         }
@@ -254,66 +212,31 @@ object AgentOutputParser {
     }
 
     fun firstJSONObject(text: String): String? = balancedJson(text).firstOrNull { it.startsWith("{") }
-
-    private fun candidates(text: String): List<String> =
-        (listOf(text) + fences.findAll(text).take(8).map { it.groupValues[1].trim() } + balancedJson(text)).distinct()
+    private fun candidates(text: String): List<String> = (listOf(text) + fences.findAll(text).take(8).map { it.groupValues[1].trim() } + balancedJson(text)).distinct()
 
     private fun balancedJson(text: String): List<String> {
-        val result = mutableListOf<String>()
-        var start = -1
-        val stack = mutableListOf<Char>()
-        var quoted = false
-        var escaped = false
-        for ((index, ch) in text.withIndex()) {
-            if (start < 0) {
-                if (ch != '{' && ch != '[') continue
-                start = index
-                stack.add(ch)
-                continue
-            }
-            if (escaped) escaped = false
-            else if (ch == '\\' && quoted) escaped = true
-            else if (ch == '"') quoted = !quoted
-            else if (!quoted) {
-                if (ch == '{' || ch == '[') stack.add(ch)
-                if (stack.size > MAX_DEPTH) return result
-                if (ch == '}' || ch == ']') {
-                    if (stack.isEmpty() || stack.removeAt(stack.lastIndex) != if (ch == '}') '{' else '[') return result
-                    if (stack.isEmpty()) {
-                        result.add(text.substring(start, index + 1))
-                        start = -1
-                        if (result.size == 8) break
-                    }
-                }
-            }
+        val out = mutableListOf<String>(); var i = 0
+        while (i < text.length && out.size < 8) {
+            if (text[i] != '{' && text[i] != '[') { i++; continue }
+            val end = jsonEnd(text, i) ?: break
+            out.add(text.substring(i, end)); i = end
         }
-        return result
+        return out
     }
 
     private fun strictJson(text: String): JsonElement? = try {
         JsonReader(StringReader(text)).use { reader ->
-            reader.isLenient = false
-            var nodes = 0
+            reader.isLenient = false; var nodes = 0
             fun readNode(depth: Int): JsonElement {
                 require(depth <= MAX_DEPTH && ++nodes <= 4096)
                 return when (reader.peek()) {
-                    JsonToken.BEGIN_OBJECT -> {
+                    JsonToken.BEGIN_OBJECT -> JsonObject().also { obj ->
                         reader.beginObject()
-                        val objectValue = JsonObject()
-                        while (reader.hasNext()) {
-                            val name = reader.nextName()
-                            require(!objectValue.has(name))
-                            objectValue.add(name, readNode(depth + 1))
-                        }
+                        while (reader.hasNext()) { val n = reader.nextName(); require(!obj.has(n)); obj.add(n, readNode(depth + 1)) }
                         reader.endObject()
-                        objectValue
                     }
-                    JsonToken.BEGIN_ARRAY -> {
-                        reader.beginArray()
-                        val array = JsonArray()
-                        while (reader.hasNext()) array.add(readNode(depth + 1))
-                        reader.endArray()
-                        array
+                    JsonToken.BEGIN_ARRAY -> JsonArray().also { arr ->
+                        reader.beginArray(); while (reader.hasNext()) arr.add(readNode(depth + 1)); reader.endArray()
                     }
                     JsonToken.STRING -> JsonPrimitive(reader.nextString())
                     JsonToken.NUMBER -> JsonPrimitive(reader.nextString().toBigDecimal())
@@ -322,79 +245,58 @@ object AgentOutputParser {
                     else -> throw IllegalArgumentException("Invalid JSON")
                 }
             }
-            val element = readNode(0)
-            require(reader.peek() == JsonToken.END_DOCUMENT)
-            element
+            readNode(0).also { require(reader.peek() == JsonToken.END_DOCUMENT) }
         }
     } catch (_: Exception) { null }
 
-    private fun parseElement(element: JsonElement, depth: Int): AgentResponse? {
+    private fun parseElement(el: JsonElement, depth: Int): AgentResponse? {
         if (depth > MAX_DEPTH) return null
-        if (element.isJsonArray) return AgentResponse(calls = calls(element, depth + 1))
-        if (!element.isJsonObject) return null
-        val obj = element.asJsonObject
+        if (el.isJsonArray) return AgentResponse(calls = calls(el, depth + 1))
+        if (!el.isJsonObject) return null
+        val obj = el.asJsonObject
         if (wrapperKeys.none { obj.has(it) }) return singleCall(obj)?.let { AgentResponse(calls = listOf(it)) }
-        val memories = obj.getAsJsonArrayOrNull("memory_updates")?.take(30)?.mapNotNull {
-            if (string(it) != null) AgentMemoryUpdate(string(it)!!)
-            else if (it.isJsonObject) {
-                val memory = it.asJsonObject
-                (string(memory["content"]) ?: string(memory["text"]))?.let { content ->
-                    AgentMemoryUpdate(content, string(memory["category"]) ?: "general")
-                }
-            } else null
+        val memories = obj.arr("memory_updates")?.take(30)?.mapNotNull {
+            str(it)?.let(::AgentMemoryUpdate) ?: it.takeIf { it.isJsonObject }?.asJsonObject?.let { m ->
+                (str(m["content"]) ?: str(m["text"]))?.let { c -> AgentMemoryUpdate(c, str(m["category"]) ?: "general") }
+            }
         }.orEmpty()
-        val skills = obj.getAsJsonArrayOrNull("skill_updates")?.take(30)?.mapNotNull {
-            if (!it.isJsonObject) return@mapNotNull null
-            val skill = it.asJsonObject
-            val name = string(skill["name"]) ?: return@mapNotNull null
-            val action = string(skill["action_template"]) ?: string(skill["description"]) ?: return@mapNotNull null
-            val triggers = skill["trigger_keywords"]
-            val keywords = if (triggers?.isJsonArray == true) triggers.asJsonArray.take(8).mapNotNull(::string)
-                else string(triggers)?.split(',', ';', '，')?.map { keyword -> keyword.trim() }.orEmpty()
-            AgentSkill(name, keywords, action)
+        val skills = obj.arr("skill_updates")?.take(30)?.mapNotNull {
+            val s = it.takeIf { it.isJsonObject }?.asJsonObject ?: return@mapNotNull null
+            val name = str(s["name"]) ?: return@mapNotNull null
+            val action = str(s["action_template"]) ?: str(s["description"]) ?: return@mapNotNull null
+            val trig = s["trigger_keywords"]
+            val kw = if (trig?.isJsonArray == true) trig.asJsonArray.take(8).mapNotNull(::str)
+                else str(trig)?.split(',', ';', '，')?.map { k -> k.trim() }.orEmpty()
+            AgentSkill(name, kw, action)
         }.orEmpty()
-        return AgentResponse(string(obj["reply"]) ?: string(obj["answer"]),
-            calls(obj["system_calls"] ?: obj["tool_calls"], depth + 1), memories, skills)
+        return AgentResponse(str(obj["reply"]) ?: str(obj["answer"]), calls(obj["system_calls"] ?: obj["tool_calls"], depth + 1), memories, skills)
     }
 
-    private fun calls(element: JsonElement?, depth: Int): List<AgentCall> {
-        if (element == null || depth > MAX_DEPTH) return emptyList()
-        return when {
-            element.isJsonArray -> element.asJsonArray.take(MAX_PARSED_CALLS).flatMap { calls(it, depth + 1) }.take(MAX_PARSED_CALLS)
-            element.isJsonObject -> singleCall(element.asJsonObject)?.let(::listOf).orEmpty()
-            string(element) != null -> parseText(string(element)!!, depth + 1)?.calls.orEmpty()
-            else -> emptyList()
-        }
+    private fun calls(el: JsonElement?, depth: Int): List<AgentCall> = when {
+        el == null || depth > MAX_DEPTH -> emptyList()
+        el.isJsonArray -> el.asJsonArray.take(MAX_PARSED_CALLS).flatMap { calls(it, depth + 1) }.take(MAX_PARSED_CALLS)
+        el.isJsonObject -> singleCall(el.asJsonObject)?.let(::listOf).orEmpty()
+        str(el) != null -> parseText(str(el)!!, depth + 1)?.calls.orEmpty()
+        else -> emptyList()
     }
 
     private fun singleCall(obj: JsonObject): AgentCall? {
         if (wrapperKeys.any { obj.has(it) }) return null
-        val function = obj["function"]?.takeIf { it.isJsonObject }?.asJsonObject ?: obj
-        val explicit = string(function["type"]) ?: string(function["name"]) ?: string(function["tool"])
-        val type = explicit ?: when {
-            function.has("url") -> "read_webpage"
-            function.has("query") -> "web_search"
-            else -> return null
+        val fn = obj["function"]?.takeIf { it.isJsonObject }?.asJsonObject ?: obj
+        val type = str(fn["type"]) ?: str(fn["name"]) ?: str(fn["tool"]) ?: when {
+            fn.has("url") -> "read_webpage"; fn.has("query") -> "web_search"; else -> return null
         }
-        val rawArgs = function["arguments"] ?: function["parameters"]
+        val rawArgs = fn["arguments"] ?: fn["parameters"]
         val args = when {
-            rawArgs == null -> function.entrySet().filter { it.key !in setOf("type", "name", "tool", "id") }
-                .associate { it.key to it.value }
+            rawArgs == null -> fn.entrySet().filter { it.key !in setOf("type", "name", "tool", "id") }.associate { it.key to it.value }
             rawArgs.isJsonObject -> rawArgs.asJsonObject.entrySet().associate { it.key to it.value }
-            string(rawArgs) != null -> {
-                val parsed = strictJson(string(rawArgs)!!)
-                if (parsed?.isJsonObject == true) parsed.asJsonObject.entrySet().associate { it.key to it.value }
-                else mapOf("__invalid_arguments" to rawArgs)
-            }
+            str(rawArgs) != null -> strictJson(str(rawArgs)!!)?.takeIf { it.isJsonObject }?.asJsonObject?.entrySet()?.associate { it.key to it.value }
+                ?: mapOf("__invalid_arguments" to rawArgs)
             else -> mapOf("__invalid_arguments" to rawArgs)
         }
         return AgentCall(type, args)
     }
 
-    private fun JsonObject.getAsJsonArrayOrNull(key: String): JsonArray? =
-        get(key)?.takeIf { it.isJsonArray }?.asJsonArray
-
-    private fun string(element: JsonElement?): String? = element?.takeIf {
-        it.isJsonPrimitive && it.asJsonPrimitive.isString
-    }?.asString?.trim()?.takeIf { it.isNotEmpty() }
+    private fun JsonObject.arr(k: String) = get(k)?.takeIf { it.isJsonArray }?.asJsonArray
+    private fun str(el: JsonElement?) = el?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString?.trim()?.takeIf { it.isNotEmpty() }
 }

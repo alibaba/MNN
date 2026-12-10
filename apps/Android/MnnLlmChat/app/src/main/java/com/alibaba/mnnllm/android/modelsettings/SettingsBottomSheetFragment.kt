@@ -103,26 +103,19 @@ class SettingsBottomSheetFragment : BaseSettingsBottomSheetFragment() {
     }
 
     private fun setupContextSettings() {
-        val current = currentConfig.contextTokenLimit
-            ?: defaultConfig.contextTokenLimit ?: ModelConfig.DEFAULT_CONTEXT_TOKEN_LIMIT
-        val choices = ModelConfig.contextLimitChoices(modelMaxContext, current)
+        val current = currentConfig.contextTokenLimit ?: defaultConfig.contextTokenLimit ?: ModelConfig.DEFAULT_CONTEXT_TOKEN_LIMIT
         binding.dropdownContextLimit.setCurrentItem(current)
-        binding.dropdownContextLimit.setDropDownItems(choices, itemToString = { it.toString() }) { _, item ->
+        binding.dropdownContextLimit.setDropDownItems(ModelConfig.contextLimitChoices(modelMaxContext, current), itemToString = { it.toString() }) { _, item ->
             currentConfig.contextTokenLimit = item as Int
         }
         binding.autoCompressContextToggle.setOnCheckedChangeListener(null)
-        binding.autoCompressContextToggle.isChecked =
-            currentConfig.autoCompressContext ?: defaultConfig.autoCompressContext ?: true
-        binding.autoCompressContextToggle.setOnCheckedChangeListener { _, isChecked ->
-            currentConfig.autoCompressContext = isChecked
-        }
+        binding.autoCompressContextToggle.isChecked = currentConfig.autoCompressContext ?: defaultConfig.autoCompressContext ?: true
+        binding.autoCompressContextToggle.setOnCheckedChangeListener { _, checked -> currentConfig.autoCompressContext = checked }
     }
 
     private fun contextConfigJson(): String = JSONObject()
-        .put("context_token_limit", currentConfig.contextTokenLimit
-            ?: defaultConfig.contextTokenLimit ?: ModelConfig.DEFAULT_CONTEXT_TOKEN_LIMIT)
-        .put("auto_compress_context", currentConfig.autoCompressContext ?: true)
-        .toString()
+        .put("context_token_limit", currentConfig.contextTokenLimit ?: defaultConfig.contextTokenLimit ?: ModelConfig.DEFAULT_CONTEXT_TOKEN_LIMIT)
+        .put("auto_compress_context", currentConfig.autoCompressContext ?: true).toString()
 
     @SuppressLint("SetTextI18n")
     private fun setupAdvancedConfigs() {
@@ -570,12 +563,10 @@ class SettingsBottomSheetFragment : BaseSettingsBottomSheetFragment() {
         }
     }
 
-    private fun penaltySamplerToString(value: Any): String {
-        return when (value) {
-            SamplerType.Greedy.value -> samplerTypeToString(SamplerType.Greedy)
-            SamplerType.Temperature.value -> samplerTypeToString(SamplerType.Temperature)
-            else -> value.toString()
-        }
+    private fun penaltySamplerToString(value: Any) = when (value) {
+        SamplerType.Greedy.value -> samplerTypeToString(SamplerType.Greedy)
+        SamplerType.Temperature.value -> samplerTypeToString(SamplerType.Temperature)
+        else -> value.toString()
     }
 
     private fun updateSamplerSettingsVisibility() {
@@ -656,10 +647,7 @@ class SettingsBottomSheetFragment : BaseSettingsBottomSheetFragment() {
         this.chatSession = chatSession
     }
 
-    /** Model window from native, used to offer only context lengths the model supports. */
-    fun setModelMaxContext(modelMax: Int) {
-        this.modelMaxContext = modelMax
-    }
+    fun setModelMaxContext(modelMax: Int) { this.modelMaxContext = modelMax }
 
     fun setModelItem(modelItem: ModelItem) {
         this.modelItem = modelItem

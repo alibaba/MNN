@@ -31,88 +31,50 @@ class GenerateResultProcessor {
 
         fun answerDisplayText(text: String?, streaming: Boolean = false): String {
             if (text.isNullOrEmpty()) return ""
-            val openingTag = "<answer>"
-            val closingTag = "</answer>"
+            val open = "<answer>"; val close = "</answer>"
             val start = text.indexOfFirst { !it.isWhitespace() }
             if (start == -1) return text
-            if (!text.startsWith(openingTag, start)) {
-                val remaining = text.length - start
-                return if (streaming && remaining < openingTag.length &&
-                    openingTag.regionMatches(0, text, start, remaining)
-                ) {
-                    text.substring(0, start)
-                } else {
-                    text
-                }
+            if (!text.startsWith(open, start)) {
+                val rem = text.length - start
+                return if (streaming && rem < open.length && open.regionMatches(0, text, start, rem)) text.substring(0, start) else text
             }
-
-            val bodyStart = start + openingTag.length
+            val bodyStart = start + open.length
             val end = text.indexOfLast { !it.isWhitespace() } + 1
             var bodyEnd = end
-            val suffixLengths = if (streaming) {
-                closingTag.length downTo 1
-            } else {
-                closingTag.length..closingTag.length
-            }
-            for (length in suffixLengths) {
-                val candidate = end - length
-                if (candidate >= bodyStart &&
-                    text.regionMatches(candidate, closingTag, 0, length) &&
-                    !isAnswerCode(text, bodyStart, candidate)
-                ) {
-                    bodyEnd = candidate
-                    break
+            for (len in if (streaming) close.length downTo 1 else close.length..close.length) {
+                val cand = end - len
+                if (cand >= bodyStart && text.regionMatches(cand, close, 0, len) && !isAnswerCode(text, bodyStart, cand)) {
+                    bodyEnd = cand; break
                 }
             }
             return text.substring(0, start) + text.substring(bodyStart, bodyEnd) + text.substring(end)
         }
 
         private fun isAnswerCode(text: String, start: Int, end: Int): Boolean {
-            var index = start
-            var lineStart = start
-            var fenceChar = '\u0000'
-            var fenceLength = 0
-            var inlineLength = 0
-            while (index < end) {
-                val char = text[index]
-                if (char == '\n' || char == '\r') {
-                    lineStart = index + 1
-                    index++
-                    continue
-                }
-                if (char != '`' && char != '~') {
-                    index++
-                    continue
-                }
-
-                var runEnd = index + 1
-                while (runEnd < end && text[runEnd] == char) runEnd++
-                val length = runEnd - index
-                val atLineStart = index - lineStart <= 3 &&
-                    (lineStart until index).all { text[it] == ' ' }
-                if (atLineStart && inlineLength == 0 && length >= 3) {
-                    if (fenceLength == 0) {
-                        fenceChar = char
-                        fenceLength = length
-                    } else if (char == fenceChar && length >= fenceLength) {
-                        val lineEnd = text.indexOfAny(charArrayOf('\r', '\n'), runEnd)
-                            .let { if (it == -1) end else minOf(it, end) }
-                        if ((runEnd until lineEnd).all { text[it].isWhitespace() }) {
-                            fenceLength = 0
-                        }
+            var i = start; var lineStart = start; var fenceChar = '\u0000'; var fenceLen = 0; var inlineLen = 0
+            while (i < end) {
+                val c = text[i]
+                if (c == '\n' || c == '\r') { lineStart = ++i; continue }
+                if (c != '`' && c != '~') { i++; continue }
+                var runEnd = i + 1; while (runEnd < end && text[runEnd] == c) runEnd++
+                val len = runEnd - i
+                val atStart = i - lineStart <= 3 && (lineStart until i).all { text[it] == ' ' }
+                if (atStart && inlineLen == 0 && len >= 3) {
+                    if (fenceLen == 0) { fenceChar = c; fenceLen = len }
+                    else if (c == fenceChar && len >= fenceLen) {
+                        val lineEnd = text.indexOfAny(charArrayOf('\r', '\n'), runEnd).let { if (it == -1) end else minOf(it, end) }
+                        if ((runEnd until lineEnd).all { text[it].isWhitespace() }) fenceLen = 0
                     }
-                } else if (fenceLength == 0 && char == '`') {
-                    if (inlineLength == length) {
-                        inlineLength = 0
-                    } else if (inlineLength == 0) {
-                        var escapeStart = index
-                        while (escapeStart > start && text[escapeStart - 1] == '\\') escapeStart--
-                        if ((index - escapeStart) % 2 == 0) inlineLength = length
+                } else if (fenceLen == 0 && c == '`') {
+                    if (inlineLen == len) inlineLen = 0
+                    else if (inlineLen == 0) {
+                        var esc = i; while (esc > start && text[esc - 1] == '\\') esc--
+                        if ((i - esc) % 2 == 0) inlineLen = len
                     }
                 }
-                index = runEnd
+                i = runEnd
             }
-            return fenceLength != 0 || inlineLength != 0
+            return fenceLen != 0 || inlineLen != 0
         }
     }
 

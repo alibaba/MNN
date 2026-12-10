@@ -58,14 +58,9 @@ class ChatInputComponent(
     private lateinit var voiceRecordingModule: VoiceRecordingModule
     private var currentUserMessage: ChatDataItem? = null
     private var buttonSwitchVoice: View? = null
-    private var attachmentGeneration = 0L
-    private var destroyed = false
+    private var attachmentGeneration = 0L; private var destroyed = false
     private val lifecycleObserver = object : DefaultLifecycleObserver {
-        override fun onDestroy(owner: LifecycleOwner) {
-            destroyed = true
-            releaseAttachmentPickerModule()
-            owner.lifecycle.removeObserver(this)
-        }
+        override fun onDestroy(owner: LifecycleOwner) { destroyed = true; releaseAttachmentPickerModule(); owner.lifecycle.removeObserver(this) }
     }
 
     init {
@@ -253,15 +248,12 @@ class ChatInputComponent(
         currentUserMessage = null
     }
 
-    /** Restores a message that was rejected before sending: its text and attachments. */
     fun restoreDraft(item: ChatDataItem) {
         val text = item.text.orEmpty()
         if (editUserMessage.text.isNullOrEmpty() && text.isNotEmpty()) {
-            editUserMessage.setText(text)
-            editUserMessage.setSelection(editUserMessage.text?.length ?: 0)
+            editUserMessage.setText(text); editUserMessage.setSelection(editUserMessage.text?.length ?: 0)
         }
-        attachmentPickerModule?.restoreAttachments(item)
-        updateSenderButton()
+        attachmentPickerModule?.restoreAttachments(item); updateSenderButton()
     }
 
     private fun updateVoiceButtonVisibility() {
@@ -283,11 +275,8 @@ class ChatInputComponent(
     }
 
     private fun releaseAttachmentPickerModule() {
-        attachmentGeneration++
-        val previous = attachmentPickerModule
-        attachmentPickerModule = null
-        previous?.dispose()
-        currentUserMessage = null
+        attachmentGeneration++; val prev = attachmentPickerModule; attachmentPickerModule = null
+        prev?.dispose(); currentUserMessage = null
     }
 
     private fun setupAttachmentPickerModule() {

@@ -92,13 +92,13 @@ object DefaultLlmRuntimeController : LlmRuntimeController {
                 }
             }
         } catch (e: CancellationException) {
-            createdSession?.let { releaseSession(it, owner) }
+            (createdSession ?: rebindTarget)?.let { releaseSession(it, owner) }
             throw e
-        } catch (e: OutOfMemoryError) {
-            createdSession?.let { releaseSession(it, owner) }
+        } catch (e: Error) {
+            (createdSession ?: rebindTarget)?.let { releaseSession(it, owner) }
             throw e
         } catch (e: Exception) {
-            createdSession?.let { releaseSession(it, owner) }
+            (createdSession ?: rebindTarget)?.let { releaseSession(it, owner) }
             Timber.w(e, "ensureSession failed for modelId=%s", modelId)
             return EnsureSessionResult(false, modelId = modelId, reason = e.message ?: "SESSION_INIT_FAILED")
         }
