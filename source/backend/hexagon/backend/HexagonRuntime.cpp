@@ -1448,10 +1448,10 @@ bool HexagonRuntime::flushCommand() const {
 }
 
 float HexagonRuntime::onGetMemoryInMB() {
-    auto staticMemoryInMB = mStaticAlloc->totalSize() / 1024.0f / 1024.0f;
-    auto commandMemoryInMB = mCommandAlloc->totalSize() / 1024.0f / 1024.0f;
-    auto weightInMB = mWeightAlloc->totalSize()  / 1024.0f / 1024.0f;
-    auto lazyWeightInMB = mLazyWeightAlloc->totalSize() / 1024.0f / 1024.0f;
+    auto staticMemoryInMB = mStaticAlloc ? mStaticAlloc->totalSize() / 1024.0f / 1024.0f : 0.0f;
+    auto commandMemoryInMB = mCommandAlloc ? mCommandAlloc->totalSize() / 1024.0f / 1024.0f : 0.0f;
+    auto weightInMB = mWeightAlloc ? mWeightAlloc->totalSize() / 1024.0f / 1024.0f : 0.0f;
+    auto lazyWeightInMB = mLazyWeightAlloc ? mLazyWeightAlloc->totalSize() / 1024.0f / 1024.0f : 0.0f;
     float dynamicMemoryInMB = 0.0f;
 //    for (auto& buf : mDynamic) {
 //        dynamicMemoryInMB += buf.currentSize / 1024.0f / 1024.0f;
@@ -1466,7 +1466,7 @@ HexagonRuntime::HexagonRuntime(const Backend::Info& info) {
         MNN_ERROR("[Hexagon] failed to acquire DSP session\n");
         return;
     }
-    mAvailable = true;
+    mSessionAcquired = true;
 #ifdef MNN_HEXAGON_APP_POWER_HOLD
     mPowerKeeper.reset(new PowerIdleKeeper(context));
 #endif
@@ -1501,6 +1501,7 @@ HexagonRuntime::HexagonRuntime(const Backend::Info& info) {
         mQueuedCommandChunks.reserve(gCommandGroupCapacity);
     } else {
         MNN_ERROR("[Hexagon] failed to allocate command group buffer\n");
+        return;
     }
 #ifdef MNN_GPU_TIME_PROFILE
     mProfileChunk = mCommandAlloc->alloc(256 * sizeof(int));
@@ -1512,45 +1513,53 @@ HexagonRuntime::HexagonRuntime(const Backend::Info& info) {
         const bool powerAcquired = acquireDspPower(context);
         auto infoMem = mStaticAlloc->alloc(256);
         auto buf = (HexagonBuffer*)infoMem.first;
+        bool infoValid = false;
         if (buf == nullptr) {
             MNN_ERROR("[Hexagon] failed to allocate HTP info buffer\n");
         } else {
             ::memset((uint8_t*)buf->ptr + infoMem.second, 0, 256);
 #ifdef MNN_GPU_TIME_PROFILE
-        int err = 0;
-        {
-            std::lock_guard<std::mutex> lock(dspSessionMutex());
-            if (!ensureDspSessionOnCurrentThreadLocked(context)) {
-                err = -1;
-            } else if (context != nullptr && context->getHtpInfoProfile != nullptr) {
-                err = context->getHtpInfoProfile(buf->fd, infoMem.second);
-            } else if (context != nullptr && context->getHtpInfo != nullptr) {
-                err = context->getHtpInfo(buf->fd, infoMem.second);
-            } else {
-                err = -1;
+            int err = 0;
+            {
+                std::lock_guard<std::mutex> lock(dspSessionMutex());
+                if (!ensureDspSessionOnCurrentThreadLocked(context)) {
+                    err = -1;
+                } else if (context != nullptr && context->getHtpInfoProfile != nullptr) {
+                    err = context->getHtpInfoProfile(buf->fd, infoMem.second);
+                } else if (context != nullptr && context->getHtpInfo != nullptr) {
+                    err = context->getHtpInfo(buf->fd, infoMem.second);
+                } else {
+                    err = -1;
+                }
             }
-        }
 #else
-        int err = 0;
-        {
-            std::lock_guard<std::mutex> lock(dspSessionMutex());
-            if (ensureDspSessionOnCurrentThreadLocked(context) && context != nullptr && context->getHtpInfo != nullptr) {
-                err = context->getHtpInfo(buf->fd, infoMem.second);
-            } else {
-                err = -1;
+            int err = 0;
+            {
+                std::lock_guard<std::mutex> lock(dspSessionMutex());
+                if (ensureDspSessionOnCurrentThreadLocked(context) && context != nullptr && context->getHtpInfo != nullptr) {
+                    err = context->getHtpInfo(buf->fd, infoMem.second);
+                } else {
+                    err = -1;
+                }
             }
-        }
 #endif
             if (0 != err) {
                 FUNC_PRINT(err);
+            } else {
+                auto info = ((int*)((uint8_t*)buf->ptr + infoMem.second));
+                ::memset(&mInfo, 0, sizeof(mInfo));
+                ::memcpy(&mInfo, info, sizeof(mInfo));
+                infoValid = (mInfo.vectorSize > 0 && mInfo.hvxArch > 0);
             }
-            auto info = ((int*)((uint8_t*)buf->ptr + infoMem.second));
-            ::memset(&mInfo, 0, sizeof(mInfo));
-            ::memcpy(&mInfo, info, sizeof(mInfo));
             mStaticAlloc->free(infoMem);
         }
         if (powerAcquired) {
             releaseDspPower(context);
+        }
+        if (!infoValid) {
+            MNN_ERROR("[Hexagon] invalid HTP device info (vectorSize=%d, hvxArch=%d)\n",
+                      mInfo.vectorSize, mInfo.hvxArch);
+            return;
         }
     }
     std::shared_ptr<BufferAllocator> weightAlloc(
@@ -1576,6 +1585,7 @@ HexagonRuntime::HexagonRuntime(const Backend::Info& info) {
 #endif
     MNN_PRINT("[MNN::Hexagon] vectorSize=%d, vtcmSize=%d, maxThreads=%d, hvxArch=%d\n",
               mInfo.vectorSize, mInfo.vtcmSize, mInfo.maxThreads, mInfo.hvxArch);
+    mAvailable = true;
 
     if (false) {
         int err = 0;
@@ -1693,7 +1703,10 @@ HexagonRuntime::~HexagonRuntime() {
 #ifdef MNN_HEXAGON_APP_POWER_HOLD
     mPowerKeeper.reset();
 #endif
-    releaseDspSession(getContext());
+    if (mSessionAcquired) {
+        releaseDspSession(mLib.get());
+        mSessionAcquired = false;
+    }
 }
 
 

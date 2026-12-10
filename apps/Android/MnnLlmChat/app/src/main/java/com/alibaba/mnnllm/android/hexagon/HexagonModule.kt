@@ -20,12 +20,41 @@ import java.io.File
  * DSP skeleton (libMNN_htpops_skelV*.so). Both are packaged into the app native library dir, so we
  * only need to point ADSP_LIBRARY_PATH / LD_LIBRARY_PATH at it before a DSP session is opened.
  */
-// Pure SoC/build gating helpers for Hexagon HTP (kept host-testable).
+// Pure SoC/build gating and FastRPC env path helpers for Hexagon HTP (kept host-testable).
 internal object HexagonSocPolicy {
     private val sSupportedSoc = mapOf("SM8850" to "V81", "SM8750" to "V79", "SM8650" to "V75", "SM8550" to "V73")
-    fun archFor(soc: String?): String? = soc?.let(sSupportedSoc::get)
-    fun parseAllowedSocs(raw: String): Set<String> = raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-    fun isAllowedByBuild(soc: String, allowed: Set<String>): Boolean = allowed.isEmpty() || soc in allowed
+
+    fun normalizeSoc(soc: String?): String? {
+        val upper = soc?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: return null
+        if (upper in sSupportedSoc) return upper
+        val base = upper.substringBefore('-')
+        if (base in sSupportedSoc) return base
+        if (base.endsWith("P")) {
+            val withoutP = base.dropLast(1)
+            if (withoutP in sSupportedSoc) return withoutP
+        }
+        return upper
+    }
+
+    fun archFor(soc: String?): String? = normalizeSoc(soc)?.let(sSupportedSoc::get)
+
+    fun parseAllowedSocs(raw: String): Set<String> =
+        raw.split(",").map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
+
+    fun isAllowedByBuild(soc: String, allowed: Set<String>): Boolean {
+        if (allowed.isEmpty()) return true
+        val upper = soc.trim().uppercase()
+        val normalized = normalizeSoc(soc)
+        return upper in allowed || (normalized != null && normalized in allowed)
+    }
+
+    /** Ensures [dir] is the first entry in a [separator]-delimited search path without dropping existing entries. */
+    fun prependSearchPath(existing: String?, dir: String, separator: Char): String {
+        val cleanDir = dir.trim()
+        if (cleanDir.isEmpty()) return existing.orEmpty()
+        val parts = existing.orEmpty().split(separator).map { it.trim() }.filter { it.isNotEmpty() && it != cleanDir }
+        return (listOf(cleanDir) + parts).joinToString(separator.toString())
+    }
 }
 
 object HexagonModule {
@@ -33,9 +62,6 @@ object HexagonModule {
     private const val STUB_LIB = "libMNN_htpops.so"
     private const val SKEL_LIB_PREFIX = "libMNN_htpops_skel"
     private const val SKEL_LIB_SUFFIX = ".so"
-
-    @Volatile
-    private var prepared = false
 
     // SOC_MODEL -> Hexagon arch. The HTP backend needs FP16 HMX, i.e. Hexagon v73+ (8 Gen2+).
     private val sAllowedSocs: Set<String> = HexagonSocPolicy.parseAllowedSocs(BuildConfig.HEXAGON_ALLOWED_SOCS)
@@ -65,19 +91,25 @@ object HexagonModule {
     }
 
     /**
-     * Point FastRPC at the packaged stub/skel. Safe to call more than once; only takes effect the
-     * first time. Must run before the model that uses the hexagon backend is loaded.
+     * Ensures FastRPC and linker search paths include the packaged stub/skel ahead of other entries.
+     * Re-checks the live env vars so switching to QNN and back cannot leave a stale path.
      */
     fun prepare(context: Context): Boolean {
-        if (prepared) {
-            return true
-        }
         val path = nativeLibDir(context)
         return try {
-            Os.setenv("ADSP_LIBRARY_PATH", path, true)
-            Os.setenv("LD_LIBRARY_PATH", path, true)
-            prepared = true
-            Log.i(TAG, "Hexagon lib path ready: $path (soc=${getSocModel()})")
+            val curAdsp = Os.getenv("ADSP_LIBRARY_PATH")
+            val newAdsp = HexagonSocPolicy.prependSearchPath(curAdsp, path, ';')
+            if (newAdsp != curAdsp) {
+                Os.setenv("ADSP_LIBRARY_PATH", newAdsp, true)
+            }
+            val curLd = Os.getenv("LD_LIBRARY_PATH")
+            val newLd = HexagonSocPolicy.prependSearchPath(curLd, path, ':')
+            if (newLd != curLd) {
+                Os.setenv("LD_LIBRARY_PATH", newLd, true)
+            }
+            if (newAdsp != curAdsp || newLd != curLd) {
+                Log.i(TAG, "Hexagon lib path ready: $path (soc=${getSocModel()})")
+            }
             true
         } catch (e: Throwable) {
             Log.e(TAG, "Hexagon prepare setenv failed", e)

@@ -20,6 +20,8 @@ import com.alibaba.mnnllm.android.modelsettings.Jinja
 import com.alibaba.mnnllm.android.modelsettings.JinjaContext
 import com.alibaba.mnnllm.android.modelsettings.ModelConfig.Companion.loadConfig
 import com.alibaba.mnnllm.android.utils.FileSplitter
+import com.alibaba.mnnllm.android.MnnLlmApplication
+import com.alibaba.mnnllm.android.hexagon.HexagonModule
 import com.alibaba.mnnllm.android.qnn.QnnModule
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
@@ -82,6 +84,13 @@ class LlmSession (
             val configMap = hashMapOf<String, Any>("is_r1" to ModelTypeUtils.isR1Model(modelId), "mmap_dir" to cacheDir, "keep_history" to keepHistory)
             contextSummary?.takeIf { it.isNotEmpty() }?.let { configMap["context_summary"] = it }
             if (backendType != null) llmConfig.backendType = backendType
+            if (llmConfig.backendType.equals("hexagon", ignoreCase = true)) {
+                val appContext = MnnLlmApplication.getAppContextOrNull()
+                if (appContext != null && (!HexagonModule.deviceSupported(appContext) || !HexagonModule.prepare(appContext))) {
+                    Log.w(TAG, "Hexagon backend unavailable for modelId=$modelId; falling back to cpu")
+                    llmConfig.backendType = "cpu"
+                }
+            }
             if (isQnn) llmConfig.visualModel = "visual_qnn_${QnnModule.modelMiddleName()}.mnn"
             initNative(configPath, historyForNative(), Gson().toJson(llmConfig), Gson().toJson(configMap))
         }, releaseNative = ::releaseNative)

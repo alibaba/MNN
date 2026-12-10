@@ -17,6 +17,7 @@ import androidx.lifecycle.lifecycleScope
 import java.io.FileOutputStream
 import com.alibaba.mnnllm.android.R
 import com.alibaba.mnnllm.android.databinding.FragmentBenchmarkBinding
+import com.alibaba.mnnllm.android.hexagon.HexagonModule
 import com.alibaba.mnnllm.android.modelist.ModelListManager
 import com.alibaba.mnnllm.android.chat.SelectModelFragment
 import com.jaredrummler.android.device.DeviceName
@@ -56,7 +57,8 @@ class BenchmarkFragment : Fragment(), BenchmarkContract.View {
         
         // Initialize presenter
         presenter = BenchmarkPresenter(requireContext(), this, lifecycleScope)
-        
+
+        binding.backendHexagon.visibility = if (HexagonModule.deviceSupported(requireContext())) View.VISIBLE else View.GONE
         setupClickListeners()
         presenter?.onCreate()
     }
@@ -438,6 +440,7 @@ class BenchmarkFragment : Fragment(), BenchmarkContract.View {
             binding.measureEnergySwitch.isEnabled = enabled
             binding.backendCpu.isEnabled = enabled
             binding.backendOpencl.isEnabled = enabled
+            binding.backendHexagon.isEnabled = enabled
             binding.root.keepScreenOn = !enabled
             binding.modelSelectorLayout.alpha = if (enabled) 1.0f else 0.6f
         }
@@ -681,7 +684,11 @@ class BenchmarkFragment : Fragment(), BenchmarkContract.View {
     }
     
     override fun getSelectedBackend(): String {
-        return if (_binding?.backendOpencl?.isChecked == true) "opencl" else "cpu"
+        return when {
+            _binding?.backendHexagon?.isChecked == true -> "hexagon"
+            _binding?.backendOpencl?.isChecked == true -> "opencl"
+            else -> "cpu"
+        }
     }
 
     override fun isEnergyMeasurementEnabled() = _binding?.measureEnergySwitch?.isChecked == true

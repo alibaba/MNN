@@ -12,6 +12,7 @@
 #include <MNN/expr/ExprCreator.hpp>
 #include <MNN/expr/ExecutorScope.hpp>
 #include <MNN/expr/Module.hpp>
+#include "core/Backend.hpp"
 #include "MNNTestSuite.h"
 
 using namespace MNN::Express;
@@ -201,3 +202,42 @@ class ExecutorCallBackTest : public MNNTestCase {
     }
 };
 MNNTestSuiteRegister(ExecutorCallBackTest, "expr/ExecutorCallBackTest");
+
+class RuntimeManagerFallbackTest : public MNNTestCase {
+public:
+    class NullRuntimeCreator : public MNN::RuntimeCreator {
+    public:
+        MNN::Runtime* onCreate(const MNN::Backend::Info& info) const override {
+            return nullptr;
+        }
+    };
+
+    virtual bool run(int precision) {
+        if (MNN::MNNGetExtraRuntimeCreator(MNN_FORWARD_USER_3) == nullptr) {
+            MNN::MNNInsertExtraRuntimeCreator(MNN_FORWARD_USER_3, new NullRuntimeCreator);
+        }
+        MNN::ScheduleConfig config;
+        config.type = MNN_FORWARD_USER_3;
+        config.backupType = MNN_FORWARD_CPU;
+        config.numThread = 4;
+        std::shared_ptr<Executor::RuntimeManager> rt(
+            Executor::RuntimeManager::createRuntimeManager(config), Executor::RuntimeManager::destroy);
+        if (rt == nullptr) {
+            FUNC_PRINT(1);
+            return false;
+        }
+        rt->applyMetaToRuntime();
+        float mem = -1.0f;
+        if (!rt->getInfo(MNN::Interpreter::MEMORY, &mem) || mem < 0.0f) {
+            FUNC_PRINT(1);
+            return false;
+        }
+        int backend = -1;
+        if (!rt->getInfo(MNN::Interpreter::BACKENDS, &backend) || backend != MNN_FORWARD_CPU) {
+            FUNC_PRINT(backend);
+            return false;
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(RuntimeManagerFallbackTest, "expr/RuntimeManagerFallback");
