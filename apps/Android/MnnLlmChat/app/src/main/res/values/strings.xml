@@ -529,6 +529,7 @@
     <string name="select_backend">Select Backend</string>
     <string name="backend_cpu">CPU</string>
     <string name="backend_opencl">OpenCL</string>
+    <string name="backend_hexagon">Hexagon</string>
     <string name="backend_label">Backend</string>
     <string name="opencl_warning_title">OpenCL Notice</string>
     <string name="opencl_warning_message">OpenCL backend support for the current model is still in progress. Please wait until support is completed.</string>

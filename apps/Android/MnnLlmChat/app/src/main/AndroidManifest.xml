@@ -41,9 +41,9 @@
         <uses-native-library
             android:name="libOpenCL.so"
             android:required="false" />
-        <uses-library
+        <uses-native-library
             android:name="libcdsprpc.so"
-            android:required="false"/>
+            android:required="false" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

@@ -580,40 +580,34 @@ class SettingsBottomSheetFragment : BaseSettingsBottomSheetFragment() {
         var needSaveConfig = false
         if (currentConfig == loadedConfig) {
             return
-        } else if (!currentConfig.samplerEquals(loadedConfig)) {
-            needSaveConfig = true
-            needRecreate = true
-        } else if (currentConfig.maxNewTokens != loadedConfig.maxNewTokens) {
-            needSaveConfig = true
-            chatSession?.updateMaxNewTokens(currentConfig.maxNewTokens!!)
-            needRecreate = false
-        } else if (currentConfig.systemPrompt != loadedConfig.systemPrompt) {
-            needSaveConfig = true
-            chatSession?.updateSystemPrompt(currentConfig.systemPrompt!!)
-            needRecreate = false
-        } else if (currentConfig.promptCache != loadedConfig.promptCache) {
-            needSaveConfig = true
-            val llmSession = chatSession as? com.alibaba.mnnllm.android.llm.LlmSession
-            llmSession?.updateConfig("""{"prompt_cache": ${currentConfig.promptCache ?: false}}""")
-            needRecreate = false
-        } else if (currentConfig.useMmap != loadedConfig.useMmap) {
-            needSaveConfig = true
-            needRecreate = true
-        } else if (currentConfig.precision != loadedConfig.precision) {
-            needSaveConfig = true
-            needRecreate = true
-        } else if (currentConfig.threadNum != loadedConfig.threadNum) {
-            needSaveConfig = true
-            needRecreate = true
-        } else if (currentConfig.backendType != loadedConfig.backendType) {
+        }
+        if (!currentConfig.samplerEquals(loadedConfig) ||
+            currentConfig.useMmap != loadedConfig.useMmap ||
+            currentConfig.precision != loadedConfig.precision ||
+            currentConfig.threadNum != loadedConfig.threadNum ||
+            currentConfig.backendType != loadedConfig.backendType) {
             needSaveConfig = true
             needRecreate = true
         }
-        // Independent of the else-if chain above, which only handles the first change.
+        if (currentConfig.maxNewTokens != loadedConfig.maxNewTokens) {
+            needSaveConfig = true
+            if (!needRecreate) chatSession?.updateMaxNewTokens(currentConfig.maxNewTokens!!)
+        }
+        if (currentConfig.systemPrompt != loadedConfig.systemPrompt) {
+            needSaveConfig = true
+            if (!needRecreate) chatSession?.updateSystemPrompt(currentConfig.systemPrompt!!)
+        }
+        if (currentConfig.promptCache != loadedConfig.promptCache) {
+            needSaveConfig = true
+            if (!needRecreate) {
+                val llmSession = chatSession as? com.alibaba.mnnllm.android.llm.LlmSession
+                llmSession?.updateConfig("""{"prompt_cache": ${currentConfig.promptCache ?: false}}""")
+            }
+        }
         if (currentConfig.contextTokenLimit != loadedConfig.contextTokenLimit ||
             currentConfig.autoCompressContext != loadedConfig.autoCompressContext) {
             needSaveConfig = true
-            chatSession?.updateConfig(contextConfigJson())
+            if (!needRecreate) chatSession?.updateConfig(contextConfigJson())
         }
         if (needSaveConfig) {
             ModelConfig.saveConfig(ModelConfig.getExtraConfigFile(modelId), currentConfig)

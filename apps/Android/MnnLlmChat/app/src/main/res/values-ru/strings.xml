@@ -491,6 +491,7 @@
     <string name="select_backend">Выбрать бэкенд</string>
     <string name="backend_cpu">CPU</string>
     <string name="backend_opencl">OpenCL</string>
+    <string name="backend_hexagon">Hexagon</string>
     <string name="backend_label">Бэкенд</string>
     <string name="opencl_warning_title">Уведомление OpenCL</string>
     <string name="opencl_warning_message">Поддержка бэкенда OpenCL для текущей модели ещё дорабатывается. Дождитесь её завершения.</string>

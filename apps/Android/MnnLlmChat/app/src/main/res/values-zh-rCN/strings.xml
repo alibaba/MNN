@@ -519,6 +519,7 @@
     <string name="select_backend">选择后端</string>
     <string name="backend_cpu">CPU</string>
     <string name="backend_opencl">OpenCL</string>
+    <string name="backend_hexagon">Hexagon</string>
     <string name="backend_label">后端</string>
     <string name="opencl_warning_title">OpenCL 提示</string>
     <string name="opencl_warning_message">当前模型OPENCL后端还在支持中，请等待支持完成使用。</string>
