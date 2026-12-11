@@ -252,3 +252,80 @@ public:
 };
 
 MNNTestSuiteRegister(GridSample3DTest, "op/GridSample3D");
+
+class GridSample3DFallbackTest : public MNNTestCase {
+public:
+    virtual ~GridSample3DFallbackTest() = default;
+    bool runOnce(int precision) {
+        // 6D tensor with imageHeight = 65 * 512 = 33280 > 32768 forces CPU fallback in OpenCL
+        // Image mode, leaving a 5D NC4HW4 host tensor after Reshape that must be uploaded via
+        // convertNC4HW4BufferToImage before 5D GridSample executes on OpenCL Image.
+        const int C = 4, D = 16, H = 65, W = 64;
+        const int total = C * D * H * W;
+        auto input = _Input({1, C, 1, 65, 512, 2}, NCHW);
+        auto inputPtr = input->writeMap<float>();
+        for (int i = 0; i < total; ++i) {
+            inputPtr[i] = (float)((i % 61) + 1) * 0.03125f;
+        }
+        input->unMap();
+
+        // Identity grid (align_corners=true): output should match input.
+        auto grid = _Input({1, D, H, W, 3}, NCHW);
+        auto gridPtr = grid->writeMap<float>();
+        for (int d = 0; d < D; ++d) {
+            float gz = (D > 1) ? (2.0f * d / (D - 1) - 1.0f) : 0.0f;
+            for (int h = 0; h < H; ++h) {
+                float gy = (H > 1) ? (2.0f * h / (H - 1) - 1.0f) : 0.0f;
+                for (int w = 0; w < W; ++w) {
+                    float gx = (W > 1) ? (2.0f * w / (W - 1) - 1.0f) : 0.0f;
+                    int idx = ((d * H + h) * W + w) * 3;
+                    gridPtr[idx + 0] = gx;
+                    gridPtr[idx + 1] = gy;
+                    gridPtr[idx + 2] = gz;
+                }
+            }
+        }
+        grid->unMap();
+
+        auto x = _Convert(input, NC4HW4);
+        x = _Relu(x);
+        auto multiples = _Const(std::vector<int>({1, 1, 1, 1, 1, 1}).data(), {6}, NCHW, halide_type_of<int>());
+        x = _Tile(x, multiples);
+        x = _Reshape(x, {1, C, D, H, W}, NCHW);
+        auto out = _GridSample(x, grid, BILINEAR, GRID_SAMPLE_PADDING_ZEROS, true);
+        out = _Convert(out, NCHW);
+
+        auto outPtr = out->readMap<float>();
+        auto expectedPtr = input->readMap<float>();
+        float threshold = (precision == 2) ? 0.05f : 0.01f;
+        if (!checkVector<float>(outPtr, expectedPtr, total, threshold)) {
+            MNN_ERROR("GridSample3DFallbackTest failed!\n");
+            return false;
+        }
+        return true;
+    }
+    virtual bool run(int precision) {
+        if (!runOnce(precision)) {
+            return false;
+        }
+        if (MNNTestSuite::get()->pStaus.forwardType == MNN_FORWARD_OPENCL &&
+            MNNTestSuite::get()->pStaus.thread == 0) {
+            MNN::BackendConfig config;
+            config.precision = (MNN::BackendConfig::PrecisionMode)precision;
+            config.memory = (MNN::BackendConfig::MemoryMode)MNNTestSuite::get()->pStaus.memory;
+            for (int mode : {MNN_GPU_MEMORY_IMAGE, MNN_GPU_MEMORY_BUFFER}) {
+                auto exe = MNN::Express::Executor::newExecutor(MNN_FORWARD_OPENCL, config, mode);
+                if (exe == nullptr) {
+                    continue;
+                }
+                MNN::Express::ExecutorScope scope(exe);
+                if (!runOnce(precision)) {
+                    MNN_ERROR("GridSample3DFallbackTest failed in OpenCL mode %d!\n", mode);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(GridSample3DFallbackTest, "op/GridSample3D_fallback");
