@@ -4,6 +4,7 @@
 | --- | --- |
 | `common/` | Shared helpers without RVV intrinsics or vendor instructions. |
 | `rvv/` | Standard RVV kernels, execution implementations, and fallback registration. |
+| [`xuantie/`](xuantie/README.md) | TORQ-Tile integration for RVV CPUs. See the [supported FP32 operations](xuantie/README.md#适配范围) and [regression tests](xuantie/README.md#回归验证). |
 | `spacemit_ime2/` | SpacemiT IME2 kernels, execution implementations, and vendor registration. |
 
 The IME2 implementation can reuse RVV kernels and execution interfaces. Keep vendor instructions and
@@ -17,7 +18,8 @@ platform resources in `spacemit_ime2/` so that standard RVV remains independentl
 - `MNNSpacemitIme2Runtime`: vendor execution and registration sources, compiled with the base ISA string.
 - `MNNSpacemitIme2`: vendor kernels, compiled with the additional `_xsmtvdotii` extension.
 
-The existing build options remain `MNN_USE_RVV` and `MNN_RVV_SPACEMIT_IME2`. The latter selects the IME2
+`MNN_USE_RVV` enables the standard vector backend. `MNN_RVV_TORQ_TILE` adds the XuanTie adapters to `MNNRVV`.
+`MNN_RVV_SPACEMIT_IME2` selects the IME2
 registration source instead of `rvv/MNNRvvFastPathRegistration.cpp`; both sources define the same
 registration entry points and must remain mutually exclusive. Standard RVV kernels remain available
 as fallbacks in the IME2 build.

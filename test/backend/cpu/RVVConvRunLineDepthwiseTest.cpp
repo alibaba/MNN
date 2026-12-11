@@ -25,6 +25,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <vector>
 #include "MNNTestSuite.h"
 #include "backend/cpu/compute/CommonOptFunction.h"
@@ -87,6 +89,28 @@ static bool checkShape(size_t width, size_t fw, size_t fh, size_t dilateX, size_
     return true;
 }
 
+static bool checkClampWithNaN() {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float src[] = {std::numeric_limits<float>::quiet_NaN(), -inf, inf, 1.0f};
+    const float weight[] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const float bias[4] = {};
+    const float bounds[][2] = {{-2.0f, 2.0f}, {-inf, inf}};
+    for (const auto& clamp : bounds) {
+        float actual[4] = {};
+        // RVV vfmax maps a NaN accumulator to the lower bound even for [-Inf, +Inf].
+        const float expected[] = {clamp[0], clamp[0], clamp[1], 1.0f};
+        MNNConvRunForLineDepthwise_RVV(actual, src, weight, 1, 4, 1, 1, 4, 4, 1, 4, 4, bias, clamp);
+        for (size_t c = 0; c < 4; ++c) {
+            if (std::memcmp(&actual[c], &expected[c], sizeof(float)) != 0) {
+                MNN_ERROR("RVV depthwise clamp [%g, %g] channel %zu: expected %g, got %g\n", clamp[0], clamp[1], c,
+                          expected[c], actual[c]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool check() {
     const size_t widths[] = {1, 2, 3, 7, 8, 13, 16, 31, 33, 64, 129};
     const size_t heights[] = {1, 3};
@@ -108,7 +132,7 @@ static bool check() {
             }
         }
     }
-    return true;
+    return checkClampWithNaN();
 }
 #endif
 

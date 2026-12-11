@@ -110,6 +110,10 @@ extern void MNNSiLu_RVV(float* dst, const float* src, size_t dataSize);
 extern void MNNSiLuLowp_RVV(float* dst, const float* src, size_t dataSize);
 namespace MNN {
 void MNNRvvInitializeFastPathFunctions(CoreFunctions* core);
+#ifdef MNN_USE_TORQ_TILE
+void MNNTorqTilePackForMatMulB(float* dst, const float* src, size_t h, size_t kernelsize, size_t ic, bool transpose);
+MNNBinaryExecute MNNTorqTileSelectBinaryFunctionForFloat(int opType);
+#endif
 }
 extern void MNNRankOneUpdate_RVV(float* S, const float* k, const float* delta, size_t dk, size_t dv);
 extern void MNNDualMatVec_RVV(const float* S, const float* k, const float* q, float* out_k, float* out_q, size_t dk,
@@ -5431,6 +5435,10 @@ void MNNCoreFunctionInit() {
         gCoreFunction->MNNSamplerC4Bilinear = MNNSamplerC4Bilinear_RVV;
 
         MNNRvvInitializeFastPathFunctions(gCoreFunction);
+#ifdef MNN_USE_TORQ_TILE
+        gCoreFunction->MNNPackForMatMul_B = MNNTorqTilePackForMatMulB;
+        gCoreFunction->MNNSelectBinaryFunctionForFloat = MNNTorqTileSelectBinaryFunctionForFloat;
+#endif
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
         gCoreFunction->MNNQuantAttentionKey = MNNQuantAttentionKey_RVV;
         gCoreFunction->MNNQuantAttentionValue = MNNQuantAttentionValue_RVV;
