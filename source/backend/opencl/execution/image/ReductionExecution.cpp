@@ -233,12 +233,10 @@ public:
             axis += inputs[0]->buffer().dimensions;
         }
         int dim = inputs[0]->length(axis);
-        std::vector<int> inputShape = tensorShapeFormat(inputs[0]);
-        if(dim == inputShape.at(3) && outputs[0]->buffer().dimensions == 1){
+        auto kernelOutputShape = tensorShapeFormat(inputs[0]);
+        if (dim == kernelOutputShape.at(3) && outputs[0]->buffer().dimensions == 1) {
             return NULL;
         }
-        // Mirror the kernel-selection conditions in onEncode; if none matches,
-        // no kernel computes this shape correctly, so fall back (return NULL).
         int inside = 1, outside = 1;
         for (int i = 0; i < axis; ++i) {
             outside *= inputs[0]->length(i);
@@ -246,18 +244,25 @@ public:
         for (int i = axis + 1; i < inputs[0]->dimensions(); ++i) {
             inside *= inputs[0]->length(i);
         }
-        int batch = inputShape.at(0);
-        int inputHeight = inputShape.at(1);
-        int inputWidth = inputShape.at(2);
-        int inputChannels = inputShape.at(3);
-        bool supported = (batch * inputHeight * inputChannels == outside && 1 == inside && dim == inputWidth) ||
-                         (batch * inputChannels == outside && inputWidth == inside && dim == inputHeight) ||
-                         (batch == outside && inputWidth * inputHeight == inside && dim == inputChannels);
-        // Batch reduce is only valid when the output keeps the input rank:
-        // dropping a dimension reinterprets the image layout and corrupts results.
-        bool batchSupported = (1 == outside && inputWidth * inputHeight * inputChannels == inside && dim == batch) &&
-                              outputs[0]->buffer().dimensions == inputs[0]->buffer().dimensions;
-        if (!supported && !batchSupported) {
+        const int batch = kernelOutputShape[0];
+        const int inputHeight = kernelOutputShape[1];
+        const int inputWidth = kernelOutputShape[2];
+        const int inputChannels = kernelOutputShape[3];
+        // Follow onEncode's selection order. The kernel writes the same image layout with its reduced axis set to 1.
+        if (batch * inputHeight * inputChannels == outside && inside == 1 && dim == inputWidth) {
+            kernelOutputShape[2] = 1;
+        } else if (batch * inputChannels == outside && inputWidth == inside && dim == inputHeight) {
+            kernelOutputShape[1] = 1;
+        } else if (batch == outside && inputWidth * inputHeight == inside && dim == inputChannels) {
+            kernelOutputShape[3] = 1;
+        } else if (outside == 1 && inputWidth * inputHeight * inputChannels == inside && dim == batch &&
+                   outputs[0]->dimensions() == inputs[0]->dimensions()) {
+            kernelOutputShape[0] = 1;
+        } else {
+            return NULL;
+        }
+        // Dropping a tensor dimension can move the surviving values to different image coordinates or channels.
+        if (kernelOutputShape != tensorShapeFormat(outputs[0])) {
             return NULL;
         }
         switch (op->main_as_ReductionParam()->operation()) {
