@@ -8,6 +8,13 @@
 
 // precision = low/normal 时使用运行时离线反量化，precision = high 时使用在线反量化
 #include "ConvFpAIntBExecution.hpp"
+#include "GemmW4A16.cuh"
+#include "V14Tuned.cuh"
+#include "V14MultiBatch.cuh"
+#include "../../core/CUDADenseWeightCache.hpp"
+#include <climits>
+#include <cstdlib>
+#include <cstring>
 #include "../Raster.cuh"
 #include "../ConvBaseKernel.cuh"
 #include <float.h>
@@ -913,7 +920,7 @@ __global__ void GEMV_FpAInt4B_V9(
 // Grid: (ceil(oc/OC_PER_BLK), batch), Block: 128
 // =====================================================================
 template<typename T, int OC_PER_BLK>
-__global__ void __launch_bounds__(128, 12) GEMV_FpAInt4B_V14(
+__device__ __forceinline__ void GEMV_FpAInt4B_V14Impl(
     const T* __restrict__ input,
     const uint8_t* __restrict__ kernel,  // packed int4 weights [oc, ic_p/2]
     const float2* __restrict__ gemv_params,  // [oc * num_qg], .x=scale, .y=adj_offset
@@ -921,11 +928,8 @@ __global__ void __launch_bounds__(128, 12) GEMV_FpAInt4B_V14(
     T* __restrict__ output,
     const float maxV, const float minV,
     const int batch, const int ic, const int ic_p,
-    const int oc, const int oc_p, const int num_qg
+    const int oc, const int oc_p, const int num_qg, const int oc_base, const int b
 ) {
-    // Grid layout: (oc/OC_PER_BLK, batch)
-    const int oc_base = blockIdx.x * OC_PER_BLK;
-    const int b = blockIdx.y;
     if (oc_base >= oc || b >= batch) return;
 
     const int tid = threadIdx.x;
@@ -1016,6 +1020,34 @@ __global__ void __launch_bounds__(128, 12) GEMV_FpAInt4B_V14(
         result = fminf(result, maxV);
         output[b * oc_p + oc_base + tid] = (T)result;
     }
+}
+
+template<typename T, int OC_PER_BLK>
+__global__ void __launch_bounds__(128, 12) GEMV_FpAInt4B_V14(
+    const T* input, const uint8_t* kernel, const float2* params, const T* bias, T* output,
+    const float maxValue, const float minValue, const int batch, const int ic, const int icp,
+    const int oc, const int ocp, const int numQg) {
+    GEMV_FpAInt4B_V14Impl<T, OC_PER_BLK>(input, kernel, params, bias, output, maxValue, minValue,
+                                      batch, ic, icp, oc, ocp, numQg, blockIdx.x * OC_PER_BLK, blockIdx.y);
+}
+
+struct Int4GemvGroup {
+    ConvFpAIntBExecution::Int4Gemv banks[4];
+    int count;
+};
+
+template<typename T>
+__global__ void __launch_bounds__(128, 8) GEMV_FpAInt4B_Grouped(const Int4GemvGroup group) {
+    int tile = blockIdx.x;
+    int bank = 0;
+    while (bank + 1 < group.count && tile >= UP_DIV(group.banks[bank].oc, 4)) {
+        tile -= UP_DIV(group.banks[bank].oc, 4);
+        ++bank;
+    }
+    const auto& g = group.banks[bank];
+    GEMV_FpAInt4B_V14Impl<T, 4>(static_cast<const T*>(g.input), g.filter, g.params,
+                              static_cast<const T*>(g.bias), static_cast<T*>(g.output),
+                              g.maxValue, g.minValue, 1, g.ic, g.icp, g.oc, g.ocp, g.numQg, tile * 4, 0);
 }
 
 // V14_MB: Multi-batch variant — one block processes ALL batch elements for the same OC group.
@@ -1398,6 +1430,20 @@ bool ConvFpAIntBExecution::isValid(const Convolution2D* conv, Backend* backend) 
 }
 
 
+class ResourceTemporaryAllocation {
+public:
+    ResourceTemporaryAllocation(BufferAllocator* pool, size_t bytes) : mPool(pool) {
+        mChunk = pool->alloc(bytes);
+    }
+    ~ResourceTemporaryAllocation() { if (mChunk.first) mPool->free(mChunk); }
+    const MemChunk& chunk() const { return mChunk; }
+private:
+    ResourceTemporaryAllocation(const ResourceTemporaryAllocation&) = delete;
+    ResourceTemporaryAllocation& operator=(const ResourceTemporaryAllocation&) = delete;
+    BufferAllocator* mPool;
+    MemChunk mChunk;
+};
+
 ConvFpAIntBExecution::Resource::Resource(Backend* bn, const MNN::Op* op) {
     mBackend = bn;
     auto runtime = static_cast<CUDABackend*>(bn)->getCUDARuntime();
@@ -1408,6 +1454,7 @@ ConvFpAIntBExecution::Resource::Resource(Backend* bn, const MNN::Op* op) {
     //weight host->device
     std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon = ConvolutionCommon::load(op, mBackend, false, true);
 
+    if (!quanCommon) return;
     auto oc = common->outputCount();
     if (quanCommon->asymmetric) {
         mQuanC = quanCommon->alpha.size() / 2;
@@ -1446,13 +1493,14 @@ ConvFpAIntBExecution::Resource::Resource(Backend* bn, const MNN::Op* op) {
         }
 
         if(static_cast<CUDABackend*>(bn)->useFp16()) {
-            auto tempScaleStorage = static_cast<CUDABackend*>(bn)->getStaticBufferPool()->alloc(quanHp*sizeof(float));
+            ResourceTemporaryAllocation temporary(static_cast<CUDABackend*>(bn)->getStaticBufferPool(), quanHp*sizeof(float));
+            const auto& tempScaleStorage = temporary.chunk();
             if (nullptr == tempScaleStorage.first) { MNN_ERROR("CUDA alloc failed\n"); return; }
             auto scaleTemp = (float*)((uint8_t*)tempScaleStorage.first + tempScaleStorage.second);
             cuda_check(cudaMemcpy(scaleTemp, dequantScale.data(), quanHp*sizeof(float), cudaMemcpyHostToDevice));
 
             scaleTensor.reset(Tensor::createDevice<int16_t>({quanHp}));
-            bn->onAcquireBuffer(scaleTensor.get(), Backend::STATIC);
+            if (!bn->onAcquireBuffer(scaleTensor.get(), Backend::STATIC)) return;
             mScale = (void *)scaleTensor.get()->buffer().device;
             callFloat2Half((const void*)scaleTemp, (void*)mScale, quanHp, runtime);
 
@@ -1460,19 +1508,18 @@ ConvFpAIntBExecution::Resource::Resource(Backend* bn, const MNN::Op* op) {
             cuda_check(cudaMemcpy(scaleTemp, dequantOffset.data(), quanHp*sizeof(float), cudaMemcpyHostToDevice));
 
             offsetTensor.reset(Tensor::createDevice<int16_t>({quanHp}));
-            bn->onAcquireBuffer(offsetTensor.get(), Backend::STATIC);
+            if (!bn->onAcquireBuffer(offsetTensor.get(), Backend::STATIC)) return;
             mOffset = (void *)offsetTensor.get()->buffer().device;
             callFloat2Half((const void*)scaleTemp, (void*)mOffset, quanHp, runtime);
 
-            static_cast<CUDABackend*>(bn)->getStaticBufferPool()->free(tempScaleStorage);
         } else {
             scaleTensor.reset(Tensor::createDevice<int32_t>({quanHp}));
-            bn->onAcquireBuffer(scaleTensor.get(), Backend::STATIC);
+            if (!bn->onAcquireBuffer(scaleTensor.get(), Backend::STATIC)) return;
             mScale = (void *)scaleTensor.get()->buffer().device;
             cuda_check(cudaMemcpy(mScale, dequantScale.data(), quanHp*sizeof(float), cudaMemcpyHostToDevice));
             
             offsetTensor.reset(Tensor::createDevice<int32_t>({quanHp}));
-            bn->onAcquireBuffer(offsetTensor.get(), Backend::STATIC);
+            if (!bn->onAcquireBuffer(offsetTensor.get(), Backend::STATIC)) return;
             mOffset = (void *)offsetTensor.get()->buffer().device;
             cuda_check(cudaMemcpy(mOffset, dequantOffset.data(), quanHp*sizeof(float), cudaMemcpyHostToDevice));
         }
@@ -1489,13 +1536,14 @@ ConvFpAIntBExecution::Resource::Resource(Backend* bn, const MNN::Op* op) {
         if(quanCommon->canUseInt4) {
             mIsWeightInt4 = true;
 
-            auto tempCacheBuffer = static_cast<CUDABackend*>(bn)->getStaticBufferPool()->alloc(weightSize * sizeof(int8_t));
+            ResourceTemporaryAllocation temporary(static_cast<CUDABackend*>(bn)->getStaticBufferPool(), weightSize * sizeof(int8_t));
+            const auto& tempCacheBuffer = temporary.chunk();
             if (nullptr == tempCacheBuffer.first) { MNN_ERROR("CUDA alloc failed\n"); return; }
             float* cacheWeight = (float*)((uint8_t*)tempCacheBuffer.first + tempCacheBuffer.second);
             runtime->memcpy(cacheWeight, quanCommon->weight.get(), weightSize * sizeof(int8_t), MNNMemcpyHostToDevice);
 
             weightTensor.reset(Tensor::createDevice<uint8_t>({khw * icp/2 * hp}));
-            bn->onAcquireBuffer(weightTensor.get(), Backend::STATIC);
+            if (!bn->onAcquireBuffer(weightTensor.get(), Backend::STATIC)) return;
             mFilter = (void *)weightTensor.get()->buffer().device;
 
             //[Co, Ci, KhKw] -> [Cop, KhKw, Cip/2]
@@ -1504,36 +1552,20 @@ ConvFpAIntBExecution::Resource::Resource(Backend* bn, const MNN::Op* op) {
             Rearrange_Packed_Weight_Int4<<<block_num, block_size>>>((const uint8_t*)cacheWeight, (uint8_t*)mFilter, khw, khw*icp/2*hp, oc, ic, khwD, icp2D);
             checkKernelErrors;
 
-            static_cast<CUDABackend*>(bn)->getStaticBufferPool()->free(tempCacheBuffer);
 
-            // R6: Pre-compute GEMV params (scale, adj_offset) as float2 array for 1x1 conv
             if (khw == 1) {
                 mNumQg = (mQuanC > 0) ? (mQuanC / oc) : 1;
-                const size_t param_count = (size_t)oc * mNumQg;
-                cudaError_t err = cudaMalloc(&mGemvParams, param_count * sizeof(float2));
-                if (err == cudaSuccess) {
-                    dim3 pg_block(256);
-                    dim3 pg_grid((param_count + 255) / 256);
-                    if (static_cast<CUDABackend*>(bn)->useFp16()) {
-                        PrecomputeGemvParams<half><<<pg_grid, pg_block>>>(
-                            (const half*)mScale, (const half*)mOffset,
-                            mGemvParams, (int)param_count);
-                    } else {
-                        PrecomputeGemvParams<float><<<pg_grid, pg_block>>>(
-                            (const float*)mScale, (const float*)mOffset,
-                            mGemvParams, (int)param_count);
-                    }
-                    checkKernelErrors;
-                }
+                mGemvParamCount = size_t(oc) * mNumQg;
             }
         } else {
-            auto tempCacheBuffer = static_cast<CUDABackend*>(bn)->getStaticBufferPool()->alloc(weightSize * sizeof(int8_t));
+            ResourceTemporaryAllocation temporary(static_cast<CUDABackend*>(bn)->getStaticBufferPool(), weightSize * sizeof(int8_t));
+            const auto& tempCacheBuffer = temporary.chunk();
             if (nullptr == tempCacheBuffer.first) { MNN_ERROR("CUDA alloc failed\n"); return; }
             float* cacheWeight = (float*)((uint8_t*)tempCacheBuffer.first + tempCacheBuffer.second);
             runtime->memcpy(cacheWeight, quanCommon->weight.get(), weightSize * sizeof(int8_t), MNNMemcpyHostToDevice);
 
             weightTensor.reset(Tensor::createDevice<int8_t>({khw * icp * hp}));
-            bn->onAcquireBuffer(weightTensor.get(), Backend::STATIC);
+            if (!bn->onAcquireBuffer(weightTensor.get(), Backend::STATIC)) return;
             mFilter = (void *)weightTensor.get()->buffer().device;
 
             //[Co, Ci, KhKw] -> [Cop, KhKw, Cip]
@@ -1541,7 +1573,6 @@ ConvFpAIntBExecution::Resource::Resource(Backend* bn, const MNN::Op* op) {
             int block_size = runtime->threads_num();
             Rearrange_Weight_Int8<<<block_num, block_size>>>((const int8_t*)cacheWeight, (int8_t*)mFilter, khw, khw*icp*hp, oc, ic, khwD, icpD);
             checkKernelErrors;
-            static_cast<CUDABackend*>(bn)->getStaticBufferPool()->free(tempCacheBuffer);
         }
     }
 
@@ -1551,28 +1582,47 @@ ConvFpAIntBExecution::Resource::Resource(Backend* bn, const MNN::Op* op) {
             int biasSize = conv->bias()->size();
             int hp = UP_DIV(biasSize, 8) * 8;
 
-            auto tempBiasStorage = static_cast<CUDABackend*>(bn)->getStaticBufferPool()->alloc(hp*sizeof(float));
+            ResourceTemporaryAllocation temporary(static_cast<CUDABackend*>(bn)->getStaticBufferPool(), hp*sizeof(float));
+            const auto& tempBiasStorage = temporary.chunk();
             if (nullptr == tempBiasStorage.first) { MNN_ERROR("CUDA alloc failed\n"); return; }
             auto biasTemp = (float*)((uint8_t*)tempBiasStorage.first + tempBiasStorage.second);
             runtime->memset(biasTemp, 0, hp * sizeof(int32_t));
             cuda_check(cudaMemcpy(biasTemp, conv->bias()->data(), conv->bias()->size()*sizeof(float), cudaMemcpyHostToDevice));
 
             biasTensor.reset(Tensor::createDevice<int16_t>({hp}));
-            bn->onAcquireBuffer(biasTensor.get(), Backend::STATIC);
+            if (!bn->onAcquireBuffer(biasTensor.get(), Backend::STATIC)) return;
             mBias = (void *)biasTensor.get()->buffer().device;
             callFloat2Half((const void*)biasTemp, (void*)mBias, hp, runtime);
 
-            static_cast<CUDABackend*>(bn)->getStaticBufferPool()->free(tempBiasStorage);
         } else {
             int biasSize = conv->bias()->size();
             int hp = UP_DIV(biasSize, 8) * 8;
             biasTensor.reset(Tensor::createDevice<int32_t>({hp}));
-            bn->onAcquireBuffer(biasTensor.get(), Backend::STATIC);
+            if (!bn->onAcquireBuffer(biasTensor.get(), Backend::STATIC)) return;
             mBias = (void *)biasTensor.get()->buffer().device;
             runtime->memset(mBias, 0, hp * sizeof(int32_t));
             cuda_check(cudaMemcpy(mBias, conv->bias()->data(), conv->bias()->size()*sizeof(float), cudaMemcpyHostToDevice));
         }
     }
+
+    mInputChannels = ic;
+    mInputChannelsPadded = UP_DIV(ic, 8) * 8;
+    mOutputChannels = oc;
+    mOutputChannelsPadded = hp;
+    mSourceRuntime = runtime;
+    mSourceDevice = runtime->device_id();
+    mSourcePrecision = static_cast<CUDABackend*>(bn)->getPrecision();
+    bool noPadding = common->padX() == 0 && common->padY() == 0;
+    if (common->pads()) {
+        for (const auto padding : *common->pads()) {
+            noPadding = noPadding && padding == 0;
+        }
+    }
+    mPlainInt4 = mIsWeightInt4 && mSourcePrecision == 2 && common->kernelX() == 1 && common->kernelY() == 1 &&
+                 common->strideX() == 1 && common->strideY() == 1 && common->dilateX() == 1 && common->dilateY() == 1 &&
+                 common->group() == 1 && !common->relu() && !common->relu6() && noPadding && ic > 0 && oc > 0 &&
+                 ic % 64 == 0 && oc % 8 == 0 && l == ic / 2 && mNumQg == ic / 64 &&
+                 mGemvParamCount == size_t(oc) * mNumQg && mFilter && mScale && mOffset && mBias;
 
     // High + Int8：预计算 B 的修正项 sum_B_q
     // if(!quanCommon->canUseInt4) {
@@ -1591,14 +1641,196 @@ ConvFpAIntBExecution::Resource::Resource(Backend* bn, const MNN::Op* op) {
     //     Precompute_SumBq<<<num_blocks, block_size>>>((const int8_t*)mFilter, (int32_t*)mSumBQ, num_groups, ic_per_group, oc, icp);
     //     checkKernelErrors;
     // }
+    mValid = true;
+}
+
+ErrorCode ConvFpAIntBExecution::Resource::ensureGemvParams(float2*& params) {
+    std::lock_guard<std::mutex> lock(mGemvParamsMutex);
+    params = nullptr;
+    if (!mValid) return OUT_OF_MEMORY;
+    if (mGemvParams) {
+        params = mGemvParams;
+        return NO_ERROR;
+    }
+    if (!mScale || !mOffset || mGemvParamCount == 0 || mGemvParamCount > INT_MAX) {
+        return INVALID_VALUE;
+    }
+    int device = -1;
+    auto runtime = static_cast<CUDABackend*>(mBackend)->getCUDARuntime();
+    if (cudaGetDevice(&device) != cudaSuccess || device != runtime->device_id()) {
+        return INVALID_VALUE;
+    }
+    float2* candidate = nullptr;
+    const cudaError_t allocation = cudaMalloc(&candidate, mGemvParamCount * sizeof(float2));
+    if (allocation != cudaSuccess) {
+        return allocation == cudaErrorMemoryAllocation ? OUT_OF_MEMORY : INVALID_VALUE;
+    }
+    const int blocks = int((mGemvParamCount + 255) / 256);
+    if (static_cast<CUDABackend*>(mBackend)->useFp16()) {
+        PrecomputeGemvParams<half><<<blocks, 256>>>(
+            static_cast<const half*>(mScale), static_cast<const half*>(mOffset),
+            candidate, int(mGemvParamCount));
+    } else {
+        PrecomputeGemvParams<float><<<blocks, 256>>>(
+            static_cast<const float*>(mScale), static_cast<const float*>(mOffset),
+            candidate, int(mGemvParamCount));
+    }
+    if (cudaPeekAtLastError() != cudaSuccess) {
+        cudaFree(candidate);
+        return INVALID_VALUE;
+    }
+    // Precompute and all consumers use the legacy default stream. Publish only after enqueue.
+    mGemvParams = candidate;
+    params = candidate;
+    return NO_ERROR;
 }
 
 ConvFpAIntBExecution::Resource::~Resource() {
     if (mGemvParams) cudaFree(mGemvParams);
 }
+
+// R-only optional cache owner. No input/output Tensor, VARP or Backend is retained.
+struct ConvFpAIntBExecution::DenseWeightCacheBundle {
+    DenseWeightCacheOwners owners;
+    std::shared_ptr<Resource> source;
+    std::unique_ptr<Tensor> tensor;
+    // Used only when completion is unknown and this complete bundle is abandoned.
+    std::unique_ptr<GemmAmpere> abandonedGemm;
+    size_t bytes = 0;
+    bool ready = false;
+    bool submitted = false;
+    ErrorCode firstCode = NO_ERROR;
+    cudaError_t firstCUDAError = cudaSuccess;
+
+    void fail(cudaError_t error, ErrorCode code = INVALID_VALUE) {
+        if (firstCode == NO_ERROR) {
+            firstCode = code;
+            firstCUDAError = error;
+        }
+        poisonDenseWeightCache(owners, error);
+    }
+};
+
+class DenseCacheDeviceScope {
+public:
+    explicit DenseCacheDeviceScope(int device) {
+        mStatus = cudaGetDevice(&mPrevious);
+        if (mStatus == cudaSuccess && device != mPrevious) {
+            mStatus = cudaSetDevice(device);
+            mChanged = mStatus == cudaSuccess;
+        }
+    }
+    cudaError_t status() const { return mStatus; }
+    cudaError_t restore() {
+        if (!mChanged) {
+            return cudaSuccess;
+        }
+        mChanged = false;
+        return cudaSetDevice(mPrevious);
+    }
+    ~DenseCacheDeviceScope() {
+        const auto error = restore();
+        if (error != cudaSuccess) {
+            MNN_ERROR("Dense cache caller-device restore failed: %d\n", int(error));
+        }
+    }
+private:
+    int mPrevious = -1;
+    bool mChanged = false;
+    cudaError_t mStatus = cudaSuccess;
+};
+
+void ConvFpAIntBExecution::abandonDenseWeightCache() {
+    if (!mDenseWeightCache) {
+        return;
+    }
+    // The bundle already strongly owns this exact source Resource. Do not let
+    // the final outer alias drop its device fields after owner-scope exit.
+    mDenseWeightCache->abandonedGemm = std::move(mGemmAmpere);
+    mResource.reset();
+    mDequantFilter = nullptr;
+    mNeedRuntimeDequant = false;
+    mDequantIsStatic = false;
+    MNN_ERROR("Dense cache completion unknown; abandoning owned bundle for process lifetime\n");
+    // Deliberate exceptional leak, not a context-cleanup/recovery promise.
+    // The reservation stays charged and the runtime's optional cache is poisoned.
+    (void)mDenseWeightCache.release();
+}
+
+ErrorCode ConvFpAIntBExecution::retireDenseWeightCache(bool finalRelease) {
+    if (!mDenseWeightCache) {
+        return NO_ERROR;
+    }
+    auto& cache = *mDenseWeightCache;
+    // Preserve a pre-existing CUDA error before any device selection/query.
+    const auto pending = cudaPeekAtLastError();
+    if (pending != cudaSuccess) {
+        cache.fail(pending);
+        const auto first = cache.firstCode;
+        abandonDenseWeightCache();
+        return first;
+    }
+    DenseCacheDeviceScope device(cache.owners.device);
+    if (device.status() != cudaSuccess) {
+        cache.fail(device.status());
+        const auto first = cache.firstCode;
+        abandonDenseWeightCache();
+        return first;
+    }
+    // Source Resource can also be read by FusedProj's grouped GEMV helpers,
+    // which bypass this Execution's onExecute and its submitted marker.
+    // Retire the source-owning bundle only after the owner legacy stream joins.
+    const auto completion = cudaStreamSynchronize(nullptr);
+    if (completion != cudaSuccess) {
+        cache.fail(completion);
+        const auto first = cache.firstCode;
+        // Any restore error is secondary to the failed completion.
+        (void)device.restore();
+        abandonDenseWeightCache();
+        return first;
+    }
+    // This helper never resets a legacy DYNAMIC Tensor: staticPool does not
+    // establish ownership of the Backend's child dynamic allocator.
+    mGemmAmpere.reset();
+    mDequantFilter = nullptr;
+    mNeedRuntimeDequant = false;
+    mDequantIsStatic = false;
+    cache.tensor.reset();
+    releaseDenseWeightCache(cache.owners, cache.bytes);
+    cache.bytes = 0;
+    cache.ready = false;
+    cache.submitted = false;
+    const auto first = cache.firstCode;
+    if (finalRelease) {
+        // All device-owning outer aliases and then the known STATIC owners are
+        // explicitly released while the owning device is still selected.
+        mResource.reset();
+        cache.source.reset();
+        cache.owners.staticPool.reset();
+        cache.owners.runtime.reset();
+        cache.owners.state.reset();
+    }
+    const auto restore = device.restore();
+    if (restore != cudaSuccess) {
+        if (!finalRelease) {
+            cache.fail(restore);
+        }
+        MNN_ERROR("Dense cache caller-device restore failed: %d\n", int(restore));
+        if (finalRelease) {
+            mDenseWeightCache.reset();
+        }
+        return first == NO_ERROR ? INVALID_VALUE : first;
+    }
+    if (finalRelease) {
+        mDenseWeightCache.reset();
+    }
+    return first;
+}
+
 ConvFpAIntBExecution::ConvFpAIntBExecution(Backend* backend, const MNN::Op* op, std::shared_ptr<Resource> res) : CutlassConvCommonExecution(backend) {
     mOp = op;
     mResource = res;
+    mValid = mResource && mResource->mValid;
     auto runtime = static_cast<CUDABackend*>(backend)->getCUDARuntime();
     mPrecisonLevel = static_cast<CUDABackend*>(backend)->getPrecision();
     mFp16Infer = (mPrecisonLevel == 2);
@@ -1608,11 +1840,11 @@ ConvFpAIntBExecution::ConvFpAIntBExecution(Backend* backend, const MNN::Op* op, 
 }
 
 ConvFpAIntBExecution::~ConvFpAIntBExecution() {
-    // DYNAMIC dequant buffers are managed by the memory planner (alloc+release in onResize)
-    // Only STATIC buffers need explicit release in destructor
-    if (mDequantFilterTensor && mDequantIsStatic) {
-        backend()->onReleaseBuffer(mDequantFilterTensor.get(), Backend::STATIC);
+    if (mDenseWeightCache) {
+        (void)retireDenseWeightCache(true);
     }
+    // Legacy DYNAMIC members keep their original live-Backend/planner contract.
+    // The opt-in expansion Tensor is exclusively owned by its bundle.
 }
 bool ConvFpAIntBExecution::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (!mValid) {
@@ -1628,6 +1860,20 @@ bool ConvFpAIntBExecution::onClone(Backend* bn, const Op* op, Execution** dst) {
 
 
 ErrorCode ConvFpAIntBExecution::onResize(const std::vector<Tensor*> &inputs, const std::vector<Tensor*> &outputs) {
+    if (!mValid) return OUT_OF_MEMORY;
+    const char* denseCacheEnv = std::getenv("MNN_CUDA_DENSE_WEIGHT_CACHE");
+    const bool denseCacheRequested = denseCacheEnv && std::strcmp(denseCacheEnv, "1") == 0;
+    // This is the first CUDA API in the new opt-in path.
+    if ((denseCacheRequested || mDenseWeightCache) && cudaPeekAtLastError() != cudaSuccess) {
+        return INVALID_VALUE;
+    }
+    if (mDenseWeightCache && mDenseWeightCache->firstCode != NO_ERROR) {
+        return mDenseWeightCache->firstCode;
+    }
+    if (mDenseWeightCache && mDenseWeightCache->source.get() != mResource.get()) {
+        // Resource replacement is not supported by this execution-local cache.
+        return INVALID_VALUE;
+    }
     auto runtime = static_cast<CUDABackend*>(backend())->getCUDARuntime();
     auto input = inputs[0], output = outputs[0];
     const int UNIT = PACK_NUMBER;
@@ -1691,20 +1937,215 @@ ErrorCode ConvFpAIntBExecution::onResize(const std::vector<Tensor*> &inputs, con
         pool->free(buffer);
     }
 
-    if (mDequantFilterTensor) {
-        if (mDequantIsStatic) {
-            backend()->onReleaseBuffer(mDequantFilterTensor.get(), Backend::STATIC);
+    const char* denseCacheLowEnv = std::getenv("MNN_CUDA_LOW_MEMORY_GEMM");
+    const bool cacheResourceEligible = denseCacheRequested &&
+        denseCacheLowEnv == nullptr && mFp16Infer && mResource->mPlainInt4 &&
+        mResource->mBackend == backend() && mResource->mSourceRuntime == runtime &&
+        mResource->mSourceDevice == runtime->device_id() && mResource->mSourcePrecision == 2 &&
+        mResource->mInputChannels == ic && mResource->mInputChannelsPadded == icp &&
+        mResource->mOutputChannels == oc && mResource->mOutputChannelsPadded == ocp;
+    const bool keepDenseCache = cacheResourceEligible && mDenseWeightCache &&
+        mDenseWeightCache->source.get() == mResource.get() && mDenseWeightCache->tensor &&
+        mDenseWeightCache->tensor->dimensions() == 2 &&
+        mDenseWeightCache->tensor->length(0) == ocp && mDenseWeightCache->tensor->length(1) == icp;
+    if (!keepDenseCache && mDenseWeightCache && mDenseWeightCache->tensor) {
+        const auto retired = retireDenseWeightCache(false);
+        if (retired != NO_ERROR) {
+            return retired;
         }
-        // DYNAMIC buffers were already released in previous onResize, no action needed
-        mDequantFilterTensor = nullptr;
     }
-    mDequantFilter = nullptr;
-    mNeedRuntimeDequant = false;
-    mDequantIsStatic = false;
+    // Only the legacy path uses this field, with its original DYNAMIC lifecycle.
+    mDequantFilterTensor.reset();
+    mDequantFilter = keepDenseCache
+        ? reinterpret_cast<void*>(mDenseWeightCache->tensor->deviceId()) : nullptr;
+    mNeedRuntimeDequant = keepDenseCache && !mDenseWeightCache->ready;
+    mDequantIsStatic = keepDenseCache;
+    // The cached weights survive resize, but the GEMM plan is bound to the previous tensor shape.
+    mGemmAmpere.reset();
+    mUseW4A16 = false;
+    mUseHalfGemvMetadata = false;
+
+    // These execution branches read packed weights directly. Avoid reserving a
+    // full FP16 weight matrix and CUTLASS workspace that they never consume.
+    const bool oneVectorPerBatch = input->height() == 1 && input->width() == 1 &&
+        output->height() == 1 && output->width() == 1 && input->batch() == output->batch();
+    const char* lowMemoryGemmEnv = std::getenv("MNN_CUDA_LOW_MEMORY_GEMM");
+    const bool lowMemoryGemm = lowMemoryGemmEnv ? lowMemoryGemmEnv[0] == '1' :
+        static_cast<CUDABackend*>(backend())->getMemoryMode() == BackendConfig::Memory_Low;
+    // Small expert batches need no persistent FP32 metadata copy in low-memory mode.
+    mUseHalfGemvMetadata = lowMemoryGemm && mFp16Infer &&
+        mResource->mIsWeightInt4 && mResource->mScale && mResource->mOffset &&
+        mIsConv1x1S1D1P0 && oneVectorPerBatch &&
+        int4GemvHalfMultiBatchSupported(input->batch(), ic, icp, oc, ocp, mResource->mNumQg);
+    const int directBatchLimit = mResource->mIsWeightInt4 ? 4 : 16;
+    if (mIsConv1x1S1D1P0 && oneVectorPerBatch && (mFp16Infer || mFp16Fp32MixInfer) &&
+        input->batch() > 0 && input->batch() <= directBatchLimit) {
+        return NO_ERROR;
+    }
+
+    // Bound the automatic prefill allocation and preserve an existing CUDA error
+    // before the architecture support query can return a fallback result.
+    const size_t dequantBytes = size_t(ocp) * size_t(icp) * sizeof(int16_t);
+    const char* ampereEnv = std::getenv("MNN_CUDA_PREFILL_AMPERE");
+    const char* smallCache = e > directBatchLimit && e < 128 && cacheResourceEligible && runtime->compute_capability() >= 80
+        ? std::getenv("MNN_CUDA_DENSE_WEIGHT_CACHE_SMALL") : nullptr;
+    const bool cacheSmallPrefill = smallCache && std::strcmp(smallCache, "1") == 0;
+    bool autoDensePrefill = lowMemoryGemmEnv == nullptr && lowMemoryGemm && !mIsTuned &&
+        mActivationType == 0 && mFp16Infer && mResource->mIsWeightInt4 &&
+        mResource->mScale && mResource->mOffset && mIsConv1x1S1D1P0 &&
+        oneVectorPerBatch && ic == icp && oc == ocp &&
+        (e >= 128 || cacheSmallPrefill) && e % 8 == 0 && runtime->compute_capability() >= 80 &&
+        dequantBytes >= size_t(4) * 1024 * 1024 && dequantBytes <= size_t(128) * 1024 * 1024 &&
+        (!ampereEnv || std::strcmp(ampereEnv, "0") != 0);
+    if (autoDensePrefill) {
+        if (cudaPeekAtLastError() != cudaSuccess) {
+            return INVALID_VALUE;
+        }
+        int activeDevice = -1;
+        if (cudaGetDevice(&activeDevice) != cudaSuccess) {
+            return INVALID_VALUE;
+        }
+        if (activeDevice != runtime->device_id()) {
+            autoDensePrefill = false;
+        } else {
+            size_t freeBytes = 0, totalBytes = 0;
+            if (cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess) {
+                return INVALID_VALUE;
+            }
+            autoDensePrefill = totalBytes > 0 && freeBytes >= totalBytes / 3 && freeBytes >= 4 * dequantBytes;
+        }
+    }
+
+    // Read packed weights in the GEMM to avoid retaining a full FP16 expert matrix.
+    if (lowMemoryGemm && mActivationType == 0 && mFp16Infer &&
+        mResource->mIsWeightInt4 && mResource->mScale && mResource->mOffset &&
+        mIsConv1x1S1D1P0 && oneVectorPerBatch && ic == icp && oc == ocp &&
+        w4a16Supported(runtime->compute_capability(), e, oc, ic, mResource->mNumQg)) {
+        // Try bounded F16 dequant + FP32 accumulation for large prefill only.
+        if (autoDensePrefill) {
+            bool useDenseCache = keepDenseCache;
+            if (cacheResourceEligible && !useDenseCache) {
+                DenseWeightCacheOwners owners;
+                if (mDenseWeightCache) {
+                    owners = mDenseWeightCache->owners;
+                } else if (!static_cast<CUDABackend*>(backend())->retainDenseWeightCacheOwners(&owners)) {
+                    return INVALID_VALUE;
+                }
+                size_t freeBytes = 0, totalBytes = 0;
+                // Preserve errors before allocation or CUTLASS initialization.
+                if (cudaPeekAtLastError() != cudaSuccess ||
+                    cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess) {
+                    return INVALID_VALUE;
+                }
+                const size_t cacheBytes = UP_DIV(dequantBytes, size_t(MNN_MEMORY_ALIGN_DEFAULT)) *
+                    size_t(MNN_MEMORY_ALIGN_DEFAULT);
+                const auto admission = reserveDenseWeightCache(owners, cacheBytes, freeBytes, totalBytes);
+                if (admission == DenseWeightCacheAdmission::InvalidConfiguration) {
+                    MNN_ERROR("Invalid MNN_CUDA_DENSE_WEIGHT_CACHE_MB configuration\n");
+                    return INVALID_VALUE;
+                }
+                if (admission == DenseWeightCacheAdmission::Poisoned) {
+                    return INVALID_VALUE;
+                }
+                if (admission == DenseWeightCacheAdmission::Reserved) {
+                    if (!mDenseWeightCache) {
+                        mDenseWeightCache.reset(new DenseWeightCacheBundle);
+                        mDenseWeightCache->owners = std::move(owners);
+                        mDenseWeightCache->source = mResource;
+                    }
+                    auto& cache = *mDenseWeightCache;
+                    cache.bytes = cacheBytes;
+                    cache.tensor.reset(Tensor::createDevice<int16_t>({ocp, icp}));
+                    if (!backend()->onAcquireBuffer(cache.tensor.get(), Backend::STATIC)) {
+                        const auto error = cudaPeekAtLastError();
+                        const auto code = error == cudaSuccess || error == cudaErrorMemoryAllocation
+                            ? OUT_OF_MEMORY : INVALID_VALUE;
+                        cache.fail(error, code);
+                        return code;
+                    }
+                    mDequantFilter = reinterpret_cast<void*>(cache.tensor->deviceId());
+                    mDequantIsStatic = true;
+                    mNeedRuntimeDequant = true;
+                    useDenseCache = true;
+                }
+                // CPU policy/budget decline reaches the unchanged prequeue path.
+            }
+            if (useDenseCache) {
+                auto& cache = *mDenseWeightCache;
+                if (denseWeightCachePoisoned(cache.owners)) {
+                    return INVALID_VALUE;
+                }
+                const auto pending = cudaPeekAtLastError();
+                if (pending != cudaSuccess) {
+                    return INVALID_VALUE;
+                }
+                std::unique_ptr<GemmAmpere> gemm(new GemmAmpere);
+                cache.submitted = true;
+                if (!gemm->initialize(reinterpret_cast<const void*>(input->deviceId()), mDequantFilter,
+                                      mResource->mBias, reinterpret_cast<void*>(output->deviceId()),
+                                      e, ocp, icp)) {
+                    // GemmAmpere's bool API does not expose a consumed internal CUDA
+                    // status. Preserve "initialize failed", never invent its code.
+                    cache.fail(cudaPeekAtLastError());
+                    return INVALID_VALUE;
+                }
+                const auto initialized = cudaPeekAtLastError();
+                if (initialized != cudaSuccess) {
+                    cache.fail(initialized);
+                    return INVALID_VALUE;
+                }
+                mFilterAddr = mDequantFilter;
+                mBiasAddr = mResource->mBias;
+                mBackendPtr = mResource->mBackend;
+                mGpuComputeCap = runtime->compute_capability();
+                mGemmAmpere = std::move(gemm);
+                return NO_ERROR;
+            }
+            // A small prefill cannot amortize a fresh expansion on every forward.
+            if (cacheSmallPrefill) {
+                mUseW4A16 = true;
+                return NO_ERROR;
+            }
+            std::unique_ptr<Tensor> dequant(Tensor::createDevice<int16_t>({ocp, icp}));
+            if (backend()->onAcquireBuffer(dequant.get(), Backend::DYNAMIC)) {
+                std::unique_ptr<GemmAmpere> gemm(new GemmAmpere);
+                void* filter = reinterpret_cast<void*>(dequant->deviceId());
+                if (gemm->initialize(reinterpret_cast<const void*>(input->deviceId()), filter, mResource->mBias,
+                                     reinterpret_cast<void*>(output->deviceId()), e, ocp, icp)) {
+                    mDequantFilterTensor = std::move(dequant);
+                    mDequantFilter = filter;
+                    mFilterAddr = filter;
+                    mBiasAddr = mResource->mBias;
+                    mBackendPtr = mResource->mBackend;
+                    mNeedRuntimeDequant = true;
+                    mGpuComputeCap = runtime->compute_capability();
+                    mGemmAmpere = std::move(gemm);
+                    // The weight allocation remains live throughout GEMM initialization.
+                    backend()->onReleaseBuffer(mDequantFilterTensor.get(), Backend::DYNAMIC);
+                    return NO_ERROR;
+                }
+                backend()->onReleaseBuffer(dequant.get(), Backend::DYNAMIC);
+                // Initialization errors are not allocation fallback conditions.
+                if (cudaPeekAtLastError() != cudaSuccess) {
+                    return INVALID_VALUE;
+                }
+            } else {
+                // Only this attempted allocation can produce a recoverable OOM.
+                const auto error = cudaPeekAtLastError();
+                if (error == cudaErrorMemoryAllocation) {
+                    cudaGetLastError();
+                } else if (error != cudaSuccess) {
+                    return INVALID_VALUE;
+                }
+            }
+        }
+        mUseW4A16 = true;
+        return NO_ERROR;
+    }
 
     // Weight dequantization: use DYNAMIC buffer with runtime dequant in onExecute.
-    // DYNAMIC buffers are shared across all Conv layers (only one active at a time),
-    // saving massive GPU memory vs STATIC (which would need ~30GB for 27B models).
+    // DYNAMIC buffers can be reused within a backend; independent expert modules
+    // retain their own backend arenas.
     if (!mFp32Infer) {
         if (mIsConv1x1S1D1P0) {
             std::vector<int> dequantShape = {mGemmInfo.elhPad[2], mGemmInfo.elhPad[1]}; // Shape: [oc_p, ic_p]
@@ -1713,8 +2154,9 @@ ErrorCode ConvFpAIntBExecution::onResize(const std::vector<Tensor*> &inputs, con
             } else {
                 mDequantFilterTensor.reset(Tensor::createDevice<float>(dequantShape));
             }
-            backend()->onAcquireBuffer(mDequantFilterTensor.get(), Backend::DYNAMIC);
-            backend()->onReleaseBuffer(mDequantFilterTensor.get(), Backend::DYNAMIC);
+            if (!backend()->onAcquireBuffer(mDequantFilterTensor.get(), Backend::DYNAMIC)) {
+                return OUT_OF_MEMORY;
+            }
             mNeedRuntimeDequant = true;
             mDequantIsStatic = false;
 
@@ -1723,23 +2165,150 @@ ErrorCode ConvFpAIntBExecution::onResize(const std::vector<Tensor*> &inputs, con
             mDequantFilter = (void*)mDequantFilterTensor->buffer().device;
             mFilterAddr = mDequantFilter;
 
+            ErrorCode code = NO_ERROR;
             if (mFp32Infer) {
-                return callCutlassGemmCudaCoreFloat32(inputs, outputs);
+                code = callCutlassGemmCudaCoreFloat32(inputs, outputs);
+            } else {
+                mGpuComputeCap = static_cast<CUDABackend*>(backend())->getCUDARuntime()->compute_capability();
+                if (mGpuComputeCap < 70) {
+                    code = callCutlassGemmCudaCoreFloat16(inputs, outputs);
+                } else if (mGpuComputeCap < 75) {
+                    code = callCutlassGemmTensorCore884(inputs, outputs);
+                } else {
+                    code = callCutlassGemmTensorCore(inputs, outputs);
+                }
             }
-            mGpuComputeCap = static_cast<CUDABackend*>(backend())->getCUDARuntime()->compute_capability();
-            if (mGpuComputeCap < 70) {
-                return callCutlassGemmCudaCoreFloat16(inputs, outputs);
-            } else if (mGpuComputeCap < 75) {
-                return callCutlassGemmTensorCore884(inputs, outputs);
-            }
-            return callCutlassGemmTensorCore(inputs, outputs);
+            // GEMM scratch is live alongside the dequantized weights during execution.
+            backend()->onReleaseBuffer(mDequantFilterTensor.get(), Backend::DYNAMIC);
+            return code;
         }
     }
 
     return NO_ERROR;
 }
 
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+bool ConvFpAIntBExecution::hasCachedDenseProjection(int rows, int columns, int depth) const {
+    return mValid && mIsConv1x1S1D1P0 && mActivationType == 0 && mFp16Infer && mGemmAmpere && mDequantIsStatic &&
+           mGemmInfo.elh[0] == rows && mGemmInfo.elh[1] == depth && mGemmInfo.elh[2] == columns &&
+           mGemmInfo.elhPad[1] == depth && mGemmInfo.elhPad[2] == columns && mDenseWeightCache &&
+           mDenseWeightCache->tensor && mResource && mResource->mIsWeightInt4 && mResource->mBias;
+}
+
+ErrorCode ConvFpAIntBExecution::runCachedProjections(ConvFpAIntBExecution* const members[], int count, const void* input,
+                                                      void* const outputs[], const void* siluTable, bool& executed) {
+    executed = false;
+    DenseProjection projections[3] = {};
+    for (int i = 0; i < count; ++i) {
+        const auto& member = *members[i];
+        const auto& cache = *member.mDenseWeightCache;
+        if (cache.firstCode != NO_ERROR) return cache.firstCode;
+        if (denseWeightCachePoisoned(cache.owners)) return INVALID_VALUE;
+        if (!cache.ready) return NO_ERROR;
+        projections[i] = {member.mDequantFilter, member.mResource->mBias, outputs[i], member.mGemmInfo.elh[2]};
+    }
+    if (cudaPeekAtLastError() != cudaSuccess) return INVALID_VALUE;
+    for (int i = 0; i < count; ++i) members[i]->mDenseWeightCache->submitted = true;
+    executed = true;
+    const int rows = members[0]->mGemmInfo.elh[0], depth = members[0]->mGemmInfo.elh[1];
+    const bool ok = siluTable
+        ? runDenseGateUp(input, projections[0].weight, projections[0].bias, projections[1].weight, projections[1].bias,
+                         siluTable, outputs[0], rows, projections[0].columns, depth, nullptr)
+        : runDenseQkv(input, projections, rows, depth, nullptr);
+    const auto error = cudaPeekAtLastError();
+    if (!ok || error != cudaSuccess) {
+        for (int i = 0; i < count; ++i) members[i]->mDenseWeightCache->fail(error);
+        return INVALID_VALUE;
+    }
+    return NO_ERROR;
+}
+#endif
+
+bool ConvFpAIntBExecution::getW4A16Projection(int rows, int columns, int depth, W4A16Projection& projection) const {
+    if (!mUseW4A16 || mDenseWeightCache || !mValid || mActivationType != 0 || !mResource ||
+        mGemmInfo.elh[0] != rows || mGemmInfo.elh[1] != depth || mGemmInfo.elh[2] != columns ||
+        mGemmInfo.elhPad[1] != depth || mGemmInfo.elhPad[2] != columns || mResource->mNumQg != depth / 64) {
+        return false;
+    }
+    projection = {static_cast<const uint8_t*>(mResource->mFilter), static_cast<const half*>(mResource->mScale),
+                  static_cast<const half*>(mResource->mOffset), static_cast<const half*>(mResource->mBias)};
+    return projection.weights && projection.scales && projection.offsets && projection.bias &&
+           ((reinterpret_cast<uintptr_t>(projection.weights) | reinterpret_cast<uintptr_t>(projection.bias)) & 3) == 0;
+}
+
+bool ConvFpAIntBExecution::getInt4Gemv(const Tensor* input, const Tensor* output, Int4Gemv& args) const {
+    if (!mValid || !mResource || !mResource->mIsWeightInt4 || !mIsConv1x1S1D1P0 ||
+        (!mFp16Infer && !mFp16Fp32MixInfer) || mGemmInfo.elh[0] != 1 ||
+        input->batch() != 1 || input->height() != 1 || input->width() != 1) {
+        return false;
+    }
+    const int ic = mGemmInfo.elh[1], oc = mGemmInfo.elh[2], numQg = mResource->mNumQg;
+    if (ic <= 0 || oc <= 0 || ic % 8 || oc % 8 || numQg <= 0 || ic % numQg || (ic / numQg) % 8) {
+        return false;
+    }
+    args = {reinterpret_cast<const void*>(input->deviceId()), static_cast<const uint8_t*>(mResource->mFilter),
+            nullptr, mResource->mBias, reinterpret_cast<void*>(output->deviceId()),
+            ic, mGemmInfo.elhPad[1], oc, mGemmInfo.elhPad[2], numQg,
+            mActivationType ? 0.0f : -FLT_MAX, mActivationType == 2 ? 6.0f : FLT_MAX,
+            mFp16Infer ? mResource->mScale : nullptr, mFp16Infer ? mResource->mOffset : nullptr};
+    return args.input && args.output && args.filter && args.bias;
+}
+
+ErrorCode ConvFpAIntBExecution::prepareInt4GemvParams(Int4Gemv& args) const {
+    if (!mValid || !mResource) return OUT_OF_MEMORY;
+    float2* params = nullptr;
+    const auto error = mResource->ensureGemvParams(params);
+    args.params = params;
+    return error;
+}
+
+ErrorCode ConvFpAIntBExecution::runInt4GemvGroup(const Int4Gemv* args, int count, bool fp16) {
+    if (!args || count < 2 || count > 4) {
+        return NOT_SUPPORT;
+    }
+    if (count >= 3 && launchInt4GemvTunedGroup(args, count, fp16)) {
+        return cudaPeekAtLastError() == cudaSuccess ? NO_ERROR : INVALID_VALUE;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (!args[i].params) {
+            return NOT_SUPPORT;
+        }
+    }
+    Int4GemvGroup group = {};
+    group.count = count;
+    int blocks = 0;
+    for (int i = 0; i < count; ++i) {
+        group.banks[i] = args[i];
+        blocks += UP_DIV(args[i].oc, 4);
+    }
+    if (fp16) {
+        GEMV_FpAInt4B_Grouped<half><<<blocks, 128>>>(group);
+    } else {
+        GEMV_FpAInt4B_Grouped<float><<<blocks, 128>>>(group);
+    }
+    return cudaPeekAtLastError() == cudaSuccess ? NO_ERROR : INVALID_VALUE;
+}
+
+bool ConvFpAIntBExecution::tryRunInt4GemvGateUp(const Int4Gemv* args, void* output, bool fp16, int sm) {
+    return launchInt4GemvTunedGateUp(args, static_cast<half*>(output), fp16, sm);
+}
+
 ErrorCode ConvFpAIntBExecution::onExecute(const std::vector<Tensor*> &inputs, const std::vector<Tensor*> &outputs) {
+    if (!mValid) return OUT_OF_MEMORY;
+    if (mDenseWeightCache) {
+        // Earliest CUDA API; no stale error is cleared by a new launch.
+        if (cudaPeekAtLastError() != cudaSuccess) {
+            return INVALID_VALUE;
+        }
+        if (mDenseWeightCache->firstCode != NO_ERROR) {
+            return mDenseWeightCache->firstCode;
+        }
+        if (denseWeightCachePoisoned(mDenseWeightCache->owners)) {
+            return INVALID_VALUE;
+        }
+        // B1 reads the original packed Resource. Keep that source alive too.
+        mDenseWeightCache->submitted = true;
+    }
     MNN_ASSERT(inputs.size() == 1);
     MNN_ASSERT(outputs.size() == 1);
     auto input = inputs[0];
@@ -1794,8 +2363,15 @@ ErrorCode ConvFpAIntBExecution::onExecute(const std::vector<Tensor*> &inputs, co
 
     const int batch = inputs[0]->batch();
 
-    // Weight dequantization now happens once in onResize (STATIC buffer).
-    // GEMV path (batch <= 4) reads packed INT4 weights directly.
+    if (mUseW4A16) {
+        const auto error = gemmW4A16(runtime->compute_capability(), input_addr, static_cast<const uint8_t*>(filter_addr),
+                                     mResource->mScale, mResource->mOffset, bias_addr, output_addr, batch, oc, ic,
+                                     minV, maxV, static_cast<CUDABackend*>(backend())->sharedWorkspace());
+        return error == cudaSuccess ? NO_ERROR : INVALID_VALUE;
+    }
+
+    // Small-batch GEMV reads packed weights directly. W4A16 prefill performs
+    // runtime dequantization into memory-planned DYNAMIC storage.
 
 
     if(mResource->mIsWeightInt4) {
@@ -1823,8 +2399,27 @@ ErrorCode ConvFpAIntBExecution::onExecute(const std::vector<Tensor*> &inputs, co
                 }
             } else {
                 if (batch <= 4) {
+                    if (batch == 1 && mFp16Infer) {
+                        Int4Gemv args = {};
+                        if (getInt4Gemv(input, output, args) && launchInt4GemvTuned(args, true, runtime->compute_capability())) {
+                            return cudaPeekAtLastError() == cudaSuccess ? NO_ERROR : INVALID_VALUE;
+                        }
+                    }
                     const int num_qg = (mResource->mQuanC > 0) ? (mResource->mQuanC / oc) : 1;
-                    if (mResource->mGemvParams) {
+                    if (mUseHalfGemvMetadata) {
+                        const auto error = launchInt4GemvHalfMultiBatch(
+                            static_cast<const half*>(input_addr), static_cast<const uint8_t*>(mResource->mFilter),
+                            static_cast<const half*>(mResource->mScale), static_cast<const half*>(mResource->mOffset),
+                            static_cast<const half*>(bias_addr), static_cast<half*>(output_addr), maxV, minV,
+                            batch, ic, icp, oc, ocp, num_qg);
+                        return error == cudaSuccess ? NO_ERROR : INVALID_VALUE;
+                    }
+                    float2* gemvParams = nullptr;
+                    const auto paramsError = mResource->ensureGemvParams(gemvParams);
+                    if (paramsError != NO_ERROR) {
+                        return paramsError;
+                    }
+                    if (gemvParams) {
                         constexpr int V14_OC = 4;
                         if (batch > 1) {
                             // V14_MB: One block processes ALL batch elements, weights loaded once
@@ -1833,13 +2428,13 @@ ErrorCode ConvFpAIntBExecution::onExecute(const std::vector<Tensor*> &inputs, co
                             if (mFp16Infer) {
                                 GEMV_FpAInt4B_V14_MB<half, V14_OC, 4><<<mb_grid, mb_block>>>(
                                     (const half*)input_addr, (const uint8_t*)mResource->mFilter,
-                                    mResource->mGemvParams,
+                                    gemvParams,
                                     (const half*)bias_addr, (half*)output_addr,
                                     maxV, minV, batch, ic, icp, oc, ocp, num_qg);
                             } else if (mFp16Fp32MixInfer) {
                                 GEMV_FpAInt4B_V14_MB<float, V14_OC, 4><<<mb_grid, mb_block>>>(
                                     (const float*)input_addr, (const uint8_t*)mResource->mFilter,
-                                    mResource->mGemvParams,
+                                    gemvParams,
                                     (const float*)bias_addr, (float*)output_addr,
                                     maxV, minV, batch, ic, icp, oc, ocp, num_qg);
                             }
@@ -1850,13 +2445,13 @@ ErrorCode ConvFpAIntBExecution::onExecute(const std::vector<Tensor*> &inputs, co
                             if (mFp16Infer) {
                                 GEMV_FpAInt4B_V14<half, V14_OC><<<v14_grid, v14_block>>>(
                                     (const half*)input_addr, (const uint8_t*)mResource->mFilter,
-                                    mResource->mGemvParams,
+                                    gemvParams,
                                     (const half*)bias_addr, (half*)output_addr,
                                     maxV, minV, batch, ic, icp, oc, ocp, num_qg);
                             } else if (mFp16Fp32MixInfer) {
                                 GEMV_FpAInt4B_V14<float, V14_OC><<<v14_grid, v14_block>>>(
                                     (const float*)input_addr, (const uint8_t*)mResource->mFilter,
-                                    mResource->mGemvParams,
+                                    gemvParams,
                                     (const float*)bias_addr, (float*)output_addr,
                                     maxV, minV, batch, ic, icp, oc, ocp, num_qg);
                             }
@@ -1915,12 +2510,41 @@ ErrorCode ConvFpAIntBExecution::onExecute(const std::vector<Tensor*> &inputs, co
                                     oc, ic, icp, mResource->mQuanC);
                             }
                         }
+                        if (mDequantIsStatic) {
+                            // Publish ready only after the original dequantization has
+                            // actually completed. B1 execution never changes this state.
+                            const auto launch = cudaPeekAtLastError();
+                            if (launch != cudaSuccess) {
+                                mDenseWeightCache->fail(launch);
+                                return INVALID_VALUE;
+                            }
+                            const auto completion = cudaStreamSynchronize(nullptr);
+                            if (completion != cudaSuccess) {
+                                mDenseWeightCache->fail(completion);
+                                return INVALID_VALUE;
+                            }
+                            mDenseWeightCache->ready = true;
+                            mDenseWeightCache->submitted = false;
+                            mNeedRuntimeDequant = false;
+                            // The following GEMM reads the ready cache and source bias.
+                            mDenseWeightCache->submitted = true;
+                        }
                     }
                     if (mFp16Fp32MixInfer) {
                         size_t maxCount = mGemmInfo.elh[0] * mGemmInfo.elhPad[1];
                         callFloat2Half(input_addr, mIm2ColBuffer, maxCount, runtime);
                     }
-                    runCutlassGemmFunc();
+                    auto code = runCutlassGemmFunc();
+                    if (mDequantIsStatic) {
+                        const auto launch = cudaPeekAtLastError();
+                        if (code != NO_ERROR || launch != cudaSuccess) {
+                            mDenseWeightCache->fail(launch, code == NO_ERROR ? INVALID_VALUE : code);
+                            return code == NO_ERROR ? INVALID_VALUE : code;
+                        }
+                    }
+                    if (code != NO_ERROR) {
+                        return code;
+                    }
                 }
             }
         } else {
@@ -1996,7 +2620,10 @@ ErrorCode ConvFpAIntBExecution::onExecute(const std::vector<Tensor*> &inputs, co
                         size_t maxCount = mGemmInfo.elh[0] * mGemmInfo.elhPad[1];
                         callFloat2Half(input_addr, mIm2ColBuffer, maxCount, runtime);
                     }
-                    runCutlassGemmFunc();
+                    auto code = runCutlassGemmFunc();
+                    if (code != NO_ERROR) {
+                        return code;
+                    }
                 }
             }
         } else {

@@ -97,6 +97,11 @@ private:
     float* mSplitKOutputPtr = nullptr;   // [parallel_blocks, batch*num_head, head_dim]
     float* mSplitKMetaPtr = nullptr;     // [parallel_blocks, batch*num_head, 2] (max, sum)
     int mMaxParallelBlocks = 0;
+    std::shared_ptr<Tensor> mDecodeOutput;
+    std::shared_ptr<Tensor> mDecodeMeta;
+    std::shared_ptr<Tensor> mPrefillOutput;
+    std::shared_ptr<Tensor> mPrefillFiniteKV;
+    std::shared_ptr<Tensor> mPrefillRowLast; // Exact half-P suffix bounds for the measured early 2K piece.
 };
 #endif // MNN_SUPPORT_TRANSFORMER_FUSE
 

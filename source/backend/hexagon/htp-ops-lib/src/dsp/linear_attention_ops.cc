@@ -1320,11 +1320,16 @@ static void la_hmx_phase_a(const la_args_t *a, la_hmx_head_t *H, int c) {
   la_hmx_row_sumsq(H->Kn, dk, nvk, H->kk);
   la_hmx_row_sumsq(H->Qn, dk, nvk, H->qq);
   {
-    HVX_Vector     nk_v = la_rsqrt_v(la_add(vmem(H->kk), la_splat(1e-6f)));
-    HVX_Vector     nq_v = la_mul(la_rsqrt_v(la_add(vmem(H->qq), la_splat(1e-6f))), la_splat(qScale));
-    HVX_VectorPred qn   = Q6_Q_vsetq_R(n * 4);
-    vmem(H->nk)         = Q6_V_vmux_QVV(qn, nk_v, la_splat(1.0f));
-    vmem(H->nq)         = Q6_V_vmux_QVV(qn, nq_v, la_splat(qScale));
+    HVX_Vector nk_v = la_rsqrt_v(la_add(vmem(H->kk), la_splat(1e-6f)));
+    HVX_Vector nq_v = la_mul(la_rsqrt_v(la_add(vmem(H->qq), la_splat(1e-6f))), la_splat(qScale));
+    if (n < C) {
+      // Q6_Q_vsetq_R wraps mod 128: n == 32 (128 bytes) would produce an all-zero predicate.
+      HVX_VectorPred qn = Q6_Q_vsetq_R(n * 4);
+      nk_v              = Q6_V_vmux_QVV(qn, nk_v, la_splat(1.0f));
+      nq_v              = Q6_V_vmux_QVV(qn, nq_v, la_splat(qScale));
+    }
+    vmem(H->nk) = nk_v;
+    vmem(H->nq) = nq_v;
   }
   LA_FENCE();
   for (int t = 0; t < n; ++t) {
@@ -2135,9 +2140,13 @@ static void la_grn_unit(const la_grn_args_t *g, int u, int next) {
   }
   // vectorized 1/sqrt over the n means (was per-token scalar sqrtf)
   for (int i0 = 0; i0 < n; i0 += 32) {
-    HVX_VectorPred q = Q6_Q_vsetq_R((n - i0 < 32 ? n - i0 : 32) * 4);
-    HVX_Vector     x = vmemu(inv + i0);
-    vmemu(inv + i0)  = Q6_V_vmux_QVV(q, la_rsqrt_v(x), la_splat(1.0f));
+    const int  cnt = n - i0 < 32 ? n - i0 : 32;
+    HVX_Vector r   = la_rsqrt_v(vmemu(inv + i0));
+    if (cnt < 32) {
+      // Q6_Q_vsetq_R wraps mod 128: cnt == 32 (128 bytes) would produce an all-zero predicate.
+      r = Q6_V_vmux_QVV(Q6_Q_vsetq_R(cnt * 4), r, la_splat(1.0f));
+    }
+    vmemu(inv + i0) = r;
   }
   for (int cb = 0; cb < nb; ++cb) {
     if (cb + 1 < nb) {

@@ -1,5 +1,20 @@
 #include "attention_private.hpp"
 
+// Sub-phases of the sync-attention inner loop (qo_len > 1 path), dumped into profile[186..190]
+// (diagnostic, off by default; mirrors HTP_ATTN_PHASE_PROFILE in attention_entry.cc):
+// [0]=Q pack, [1]=QK HMX matmul, [2]=softmax, [3]=PV HMX matmul, [4]=output scatter.
+#ifndef HTP_ATTN_PHASE_PROFILE
+#  define HTP_ATTN_PHASE_PROFILE 0
+#endif
+unsigned long long g_attn_sync_us[8];
+#if HTP_ATTN_PHASE_PROFILE
+#  define AS_T0()              HAP_perf_get_time_us()
+#  define AS_ADD(index, start) __atomic_fetch_add(&g_attn_sync_us[(index)], HAP_perf_get_time_us() - (start), __ATOMIC_RELAXED)
+#else
+#  define AS_T0()              0ULL
+#  define AS_ADD(index, start) ((void)(start))
+#endif
+
 static inline void sync_attention_add_mask_fp16(float* row_scores, const __fp16* mask_ptr, int len) {
   for (int i = 0; i < len; ++i) {
     row_scores[i] += (float)mask_ptr[i];
@@ -412,7 +427,7 @@ static inline void sync_attention_run_causal_qk_block(const SyncAttentionTaskSta
                                   q_rows, state->head_dim, block_valid_end_padded, state->K_dim_padded,
                                   state->qo_stride, ATTN_HMX_OUT_LINEAR_FP32_SCALED, state->scale,
                                   ATTN_HMX_WEIGHT_LAYOUT_K_BLOCK256, h_kv, state->n_kv_heads,
-                                  state->N_padded, q_begin);
+                                  state->N_padded, q_begin, state->kernel_vtcm_base);
   }
 }
 
@@ -444,7 +459,7 @@ static inline void sync_attention_run_causal_sv_block(const SyncAttentionTaskSta
                                   q_rows, block_valid_end, state->K_dim_padded, state->N_padded,
                                   state->N_padded, ATTN_HMX_OUT_PACKED_FP16, 1.0f,
                                   ATTN_HMX_WEIGHT_LAYOUT_V_BLOCK256, h_kv, state->n_kv_heads,
-                                  output_stride, output_row_offset);
+                                  output_stride, output_row_offset, state->kernel_vtcm_base);
   }
 }
 
@@ -463,6 +478,12 @@ static void sync_attention_process_head(const SyncAttentionTaskState* state, int
   __fp16* linear_S = NULL;
   __fp16* temp_O = NULL;
   sync_attention_workspace_offsets(state, worker_workspace, state->qo_len, &scores, &linear_S, &temp_O);
+  // Scores go to VTCM when sync_attention_try_vtcm_workspace could place them there, so neither the QK
+  // store nor the softmax reads reach DDR. linear_S stays in DDR on purpose: this path's SV matmul DMAs
+  // its activation, and only the grouped-causal pages branches can transform straight out of VTCM.
+  if (state->scores_vtcm != NULL) {
+    scores = (float*)(state->scores_vtcm + (size_t)worker_index * state->scores_vtcm_stride);
+  }
   __fp16* head_O = state->O + (size_t)head_id * (state->head_dim / 64) * state->qo_total_len * 64;
 
   if (state->mask_stride < 0) {
@@ -492,32 +513,43 @@ static void sync_attention_process_head(const SyncAttentionTaskState* state, int
     return;
   }
 
+  unsigned long long _as = AS_T0();
   if (state->page_count > 0) {
     sync_attention_run_page_qk(state, scores, state->Q + head_id * state->head_dim, state->qo_len, state->qo_stride,
                                0, h_kv, state->N);
   } else {
     run_locked_attn_hmx_matmul((uint8_t*)scores, (uint8_t*)(state->Q + head_id * state->head_dim), (uint8_t*)state->pastK,
                                state->qo_len, state->head_dim, state->N_padded, state->K_dim_padded, state->qo_stride,
-                               ATTN_HMX_OUT_LINEAR_FP32_SCALED, state->scale, ATTN_HMX_WEIGHT_LAYOUT_K_BLOCK256, h_kv,
-                               state->n_kv_heads);
+                               state->scores_fp16 ? ATTN_HMX_OUT_LINEAR_FP16_SCALED : ATTN_HMX_OUT_LINEAR_FP32_SCALED,
+                               state->scale, ATTN_HMX_WEIGHT_LAYOUT_K_BLOCK256, h_kv,
+                               state->n_kv_heads, state->kernel_vtcm_base);
   }
+  AS_ADD(1, _as);
 
   int maskStartPos = sync_attention_mask_start_pos(state);
 
+  _as = AS_T0();
+  const __fp16* scores16 = (const __fp16*)scores;
   for (int q_i = 0; q_i < state->qo_len; ++q_i) {
     float* row_scores = &scores[q_i * state->N_padded];
     __fp16* row_s = linear_S + (size_t)q_i * state->N_padded;
     int validN = state->N;
-    if (state->mask != NULL && state->mask_stride > 0) {
+    if (state->mask != NULL && state->mask_stride > 0 && !state->mask_zero) {
       const float* m_ptr = state->mask + (size_t)q_i * state->mask_stride;
       sync_attention_add_mask(row_scores, m_ptr, state->N, maskStartPos);
     }
-    sync_attention_softmax_row(row_s, row_scores, validN);
+    if (state->scores_fp16) {
+      sync_attention_softmax_row_fp16(row_s, scores16 + (size_t)q_i * state->N_padded, validN);
+    } else {
+      sync_attention_softmax_row(row_s, row_scores, validN);
+    }
     if (validN < state->N) {
       sync_attention_zero_fp16(row_s + validN, state->N - validN);
     }
   }
+  AS_ADD(2, _as);
 
+  _as = AS_T0();
   if (state->page_count > 0) {
     sync_attention_run_page_sv(state, head_O, temp_O, linear_S, state->qo_len, state->qo_total_len, state->q_offset,
                                h_kv, state->N);
@@ -525,8 +557,10 @@ static void sync_attention_process_head(const SyncAttentionTaskState* state, int
     run_locked_attn_hmx_matmul_ex((uint8_t*)head_O, (uint8_t*)linear_S, (uint8_t*)state->pastV, state->qo_len,
                                   state->N, state->K_dim_padded, state->N_padded, state->N_padded,
                                   ATTN_HMX_OUT_PACKED_FP16, 1.0f, ATTN_HMX_WEIGHT_LAYOUT_V_BLOCK256, h_kv,
-                                  state->n_kv_heads, state->qo_total_len, state->q_offset);
+                                  state->n_kv_heads, state->qo_total_len, state->q_offset,
+                                  state->kernel_vtcm_base);
   }
+  AS_ADD(3, _as);
 }
 
 static inline int sync_attention_decode_group_q_rows(const SyncAttentionTaskState* state) {
@@ -619,6 +653,7 @@ static void sync_attention_process_decode_group(const SyncAttentionTaskState *st
       int rows = q_count * group_heads;
       int block_valid_end = sync_attention_causal_valid_end(state, q_base + q_count);
 
+      unsigned long long _as = AS_T0();
       for (int q = 0; q < q_count; ++q) {
         for (int h = 0; h < group_heads; ++h) {
           const __fp16* src = state->Q + (size_t)(q_base + q) * state->qo_stride + (head_base + h) * state->head_dim;
@@ -628,7 +663,9 @@ static void sync_attention_process_decode_group(const SyncAttentionTaskState *st
           }
         }
       }
+      AS_ADD(0, _as);
 
+      _as = AS_T0();
       if (state->page_count > 0) {
         sync_attention_run_page_qk(state, scores, packed_Q, rows, state->head_dim, 0, kv_head, block_valid_end);
       } else {
@@ -636,8 +673,10 @@ static void sync_attention_process_decode_group(const SyncAttentionTaskState *st
         run_locked_attn_hmx_matmul((uint8_t*)scores, (uint8_t*)packed_Q, (uint8_t*)state->pastK,
                                    rows, state->head_dim, block_valid_end_padded, state->K_dim_padded, state->head_dim,
                                    ATTN_HMX_OUT_LINEAR_FP32_SCALED, state->scale, ATTN_HMX_WEIGHT_LAYOUT_K_BLOCK256,
-                                   kv_head, state->n_kv_heads);
+                                   kv_head, state->n_kv_heads, state->kernel_vtcm_base);
       }
+      AS_ADD(1, _as);
+      _as = AS_T0();
 
       __fp16 *scores16 = (__fp16 *) scores;  // ATTN_SCORES_FP16: scores buffer reused as fp16 (lower half)
       if (state->scores_tile) {
@@ -671,9 +710,11 @@ static void sync_attention_process_decode_group(const SyncAttentionTaskState *st
         }
       }
 
+      AS_ADD(2, _as);
       // Cannot alias `scores` on the tile path: that is P now, and the SV matmul reads it throughout.
       // temp_O is exactly rows * head_dim_padded, and the all-page fusion the tile layout forces does
       // not use it for anything else.
+      _as = AS_T0();
       __fp16 *packed_O = state->scores_tile ? temp_O : (__fp16 *) scores;
       if (state->page_count > 0) {
         sync_attention_run_page_sv(state, packed_O, temp_O, linear_S, rows, rows, 0, kv_head, block_valid_end);
@@ -681,8 +722,10 @@ static void sync_attention_process_decode_group(const SyncAttentionTaskState *st
         run_locked_attn_hmx_matmul((uint8_t*)packed_O, (uint8_t*)linear_S, (uint8_t*)state->pastV,
                                    rows, block_valid_end, state->K_dim_padded, state->N_padded, state->N_padded,
                                    ATTN_HMX_OUT_PACKED_FP16, 1.0f, ATTN_HMX_WEIGHT_LAYOUT_V_BLOCK256,
-                                   kv_head, state->n_kv_heads);
+                                   kv_head, state->n_kv_heads, state->kernel_vtcm_base);
       }
+      AS_ADD(3, _as);
+      _as = AS_T0();
       for (int q = 0; q < q_count; ++q) {
         for (int h = 0; h < group_heads; ++h) {
           int row = q * group_heads + h;
@@ -694,6 +737,7 @@ static void sync_attention_process_decode_group(const SyncAttentionTaskState *st
           }
         }
       }
+      AS_ADD(4, _as);
     }
     return;
   }
@@ -711,7 +755,7 @@ static void sync_attention_process_decode_group(const SyncAttentionTaskState *st
                                (uint8_t*)state->pastK, group_heads, state->head_dim,
                                (attention_valid_end + 31) & ~31, state->K_dim_padded, state->head_dim,
                                ATTN_HMX_OUT_LINEAR_FP32_SCALED, state->scale, ATTN_HMX_WEIGHT_LAYOUT_K_BLOCK256,
-                               kv_head, state->n_kv_heads);
+                               kv_head, state->n_kv_heads, state->kernel_vtcm_base);
   }
 
   int maskStartPos = sync_attention_mask_start_pos(state);
@@ -739,7 +783,7 @@ static void sync_attention_process_decode_group(const SyncAttentionTaskState *st
     run_locked_attn_hmx_matmul((uint8_t*)packed_O, (uint8_t*)linear_S, (uint8_t*)state->pastV, group_heads,
                                attention_valid_end, state->K_dim_padded, state->N_padded, state->N_padded,
                                ATTN_HMX_OUT_PACKED_FP16, 1.0f, ATTN_HMX_WEIGHT_LAYOUT_V_BLOCK256, kv_head,
-                               state->n_kv_heads);
+                               state->n_kv_heads, state->kernel_vtcm_base);
   }
   sync_attention_copy_decode_group_output(state->O, packed_O, head_base, group_heads, state->head_dim, NULL);
 }

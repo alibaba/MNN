@@ -12,6 +12,7 @@
 #include "backend/cuda/core/CUDABackend.hpp"
 #include "core/Execution.hpp"
 #include "../CutlassGemmParam.hpp"
+#include "../GemmAmpere.cuh"
 #include "../bf16/CutlassGemmBf16Param.hpp"
 #include "../MNNCUDADefine.hpp"
 #include "../MNNCUDAFunction.cuh"
@@ -93,6 +94,8 @@ protected:
     GemmTensor_BF16_BF16_Relu_AlignTensor_Sm80 mGemmBF16BF16ReluSm80;
     GemmTensor_BF16_BF16_Relu6_AlignTensor_Sm80 mGemmBF16BF16Relu6Sm80;
     #endif
+    std::unique_ptr<GemmAmpere> mGemmAmpere;
+
     int mGpuComputeCap = 75;
     bool mIsTuned = false;
     int mActivationType = 0;

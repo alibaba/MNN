@@ -70,6 +70,13 @@ HexagonFusedLinear* HexagonFusedLinear::create(Backend* backend, const Op* op, c
             if (res == nullptr) {
                 return nullptr;
             }
+            // Only the im2col/w8a16-block path sends HmxIm2ColConvParam; Q4A16 matmul does not.
+            if (!res->useInt4W4A16) {
+                auto runtime = static_cast<const HexagonRuntime*>(static_cast<HexagonBackend*>(backend)->getRuntime());
+                if (runtime == nullptr || (runtime->info().capabilities & DSP_CAP_IM2COL_ABI_V2) == 0) {
+                    return nullptr;
+                }
+            }
             shared->convResources.emplace_back(res);
             child = new HexagonConvolution(backend, res, convOp);
         }

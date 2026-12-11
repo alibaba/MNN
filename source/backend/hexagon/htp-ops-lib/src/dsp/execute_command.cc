@@ -39,6 +39,11 @@
 #  define HTP_LA_MICROBENCH 0
 #endif
 
+// Must match im2col_convolution_fp16.cc: fp16 im2col conv phase breakdown into profile[140..145] (diagnostic, off).
+#ifndef HTP_IM2COL_PHASE_PROFILE
+#  define HTP_IM2COL_PHASE_PROFILE 0
+#endif
+
 extern "C" {
 
 extern AEEResult htp_ops_matmul_q4a16_fp16(uint8_t* output, uint8_t* activation, uint8_t* weight, uint8_t* bias,
@@ -136,7 +141,9 @@ extern "C" AEEResult htp_ops_linear_attention(const DSPLinearAttnParam *p, const
                                               const uint8_t *in2, const uint8_t *conv_w, const uint8_t *gate_const,
                                               uint8_t *out, uint8_t *conv_state, uint8_t *rnn_state, uint8_t *conv_out);
 extern AEEResult htp_ops_topkv2_k1_fp16(uint8_t* values, uint8_t* indices, uint8_t* input, int32 rowSize, int32 rows);
-extern AEEResult htp_ops_softmax(uint8_t* dst, const uint8_t* src, int32 outside, int32 channel, int32 inside, int32 bytes);
+extern AEEResult htp_ops_topkv2_fp16(uint8_t* values, uint8_t* indices, uint8_t* input, int32_t rowSize, int32_t rows,
+                                     int32_t k);
+extern AEEResult htp_ops_softmax(uint8_t* dst, const uint8_t* src, int32 outside, int32 channel, int32 inside, int32 bytes, int32 padTo);
 extern AEEResult htp_ops_reduction(uint8_t* dst, const uint8_t* src, int32 outside, int32 reduce, int32 inside, int32 type, int32 bytes);
 extern AEEResult htp_ops_masked_reduction(uint8_t* dst, const uint8_t* src, const uint8_t* mask, int32 outside, int32 reduce, int32 inside, int32 type, int32 bytes);
 extern AEEResult htp_ops_relu6(uint8_t* dst, const uint8_t* src, int32 size, int32 bytes, float minValue, float maxValue);
@@ -151,6 +158,10 @@ extern AEEResult htp_ops_lstm(uint8_t* y, uint8_t* yh, uint8_t* yc, const uint8_
                               uint8_t* scratch, const int32* sizes, int32 packedWeightBytes);
 extern AEEResult htp_ops_im2col_convolution_fp16(uint8_t* output, uint8_t* input, uint8_t* weight, uint8_t* bias,
                                                  const HmxIm2ColConvParam* params);
+extern AEEResult htp_ops_concat_c64(uint8_t* dst, uint8_t** srcs, int srcCount, const int32_t* params, int paramCount);
+extern AEEResult htp_ops_interp_nearest_fp16(uint8_t* dst, const uint8_t* src, int32_t batch, int32_t cPack,
+                                             int32_t inH, int32_t inW, int32_t outH, int32_t outW, float hScale,
+                                             float hOffset, float wScale, float wOffset);
 
 using TensorVector = flatbuffers::Vector<flatbuffers::Offset<DSPCOMMAND::Tensor>>;
 
@@ -510,6 +521,19 @@ int htp_execute_command(MmapManager* mmap_manager, const DSPCOMMAND::Command* co
                                              intParams[0], intParams[1], floatParams[2], intParams[3]);
             break;
         }
+        case DSP_OP_CONCAT_C64: {
+            const int paramCount = params ? (int)params->size() : 0;
+            ret = htp_ops_concat_c64(mapped_ptrs[inputs->size()], mapped_ptrs, (int)inputs->size(), intParams,
+                                     paramCount);
+            break;
+        }
+        case DSP_OP_INTERP: {
+            ret = htp_ops_interp_nearest_fp16(mapped_ptrs[inputs->size()], mapped_ptrs[0],
+                                              intParams[0], intParams[1], intParams[2], intParams[3],
+                                              intParams[4], intParams[5],
+                                              floatParams[6], floatParams[7], floatParams[8], floatParams[9]);
+            break;
+        }
         case DSP_OP_SCALE: {
             ret = htp_ops_scale(mapped_ptrs[2],
                                  mapped_ptrs[0],
@@ -676,10 +700,20 @@ int htp_execute_command(MmapManager* mmap_manager, const DSPCOMMAND::Command* co
                                          intParams[0], intParams[1]);
             break;
         }
+        case DSP_OP_TOPKV2_FP16: {
+            ret = htp_ops_topkv2_fp16(mapped_ptrs[inputs->size()],
+                                      mapped_ptrs[inputs->size() + 1],
+                                      mapped_ptrs[0],
+                                      intParams[0], intParams[1], intParams[2]);
+            break;
+        }
         case DSP_OP_SOFTMAX: {
+            // padTo: packed-flat pack-tail lanes the kernel zeroes itself; absent (size 4) from
+            // old hosts, which zero the tail host-side instead.
             ret = htp_ops_softmax(mapped_ptrs[inputs->size()],
                                   mapped_ptrs[0],
-                                  intParams[0], intParams[1], intParams[2], intParams[3]);
+                                  intParams[0], intParams[1], intParams[2], intParams[3],
+                                  params && params->size() > 4 ? intParams[4] : 0);
             break;
         }
         case DSP_OP_REDUCTION: {
@@ -749,12 +783,12 @@ int htp_execute_command(MmapManager* mmap_manager, const DSPCOMMAND::Command* co
         case DSP_OP_IM2COL_CONVOLUTION_FP16: {
             HmxIm2ColConvParam im2colParams = {};
             size_t             paramBytes   = params ? params->size() * sizeof(int32_t) : 0;
-            if (paramBytes > sizeof(im2colParams)) {
-              paramBytes = sizeof(im2colParams);
+            // Host/skel ABI guard: refuse a version-skewed param blob instead of misreading it.
+            if (paramBytes != sizeof(im2colParams)) {
+              ret = AEE_EBADPARM;
+              break;
             }
-            if (paramBytes > 0) {
-              memcpy(&im2colParams, intParams, paramBytes);
-            }
+            memcpy(&im2colParams, intParams, paramBytes);
             ret = htp_ops_im2col_convolution_fp16(mapped_ptrs[inputs->size()], mapped_ptrs[0], mapped_ptrs[1],
                                                   mapped_ptrs[2], &im2colParams);
             break;
@@ -762,12 +796,12 @@ int htp_execute_command(MmapManager* mmap_manager, const DSPCOMMAND::Command* co
         case DSP_OP_CONV1X1_DIRECT_W8A16_SYM_PER_CHANNEL: {
             HmxIm2ColConvParam im2colParams = {};
             size_t             paramBytes   = params ? params->size() * sizeof(int32_t) : 0;
-            if (paramBytes > sizeof(im2colParams)) {
-              paramBytes = sizeof(im2colParams);
+            // Host/skel ABI guard: refuse a version-skewed param blob instead of misreading it.
+            if (paramBytes != sizeof(im2colParams)) {
+              ret = AEE_EBADPARM;
+              break;
             }
-            if (paramBytes > 0) {
-              memcpy(&im2colParams, intParams, paramBytes);
-            }
+            memcpy(&im2colParams, intParams, paramBytes);
             ret = hmx_conv1x1_direct_w8a16_sym_per_channel(mapped_ptrs[inputs->size()], mapped_ptrs[0], mapped_ptrs[1],
                                                            mapped_ptrs[2], &im2colParams);
             break;
@@ -776,12 +810,11 @@ int htp_execute_command(MmapManager* mmap_manager, const DSPCOMMAND::Command* co
           {
             HmxIm2ColConvParam matmulParams = {};
             size_t             paramBytes   = params ? params->size() * sizeof(int32_t) : 0;
-            if (paramBytes > sizeof(matmulParams)) {
-              paramBytes = sizeof(matmulParams);
+            if (paramBytes != sizeof(matmulParams)) {
+              ret = AEE_EBADPARM;  // host/skel ABI mismatch (see DSP_CAP_IM2COL_ABI_V2)
+              break;
             }
-            if (paramBytes > 0) {
-              memcpy(&matmulParams, intParams, paramBytes);
-            }
+            memcpy(&matmulParams, intParams, paramBytes);
             ret = hmx_matmul_w8a16_block_fp16(mapped_ptrs[inputs->size()], mapped_ptrs[0], mapped_ptrs[1],
                                               mapped_ptrs[2], &matmulParams);
             break;
@@ -789,12 +822,12 @@ int htp_execute_command(MmapManager* mmap_manager, const DSPCOMMAND::Command* co
         case DSP_OP_CONV1X1_DIRECT_FP16: {
             HmxIm2ColConvParam im2colParams = {};
             size_t             paramBytes   = params ? params->size() * sizeof(int32_t) : 0;
-            if (paramBytes > sizeof(im2colParams)) {
-              paramBytes = sizeof(im2colParams);
+            // Host/skel ABI guard: refuse a version-skewed param blob instead of misreading it.
+            if (paramBytes != sizeof(im2colParams)) {
+              ret = AEE_EBADPARM;
+              break;
             }
-            if (paramBytes > 0) {
-              memcpy(&im2colParams, intParams, paramBytes);
-            }
+            memcpy(&im2colParams, intParams, paramBytes);
             ret = htp_ops_conv1x1_direct_fp16(mapped_ptrs[inputs->size()], mapped_ptrs[0], mapped_ptrs[1],
                                               mapped_ptrs[2], &im2colParams);
             break;
@@ -892,6 +925,28 @@ static int execute_single_command(MmapManager* mmap_manager, int32 cmdFd, int32 
           profile[104 + _p] = (int) g_mm_mb[_p];
         }
 #endif
+#if HTP_IM2COL_PHASE_PROFILE
+        extern unsigned long long g_im2col_phase_us[8];
+        for (int _p = 0; _p < 6; ++_p) {
+          profile[140 + _p] = (int) g_im2col_phase_us[_p];
+        }
+        extern unsigned long long g_im2col_fill_worker_us[30];
+        for (int _p = 0; _p < 30; ++_p) {
+          profile[150 + _p] = (int) g_im2col_fill_worker_us[_p];
+        }
+#endif
+        {
+          // Vision flash-attention phase breakdown; stays zero (thus unprinted) when the skel was
+          // built with HTP_ATTN_PHASE_PROFILE off.
+          extern unsigned long long g_attn_phase_us[8];
+          for (int _p = 0; _p < 6; ++_p) {
+            profile[180 + _p] = (int) g_attn_phase_us[_p];
+          }
+          extern unsigned long long g_attn_sync_us[8];
+          for (int _p = 0; _p < 5; ++_p) {
+            profile[186 + _p] = (int) g_attn_sync_us[_p];
+          }
+        }
 #if HTP_LA_HMX_SELFCHECK
         extern unsigned long long g_la_sc[4];
         for (int _p = 0; _p < 4; ++_p) {
@@ -1042,9 +1097,13 @@ AEEResult htp_ops_execute_command_group_profile(remote_handle64 handle, int32 gr
 
     int* commands = (int*)(group_ptr + 8);
 
+    // Group-level breakdown into profile[146..149]: total wall, pre-sync cache ops, command loop,
+    // post-sync cache ops. The host prints them next to the per-op slots.
+    const unsigned long long t_group0 = HAP_perf_get_time_us();
     if (syncGroupFd >= 0 && syncGroupSize > 0) {
         sync_group_tensors(mmap_manager, syncGroupFd, syncGroupOffset, syncGroupSize, true);
     }
+    const unsigned long long t_sync_in = HAP_perf_get_time_us();
 
     int* profile = NULL;
     if (profileFd >= 0) {
@@ -1062,12 +1121,18 @@ AEEResult htp_ops_execute_command_group_profile(remote_handle64 handle, int32 gr
                                      command_size(commands, i), command_is_dirty(commands, i), profile);
         if (ret != 0) break;
     }
+    const unsigned long long t_cmds = HAP_perf_get_time_us();
 
     if (syncGroupFd >= 0 && syncGroupSize > 0) {
         sync_group_tensors(mmap_manager, syncGroupFd, syncGroupOffset, syncGroupSize, false);
     }
+    const unsigned long long t_sync_out = HAP_perf_get_time_us();
 
     if (profile != NULL) {
+        profile[146] += (int)(t_sync_out - t_group0);
+        profile[147] += (int)(t_sync_in - t_group0);
+        profile[148] += (int)(t_cmds - t_sync_in);
+        profile[149] += (int)(t_sync_out - t_cmds);
         qurt_mem_cache_clean((qurt_addr_t)profile, profileSize, QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
     }
 
