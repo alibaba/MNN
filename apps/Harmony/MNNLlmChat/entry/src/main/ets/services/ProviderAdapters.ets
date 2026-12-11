@@ -2,22 +2,8 @@ import { tr } from './I18n';
 import { http } from '@kit.NetworkKit';
 import { MarketModelRecord, ProviderFileRecord } from '../domain/AppTypes';
 
-export const PROVIDER_HUGGING_FACE: string = 'HuggingFace';
 export const PROVIDER_MODEL_SCOPE: string = 'ModelScope';
 export const PROVIDER_MODELERS: string = 'Modelers';
-
-interface HfLfsDocument {
-  oid?: string;
-  size?: number;
-}
-
-interface HfTreeDocument {
-  type: string;
-  path: string;
-  size?: number;
-  oid?: string;
-  lfs?: HfLfsDocument;
-}
 
 interface ModelScopeFileDocument {
   Path: string;
@@ -59,9 +45,6 @@ export class ProviderAdapters {
     if (model.sources.ModelScope) {
       providers.push(PROVIDER_MODEL_SCOPE);
     }
-    if (model.sources.HuggingFace) {
-      providers.push(PROVIDER_HUGGING_FACE);
-    }
     if (model.sources.Modelers) {
       providers.push(PROVIDER_MODELERS);
     }
@@ -71,9 +54,6 @@ export class ProviderAdapters {
   static repository(model: MarketModelRecord, provider: string): string {
     if (provider === PROVIDER_MODEL_SCOPE) {
       return model.sources.ModelScope || '';
-    }
-    if (provider === PROVIDER_HUGGING_FACE) {
-      return model.sources.HuggingFace || '';
     }
     if (provider === PROVIDER_MODELERS) {
       return model.sources.Modelers || '';
@@ -85,9 +65,6 @@ export class ProviderAdapters {
     const repository = ProviderAdapters.repository(model, provider);
     if (!repository) {
       return '';
-    }
-    if (provider === PROVIDER_HUGGING_FACE) {
-      return `https://huggingface.co/${repository}`;
     }
     if (provider === PROVIDER_MODEL_SCOPE) {
       return `https://modelscope.cn/models/${repository}`;
@@ -107,9 +84,6 @@ export class ProviderAdapters {
     }
     if (provider === PROVIDER_MODEL_SCOPE) {
       return ProviderAdapters.listModelScopeFiles(repository, token);
-    }
-    if (provider === PROVIDER_HUGGING_FACE) {
-      return ProviderAdapters.listHuggingFaceFiles(repository, token);
     }
     if (provider === PROVIDER_MODELERS) {
       return ProviderAdapters.listModelersFiles(parts[0], parts[1], '', token);
@@ -131,30 +105,6 @@ export class ProviderAdapters {
       }
     }
     return headers;
-  }
-
-  private static async listHuggingFaceFiles(repository: string, token: string): Promise<ProviderFileRecord[]> {
-    const encodedRepository = ProviderAdapters.encodePath(repository);
-    const documents = await ProviderAdapters.requestJson(
-      `https://huggingface.co/api/models/${encodedRepository}/tree/main?recursive=true`,
-      PROVIDER_HUGGING_FACE, token
-    ) as HfTreeDocument[];
-    const files: ProviderFileRecord[] = [];
-    documents.forEach((document: HfTreeDocument) => {
-      if (document.type !== 'file' || !ProviderAdapters.isSafePath(document.path)) {
-        return;
-      }
-      const file = new ProviderFileRecord();
-      file.relativePath = document.path;
-      file.downloadUrl = `https://huggingface.co/${encodedRepository}/resolve/main/` +
-        ProviderAdapters.encodePath(document.path);
-      file.sizeBytes = document.lfs?.size || document.size || 0;
-      const digest = document.lfs?.oid || '';
-      file.sha256 = digest.startsWith('sha256:') ? digest.substring(7) :
-        (digest.length === 64 ? digest : '');
-      files.push(file);
-    });
-    return files;
   }
 
   private static async listModelScopeFiles(repository: string, token: string): Promise<ProviderFileRecord[]> {
