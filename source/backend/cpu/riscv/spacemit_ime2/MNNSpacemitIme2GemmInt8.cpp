@@ -27,6 +27,8 @@
 #include "backend/cpu/compute/Int8FunctionsOpt.h"
 
 #if defined(MNN_USE_SPACEMIT_IME2)
+#include "MNNSpacemitIme2GemmInt8Kernel.hpp"
+
 extern "C" size_t MNNSpacemitIme2GemmI8I4Local(size_t blkLen, const uint8_t* a, const uint8_t* b, const uint8_t* bZp,
                                                float* c, size_t countM, size_t countN, size_t kBlocks, size_t ldc);
 extern "C" size_t MNNSpacemitIme2GemmI8I4HpM1NativeLocal(size_t blkLen, const uint8_t* a, const uint8_t* b,
@@ -5542,9 +5544,57 @@ static bool MNNGemmInt8AddBiasScale_16x4_w4_DecodeS4FastPostDz2_RVV(int8_t* dst,
     return true;
 }
 
-void MNNSpacemitIme2GemmInt8AddBiasScaleW8(int8_t* dst, const int8_t* src, const int8_t* weight, size_t src_depth_quad,
-                                           size_t dst_step, size_t dst_depth_quad, const QuanPostTreatParameters* post,
-                                           size_t realCount) {
+namespace {
+
+struct W8RvvTile {
+    W8RvvTile(const int8_t* src, const int8_t* weight, size_t depthQuads, size_t rows)
+        : mSrc(src), mWeight(weight), mDepthQuads(depthQuads), mSrcStride(rows * GEMM_INT8_SRC_UNIT) {}
+
+    const int32_t* row(size_t index) {
+        std::fill_n(mAcc, GEMM_INT8_UNIT, 0);
+        const auto* src = mSrc + index * GEMM_INT8_SRC_UNIT;
+        for (size_t z = 0; z < mDepthQuads; ++z) {
+            const auto* weight = mWeight + z * GEMM_INT8_UNIT * GEMM_INT8_SRC_UNIT;
+            const size_t vl = __riscv_vsetvl_e8m1(GEMM_INT8_SRC_UNIT);
+            const auto vsrc = __riscv_vle8_v_i8m1(src + z * mSrcStride, vl);
+            for (int j = 0; j < GEMM_INT8_UNIT; ++j) {
+                const auto vw = __riscv_vle8_v_i8m1(weight + j * GEMM_INT8_SRC_UNIT, vl);
+                const auto prod = __riscv_vwmul_vv_i16m2(vsrc, vw, vl);
+                const auto sum = __riscv_vwredsum_vs_i16m2_i32m1(prod, __riscv_vmv_v_x_i32m1(0, 1), vl);
+                mAcc[j] += __riscv_vmv_x_s_i32m1_i32(sum);
+            }
+        }
+        return mAcc;
+    }
+
+private:
+    const int8_t* mSrc;
+    const int8_t* mWeight;
+    size_t mDepthQuads;
+    size_t mSrcStride;
+    int32_t mAcc[GEMM_INT8_UNIT];
+};
+
+#if defined(MNN_USE_SPACEMIT_IME2)
+template <void (*Kernel)(const int8_t*, const int8_t*, int32_t*, size_t, size_t)>
+struct W8ImeTile {
+    W8ImeTile(const int8_t* src, const int8_t* weight, size_t depthQuads, size_t rows) {
+        Kernel(src, weight, mAcc, depthQuads, rows);
+    }
+
+    const int32_t* row(size_t index) const { return mAcc + index * 8; }
+
+private:
+    alignas(128) int32_t mAcc[8 * 8];
+};
+
+using W8ImeSingleRowTile = W8ImeTile<MNN::SpacemitIme2::gemmW8Packed8x8SingleRow>;
+using W8ImeGenericTile = W8ImeTile<MNN::SpacemitIme2::gemmW8Packed8x8>;
+#endif
+
+template <typename Tile>
+void gemmW8WithTile(int8_t* dst, const int8_t* src, const int8_t* weight, size_t src_depth_quad, size_t dst_step,
+                    size_t dst_depth_quad, const QuanPostTreatParameters* post, size_t realCount) {
     const int bytes = (post->useInt8 == 1) ? 1 : 4;
 
     float fp32min = 0.f, fp32max = 0.f;
@@ -5570,40 +5620,18 @@ void MNNSpacemitIme2GemmInt8AddBiasScaleW8(int8_t* dst, const int8_t* src, const
             const float* scale_dz = reinterpret_cast<const float*>(weight_dz + src_depth_quad * weight_step_Y);
 
             const auto weightBias_dz = scale_dz + GEMM_INT8_UNIT;
-            const auto bias_dz = biasPtr + dz * GEMM_INT8_UNIT;
+            const auto bias_dz = biasPtr ? biasPtr + dz * GEMM_INT8_UNIT : nullptr;
 
             const auto srcSumPtr = post->srcKernelSum + bk * realCount;
 
             const auto inputScalePtr = post->inputBias ? post->inputScale + bk * realCount : post->inputScale;
 
+            const auto blockSrc = src + bk * src_depth_quad * GEMM_INT8_SRC_UNIT * realCount;
+            Tile tile(blockSrc, weight_dz, src_depth_quad, realCount);
             for (int w = 0; w < realCount; ++w) {
-                const auto src_x = src + bk * src_depth_quad * GEMM_INT8_SRC_UNIT * realCount + w * GEMM_INT8_SRC_UNIT;
-
                 auto dst_x = dst_z + w * GEMM_INT8_UNIT * bytes;
-                auto accum_x = accumbuff + w * GEMM_INT8_UNIT;
-
-                int32_t acc[4] = {0, 0, 0, 0};
-
-                for (int sz = 0; sz < src_depth_quad; ++sz) {
-                    const auto weight_sz = weight_dz + weight_step_Y * sz;
-                    const auto src_z = src_x + sz * realCount * GEMM_INT8_SRC_UNIT;
-
-                    size_t vl = __riscv_vsetvl_e8m1(GEMM_INT8_SRC_UNIT);
-
-                    vint8m1_t vsrc = __riscv_vle8_v_i8m1(src_z, vl);
-
-                    for (int j = 0; j < GEMM_INT8_UNIT; ++j) {
-                        const auto weight_j = weight_sz + j * GEMM_INT8_SRC_UNIT;
-
-                        vint8m1_t vw = __riscv_vle8_v_i8m1(weight_j, vl);
-
-                        vint16m2_t prod = __riscv_vwmul_vv_i16m2(vsrc, vw, vl);
-
-                        vint32m1_t sum = __riscv_vwredsum_vs_i16m2_i32m1(prod, __riscv_vmv_v_x_i32m1(0, 1), vl);
-
-                        acc[j] += __riscv_vmv_x_s_i32m1_i32(sum);
-                    }
-                }
+                auto accum_x = accumbuff ? accumbuff + w * GEMM_INT8_UNIT : nullptr;
+                const auto* acc = tile.row(w);
 
                 for (int j = 0; j < GEMM_INT8_UNIT; ++j) {
                     float value = acc[j] * scale_dz[j] + srcSumPtr[w] * weightBias_dz[j];
@@ -5650,6 +5678,29 @@ void MNNSpacemitIme2GemmInt8AddBiasScaleW8(int8_t* dst, const int8_t* src, const
         }
     }
 }
+
+} // namespace
+
+void MNNSpacemitIme2GemmInt8AddBiasScaleW8(int8_t* dst, const int8_t* src, const int8_t* weight, size_t src_depth_quad,
+                                           size_t dst_step, size_t dst_depth_quad, const QuanPostTreatParameters* post,
+                                           size_t realCount) {
+    gemmW8WithTile<W8RvvTile>(dst, src, weight, src_depth_quad, dst_step, dst_depth_quad, post, realCount);
+}
+
+#if defined(MNN_USE_SPACEMIT_IME2)
+void MNNSpacemitIme2GemmInt8AddBiasScaleW8OnWorker(int8_t* dst, const int8_t* src, const int8_t* weight,
+                                                   size_t srcDepthQuad, size_t dstStep, size_t dstDepthQuad,
+                                                   const QuanPostTreatParameters* post, size_t realCount) {
+    auto gemm = gemmW8WithTile<W8RvvTile>;
+    // Bound the depth so -128 * -128 cannot overflow INT32.
+    constexpr size_t maxDepthQuads = INT32_MAX / (GEMM_INT8_SRC_UNIT * 128 * 128);
+    if (realCount > 0 && realCount <= 8 && srcDepthQuad > 0 && srcDepthQuad <= maxDepthQuads) {
+        gemm = realCount == 1 && srcDepthQuad % 2 == 0 ? gemmW8WithTile<W8ImeSingleRowTile>
+                                                       : gemmW8WithTile<W8ImeGenericTile>;
+    }
+    gemm(dst, src, weight, srcDepthQuad, dstStep, dstDepthQuad, post, realCount);
+}
+#endif
 
 static bool MNNGemmInt8AddBiasScale_16x4_w4_DecodeS4FastPost_RVV(int8_t* dst, const int8_t* src, const int8_t* weight,
                                                                  size_t srcDepthQuad, size_t dst_step,

@@ -28,9 +28,14 @@ public:
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override;
 
 protected:
+    using Int8Gemm = decltype(CoreInt8Functions::Int8GemmKernel);
+    using W8AttentionTask = std::function<void(int, Int8Gemm)>;
+
     virtual bool tryExecuteFastPath(const int8_t* query, int8_t* output, int seqLen, int kvSeqLen, int paddingLength,
                                     float qScale, float attentionScale, bool lowerTriangular, bool hasSinks,
                                     bool outputC4, bool directC4Output);
+    // Runs all tasks synchronously, or returns false without running any.
+    virtual bool tryRunW8AttentionTasks(const W8AttentionTask& task, bool decode);
     virtual CPUAttention* createClone(Backend* backend) const;
 
 #ifdef MNN_SME2
@@ -71,7 +76,7 @@ protected:
     AutoStorage<int8_t> mGemmBias, mGemmRelu;
 
     std::function<void(const float*, int8_t*, size_t, const float*, ssize_t, ssize_t, const float*, ssize_t)> mQuantFunc;
-    decltype(CoreInt8Functions::Int8GemmKernel) mInt8GemmKernel;
+    Int8Gemm mInt8GemmKernel = nullptr;
 };
 
 } // namespace MNN
