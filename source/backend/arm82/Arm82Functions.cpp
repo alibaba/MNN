@@ -23,7 +23,8 @@ using Vec = MNN::Math::Vec<FLOAT16, 8>;
 
 static void MNNPoolingAvgFP16(const void* channelInput, int inputWidth, int inputHeight, void* channelOutput,
                               int outputWidth, int outputHeight, int kernelWidth, int kernelHeight, int strideWidth,
-                              int strideHeight, int padWidth, int padHeight, int padType, int countType) {
+                              int strideHeight, int padWidth, int padHeight, int padRight, int padBottom, int padType,
+                              int countType) {
     auto input = static_cast<const float16_t*>(channelInput);
     auto output = static_cast<float16_t*>(channelOutput);
     if (countType == MNN::AvgPoolCountType_DEFAULT) {
@@ -67,8 +68,8 @@ static void MNNPoolingAvgFP16(const void* channelInput, int inputWidth, int inpu
         }
         int count = (hEnd - hStart) * (wEnd - wStart);
         if (countType == MNN::AvgPoolCountType_INCLUDE_PADDING) {
-            count = (ALIMIN(ih + kernelHeight, inputHeight + padHeight) - ih) *
-                    (ALIMIN(iw + kernelWidth, inputWidth + padWidth) - iw);
+            count = (ALIMIN(ih + kernelHeight, inputHeight + padBottom) - ih) *
+                    (ALIMIN(iw + kernelWidth, inputWidth + padRight) - iw);
         }
         pool(input + (hStart * inputWidth + wStart) * 8, dst, wEnd - wStart, hEnd - hStart,
              count > 0 ? 1.0f / count : 0.0f);

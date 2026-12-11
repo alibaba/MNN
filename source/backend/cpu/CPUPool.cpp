@@ -20,10 +20,13 @@ namespace MNN {
 
 class CPUPool : public Execution {
 public:
-    CPUPool(Backend *b, const Pool *parameter, void* func, int bytes, bool returnRedice) : MNN::Execution(b), mParameter(parameter) {
+    CPUPool(Backend* b, const Pool* parameter, void* func, int bytes, bool returnRedice, bool isAverage = false)
+        : MNN::Execution(b), mParameter(parameter) {
         if(returnRedice){
             mComputeRedice = (decltype(mComputeRedice))func;
-        }else{
+        } else if (isAverage) {
+            mComputeAvg = (decltype(mComputeAvg))func;
+        } else {
             mCompute = (decltype(mCompute))func;
         }
         mBytes = bytes;
@@ -35,6 +38,8 @@ public:
         int strideHeight = layer->strideY();
         int padWidth     = layer->padX();
         int padHeight    = layer->padY();
+        int padRight = padWidth;
+        int padBottom = padHeight;
         auto core   = static_cast<CPUBackend*>(backend())->functions();
         
         // edit const if global
@@ -49,14 +54,19 @@ public:
             strideHeight = input->height();
             padWidth     = 0;
             padHeight    = 0;
+            padRight = 0;
+            padBottom = 0;
         }
         if (layer->padType() == PoolPadType_SAME) {
             int padNeededWidth  = (output->width() - 1) * strideWidth + kernelWidth - input->width();
             int padNeededHeight = (output->height() - 1) * strideHeight + kernelHeight - input->height();
             padWidth            = padNeededWidth > 0 ? padNeededWidth / 2 : 0;
             padHeight           = padNeededHeight > 0 ? padNeededHeight / 2 : 0;
+            padRight = padNeededWidth > 0 ? padNeededWidth - padWidth : 0;
+            padBottom = padNeededHeight > 0 ? padNeededHeight - padHeight : 0;
         } else if (layer->padType() == PoolPadType_VALID) {
             padWidth = padHeight = 0;
+            padRight = padBottom = 0;
         }
         auto totalDepth        = input->batch() * UP_DIV(input->channel(), core->pack);
         auto inputPlaneStride  = core->pack * input->width() * input->height();
@@ -68,8 +78,9 @@ public:
             if (layer->pads()->size() == 4) {
                 padHeight = layer->pads()->data()[0];
                 padWidth = layer->pads()->data()[1];
+                padBottom = layer->pads()->data()[2];
+                padRight = layer->pads()->data()[3];
             }
-            padType = PoolPadType_VALID;
         }
         if(outputs.size() == 2){
             mFunction = std::make_pair(threadNumber, [=](int tId) {
@@ -89,9 +100,17 @@ public:
                     auto inputData         = input->host<uint8_t>();
                     auto outputData        = output->host<uint8_t>();
                     // run
-                    mCompute(inputData + channel * inputPlaneStride * mBytes, input->width(), input->height(),
-                             outputData + outputPlaneStride * channel * mBytes, output->width(), output->height(), kernelWidth,
-                             kernelHeight, strideWidth, strideHeight, padWidth, padHeight, padType, countType);
+                    if (mComputeAvg) {
+                        mComputeAvg(inputData + channel * inputPlaneStride * mBytes, input->width(), input->height(),
+                                    outputData + outputPlaneStride * channel * mBytes, output->width(),
+                                    output->height(), kernelWidth, kernelHeight, strideWidth, strideHeight, padWidth,
+                                    padHeight, padRight, padBottom, padType, countType);
+                    } else {
+                        mCompute(inputData + channel * inputPlaneStride * mBytes, input->width(), input->height(),
+                                 outputData + outputPlaneStride * channel * mBytes, output->width(), output->height(),
+                                 kernelWidth, kernelHeight, strideWidth, strideHeight, padWidth, padHeight, padType,
+                                 countType);
+                    }
                 }
             });
         }
@@ -107,12 +126,16 @@ public:
 
 private:
     const Pool *mParameter;
-    void(*mCompute)(const void* channelInput, int inputWidth, int inputHeight, void *channelOutput,
+    void (*mCompute)(const void* channelInput, int inputWidth, int inputHeight, void* channelOutput, int outputWidth,
+                     int outputHeight, int kernelWidth, int kernelHeight, int strideWidth, int strideHeight,
+                     int padWidth, int padHeight, int padType, int countType) = nullptr;
+    void (*mComputeAvg)(const void* channelInput, int inputWidth, int inputHeight, void* channelOutput, int outputWidth,
+                        int outputHeight, int kernelWidth, int kernelHeight, int strideWidth, int strideHeight,
+                        int padWidth, int padHeight, int padRight, int padBottom, int padType, int countType) = nullptr;
+    void (*mComputeRedice)(const void* channelInput, int inputWidth, int inputHeight, void* channelOutput,
                            int outputWidth, int outputHeight, int kernelWidth, int kernelHeight, int strideWidth,
-                           int strideHeight, int padWidth, int padHeight, int padType, int countType);
-    void(*mComputeRedice)(const void* channelInput, int inputWidth, int inputHeight, void *channelOutput,
-                           int outputWidth, int outputHeight, int kernelWidth, int kernelHeight, int strideWidth,
-                           int strideHeight, int padWidth, int padHeight, int padType, int countType, void *rediceOutput);
+                           int strideHeight, int padWidth, int padHeight, int padType, int countType,
+                           void* rediceOutput) = nullptr;
     std::pair<int, std::function<void(int)> > mFunction;
     int mBytes;
 };
@@ -135,11 +158,13 @@ public:
             } else {
                 func = (void*)(poolingMax<int8_t, Vec16, 4, -128>);
             }
-            return new CPUPool(backend, op->main_as_Pool(), func, 1, returnRedice);
+            return new CPUPool(backend, op->main_as_Pool(), func, 1, returnRedice,
+                               op->main_as_Pool()->type() == PoolType_AVEPOOL);
         }
         auto core = static_cast<CPUBackend*>(backend)->functions();
         if (op->main_as_Pool()->type() == PoolType_AVEPOOL) {
             func = (void*)(core->MNNPoolingAvg);
+            return new CPUPool(backend, op->main_as_Pool(), func, core->bytes, false, true);
         } else {
             func = (void*)(core->MNNPoolingMax);
             if(outputs.size() == 2){

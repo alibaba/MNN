@@ -223,10 +223,10 @@ static void poolingMaxWithRedice(const T *channelInput, int inputWidth, int inpu
     }
 }
 
-template<typename T, typename VEC, int PACK>
-static void poolingAvgPad(const T *offsetInput, T *offsetOutput, int inputWidth, int inputHeight,
-                          int kernelWidth, int kernelHeight, int inputStep4, int iw, int ih, int padWidth,
-                          int padHeight, MNN::PoolPadType padType, MNN::AvgPoolCountType countType) {
+template <typename T, typename VEC, int PACK>
+static void poolingAvgPad(const T* offsetInput, T* offsetOutput, int inputWidth, int inputHeight, int kernelWidth,
+                          int kernelHeight, int inputStep4, int iw, int ih, int padWidth, int padHeight, int padRight,
+                          int padBottom, MNN::PoolPadType padType, MNN::AvgPoolCountType countType) {
     VEC sum = VEC(0.0f);
 
     const int khs = 0 < -ih ? -ih : 0;                                                 // max
@@ -244,8 +244,8 @@ static void poolingAvgPad(const T *offsetInput, T *offsetOutput, int inputWidth,
         }
     }
     if (countType == MNN::AvgPoolCountType_INCLUDE_PADDING) {
-        count = (ALIMIN(ih + kernelHeight, inputHeight + padHeight) - ih) *
-                (ALIMIN(iw + kernelWidth, inputWidth + padWidth) - iw);
+        count = (ALIMIN(ih + kernelHeight, inputHeight + padBottom) - ih) *
+                (ALIMIN(iw + kernelWidth, inputWidth + padRight) - iw);
     } else {
         count = (khe - khs) * (kwe - kws);
     }
@@ -270,7 +270,8 @@ static void poolingAvgPad(const T *offsetInput, T *offsetOutput, int inputWidth,
 template <typename T, typename VEC, int PACK>
 static void poolingAvg(const T* channelInput, int inputWidth, int inputHeight, T* channelOutput, int outputWidth,
                        int outputHeight, int kernelWidth, int kernelHeight, int strideWidth, int strideHeight,
-                       int padWidth, int padHeight, MNN::PoolPadType padType, MNN::AvgPoolCountType countType) {
+                       int padWidth, int padHeight, int padRight, int padBottom, MNN::PoolPadType padType,
+                       MNN::AvgPoolCountType countType) {
     // Compute Mid Rect
     int l = 0, t = 0, r = outputWidth, b = outputHeight;
     for (; l * strideWidth - padWidth < 0 && l < outputWidth; l++) {
@@ -285,7 +286,7 @@ static void poolingAvg(const T* channelInput, int inputWidth, int inputHeight, T
     for (; (b - 1) * strideHeight - padHeight + (kernelHeight - 1) >= inputHeight && b > t; b--) {
         // do nothing
     }
-    int padTop = t, padBottom = b, padLeft = l, padRight = r;
+    int middleTop = t, middleBottom = b, middleLeft = l, middleRight = r;
 
     const int inputStep4       = PACK * inputWidth;
     const int strideInputStep4 = strideHeight * inputStep4;
@@ -295,57 +296,61 @@ static void poolingAvg(const T* channelInput, int inputWidth, int inputHeight, T
     { // handle paddings
         const T *lineInput = channelInput - padHeight * inputStep4 - padWidth * PACK;
         T *lineOutput      = channelOutput;
-        for (int oh = 0, ih = -padHeight; oh < padTop;
+        for (int oh = 0, ih = -padHeight; oh < middleTop;
              oh++, ih += strideHeight, lineOutput += outputStep4, lineInput += strideInputStep4) {
             const T *offsetInput = lineInput;
             T *offsetOutput      = lineOutput;
             for (int ow = 0, iw = -padWidth; ow < outputWidth;
                  ow++, iw += strideWidth, offsetOutput += PACK, offsetInput += strideWidth4) {
-                poolingAvgPad<T, VEC, PACK>(offsetInput, offsetOutput, inputWidth, inputHeight, kernelWidth, kernelHeight, inputStep4,
-                              iw, ih, padWidth, padHeight, padType, countType);
+                poolingAvgPad<T, VEC, PACK>(offsetInput, offsetOutput, inputWidth, inputHeight, kernelWidth,
+                                            kernelHeight, inputStep4, iw, ih, padWidth, padHeight, padRight, padBottom,
+                                            padType, countType);
             }
         }
-        for (int oh = padTop, ih = -padHeight + oh * strideHeight; oh < padBottom;
+        for (int oh = middleTop, ih = -padHeight + oh * strideHeight; oh < middleBottom;
              oh++, ih += strideHeight, lineOutput += outputStep4, lineInput += strideInputStep4) {
             const T *offsetInput = lineInput;
             T *offsetOutput      = lineOutput;
-            for (int ow = 0, iw = -padWidth; ow < padLeft;
+            for (int ow = 0, iw = -padWidth; ow < middleLeft;
                  ow++, iw += strideWidth, offsetOutput += PACK, offsetInput += strideWidth4) {
-                poolingAvgPad<T, VEC, PACK>(offsetInput, offsetOutput, inputWidth, inputHeight, kernelWidth, kernelHeight, inputStep4,
-                              iw, ih, padWidth, padHeight, padType, countType);
+                poolingAvgPad<T, VEC, PACK>(offsetInput, offsetOutput, inputWidth, inputHeight, kernelWidth,
+                                            kernelHeight, inputStep4, iw, ih, padWidth, padHeight, padRight, padBottom,
+                                            padType, countType);
             }
-            offsetInput  = lineInput + padRight * strideWidth * PACK;
-            offsetOutput = lineOutput + padRight * PACK;
-            for (int ow = padRight, iw = -padWidth + ow * strideWidth; ow < outputWidth;
+            offsetInput = lineInput + middleRight * strideWidth * PACK;
+            offsetOutput = lineOutput + middleRight * PACK;
+            for (int ow = middleRight, iw = -padWidth + ow * strideWidth; ow < outputWidth;
                  ow++, iw += strideWidth, offsetOutput += PACK, offsetInput += strideWidth4) {
-                poolingAvgPad<T, VEC, PACK>(offsetInput, offsetOutput, inputWidth, inputHeight, kernelWidth, kernelHeight, inputStep4,
-                              iw, ih, padWidth, padHeight, padType, countType);
+                poolingAvgPad<T, VEC, PACK>(offsetInput, offsetOutput, inputWidth, inputHeight, kernelWidth,
+                                            kernelHeight, inputStep4, iw, ih, padWidth, padHeight, padRight, padBottom,
+                                            padType, countType);
             }
         }
-        for (int oh = padBottom, ih = -padHeight + oh * strideHeight; oh < outputHeight;
+        for (int oh = middleBottom, ih = -padHeight + oh * strideHeight; oh < outputHeight;
              oh++, ih += strideHeight, lineOutput += outputStep4, lineInput += strideInputStep4) {
             const T *offsetInput = lineInput;
             T *offsetOutput      = lineOutput;
             for (int ow = 0, iw = -padWidth; ow < outputWidth;
                  ow++, iw += strideWidth, offsetOutput += PACK, offsetInput += strideWidth4) {
-                poolingAvgPad<T, VEC, PACK>(offsetInput, offsetOutput, inputWidth, inputHeight, kernelWidth, kernelHeight, inputStep4,
-                              iw, ih, padWidth, padHeight, padType, countType);
+                poolingAvgPad<T, VEC, PACK>(offsetInput, offsetOutput, inputWidth, inputHeight, kernelWidth,
+                                            kernelHeight, inputStep4, iw, ih, padWidth, padHeight, padRight, padBottom,
+                                            padType, countType);
             }
         }
     }
 
     { // handle no paddings
-        const T *lineInput =
-            channelInput + (padTop * strideHeight - padHeight) * inputStep4 + (padLeft * strideWidth - padWidth) * PACK;
-        T *lineOutput = channelOutput + padTop * outputStep4 + padLeft * PACK;
+        const T* lineInput = channelInput + (middleTop * strideHeight - padHeight) * inputStep4 +
+                             (middleLeft * strideWidth - padWidth) * PACK;
+        T* lineOutput = channelOutput + middleTop * outputStep4 + middleLeft * PACK;
 
         int count = kernelHeight * kernelWidth;
         VEC divs = VEC(1.0f / count);
-        for (int oh = padTop, ih = -padHeight + oh * strideHeight; oh < padBottom;
+        for (int oh = middleTop, ih = -padHeight + oh * strideHeight; oh < middleBottom;
              oh++, ih += strideHeight, lineOutput += outputStep4, lineInput += strideInputStep4) {
             const T *offsetInput = lineInput;
             T *offsetOutput      = lineOutput;
-            for (int ow = padLeft, iw = -padWidth + ow * strideWidth; ow < padRight;
+            for (int ow = middleLeft, iw = -padWidth + ow * strideWidth; ow < middleRight;
                  ow++, iw += strideWidth, offsetOutput += PACK, offsetInput += strideWidth4) {
                 VEC sum = VEC(0);
                 // sum
