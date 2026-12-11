@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <vector>
 #include <algorithm>
+#include <random>
 #include <MNN/AutoTime.hpp>
 #ifndef _WIN32
 #include <dirent.h>
@@ -2144,7 +2145,7 @@ public:
     AttentionC4Test() = default;
     virtual ~AttentionC4Test() = default;
 
-    bool compareC4Result(int seqLen, const char* caseName) {
+    bool compareC4Result(int seqLen, const char* caseName, float tolAbs = 0.0f, float tolRel = 0.0f) {
         auto outputInfo = Output->getInfo();
         if (outputInfo == nullptr) {
             MNN_ERROR("AttentionC4Test failed to get output info\n");
@@ -2175,6 +2176,21 @@ public:
                     expected[logicalIndex] = expected_result[i][h][d];
                 }
             }
+        }
+        if (tolAbs > 0.0f || tolRel > 0.0f) {
+            float maxError = 0.0f;
+            for (size_t i = 0; i < actual.size(); ++i) {
+                const float error = fabsf(actual[i] - expected[i]);
+                const float allowed = tolAbs + tolRel * fabsf(expected[i]);
+                if (!std::isfinite(actual[i]) || !std::isfinite(expected[i]) || error > allowed) {
+                    MNN_ERROR("AttentionC4Test %s seq=%d index=%zu got=%.9g expected=%.9g error=%.9g limit=%.9g\n",
+                              caseName, seqLen, i, actual[i], expected[i], error, allowed);
+                    return false;
+                }
+                maxError = std::max(maxError, error);
+            }
+            MNN_PRINT("PASS C4 %s seq=%d max_abs_error=%.9g\n", caseName, seqLen, maxError);
+            return true;
         }
         if (!checkVectorByRelativeError<float>(actual.data(), expected.data(), actual.size(), 0.02f)) {
             MNN_ERROR("AttentionC4Test failed for %s\n", caseName);
@@ -2796,6 +2812,9 @@ public:
         pass &= runPrefillCase(16, 8, 96, 1, 192, 8, false, 0.0f, 0.0f, "prefill hd96");
         // C4 output on the fused prefill.
         pass &= runPrefillCase(16, 8, 128, 1, 192, 8, true, 0.0f, 0.0f, "fused out c4");
+        pass &= runPrefillCase(16, 8, 128, 1, 256, 8, true, 0.0f, 0.0f, "fa out c4 seq256");
+        pass &= runPrefillCase(16, 8, 128, 1, 512, 8, true, 0.0f, 0.0f, "fa out c4 seq512");
+        pass &= runPrefillCase(16, 8, 128, 1, 513, 8, true, 0.0f, 0.0f, "fa out c4 seq513");
         // KV quantization on prefill (relaxed tolerance).
         pass &= runPrefillCase(16, 8, 128, 1, 192, 9, false, 0.03f, 0.12f, "prefill quant k");
         pass &= runPrefillCase(16, 8, 128, 1, 192, 10, false, 0.03f, 0.12f, "prefill quant kv");
@@ -2807,15 +2826,113 @@ public:
         return pass;
     }
 
-private:
+protected:
+    enum class PrefillInput { Periodic, Random, Focused, Subnormal, EvenHeadFallback, OddHeadFallback };
+
+    void generatePrefillInput(int seq, PrefillInput pattern) {
+        generateInput(seq, mPrecision);
+        if (pattern == PrefillInput::Periodic) {
+            return;
+        }
+        std::mt19937 random(20261130u);
+        auto next = [&random]() { return (static_cast<int>(random() % 2001) - 1000) / 1000.0f; };
+        for (int row = 0; row < seq; ++row) {
+            for (int head = 0; head < KvNumHead; ++head) {
+                for (int d = 0; d < HeadDim; ++d) {
+                    key[row][head][d] = next();
+                    value[row][head][d] = next();
+                }
+            }
+            for (int head = 0; head < NumHead; ++head) {
+                for (int d = 0; d < HeadDim; ++d) {
+                    query[row][head][d] = next();
+                }
+            }
+        }
+        switch (pattern) {
+            case PrefillInput::Focused:
+                generateFocusedInput(seq);
+                break;
+            case PrefillInput::Subnormal:
+                generateSubnormalInput(seq);
+                break;
+            case PrefillInput::EvenHeadFallback:
+                generateMixedHeadInput(seq, 0, random);
+                break;
+            case PrefillInput::OddHeadFallback:
+                generateMixedHeadInput(seq, 1, random);
+                break;
+            case PrefillInput::Periodic:
+            case PrefillInput::Random:
+                break;
+        }
+    }
+
+    void generateFocusedInput(int seq) {
+        // Exact FP16 keys make this case sensitive to indexing and causal-mask errors.
+        for (auto& row : key) {
+            for (auto& head : row) {
+                for (auto& component : head) {
+                    component = component >= 0.0f ? 1.0f : -1.0f;
+                }
+            }
+        }
+        for (int row = 0; row < seq; ++row) {
+            for (int head = 0; head < NumHead; ++head) {
+                const int target = row % 2 == 0 ? (row * 37 + head * 11) % (row + 1) : std::min(row + 1, seq - 1);
+                for (int d = 0; d < HeadDim; ++d) {
+                    query[row][head][d] = 6.0f * key[target][head / 2][d];
+                }
+            }
+        }
+    }
+
+    void generateSubnormalInput(int seq) {
+        const float inverseScale = sqrtf(static_cast<float>(HeadDim));
+        for (int row = 0; row < seq; ++row) {
+            for (int head = 0; head < KvNumHead; ++head) {
+                for (int d = 0; d < HeadDim; ++d) {
+                    const float sign = key[row][head][d] >= 0.0f ? 1.0f : -1.0f;
+                    key[row][head][d] = sign * 2048.0f * (1 + d % 4);
+                }
+            }
+            for (int head = 0; head < NumHead; ++head) {
+                for (int d = 0; d < HeadDim; ++d) {
+                    const float sign = query[row][head][d] >= 0.0f ? 1.0f : -1.0f;
+                    query[row][head][d] = sign * std::ldexp(inverseScale, -20 + d % 4);
+                }
+            }
+        }
+    }
+
+    void generateMixedHeadInput(int seq, int fallbackHead, std::mt19937& random) {
+        const float inverseScale = sqrtf(static_cast<float>(HeadDim));
+        for (int row = 0; row < seq; ++row) {
+            for (int head = 0; head < KvNumHead; ++head) {
+                for (int d = 0; d < HeadDim; ++d) {
+                    key[row][head][d] = static_cast<float>(static_cast<int>(random() % 2049) - 1024) / 1024.0f;
+                }
+            }
+            for (int head = 0; head < NumHead; ++head) {
+                query[row][head][0] = std::ldexp(inverseScale, -20);
+            }
+            // A scaled Q containing 2^-24 and 64 cannot be shifted into FP16's normal range.
+            for (int head = fallbackHead; head < NumHead; head += 2) {
+                query[row][head][0] = std::ldexp(inverseScale, -24);
+                query[row][head][1] = inverseScale * 64.0f;
+            }
+        }
+    }
+
     // quantMode: 0 float, 9/10 dynamic quant, 11 static quant (see runDecodeCase).
-    bool runPrefillCase(int numHead, int kvNumHead, int headDim, int batch, int seq, int quantMode,
-                        bool outputC4, float tolAbs, float tolRel, const char* tag) {
+    bool runPrefillCase(int numHead, int kvNumHead, int headDim, int batch, int seq, int quantMode, bool outputC4,
+                        float tolAbs, float tolRel, const char* tag, PrefillInput pattern = PrefillInput::Periodic,
+                        const decltype(expected_result)* prefixReference = nullptr) {
         NumHead = numHead;
         KvNumHead = kvNumHead;
         HeadDim = headDim;
         std::shared_ptr<NaiveAttention> naiveAttention(new NaiveAttention);
-        generateInput(seq, mPrecision);
+        generatePrefillInput(seq, pattern);
         if (quantMode == 11) {
             // Static scales put K/V in [-1,1] inside the int8 cache; full-range
             // data would saturate there while the unquantized reference stays
@@ -2825,7 +2942,11 @@ private:
             value = generateRandTensor(seq, KvNumHead, HeadDim, 2);
         }
         generateMask(seq, seq);
-        expected_result = naiveAttention->onExecute(query, key, value, mask, seq);
+        if (prefixReference != nullptr) {
+            expected_result.assign(prefixReference->begin(), prefixReference->begin() + seq);
+        } else {
+            expected_result = naiveAttention->onExecute(query, key, value, mask, seq);
+        }
         std::shared_ptr<Module> module;
         if (quantMode == 11) {
             module = _makeAttentionModuleQuant(8, outputC4, 1.0f, 1.0f / 127.0f, 1.0f, 1.0f / 127.0f);
@@ -2844,7 +2965,7 @@ private:
         Output = outputs[0];
         gMeta.sync();
         if (outputC4) {
-            if (!compareC4Result(seq, tag)) {
+            if (!compareC4Result(seq, tag, tolAbs, tolRel)) {
                 MNN_PRINT("Error: %s (seq=%d, %dq/%dkv/hd%d, batch=%d) unit test failed!\n", tag, seq,
                           numHead, kvNumHead, headDim, batch);
                 return false;
@@ -2883,6 +3004,44 @@ private:
     }
 
     int mPrecision = 2;
+};
+
+class AttentionC4PrefillTest : public AttentionPrefillPathTest {
+public:
+    bool run(int precision) override {
+        MNNTEST_CPU_ONLY();
+        const int savedNumHead = NumHead;
+        const int savedKvNumHead = KvNumHead;
+        const int savedHeadDim = HeadDim;
+        mPrecision = precision;
+        bool pass = true;
+        constexpr float tolAbs = 5.0e-4f;
+        constexpr float tolRel = 2.0e-3f;
+        pass &= runPrefillCase(16, 8, 128, 1, 513, 8, true, tolAbs, tolRel, "fa out c4 random", PrefillInput::Random);
+        const auto prefixReference = expected_result;
+        // Causal outputs depend only on the visible prefix, so reuse the longest scalar reference.
+        for (int seq : {64, 128, 192, 255, 256, 257, 320, 384, 448, 511, 512}) {
+            pass &= runPrefillCase(16, 8, 128, 1, seq, 8, true, tolAbs, tolRel, "fa out c4 random",
+                                   PrefillInput::Random, &prefixReference);
+        }
+        struct TestCase {
+            PrefillInput input;
+            const char* name;
+        };
+        const TestCase cases[] = {
+            {PrefillInput::Focused, "fa out c4 focused"},
+            {PrefillInput::Subnormal, "fa out c4 subnormal Q"},
+            {PrefillInput::EvenHeadFallback, "fa out c4 even head fallback"},
+            {PrefillInput::OddHeadFallback, "fa out c4 odd head fallback"},
+        };
+        for (const auto& testCase : cases) {
+            pass &= runPrefillCase(16, 8, 128, 1, 256, 8, true, tolAbs, tolRel, testCase.name, testCase.input);
+        }
+        NumHead = savedNumHead;
+        KvNumHead = savedKvNumHead;
+        HeadDim = savedHeadDim;
+        return pass;
+    }
 };
 
 MNNTestSuiteRegister(AttentionDecodeTest, "op/attention_decode");
@@ -3107,4 +3266,5 @@ public:
     }
 };
 MNNTestSuiteRegister(AttentionMetalDecodeEdgeTest, "op/attention_decode_edge_metal");
+MNNTestSuiteRegister(AttentionC4PrefillTest, "op/attention_prefill_paths/c4");
 #endif
