@@ -75,6 +75,31 @@ inline const char* getDSPOpName(int type) {
         case 131: return "UNARY_EXPM1";
         case 132: return "UNARY_COS";
         case 133: return "UNARY_SIN";
+        // fp16 im2col convolution phase breakdown (see im2col_convolution_fp16.cc), microseconds.
+        case 140: return "IM2COL_ACT_FILL_US";
+        case 141: return "IM2COL_WEIGHT_DMA_US";
+        case 142: return "IM2COL_HMX_US";
+        case 143: return "IM2COL_STORE_US";
+        case 144: return "IM2COL_KERNEL_TOTAL_US";
+        case 145: return "IM2COL_SETUP_US";
+        // execute_command_group wall breakdown (see execute_command.cc), microseconds.
+        case 146: return "GROUP_TOTAL_US";
+        case 147: return "GROUP_SYNC_IN_US";
+        case 148: return "GROUP_COMMANDS_US";
+        case 149: return "GROUP_SYNC_OUT_US";
+        // vision flash-attention phase breakdown (see attention_entry.cc), microseconds.
+        case 180: return "ATTN_KV_MEMSET_US";
+        case 181: return "ATTN_PUSH_KV_US";
+        case 182: return "ATTN_MASK_PREP_US";
+        case 183: return "ATTN_SYNC_COMPUTE_US";
+        case 184: return "ATTN_OUT_COPY_US";
+        case 185: return "ATTN_PAD_DIM_COPY_US";
+        // sync_attention inner-loop sub-phases (see attention_sync_process.cc), microseconds.
+        case 186: return "ATTN_S_QPACK_US";
+        case 187: return "ATTN_S_QK_HMX_US";
+        case 188: return "ATTN_S_SOFTMAX_US";
+        case 189: return "ATTN_S_PV_HMX_US";
+        case 190: return "ATTN_S_SCATTER_US";
         case 200:
             return "MM_WEIGHT_DMA_WAIT_US";
         case 201:

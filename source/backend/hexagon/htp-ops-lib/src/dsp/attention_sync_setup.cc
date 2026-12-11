@@ -164,7 +164,7 @@ static void sync_attention_run_segmented_prefill(SyncAttentionTaskState* state) 
 
 int sync_attention(__fp16 *restrict O, const __fp16 *restrict Q, const float *restrict mask, uint8_t *workspace,
                    __fp16 *pastK, __fp16 *pastV, int qo_len, int seq_current, int seq_add, int n_heads, int n_kv_heads,
-                   int head_dim, float scale, int mask_stride, int workspace_kv, int kv_chunk) {
+                   int head_dim, float scale, int mask_stride, int workspace_kv, int kv_chunk, int mask_zero) {
   SyncAttentionTaskState state;
   int task_rows = 0;
   int n_tasks = 0;
@@ -173,6 +173,10 @@ int sync_attention(__fp16 *restrict O, const __fp16 *restrict Q, const float *re
                                        kv_chunk) != 0) {
     return -1;
   }
+  state.mask_zero = (mask != NULL && mask_zero) ? 1 : 0;
+  // fp16 QK scores on the non-causal path. Gated on mask_zero because the mask add is fp32-only: a
+  // caller with a real mask keeps fp32 scores. N is bounded by the fp16 softmax's L1 row stage.
+  state.scores_fp16 = ATTN_SCORES_FP16 && state.mask_zero && state.qo_len > 1 && state.N <= ATTN_FIXED_WORKSPACE_KV;
   state.pastK = pastK;
   state.pastV = pastV;
   state.worker_workspace_bytes = sync_attention_head_workspace_bytes(task_rows, state.N);
@@ -182,6 +186,7 @@ int sync_attention(__fp16 *restrict O, const __fp16 *restrict Q, const float *re
     sync_attention_run_segmented_prefill(&state);
   } else {
     n_tasks = sync_attention_finalize_causal_tasks(&state);
+    sync_attention_try_vtcm_workspace(&state, task_rows);
     sync_attention_run_tasks(&state, n_tasks);
   }
 
@@ -391,11 +396,13 @@ void sync_attention_try_vtcm_workspace(SyncAttentionTaskState *state, int task_r
   const int       want_scores_tile = state->scores_tile && (task_rows % 32) == 0 && (long long) state->N <= fused_kv &&
                                (state->K_dim_padded / 32) <= ATTN_HMX_KV_BLOCK_TILES;
   state->scores_tile         = 0;
-  // Restricted to the grouped-causal prefill path: those are the QK/SV branches whose activation staging
-  // has been taught to transform out of VTCM directly (attn_stage_activation). Any other path would hand
-  // a VTCM source to the DMA engine.
-  if (vtcm_base == NULL || task_rows <= 0 || state->page_count <= 0 || state->online_pages || !state->decode_grouped ||
-      state->qo_len <= 1) {
+  // The activation region stays restricted to the grouped-causal prefill path: those are the QK/SV
+  // branches whose activation staging has been taught to transform out of VTCM directly
+  // (attn_stage_activation). Any other path would hand a VTCM source to the DMA engine. The score
+  // region has no such constraint -- an HVX re-layout writes it and the HVX softmax reads it -- so the
+  // non-pages paths (vision flash attention, plain prefill) take that half of the win as well.
+  const int act_vtcm_ok = state->page_count > 0 && state->decode_grouped;
+  if (vtcm_base == NULL || task_rows <= 0 || state->online_pages || state->qo_len <= 1) {
     return;
   }
   unsigned int workers = g_max_num_workers;
@@ -422,8 +429,10 @@ void sync_attention_try_vtcm_workspace(SyncAttentionTaskState *state, int task_r
   // The grouped SV output aliases the row-major score buffer.
   const size_t score_row_bytes = (size_t) state->N_padded * score_elem;
   const size_t output_row_bytes = want_scores_tile ? 0 : (size_t) state->K_dim_padded * sizeof(__fp16);
+  // 2KB (one HMX fp16 tile), not 128B: kernel_vtcm_base follows these regions and the HMX mxmem
+  // operand fetch misreads VTCM when the base is not tile-aligned (sparse NaN scores).
   const size_t score_stride =
-      attn_align_128(score_rows * (score_row_bytes > output_row_bytes ? score_row_bytes : output_row_bytes));
+      attn_align_2048(score_rows * (score_row_bytes > output_row_bytes ? score_row_bytes : output_row_bytes));
   if ((size_t) workers * score_stride > budget) {
     return;  // keep everything in the DDR workspace the host allocated
   }
@@ -436,16 +445,16 @@ void sync_attention_try_vtcm_workspace(SyncAttentionTaskState *state, int task_r
   // the same way. On the tile path linear_S aliases the score region (P is written over S in place), so
   // only temp_O is left -- which is what lets this fit at seq 2048, where the pair needed 8.7 MB.
   const size_t linear_bytes =
-    state->scores_tile ? 0 : attn_align_128((size_t) task_rows * state->N_padded * sizeof(__fp16));
+    state->scores_tile ? 0 : attn_align_2048((size_t) task_rows * state->N_padded * sizeof(__fp16));
   const size_t act_stride =
-    linear_bytes + attn_align_128((size_t) task_rows * ((state->head_dim + 31) / 32 * 32) * sizeof(__fp16));
-  if (used + (size_t) workers * act_stride <= budget) {
+    linear_bytes + attn_align_2048((size_t) task_rows * ((state->head_dim + 31) / 32 * 32) * sizeof(__fp16));
+  if (act_vtcm_ok && used + (size_t) workers * act_stride <= budget) {
     state->act_vtcm           = vtcm_base + used;
     state->act_vtcm_stride    = act_stride;
     state->activation_in_vtcm = 1;
     used += (size_t) workers * act_stride;
   }
-  state->kernel_vtcm_base = vtcm_base + used;
+  state->kernel_vtcm_base = (uint8_t*)attn_align_2048((uintptr_t)vtcm_base + used);
 }
 
 int sync_attention_use_online_pages(int allow_online_pages, int head_dim, int page_size, int seq_len, int mask_stride,

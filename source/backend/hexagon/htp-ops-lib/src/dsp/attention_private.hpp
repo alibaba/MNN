@@ -48,13 +48,17 @@
 enum AttnHmxOutputLayoutType {
   ATTN_HMX_OUT_PACKED_FP16 = 0,
   ATTN_HMX_OUT_LINEAR_FP32_SCALED = 1,
+  ATTN_HMX_OUT_LINEAR_FP16_SCALED = 2,
 };
 
 #define ATTN_HMX_MAX_PAIR_PACKS 64
 #define ATTN_HMX_KV_BLOCK 256
 #define ATTN_HMX_KV_BLOCK_TILES (ATTN_HMX_KV_BLOCK / 32)
 #define ATTN_HMX_MAX_KP 256
-#define ATTN_HMX_MAX_WEIGHT_DESCS 8
+// The V_BLOCK256 weight DMA emits one roi_height=1 descriptor per (k_tile block, oy):
+// ceil(kp/8)*min(np,8), at most 128 for the non-paged kv bound. Shapes needing more are
+// rejected at the attn_hmx_matmul entry guard.
+#define ATTN_HMX_MAX_WEIGHT_DESCS 128
 #define ATTN_HMX_PUSH_K_HVX_SCRATCH_BYTES (128 * 128)
 // Largest KV extent the grouped-causal prefill path covers; above it the cache is walked page by page
 // (sync_attention_use_online_pages). Must stay equal to HEXAGON_ATTN_FIXED_WORKSPACE_KV in
@@ -194,6 +198,9 @@ typedef struct {
   __fp16* O;
   const __fp16* Q;
   const float* mask;
+  // `mask` is a valid buffer but known to be all zeros, so adding it is a no-op the softmax rows can skip.
+  // Set by the mask-less vision entry, which still synthesizes the zero mask rather than passing NULL.
+  int mask_zero;
   __fp16* pastK;
   __fp16* pastV;
   uint8_t** pastKPages;
@@ -276,7 +283,7 @@ int push_kv_pick_task_count(int total_tasks);
 
 void attn_hmx_matmul(uint8_t* c, const uint8_t* a, const uint8_t* b, int M, int K, int N, int max_K, int a_stride,
                      int outputLayoutType, float outputScale, int weightLayoutType, int kv_head, int n_kv_heads,
-                     int output_stride, int output_row_offset);
+                     int output_stride, int output_row_offset, uint8_t* vtcm_base);
 void attn_hmx_matmul_pages_qk(const SyncAttentionTaskState* state, float* scores, const __fp16* q_ptr, int rows,
                               int q_stride, int q_row_offset, int kv_head, int valid_end);
 void attn_hmx_matmul_pages_sv(const SyncAttentionTaskState* state, __fp16* dst, __fp16* temp_O,
@@ -290,7 +297,8 @@ void attn_hmx_matmul_page_sv_block(const SyncAttentionTaskState* state, __fp16* 
                                    int page_end, int block_start, int block_valid);
 void queued_attn_hmx_matmul(uint8_t* c, const uint8_t* a, const uint8_t* b, int M, int K, int N, int max_K,
                             int a_stride, int output_layout_type, float output_scale, int weight_layout_type,
-                            int kv_head, int n_kv_heads, int output_stride, int output_row_offset);
+                            int kv_head, int n_kv_heads, int output_stride, int output_row_offset,
+                            uint8_t* vtcm_base);
 void queued_attn_hmx_matmul_pages_qk(const SyncAttentionTaskState* state, float* scores, const __fp16* q_ptr,
                                      int rows, int q_stride, int q_row_offset, int kv_head, int valid_end);
 void queued_attn_hmx_matmul_pages_sv(const SyncAttentionTaskState* state, __fp16* dst, __fp16* temp_O,
@@ -317,7 +325,7 @@ int flash_attn_try_single_token_output(uint8_t* pOut, const uint8_t* pV, int32_t
 
 int  sync_attention(__fp16 *restrict O, const __fp16 *restrict Q, const float *restrict mask, uint8_t *workspace,
                     __fp16 *pastK, __fp16 *pastV, int qo_len, int seq_current, int seq_add, int n_heads, int n_kv_heads,
-                    int head_dim, float scale, int mask_stride, int workspace_kv, int kv_chunk);
+                    int head_dim, float scale, int mask_stride, int workspace_kv, int kv_chunk, int mask_zero);
 int  sync_attention_pages(__fp16 *restrict O, const __fp16 *restrict Q, const float *restrict mask, uint8_t *workspace,
                           uint8_t **pastKPages, uint8_t **pastVPages, int qo_len, int seq_current, int seq_add,
                           int n_heads, int n_kv_heads, int head_dim, float scale, int mask_stride, int page_count,
@@ -353,11 +361,11 @@ static inline void     attn_store_output_linear_fp16(uint8_t *c, __fp16 *vtcm_ou
                                                      int N, int valid_xi, int output_stride, int output_row_offset);
 static inline void run_locked_attn_hmx_matmul(uint8_t* c, const uint8_t* a, const uint8_t* b, int M, int K, int N,
                                               int max_K, int a_stride, int outputLayoutType, float outputScale,
-                                              int weightLayoutType, int kv_head, int n_kv_heads);
+                                              int weightLayoutType, int kv_head, int n_kv_heads, uint8_t* vtcm_base);
 static inline void run_locked_attn_hmx_matmul_ex(uint8_t* c, const uint8_t* a, const uint8_t* b, int M, int K, int N,
                                                  int max_K, int a_stride, int outputLayoutType, float outputScale,
                                                  int weightLayoutType, int kv_head, int n_kv_heads, int output_stride,
-                                                 int output_row_offset);
+                                                 int output_row_offset, uint8_t* vtcm_base);
 static inline void run_locked_attn_hmx_matmul_pages_qk(const SyncAttentionTaskState* state, float* scores,
                                                        const __fp16* q_ptr, int rows, int q_stride, int q_row_offset,
                                                        int kv_head, int valid_end);

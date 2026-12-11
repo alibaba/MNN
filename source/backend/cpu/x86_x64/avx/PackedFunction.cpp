@@ -123,7 +123,7 @@ void _AVX_MNNReluWithSlopeChannel(float* dst, const float* src, const float* slo
             auto mask0 = _mm256_cmp_ps(src, zero2, 0x01);
             auto mask1 = _mm256_cmp_ps(src, zero2, 0x0D);
             auto other = _mm256_mul_ps(src, slopeZ);
-            _mm256_storeu_ps(dstZ, _mm256_add_ps(_mm256_and_ps(other, mask0), _mm256_and_ps(src, mask1)));
+            _mm256_storeu_ps(dstZ, _mm256_or_ps(_mm256_and_ps(other, mask0), _mm256_and_ps(src, mask1)));
             srcZ += PACK_UNIT;
             dstZ += PACK_UNIT;
         }

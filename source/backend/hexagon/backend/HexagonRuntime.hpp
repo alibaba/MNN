@@ -9,6 +9,8 @@
 #include "core/BufferAllocator.hpp"
 #include <cstdint>
 #include <memory>
+#include <set>
+#include <tuple>
 #include <vector>
 namespace MNN {
 // Owns the dlopen handle of the host-side DSP library (libMNN_htpops.so) and
@@ -23,6 +25,8 @@ public:
     size_t size;
     bool lazyMap = false;
     bool mapped = false;
+    // Lazy-map buffers only: host wrote since last DSP invalidation.
+    bool hostDirty = true;
 #ifdef MNN_HEXAGON_ASAN
     size_t requestedSize = 0;
     size_t guardSize = 0;
@@ -49,10 +53,7 @@ public:
     virtual Backend* onCreate(const BackendConfig* config = nullptr, Backend* origin = nullptr) const override;
     virtual void onGabageCollect(int level) override;
     virtual bool onCheckInfo(Backend::Info& info) const override;
-    // onGetRuntimeStatus is deliberately not overridden: nothing is negotiated through it. Like Metal and
-    // OpenCL, Hexagon is kept whole by backend type in the geometry (MNN_HEXAGON_ENABLED reaches
-    // MNNTransform) and the creators reject what they cannot take. Skel capabilities are read straight
-    // from info().capabilities -- see DSP_CAP_GEMV_I8_FUSED / LINEAR_ATTN / GATED_RMS_NORM / Q4_ROW_WINDOW.
+    // Skel capabilities are read directly from info().capabilities (see enum DSPCapability).
     virtual CompilerType onGetCompilerType() const override { return Compiler_Loop; }
     virtual float onGetMemoryInMB() override;
     virtual void onConcurrencyBegin() const override;
@@ -75,11 +76,25 @@ public:
     MemChunk allocCommandSlot(int size) const;
     void freeCommandSlot(const MemChunk& chunk) const;
     bool pushCommand(const MemChunk& cmdChunk, int cmdSize, bool needCopy, bool dirty) const;
-    void flushCommand() const;
+    // Submit queued commands and sync ranges; on failure drops pending group and latches dspFailed().
+    bool flushCommand() const;
+    bool dspFailed() const {
+        return mDspFailed;
+    }
     void markHostInput(int fd, int offset, int size) const;
     void markHostOutput(int fd, int offset, int size) const;
     void markHexagonOutput(int fd, int offset, int size) const;
     bool hasPendingHexagonWrite(int fd, int offset, int size) const;
+    // Drop hazard records fully contained in [offset, offset+size) of fd after writeback.
+    void clearPendingHexagonWrite(int fd, int offset, int size) const;
+    // Flush dirty DSP L2 lines overlapping the 64B-aligned range before a direct host write.
+    bool prepareHostWrite(int fd, int offset, int size) const;
+    // Physical slot (fd, offset, paddedSize) + logical shape (n, c, hw); shared across backends on mDynamicBuffer.
+    typedef std::tuple<int, int, int, int, int, int> ZeroedHostWriteKey;
+    bool hasZeroedHostWrite(const ZeroedHostWriteKey& key) const;
+    void markZeroedHostWrite(const ZeroedHostWriteKey& key) const;
+    void invalidateZeroedHostWrites(int fd, int offset, int size, const ZeroedHostWriteKey* keep = nullptr) const;
+    void clearZeroedHostWrites() const;
     bool hasPendingCommand() const;
     // Whether a queued (not yet flushed) command reads or writes any byte of [offset, offset + size) in fd.
     bool pendingCommandTouches(int fd, int offset, int size) const;
@@ -97,6 +112,8 @@ private:
         int size = 0;
     };
     void addSyncRecord(std::vector<SyncTensorRecord>& records, int fd, int offset, int size) const;
+    // Unmap all retained lazy-weight DSP mappings before weight allocators are released.
+    void releaseWeightMaps() const;
 
     // Keeps the host-side DSP libraries loaded for this runtime's lifetime;
     // released (dlclose) when the last runtime is destroyed.
@@ -120,6 +137,8 @@ private:
     mutable std::vector<SyncTensorRecord> mPendingHostInputs;
     mutable std::vector<SyncTensorRecord> mPendingHostOutputs;
     mutable std::vector<SyncTensorRecord> mPendingHexagonOutputs;
+    mutable std::set<ZeroedHostWriteKey> mZeroedHostWrites;
+    mutable bool mDspFailed = false;
     mutable std::vector<HexagonBuffer*> mCommandWeightBuffers;
     mutable size_t mCommandWeightBytes = 0;
 #ifdef MNN_GPU_TIME_PROFILE

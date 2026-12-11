@@ -798,13 +798,15 @@ void Sampler::stepTypical(SamplerState& state) {
     }
 
     // distance from entropy for each token
+    std::vector<float> distances(size);
+    for (int i = 0; i < size; ++i) {
+        distances[i] = std::fabs(entropy + std::log(state.probs[i]));
+    }
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     // sort by distance ascending (closest to entropy first)
     std::sort(idx.begin(), idx.end(), [&](int a, int b) {
-        float da = std::fabs(entropy + std::log(state.probs[a]));
-        float db = std::fabs(entropy + std::log(state.probs[b]));
-        return da < db;
+        return distances[a] < distances[b];
     });
 
     std::vector<int> newIndices;

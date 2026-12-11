@@ -208,7 +208,8 @@ ErrorCode SoftmaxExecution::onExecute(const std::vector<Tensor *> &inputs, const
     int block_num = runtime->blocks_num(count);
     int threads_num = runtime->threads_num();
 
-    bool isHalf = (inputs[0]->getType().bits == 16);
+    // Logical float32 tensors use FP16 device storage in low precision.
+    const bool isHalf = static_cast<CUDABackend*>(backend())->getBytes(inputs[0]) == sizeof(half);
 
     if (isHalf) {
         if(axis % 256 == 0 || axis >= 768) {

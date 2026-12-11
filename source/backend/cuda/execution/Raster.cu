@@ -1,4 +1,5 @@
 #include "Raster.cuh"
+#include "HalfMath.cuh"
 #include "TensorflowOp_generated.h"
 #include <cuda_fp16.h>
 #include "MNNCUDAFunction.cuh"
@@ -554,8 +555,25 @@ void FuseRasterBlitCommon(uint8_t* output, const uint8_t* input, const FuseRegio
 }
 
 
+static __global__ void strictGateSilu2(const half2* input, half2* output, int pairs) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < pairs) {
+        const half2 x = input[i];
+        output[i] = __halves2half2(halfSiluRounded(x.x), halfSiluRounded(x.y));
+    }
+}
+
 void UnaryBlit(uint8_t* output, const uint8_t* input, const int32_t* size, const int32_t* srcStride, const int32_t* dstStride, int bytes, CUDARuntime* runtime, int opType) {
     int count = size[0] * size[1] * size[2];
+    // Vectorised SiLU applies to any contiguous even-length fp16 span, not one shape.
+    if (opType == MNN::UnaryOpOperation_SILU && bytes == 2 && (count % 2) == 0 &&
+        size[0] == 1 && size[1] == 1 && srcStride[2] == 1 && dstStride[2] == 1 &&
+        ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(output)) & 3) == 0) {
+        const int pairs = count / 2;
+        strictGateSilu2<<<(pairs + 255) / 256, 256>>>(reinterpret_cast<const half2*>(input),
+                                                      reinterpret_cast<half2*>(output), pairs);
+        return;
+    }
     int block_num = runtime->blocks_num(count);
     int threads_num = runtime->threads_num();
 

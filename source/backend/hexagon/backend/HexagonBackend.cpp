@@ -128,8 +128,13 @@ HexagonBackend::HexagonBackend(const Backend::Info& info, const Runtime* runtime
 
 HexagonBackend::~HexagonBackend() {
     flushCommand();
-    // TODO:
-
+    for (auto& entry : mUploadStaging) {
+        entry.second->cmd.reset();
+        if (entry.second->raw.first != nullptr) {
+            mRuntime->mStaticAlloc->free(entry.second->raw);
+        }
+    }
+    mUploadStaging.clear();
 }
 class EmptyExe : public Execution {
 private:
@@ -194,10 +199,22 @@ void HexagonBackend::onResizeBegin() {
 #endif
     ++(*mDynamicGeneration);
     mPreFlushedHostWrites.clear(); // buffers may move; re-flush before the next upload into them
+    mRuntime->clearZeroedHostWrites(); // buffers may move; re-zero their pack-padding on the next upload
+    for (auto& entry : mUploadStaging) {
+        entry.second->cmd.reset();
+        if (entry.second->raw.first != nullptr) {
+            mRuntime->mStaticAlloc->free(entry.second->raw);
+        }
+    }
+    mUploadStaging.clear();        // dst buffers may move; staged convert commands encode the old dev ptr
     mDynamicAlloc->reset();
 }
 
 ErrorCode HexagonBackend::onResizeEnd() {
+    if (mRuntime->dspFailed()) {
+        MNN_ERROR("[HexagonBackend] DSP submission failed earlier; aborting resize\n");
+        return CALL_BACK_STOP;
+    }
     auto res = mDynamicAlloc->compute();
     if (res != NO_ERROR) {
         MNN_ERROR("[HexagonBackend] dynamic defer compute failed: %d\n", res);
@@ -277,6 +294,10 @@ void HexagonBackend::asanRefreshDynamicTensorGuards() const {
         const size_t offset = TensorUtils::getDescribeOrigin(record.tensor)->offset;
         MemChunk chunk(buffer, offset);
         HexagonRuntime::asanUnregisterRange(this, chunk);
+        if (mRuntime != nullptr && offset + record.requestedSize <= static_cast<size_t>(INT_MAX)) {
+            mRuntime->prepareHostWrite(buffer->fd, static_cast<int>(offset + record.requestedSize),
+                                       static_cast<int>(guardSize));
+        }
         HexagonRuntime::asanRegisterRange(this, chunk, record.requestedSize, guardSize, "dynamic-tensor");
     }
 }
@@ -630,7 +651,7 @@ static size_t getNc4hw4DeviceElementCount(const Tensor* tensor, int pack) {
 }
 
 static void nc4hw4HostToDevice(const float* src, int16_t* dst, const Tensor* tensor, int pack,
-                               void(*fp32tofp16)(const float*, int16_t*, size_t)) {
+                               void(*fp32tofp16)(const float*, int16_t*, size_t), bool zeroPad) {
     int n = tensor->dimensions() > 0 ? tensor->length(0) : 1;
     int c = tensor->dimensions() > 1 ? tensor->length(1) : 1;
     int h = tensor->dimensions() > 2 ? tensor->length(2) : 1;
@@ -638,7 +659,9 @@ static void nc4hw4HostToDevice(const float* src, int16_t* dst, const Tensor* ten
     const int plane = n * h * w;
     const int c4 = UP_DIV(c, 4);
     const int cPack = UP_DIV(c, pack);
-    ::memset(dst, 0, (size_t)cPack * plane * pack * sizeof(int16_t));
+    if (zeroPad) {
+        ::memset(dst, 0, (size_t)cPack * plane * pack * sizeof(int16_t));
+    }
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
     const float32x4_t minValue = vdupq_n_f32(-65504.0f);
@@ -720,43 +743,31 @@ static void nc4hw4DeviceToHost(const int16_t* src, float* dst, const Tensor* ten
 
 
 static void nchwHostToDevice(const float* src, int16_t* dst, const Tensor* tensor, int pack,
-                               void(*fp32tofp16)(const float*, int16_t*, size_t)) {
+                               void(*fp32tofp16)(const float*, int16_t*, size_t), bool zeroPad) {
     int n = tensor->dimensions() > 0 ? tensor->length(0) : 1;
     int c = tensor->dimensions() > 1 ? tensor->length(1) : 1;
     int h = tensor->dimensions() > 2 ? tensor->length(2) : 1;
     int w = tensor->dimensions() > 3 ? tensor->length(3) : 1;
+    const int hw = h * w;
+
+    if (zeroPad) {
+        const size_t deviceElementCount = getNc4hw4DeviceElementCount(tensor, pack);
+        ::memset(dst, 0, deviceElementCount * sizeof(int16_t));
+    }
 
     std::vector<int16_t> fp16Temp(tensor->elementSize(), 0);
     fp32tofp16(src, fp16Temp.data(), tensor->elementSize());
 
     for (int ni = 0; ni < n; ++ni) {
-        for (int hi = 0; hi < h; ++hi) {
-            for (int wi = 0; wi < w; ++wi) {
-                for (int ci = 0; ci < c; ++ci) {
-                    int srcIdx = ni * c * h * w + ci * h * w + hi * w + wi;
-                    int dstIdx = ((ci / pack) * n * h * w + ni * h * w + hi * w + wi) * pack + (ci % pack);
-                    dst[dstIdx] = fp16Temp[srcIdx];
-                }
+        for (int ci = 0; ci < c; ++ci) {
+            const size_t dstPack = (size_t)(ci / pack);
+            const size_t dstOffset = (size_t)(ci % pack);
+            int16_t* dstChannel =
+                dst + ((dstPack * (size_t)n + ni) * hw) * (size_t)pack + dstOffset;
+            const int16_t* srcChannel = fp16Temp.data() + ((size_t)ni * c + ci) * hw;
+            for (int pi = 0; pi < hw; ++pi) {
+                dstChannel[(size_t)pi * pack] = srcChannel[pi];
             }
-        }
-    }
-
-    const size_t deviceElementCount = getNc4hw4DeviceElementCount(tensor, pack);
-    for (size_t i = 0; i < deviceElementCount; ++i) {
-        int linearIdx = (int)i;
-        int innerCi = linearIdx % pack;
-        linearIdx /= pack;
-        int wi = linearIdx % w;
-        linearIdx /= w;
-        int hi = linearIdx % h;
-        linearIdx /= h;
-        int ni = linearIdx % n;
-        linearIdx /= n;
-        int cPackIdx = linearIdx;
-
-        int ci = cPackIdx * pack + innerCi;
-        if (!(ci < c && ni < n && hi < h && wi < w)) {
-            dst[i] = 0;
         }
     }
 }
@@ -784,6 +795,102 @@ static void deviceToNchwHost(const int16_t* src, float* dst, const Tensor* tenso
     }
 
     fp16tofp32(srcFp16.data(), dst, hostElementCount);
+}
+
+HexagonBackend::UploadStagingKey HexagonBackend::stagingKey(const Tensor* tensor) const {
+    const auto dev = getDevicePtr(tensor);
+    const int dims = tensor->dimensions();
+    const int n = (dims >= 1) ? tensor->length(0) : 1;
+    const int c = (dims >= 2) ? tensor->length(1) : 1;
+    int hw = 1;
+    for (int i = 2; i < dims; ++i) {
+        hw *= tensor->length(i);
+    }
+    return std::make_tuple(dev.first, dev.second, (int)getSize(tensor), n, c, hw);
+}
+
+MemChunk HexagonBackend::ensureUploadStaging(const Tensor* dstTensor, size_t dataBytes) const {
+    const auto key = stagingKey(dstTensor);
+    auto it = mUploadStaging.find(key);
+    if (it == mUploadStaging.end()) {
+        it = mUploadStaging.emplace(key, std::unique_ptr<UploadStaging>(new UploadStaging)).first;
+    }
+    auto& staging = *it->second;
+    if (staging.capacity < dataBytes) {
+        if (staging.raw.first != nullptr) {
+            mRuntime->flushCommand();
+            mRuntime->mStaticAlloc->free(staging.raw);
+            staging.raw = MemChunk();
+            staging.data = MemChunk();
+            staging.capacity = 0;
+            staging.cmd.reset();
+        }
+        // 512B slack each side for dense-K aligned window overreads.
+        staging.raw = mRuntime->mStaticAlloc->alloc(dataBytes + 1024);
+        if (staging.raw.first == nullptr) {
+            mUploadStaging.erase(it);
+            return MemChunk();
+        }
+        staging.data = staging.raw + 512;
+        staging.capacity = dataBytes;
+    }
+    return staging.data;
+}
+
+bool HexagonBackend::hasUploadStaging(const Tensor* dstTensor) const {
+    return mUploadStaging.count(stagingKey(dstTensor)) != 0;
+}
+
+bool HexagonBackend::stagedNchwUpload(const Tensor* srcTensor, const Tensor* dstTensor, int pack,
+                                      const uint8_t* srcHost) const {
+    if (pack != 64 || srcTensor->dimensions() != 4) {
+        return false;
+    }
+    const int n = srcTensor->length(0);
+    const int c = srcTensor->length(1);
+    const int h = srcTensor->length(2);
+    const int w = srcTensor->length(3);
+    const int area = h * w;
+    if (n <= 0 || c <= 0 || c > pack || area < 64) {
+        return false;
+    }
+    const size_t srcElements = (size_t)n * c * area;
+    const size_t stageBytes = srcElements * sizeof(int16_t);
+    if (stageBytes < 16384) {
+        return false;
+    }
+    const auto dstDev = getDevicePtr(dstTensor);
+    const auto key = stagingKey(dstTensor);
+    const MemChunk stageData = ensureUploadStaging(dstTensor, stageBytes);
+    if (stageData.first == nullptr) {
+        return false;
+    }
+    auto& staging = *mUploadStaging[key];
+    const auto stageDev = getDevicePtr(stageData);
+    // Flush pending readers or dirty DSP lines in staging before host overwrite.
+    if (mRuntime->hasPendingHexagonWrite(stageDev.first, stageDev.second, (int)stageBytes) ||
+        (mRuntime->hasPendingCommand() &&
+         mRuntime->pendingCommandTouches(stageDev.first, stageDev.second, (int)stageBytes))) {
+        mRuntime->markHostOutput(stageDev.first, stageDev.second, (int)stageBytes);
+        if (!flushCommand()) {
+            return false;
+        }
+        mRuntime->clearPendingHexagonWrite(stageDev.first, stageDev.second, (int)stageBytes);
+    }
+    fp32ToFp16((const float*)srcHost, (int16_t*)getPtr(stageData), srcElements);
+    markHostInput(stageData, (int)stageBytes);
+    if (staging.cmd == nullptr) {
+        staging.cmd.reset(new HexagonCommand);
+        const int params[] = {n, area, c, 2, 1}; // batch, area, channel, bytes, NCHW_TO_NC4HW4
+        staging.cmd->build(const_cast<HexagonBackend*>(this), DSP_OP_TENSOR_CONVERT, params, sizeof(params),
+                           {stageDev}, {dstDev}, {}, {const_cast<Tensor*>(dstTensor)});
+    } else if (!staging.cmd->mOutputTensorIndexes.empty()) {
+        staging.cmd->mOutputTensorIndexes[0].first = const_cast<Tensor*>(dstTensor);
+    }
+    if (staging.cmd->execute(false) != 0) {
+        return false;
+    }
+    return true;
 }
 
 void HexagonBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTensor) const {
@@ -819,11 +926,16 @@ void HexagonBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTens
 #define MNN_HEXAGON_RECORD_COPY_BUFFER() \
     do { mRuntime->recordCopyBuffer(profileDirection, profileBytes, copyTimer.durationInUs(), copyFlushUs); } while (0)
 #define MNN_HEXAGON_PROFILE_FLUSH_COMMAND() \
-    do { Timer flushTimer; flushCommand(); copyFlushUs += flushTimer.durationInUs(); } while (0)
+    ([&]() { Timer flushTimer; bool ok = flushCommand(); copyFlushUs += flushTimer.durationInUs(); return ok; }())
 #else
 #define MNN_HEXAGON_RECORD_COPY_BUFFER() do {} while (0)
 #define MNN_HEXAGON_PROFILE_FLUSH_COMMAND() flushCommand()
 #endif
+    if ((srcType == MNN_FORWARD_HEXAGON || dstType == MNN_FORWARD_HEXAGON) && mRuntime->dspFailed()) {
+        MNN_ERROR("[Hexagon] onCopyBuffer skipped after DSP failure\n");
+        MNN_HEXAGON_RECORD_COPY_BUFFER();
+        return;
+    }
     if (srcType == MNN_FORWARD_HEXAGON && dstType == MNN_FORWARD_HEXAGON) {
         auto srcDev = getDevicePtr(srcTensor);
         auto dstDev = getDevicePtr(dstTensor);
@@ -838,43 +950,86 @@ void HexagonBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTens
         }
         int params[] = {1, 1, (int)copySize, 1, 2};
         HexagonCommand cmd;
-        cmd.build(const_cast<HexagonBackend*>(this), DSP_OP_TENSOR_CONVERT, params, sizeof(params), {srcDev}, {dstDev});
-        cmd.execute(true);
+        cmd.build(const_cast<HexagonBackend*>(this), DSP_OP_TENSOR_CONVERT, params, sizeof(params), {srcDev}, {dstDev},
+                  {const_cast<Tensor*>(srcTensor)}, {const_cast<Tensor*>(dstTensor)});
+        if (cmd.execute(true) != 0) {
+            MNN_ERROR("[Hexagon] device-to-device copy enqueue failed\n");
+            MNN_HEXAGON_RECORD_COPY_BUFFER();
+            return;
+        }
+        // Refresh dense-K NCHW staging after a D2D copy.
+        if (dstIsNc4hw4 && dstTensor->dimensions() == 4 && hasUploadStaging(dstTensor)) {
+            auto sit = mUploadStaging.find(stagingKey(dstTensor));
+            const int n = dstTensor->length(0);
+            const int c = dstTensor->length(1);
+            const int hw = dstTensor->length(2) * dstTensor->length(3);
+            const size_t stageBytes = (size_t)n * c * hw * sizeof(int16_t);
+            if (sit != mUploadStaging.end() && sit->second->data.first != nullptr &&
+                sit->second->capacity >= stageBytes) {
+                const auto stageDev = getDevicePtr(sit->second->data);
+                int cvtParams[] = {n, hw, c, 2, 0}; // batch, area, channel, bytes, NC4HW4_TO_NCHW
+                HexagonCommand cvtCmd;
+                cvtCmd.build(const_cast<HexagonBackend*>(this), DSP_OP_TENSOR_CONVERT, cvtParams, sizeof(cvtParams),
+                             {dstDev}, {stageDev});
+                if (cvtCmd.execute(true) != 0) {
+                    MNN_ERROR("[Hexagon] dense-K staging refresh enqueue failed\n");
+                } else {
+                    mRuntime->markHexagonOutput(stageDev.first, stageDev.second, (int)stageBytes);
+                }
+            }
+        }
         MNN_HEXAGON_RECORD_COPY_BUFFER();
         return;
     }
     if (srcType == MNN_FORWARD_HEXAGON) {
         markHostOutput(srcTensor);
-        MNN_HEXAGON_PROFILE_FLUSH_COMMAND();
+        if (!MNN_HEXAGON_PROFILE_FLUSH_COMMAND()) {
+            MNN_ERROR("[Hexagon] readback aborted: flush failed\n");
+            MNN_HEXAGON_RECORD_COPY_BUFFER();
+            return;
+        }
     }
-    // The host writes into DSP memory right now, while the commands queued so far only run at the next
-    // flush. DYNAMIC buffers are recycled by lifetime, so a queued command may still have to read what
-    // occupied this range before (a write-after-read hazard), not only write it: two NC4HW4 graph inputs
-    // with disjoint lifetimes share one slot, and uploading the second one before the first one's consumer
-    // has run fed both consumers the second input. Flush first in either case.
-    if (dstType == MNN_FORWARD_HEXAGON &&
-        (hasPendingHexagonWrite(dstTensor) ||
-         (mRuntime->hasPendingCommand() &&
-          mRuntime->pendingCommandTouches(getDevicePtr(dstTensor).first, getDevicePtr(dstTensor).second,
-                                          (int)getSize(dstTensor))))) {
-        MNN_HEXAGON_PROFILE_FLUSH_COMMAND();
+    if (srcType != MNN_FORWARD_HEXAGON && dstType == MNN_FORWARD_HEXAGON &&
+        srcIsFloat && dstIsFloat && dstIsNc4hw4 && !srcIsNc4hw4 && srcTensor->host<uint8_t>() != nullptr) {
+        // Staged upload updates dstTensor via DSP command order, so dstTensor needs no host-write pre-flush.
+        if (stagedNchwUpload(srcTensor, dstTensor, pack, srcTensor->host<uint8_t>())) {
+            MNN_HEXAGON_RECORD_COPY_BUFFER();
+            return;
+        }
+        if (mRuntime->dspFailed()) {
+            MNN_ERROR("[Hexagon] upload aborted: DSP failed during staged upload\n");
+            MNN_HEXAGON_RECORD_COPY_BUFFER();
+            return;
+        }
     }
+    bool dstHadPendingDspWrite = false;
     if (dstType == MNN_FORWARD_HEXAGON) {
-        // One definition of the range key: the lookup and the insert below must never diverge, or the
-        // set would never hit and every upload would pay a flush -- correct, but silently slower.
         const auto dev = getDevicePtr(dstTensor);
-        const auto key = std::make_tuple(dev.first, dev.second, (int)getSize(dstTensor));
+        const int dstSize = (int)getSize(dstTensor);
+        // Flush pending WAR readers or dirty DSP lines in dst before host upload.
+        if (hasPendingHexagonWrite(dstTensor) ||
+            (mRuntime->hasPendingCommand() &&
+             mRuntime->pendingCommandTouches(dev.first, dev.second, dstSize))) {
+            dstHadPendingDspWrite = true;
+            mRuntime->markHostOutput(dev.first, dev.second, dstSize);
+            if (MNN_HEXAGON_PROFILE_FLUSH_COMMAND()) {
+                mRuntime->clearPendingHexagonWrite(dev.first, dev.second, dstSize);
+            } else {
+                MNN_ERROR("[Hexagon] upload aborted: pending-write flush failed\n");
+                MNN_HEXAGON_RECORD_COPY_BUFFER();
+                return;
+            }
+        }
+        const auto key = std::make_tuple(dev.first, dev.second, dstSize);
         if (!mPreFlushedHostWrites.count(key)) {
-            // The DSP may still hold DIRTY cache lines for this memory from whatever tensor occupied it
-            // earlier (DYNAMIC buffers are recycled). Those lines can be evicted at any later moment and
-            // would land in DDR *on top of* the data we are about to write, silently corrupting a host
-            // upload -- observed as ~25-40% of prefill runs producing a different (wrong) result.
-            // Marking the range as a DSP output and flushing writes those lines back now, while the memory
-            // still holds their own data, leaving only clean lines behind: a clean line is never written
-            // back, so our upload is then safe. markHostInput() below still handles the read direction.
-            markHexagonOutput(dstTensor);
-            MNN_HEXAGON_PROFILE_FLUSH_COMMAND();
-            mPreFlushedHostWrites.insert(key);
+            mRuntime->markHostOutput(dev.first, dev.second, dstSize);
+            if (MNN_HEXAGON_PROFILE_FLUSH_COMMAND()) {
+                mPreFlushedHostWrites.insert(key);
+            } else {
+                MNN_ERROR("[Hexagon] upload aborted: pre-upload flush failed\n");
+                MNN_HEXAGON_RECORD_COPY_BUFFER();
+                return;
+            }
         }
     }
     uint8_t* srcHost = srcType == MNN_FORWARD_HEXAGON ? getPtr(srcTensor) : srcTensor->host<uint8_t>();
@@ -883,6 +1038,8 @@ void HexagonBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTens
         size_t bytes = srcTensor->elementSize() * srcTensor->getType().bytes();
         memcpy(dstHost, srcHost, bytes);
         if (dstType == MNN_FORWARD_HEXAGON) {
+            const auto dev = getDevicePtr(dstTensor);
+            mRuntime->invalidateZeroedHostWrites(dev.first, dev.second, (int)getSize(dstTensor));
             markHostInput(dstTensor);
         }
         MNN_HEXAGON_RECORD_COPY_BUFFER();
@@ -896,13 +1053,77 @@ void HexagonBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTens
 
     if (!srcIsFp16 && dstIsFp16) {
         // CPU (fp32) to Hexagon (fp16)
+        if (dstIsNc4hw4 && hasUploadStaging(dstTensor)) {
+            // Keep dense-K staging in sync on bypass upload paths (e.g. NC4HW4 source).
+            const auto skey = stagingKey(dstTensor);
+            auto sit = mUploadStaging.find(skey);
+            const int dims = dstTensor->dimensions();
+            const int n = dims >= 1 ? dstTensor->length(0) : 1;
+            const int c = dims >= 2 ? dstTensor->length(1) : 1;
+            int hw = 1;
+            for (int i = 2; i < dims; ++i) {
+                hw *= dstTensor->length(i);
+            }
+            const size_t elems = (size_t)n * c * hw;
+            const size_t stageBytes = elems * sizeof(int16_t);
+            if (sit != mUploadStaging.end() && sit->second->data.first != nullptr &&
+                sit->second->capacity >= stageBytes) {
+                const auto stageDev = getDevicePtr(sit->second->data);
+                // WAR / dirty-cache guard: flush any queued reader or prior D2D DSP write to staging.
+                if (mRuntime->hasPendingHexagonWrite(stageDev.first, stageDev.second, (int)stageBytes) ||
+                    (mRuntime->hasPendingCommand() &&
+                     mRuntime->pendingCommandTouches(stageDev.first, stageDev.second, (int)stageBytes))) {
+                    mRuntime->markHostOutput(stageDev.first, stageDev.second, (int)stageBytes);
+                    if (!mRuntime->flushCommand()) {
+                        MNN_ERROR("[Hexagon] staging refill aborted: WAR/writeback flush failed\n");
+                        MNN_HEXAGON_RECORD_COPY_BUFFER();
+                        return;
+                    }
+                    mRuntime->clearPendingHexagonWrite(stageDev.first, stageDev.second, (int)stageBytes);
+                }
+                int16_t* stagePtr = (int16_t*)getPtr(sit->second->data);
+                const float* srcF = (const float*)srcHost;
+                if (srcIsNc4hw4) {
+                    // Host NC4HW4 fp32 [c/4][n][hw][4] -> compact NCHW fp16 [n][c][hw].
+                    std::vector<float> nchw(elems);
+                    for (int ni = 0; ni < n; ++ni) {
+                        for (int ci = 0; ci < c; ++ci) {
+                            const float* s = srcF + (((size_t)(ci >> 2) * n + ni) * hw) * 4 + (ci & 3);
+                            float* d = nchw.data() + ((size_t)ni * c + ci) * hw;
+                            for (int j = 0; j < hw; ++j) {
+                                d[j] = s[(size_t)j * 4];
+                            }
+                        }
+                    }
+                    HexagonBackend::fp32ToFp16(nchw.data(), stagePtr, elems);
+                } else {
+                    HexagonBackend::fp32ToFp16(srcF, stagePtr, elems);
+                }
+                markHostInput(sit->second->data, (int)stageBytes);
+            }
+        }
+        const auto dev = getDevicePtr(dstTensor);
+        const int dstSize = (int)getSize(dstTensor);
         if (dstIsNc4hw4) {
-            if (srcIsNc4hw4) {
-                nc4hw4HostToDevice((float*)srcHost, (int16_t*)dstHost, srcTensor, pack, HexagonBackend::fp32ToFp16);
+            // Evict any overlapping slot with a different shape; DSP writes already evicted via
+            // markHexagonOutput(). Re-zero if evicted or if a pending DSP write touched this slot.
+            const auto zkey = stagingKey(dstTensor);
+            mRuntime->invalidateZeroedHostWrites(dev.first, dev.second, dstSize, &zkey);
+            bool zeroPad = true;
+            if (dstHadPendingDspWrite) {
+                mRuntime->markZeroedHostWrite(zkey);
+            } else if (mRuntime->hasZeroedHostWrite(zkey)) {
+                zeroPad = false;
             } else {
-                nchwHostToDevice((float*)srcHost, (int16_t*)dstHost, srcTensor, pack, HexagonBackend::fp32ToFp16);
+                mRuntime->markZeroedHostWrite(zkey);
+            }
+            if (srcIsNc4hw4) {
+                nc4hw4HostToDevice((float*)srcHost, (int16_t*)dstHost, srcTensor, pack, HexagonBackend::fp32ToFp16, zeroPad);
+            } else {
+                nchwHostToDevice((float*)srcHost, (int16_t*)dstHost, srcTensor, pack, HexagonBackend::fp32ToFp16, zeroPad);
             }
         } else {
+            mRuntime->invalidateZeroedHostWrites(dev.first, dev.second, dstSize);
             size_t srcSize = srcTensor->elementSize();
             HexagonBackend::fp32ToFp16((float*)srcHost, (int16_t*)dstHost, srcSize);
         }
@@ -934,8 +1155,8 @@ void HexagonBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTens
 }
 
 int HexagonBackend::onSync(Tensor::MapType mtype, bool toCpu, const Tensor* dstTensor) {
-    if (toCpu) {
-        flushCommand();
+    if (toCpu && !flushCommand()) {
+        return -1;
     }
     return 0;
 }
@@ -1035,10 +1256,10 @@ int HexagonBackend::commandSerial() const {
     return mRuntime->commandSerial();
 }
 
-void HexagonBackend::flushCommand() const {
+bool HexagonBackend::flushCommand() const {
     if (!mAllOpSupport) {
         markDynamicHostOutput();
     }
-    mRuntime->flushCommand();
+    return mRuntime->flushCommand();
 }
 }

@@ -1,4 +1,5 @@
 #include "TopKV2Execution.hpp"
+#include "TopK256.cuh"
 #include <memory>
 
 namespace MNN {
@@ -286,6 +287,7 @@ TopKV2Execution::TopKV2Execution(const Op* op, Backend* backend) : Execution(bac
 
 
 ErrorCode TopKV2Execution::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
+    mParams.mUseWarpTopK = false;
     // prepare some params for the kernel function
     Tensor * inputTensor = inputs[0];
 
@@ -313,6 +315,17 @@ ErrorCode TopKV2Execution::onResize(const std::vector<Tensor *> &inputs, const s
         mParams.mNumThreadPerBlock = CalculateNumThreadPerBlock<int, float>(mParams.mNumK, smemLimit);
         mParams.mNumElePerThread = CalcualteNumElePerThread<int, float>(mParams.mNumK, mParams.mNumElePerRow, mParams.mNumThreadPerBlock, smemLimit);
     }
+    // With at least one thread per input, the generic merge has the same bit-reversed tie order.
+    mParams.mUseWarpTopK = topkParam != nullptr && topkParam->largest() && topkParam->sorted() &&
+                         inputTensor->getType().code == halide_type_float && inputTensor->getType().bits == 32 &&
+                         mParams.mLengthRow <= kTopKWarpSize * kTopKCandidatesPerLane &&
+                         mParams.mNumK > 0 && mParams.mNumK <= kTopKCandidatesPerLane &&
+                         mParams.mNumK <= mParams.mLengthRow &&
+                         mParams.mNumRow > 0 && mParams.mNumThreadPerBlock >= mParams.mLengthRow;
+    if (mParams.mUseWarpTopK) {
+        return NO_ERROR;
+    }
+
     mParams.mNumElePerBlock = mParams.mNumElePerThread * mParams.mNumThreadPerBlock;
     mParams.mNumBlockPerRow = (mParams.mNumElePerRow - 1 + mParams.mNumElePerBlock) / mParams.mNumElePerBlock;
     mParams.mNumBlockFinal = mParams.mNumRow;
@@ -361,6 +374,19 @@ ErrorCode TopKV2Execution::onExecute(const std::vector<Tensor *> &inputs, const 
     void * inputDeviceAddr = reinterpret_cast<void *>(inputs[0]->deviceId());
     void * outputIndicesDeviceAddr = reinterpret_cast<void *>(outputs[1]->deviceId());
     void * outputValuesDeviceAddr = reinterpret_cast<void *>(outputs[0]->deviceId());
+
+    if (mParams.mUseWarpTopK) {
+        if (static_cast<CUDABackend*>(backend())->useFp16()) {
+            topK256Kernel<<<mParams.mNumRow, kTopKWarpSize>>>(
+                static_cast<const half*>(inputDeviceAddr), static_cast<int*>(outputIndicesDeviceAddr),
+                static_cast<half*>(outputValuesDeviceAddr), mParams.mLengthRow, mParams.mNumK, mParams.mMinHalf);
+        } else {
+            topK256Kernel<<<mParams.mNumRow, kTopKWarpSize>>>(
+                static_cast<const float*>(inputDeviceAddr), static_cast<int*>(outputIndicesDeviceAddr),
+                static_cast<float*>(outputValuesDeviceAddr), mParams.mLengthRow, mParams.mNumK, mParams.mMinFloat);
+        }
+        return cudaGetLastError() == cudaSuccess ? NO_ERROR : INVALID_VALUE;
+    }
 
     // configure threads
     dim3 grid1 = {(unsigned int)mParams.mNumBlockPerRow, (unsigned int)mParams.mNumRow};

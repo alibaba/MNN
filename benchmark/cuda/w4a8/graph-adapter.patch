@@ -1,0 +1,88 @@
+--- a/source/backend/cuda/CMakeLists.txt
++++ b/source/backend/cuda/CMakeLists.txt
+@@ -163,6 +163,10 @@
+
+
+ file(GLOB_RECURSE MNN_CUDA_SRC ${CMAKE_CURRENT_LIST_DIR}/core/* ${CMAKE_CURRENT_SOURCE_DIR}/execution/*)
++set(W4A8_BENCHMARK_DIR "${CMAKE_SOURCE_DIR}/benchmark/cuda/w4a8")
++cuda_include_directories("${W4A8_BENCHMARK_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/execution")
++include_directories("${W4A8_BENCHMARK_DIR}")
++list(APPEND MNN_CUDA_SRC "${W4A8_BENCHMARK_DIR}/runner.cu")
+ if(NOT MNN_SUPPORT_TRANSFORMER_FUSE)
+     file(GLOB_RECURSE MNN_CUDA_TRANSFORMER_FUSE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/execution/plugin/*)
+     list(REMOVE_ITEM MNN_CUDA_SRC ${MNN_CUDA_TRANSFORMER_FUSE_SRC})
+--- a/source/backend/cuda/execution/weight_only_quant/ConvFpAIntBExecution.hpp
++++ b/source/backend/cuda/execution/weight_only_quant/ConvFpAIntBExecution.hpp
+@@ -9,6 +9,7 @@
+ #define ConvFpAIntBExecution_hpp
+
+ #include <mutex>
++#include "graph_types.h"
+ #include "backend/cuda/core/CUDABackend.hpp"
+ #include "core/Execution.hpp"
+ #include "../MNNCUDADefine.hpp"
+@@ -72,6 +73,7 @@
+     static ErrorCode runCachedProjections(ConvFpAIntBExecution* const members[], int count, const void* input,
+                                           void* const outputs[], const void* siluTable, bool& executed);
+ #endif
++    bool getW4A8Bank(const Tensor* input, const Tensor* output, PpBank& bank) const;
+     bool getW4A16Projection(int rows, int columns, int depth, W4A16Projection& projection) const;
+     bool getInt4Gemv(const Tensor* input, const Tensor* output, Int4Gemv& args) const;
+     ErrorCode prepareInt4GemvParams(Int4Gemv& args) const;
+--- a/source/backend/cuda/execution/weight_only_quant/ConvFpAIntBExecution.cu
++++ b/source/backend/cuda/execution/weight_only_quant/ConvFpAIntBExecution.cu
+@@ -2224,6 +2224,21 @@
+ }
+ #endif
+
++bool ConvFpAIntBExecution::getW4A8Bank(const Tensor* input, const Tensor* output, PpBank& bank) const {
++    const auto* r = mResource.get();
++    if (!mValid || !mFp16Infer || mActivationType || !mIsConv1x1S1D1P0 || !r || !r->mPlainInt4 ||
++        input->height() != 1 || input->width() != 1 || input->batch() != output->batch() ||
++        output->height() != 1 || output->width() != 1 || !output->deviceId() ||
++        input->channel() != r->mInputChannels || input->channel() != r->mInputChannelsPadded ||
++        output->channel() != r->mOutputChannels || output->channel() != r->mOutputChannelsPadded) {
++        return false;
++    }
++    bank = {static_cast<const unsigned char*>(r->mFilter), static_cast<const half*>(r->mScale),
++            static_cast<const half*>(r->mOffset), static_cast<const half*>(r->mBias),
++            reinterpret_cast<half*>(output->deviceId()), output->channel()};
++    return true;
++}
++
+ bool ConvFpAIntBExecution::getW4A16Projection(int rows, int columns, int depth, W4A16Projection& projection) const {
+     if (!mUseW4A16 || mDenseWeightCache || !mValid || mActivationType != 0 || !mResource ||
+         mGemmInfo.elh[0] != rows || mGemmInfo.elh[1] != depth || mGemmInfo.elh[2] != columns ||
+@@ -2314,6 +2329,11 @@
+     auto input = inputs[0];
+     auto output = outputs[0];
+
++    PpBank bank{};
++    if (std::getenv("PP_W4_PREFILL") && getW4A8Bank(input, output, bank) &&
++        ppW4Graph(reinterpret_cast<const half*>(input->deviceId()), input->batch(), input->channel(), &bank, 1, false)) {
++        return NO_ERROR;
++    }
+     //printf("convcutlass:%p %p\n", input->deviceId(), output->deviceId());
+     //MNN_PRINT("cutlass hw:%d-%d\n", input->height(), input->width());
+     auto runtime = static_cast<CUDABackend*>(backend())->getCUDARuntime();
+--- a/source/backend/cuda/execution/FusedProjExecution.cu
++++ b/source/backend/cuda/execution/FusedProjExecution.cu
+@@ -316,6 +316,18 @@
+     bool projsExecuted = false;
+ #ifdef MNN_LOW_MEMORY
+     if (mCanGroup && mNumConvs >= 2 && mNumConvs <= 4 && !std::getenv("MNN_CUDA_DISABLE_FUSED_PROJ")) {
++        if (std::getenv("PP_W4_PREFILL")) {
++            PpBank banks[4]{};
++            bool ready = true;
++            for (int i = 0; i < mNumConvs && ready; ++i) {
++                auto* member = static_cast<ConvFpAIntBExecution*>(mConvs[i].get());
++                ready = member->getW4A8Bank(projInput, outputs[mIsGateUp ? 0 : i], banks[i]);
++            }
++            if (ready && ppW4Graph(reinterpret_cast<const half*>(projInput->deviceId()), projInput->batch(),
++                                   projInput->channel(), banks, mNumConvs, mIsGateUp)) {
++                return NO_ERROR;
++            }
++        }
+         if (mUseCachedQkv) {
+             const uintptr_t src = projInput->deviceId();
+             const size_t rowBytes = size_t(projInput->batch()) * sizeof(half);
