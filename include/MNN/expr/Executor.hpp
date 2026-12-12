@@ -140,6 +140,13 @@ public:
          * Calling Position  : calling after inference done.
          */
         void updateCache();
+
+        /**
+         * @brief write the cache file if it grew, without cancelling or waiting for async work.
+         * Does nothing in Backend_Auto mode or while async work exists; updateCache covers those.
+         * Calling Position  : calling after inference done.
+         */
+        void saveCache();
         std::vector<bool> isBackendSupport(const std::vector<MNNForwardType> type);
         friend class Executor;
         void setMode(Interpreter::SessionMode mode);

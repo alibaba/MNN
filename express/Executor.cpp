@@ -233,6 +233,18 @@ static void writeCacheFile(std::shared_ptr<Cache> cache, std::pair<const void*, 
         return;
     }
 }
+static void writeGrownCache(RuntimeAttr* attr) {
+    auto buffer = getCache(attr->mInfo);
+
+    //When current cacheSize bigger than previous, update
+    if (buffer.first != nullptr && buffer.second > attr->mCache->lastCacheSize) {
+        MNN_PRINT("Update cache to %s, size = %zu\n", attr->mCache->cacheFile.c_str(), buffer.second);
+        writeCacheFile(attr->mCache, buffer);
+        attr->mCache->lastCacheSize = buffer.second;
+        // Reset cache
+        loadCache(attr->mInfo, buffer.first, buffer.second);
+    }
+}
 Executor::RuntimeManager* Executor::RuntimeManager::createRuntimeManager(std::vector<ScheduleConfig>& configs) {
     if (configs.empty()) {
         return nullptr;
@@ -464,16 +476,20 @@ void Executor::RuntimeManager::updateCache() {
     // Set mCancelled for quickly ending
     mInside->mInfo->mCancelled = true;
     mInside->mInfo->waitAsyncWork();
-    auto buffer = getCache(mInside->mInfo);
+    writeGrownCache(mInside);
+}
 
-    //When current cacheSize bigger than previous, update
-    if (buffer.first != nullptr && buffer.second > mInside->mCache->lastCacheSize) {
-        MNN_PRINT("Update cache to %s, size = %zu\n", mInside->mCache->cacheFile.c_str(), buffer.second);
-        writeCacheFile(mInside->mCache, buffer);
-        mInside->mCache->lastCacheSize = buffer.second;
-        // Reset cache
-        loadCache(mInside->mInfo, buffer.first, buffer.second);
+void Executor::RuntimeManager::saveCache() {
+    if (nullptr == mInside->mCache || nullptr == mInside->mInfo) {
+        return;
     }
+    std::lock_guard<std::mutex> _l(mLock);
+    // Backend_Auto needs the tuned op list that onGetCache hands over, and its async tuning writes
+    // what onGetCache reads. Leave it to updateCache.
+    if (mInside->mContent->modes.backendMode == Interpreter::Session_Backend_Auto || mInside->mInfo->hasAsyncWork()) {
+        return;
+    }
+    writeGrownCache(mInside);
 }
 
 std::vector<bool> Executor::RuntimeManager::isBackendSupport(const std::vector<MNNForwardType> types) {
