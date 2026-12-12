@@ -2008,6 +2008,41 @@ private:
         return matched;
     }
 
+    // Sandwich-norm decoders such as LFM3 normalize a branch output before its residual add;
+    // that norm then runs in C4 and the add is matched behind it.
+    int findResidualAdd(int branchTensor, int residual, int* normIdx) const {
+        *normIdx = findLayerNormConsumer(branchTensor);
+        if (*normIdx >= 0 && !sameConsumers(mConsumers, branchTensor, *normIdx)) {
+            *normIdx = -1;
+        }
+        int branch = *normIdx < 0 ? branchTensor : mOps[*normIdx]->outputIndexes[0];
+        return findAddConsumerWithInputs(branch, residual);
+    }
+
+    // Per-head output gate (LFM3): view, MUL by the gate, view back. The chain stays plain and
+    // o_proj keeps its own pre-convert.
+    int findHeadGatedOutputProjection(int attentionOutput, int channels, int* viewBackIdx) const {
+        int viewIdx = singleConsumer(attentionOutput);
+        if (viewIdx < 0 || !isReshape(mOps[viewIdx].get()) || mOps[viewIdx]->outputIndexes.size() != 1) {
+            return -1;
+        }
+        int mulIdx = singleConsumer(mOps[viewIdx]->outputIndexes[0]);
+        if (mulIdx < 0 || !isBinaryOp(mOps[mulIdx].get(), BinaryOpOperation_MUL) ||
+            mOps[mulIdx]->outputIndexes.size() != 1) {
+            return -1;
+        }
+        int backIdx = singleConsumer(mOps[mulIdx]->outputIndexes[0]);
+        if (backIdx < 0 || !isReshape(mOps[backIdx].get()) || mOps[backIdx]->outputIndexes.size() != 1) {
+            return -1;
+        }
+        int convIdx = -1;
+        if (!findOutputProjection(mOps[backIdx]->outputIndexes[0], channels, nullptr, &convIdx)) {
+            return -1;
+        }
+        *viewBackIdx = backIdx;
+        return convIdx;
+    }
+
     int findLayerNormConsumerWithInputs(int tensor, int otherTensor) const {
         auto consumers = mConsumers.find(tensor);
         if (consumers == mConsumers.end()) {
@@ -2090,6 +2125,9 @@ private:
         PostConvertMatch downPost;
         int mlpAddIdx;
         int mlpAddOut;
+        int attentionNormIdx = -1;
+        int mlpNormIdx = -1;
+        int headGateReshapeIdx = -1;
         LinearAttentionC4Plan linearAttention;
         MoeStructure moe;
         int moeDispatchReshapeIdx;
@@ -2675,10 +2713,12 @@ private:
             if (!downPost.valid) {
                 return false;
             }
-            int mlpAddIdx = findAddConsumerWithInputs(downPost.reshapeOut, plan->attentionAddOut);
+            int mlpNormIdx = -1;
+            int mlpAddIdx = findResidualAdd(downPost.reshapeOut, plan->attentionAddOut, &mlpNormIdx);
             if (mlpAddIdx < 0) {
                 return false;
             }
+            plan->mlpNormIdx = mlpNormIdx;
             plan->fusedGateUpIdx = fusedGateUpIdx;
             plan->gatePre = fusedGateUpPre;
             plan->downPost = downPost;
@@ -2730,10 +2770,12 @@ private:
         if (!downPost.valid) {
             return false;
         }
-        int mlpAddIdx = findAddConsumerWithInputs(downPost.reshapeOut, plan->attentionAddOut);
+        int mlpNormIdx = -1;
+        int mlpAddIdx = findResidualAdd(downPost.reshapeOut, plan->attentionAddOut, &mlpNormIdx);
         if (mlpAddIdx < 0) {
             return false;
         }
+        plan->mlpNormIdx = mlpNormIdx;
         plan->gatePre = firstPre;
         plan->upPre = secondPre;
         plan->mlpBinaryIdx = mulSiluIdx;
@@ -2786,6 +2828,12 @@ private:
         int attentionOutput = attention->outputIndexes[0];
         PreConvertMatch gatePre;
         int oConvIdx = findSingleConvolutionConsumer(attentionOutput);
+        auto ropeConfig = ropeParam(rope);
+        int headGateReshapeIdx = -1;
+        if (oConvIdx < 0 && ropeConfig != nullptr) {
+            oConvIdx = findHeadGatedOutputProjection(attentionOutput, ropeConfig->num_head * ropeConfig->head_dim,
+                                                     &headGateReshapeIdx);
+        }
         if (oConvIdx < 0) {
             int mulIdx = singleConsumer(attentionOutput);
             auto mul = mulIdx < 0 ? nullptr : mOps[mulIdx].get();
@@ -2815,7 +2863,8 @@ private:
             return false;
         }
         int blockHidden = inputLn->inputIndexes[0];
-        int attentionAddIdx = findAddConsumerWithInputs(attentionPost.reshapeOut, blockHidden);
+        int attentionNormIdx = -1;
+        int attentionAddIdx = findResidualAdd(attentionPost.reshapeOut, blockHidden, &attentionNormIdx);
         int attentionAddOut = -1;
         int postLnIdx = -1;
         bool attentionAddFused = false;
@@ -2837,6 +2886,7 @@ private:
         plan->hiddenSize = qPre.hiddenSize;
         plan->attentionIdx = attentionIdx;
         plan->ropeIdx = ropeIdx;
+        plan->headGateReshapeIdx = headGateReshapeIdx;
         plan->blockHidden = blockHidden;
         plan->inputLnIdx = inputLnIdx;
         plan->inputLnOut = qPre.inputTensor;
@@ -2853,6 +2903,7 @@ private:
         }
         plan->attentionPost = attentionPost;
         plan->attentionAddIdx = attentionAddIdx;
+        plan->attentionNormIdx = attentionNormIdx;
         plan->attentionAddOut = attentionAddOut;
         plan->attentionAddFused = attentionAddFused;
         plan->postLnIdx = postLnIdx;
@@ -3099,7 +3150,8 @@ private:
         }
 
         int blockHidden = inputLn->inputIndexes[0];
-        int attentionAddIdx = findAddConsumerWithInputs(attentionPost.reshapeOut, blockHidden);
+        int attentionNormIdx = -1;
+        int attentionAddIdx = findResidualAdd(attentionPost.reshapeOut, blockHidden, &attentionNormIdx);
         int attentionAddOut = -1;
         int postLnIdx = -1;
         bool attentionAddFused = false;
@@ -3126,6 +3178,7 @@ private:
         plan->attentionPre = projectionPre;
         plan->attentionPost = attentionPost;
         plan->attentionAddIdx = attentionAddIdx;
+        plan->attentionNormIdx = attentionNormIdx;
         plan->attentionAddOut = attentionAddOut;
         plan->attentionAddFused = attentionAddFused;
         plan->postLnIdx = postLnIdx;
@@ -3185,13 +3238,13 @@ private:
             }
             candidates.push_back(plan);
         }
-        // Partial or zero match means the whole hidden-state region keeps its
-        // per-layer convert/reshape chains (measured -6% end-to-end on Qwen3-0.6B
-        // when a graph-shape change silently broke the matcher) — make it loud.
+        // Unmatched blocks keep their per-layer convert/reshape chains and split the region into
+        // runs (-6% end-to-end on Qwen3-0.6B when a graph change broke the matcher), so make it loud.
         if (attentionCount > 0 && (int)candidates.size() < attentionCount) {
-            MNN_PRINT("FuseTransformerC4: hidden-state C4 region matched only %d / %d attention blocks%s\n",
+            MNN_PRINT("FuseTransformerC4: hidden-state C4 region matched only %d / %d attention blocks - %s, "
+                      "expect slower inference\n",
                       (int)candidates.size(), attentionCount,
-                      candidates.empty() ? " - region fusion skipped, expect slower inference" : "");
+                      candidates.empty() ? "region fusion skipped" : "unmatched blocks stay outside the region");
         }
         if (candidates.empty()) {
             return false;
@@ -3393,6 +3446,13 @@ private:
                 if (plan.blockIdx > 0 && plan.blockReshapeIdx >= 0) {
                     removeIndexes.insert(plan.blockReshapeIdx);
                 }
+                if (plan.headGateReshapeIdx >= 0) {
+                    // Its runtime shape is read from the input norm output, which is now C4.
+                    auto rope = ropeParam(mOps[plan.ropeIdx].get());
+                    auto viewBack = mOps[plan.headGateReshapeIdx].get();
+                    viewBack->inputIndexes.resize(1);
+                    viewBack->main.AsReshape()->dims = {1, -1, rope->num_head * rope->head_dim};
+                }
                 for (auto& pre : plan.attentionPre) {
                     for (int convIdx : pre.convUsers) {
                         replaceInput(convIdx, pre.convertOut, plan.inputLnOut);
@@ -3447,17 +3507,24 @@ private:
                     removeIndexes.insert(linear.removeIndexes.begin(), linear.removeIndexes.end());
                 }
 
+                int attentionC4 = plan.attentionPost.convOut;
+                if (plan.attentionNormIdx >= 0) {
+                    auto norm = mOps[plan.attentionNormIdx].get();
+                    norm->inputIndexes = {attentionC4};
+                    norm->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
+                    attentionC4 = norm->outputIndexes[0];
+                }
                 if (plan.attentionAddFused) {
                     auto& layerNormInputs = mOps[plan.postLnIdx]->inputIndexes;
-                    layerNormInputs = {currentC4, plan.attentionPost.convOut};
+                    layerNormInputs = {currentC4, attentionC4};
                 } else {
                     auto attentionAdd = mOps[plan.attentionAddIdx].get();
                     attentionAdd->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
                     replaceInput(plan.attentionAddIdx, plan.blockHidden, currentC4);
-                    replaceInput(plan.attentionAddIdx, plan.attentionPost.reshapeOut, plan.attentionPost.convOut);
+                    replaceInput(plan.attentionAddIdx, plan.attentionPost.reshapeOut, attentionC4);
                     auto& addInputs = attentionAdd->inputIndexes;
                     if (addInputs.size() != 2 || addInputs[0] != currentC4) {
-                        addInputs = {currentC4, plan.attentionPost.convOut};
+                        addInputs = {currentC4, attentionC4};
                     }
                 }
                 mOps[plan.postLnIdx]->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
@@ -3564,12 +3631,19 @@ private:
                     removeIndexes.insert(plan.moeRwReduceIdx);
                     removeIndexes.insert(plan.moeRoutedReshapeIdx);
                 } else {
+                    int mlpC4 = plan.downPost.convOut;
+                    if (plan.mlpNormIdx >= 0) {
+                        auto norm = mOps[plan.mlpNormIdx].get();
+                        norm->inputIndexes = {mlpC4};
+                        norm->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
+                        mlpC4 = norm->outputIndexes[0];
+                    }
                     auto mlpAdd = mOps[plan.mlpAddIdx].get();
                     mlpAdd->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
-                    replaceInput(plan.mlpAddIdx, plan.downPost.reshapeOut, plan.downPost.convOut);
+                    replaceInput(plan.mlpAddIdx, plan.downPost.reshapeOut, mlpC4);
                     auto& addInputs = mlpAdd->inputIndexes;
                     if (addInputs.size() != 2 || addInputs[0] != plan.attentionAddOut) {
-                        addInputs = {plan.attentionAddOut, plan.downPost.convOut};
+                        addInputs = {plan.attentionAddOut, mlpC4};
                     }
                     removeIndexes.insert(plan.downPost.convertIdx);
                     removeIndexes.insert(plan.downPost.reshapeIdx);

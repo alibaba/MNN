@@ -16,6 +16,8 @@ from .lora import LoRA
 from .custom_op import IndexedLinear
 
 EXPORT_LOG = '.export.log'
+# FuseTransformerC4 lines about blocks left out of the C4 region; llmexport repeats them at the end.
+C4_MATCH_WARNINGS = []
 
 class MNNConverter:
     def __init__(self, exporter, weight_ops = None):
@@ -50,6 +52,7 @@ class MNNConverter:
     def convert(self, convert_args):
         import contextlib
         log_path = os.path.join(self.args.work_path, EXPORT_LOG) if getattr(self.args, 'dst_file', None) else EXPORT_LOG
+        log_start = os.path.getsize(log_path) if os.path.exists(log_path) else 0
         log_fp = open(log_path, "a")
         sfd = None
         try:
@@ -89,6 +92,10 @@ class MNNConverter:
                             sys.stderr.write(line)
                 except (OSError, ValueError):
                     pass
+        with open(log_path, 'rb') as log:
+            log.seek(log_start)
+            C4_MATCH_WARNINGS.extend(line.decode('utf-8', 'replace').strip() for line in log
+                                     if b'C4 region matched only' in line)
 
     @spinner_run(f'convert onnx model to ')
     def onnx2mnn(self, onnx_path, mnn_path, args = [], transformer_fuse = True, group_conv_native = False, weight_sym = False, save_external_data = True):
