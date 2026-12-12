@@ -3238,13 +3238,13 @@ private:
             }
             candidates.push_back(plan);
         }
-        // Partial or zero match means the whole hidden-state region keeps its
-        // per-layer convert/reshape chains (measured -6% end-to-end on Qwen3-0.6B
-        // when a graph-shape change silently broke the matcher) — make it loud.
+        // Unmatched blocks keep their per-layer convert/reshape chains and split the region into
+        // runs (-6% end-to-end on Qwen3-0.6B when a graph change broke the matcher), so make it loud.
         if (attentionCount > 0 && (int)candidates.size() < attentionCount) {
-            MNN_PRINT("FuseTransformerC4: hidden-state C4 region matched only %d / %d attention blocks%s\n",
+            MNN_PRINT("FuseTransformerC4: hidden-state C4 region matched only %d / %d attention blocks - %s, "
+                      "expect slower inference\n",
                       (int)candidates.size(), attentionCount,
-                      candidates.empty() ? " - region fusion skipped, expect slower inference" : "");
+                      candidates.empty() ? "region fusion skipped" : "unmatched blocks stay outside the region");
         }
         if (candidates.empty()) {
             return false;

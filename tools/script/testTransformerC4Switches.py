@@ -13,7 +13,8 @@ and the flag-off assertion would pass vacuously.
 
 It also converts a two-block LFM3-style decoder (a short_conv block and a
 head-gated attention block, both with sandwich norms) and checks that the
-hidden-state C4 region takes both blocks.
+hidden-state C4 region takes both blocks, and a four-block short_conv decoder
+whose third block cannot match, where the other three blocks must still fuse.
 
 Usage: testTransformerC4Switches.py [path/to/MNNConvert]
 """
@@ -260,9 +261,14 @@ def _gated_attention(g, p, xn, rope_inputs):
     return g.linear(p + "o_proj", g.to_c4(p + "o_proj", back, HIDDEN), HIDDEN, HIDDEN, seed=10)
 
 
-def _sandwich_block(g, p, x, mixer):
-    """LFM3 block: each branch output is normalized before its residual Add."""
+def _sandwich_block(g, p, x, mixer, detour=False):
+    """LFM3 block: each branch output is normalized before its residual Add.
+
+    detour puts an op between the post-mixer norm and the Add, which the region matcher rejects.
+    """
     h = g.norm(p + "post_mixer_norm", mixer(g, p, g.norm(p + "input_norm", x)))
+    if detour:
+        h = g.add(_unary(p + "detour", h, g.tensor(p + "detour"), "NEG"))
     x = g.binary(p + "add", "ADD", x, h)
     c4 = g.to_c4(p + "mlp", g.norm(p + "pre_ffn_norm", x), HIDDEN)
     gate = g.linear(p + "gate_proj", c4, HIDDEN, INTER, seed=11)
@@ -272,14 +278,20 @@ def _sandwich_block(g, p, x, mixer):
     return g.binary(p + "add_1", "ADD", x, g.norm(p + "post_ffn_norm", d))
 
 
-def build_lfm3_model():
+def build_lfm3_model(partial=False):
     g = _Graph()
     x = g.input("hidden", [1, 1, HIDDEN])
     conv_weight = g.input("conv_weight", [HIDDEN, 3])
-    rope_inputs = [g.input("rope_cos", [1, 1, HEAD_DIM]), g.input("rope_sin", [1, 1, HEAD_DIM]),
-                   g.input("mask", [1, 1, 1, 1])]
-    x = _sandwich_block(g, "/blocks.0/", x, lambda g, p, xn: _short_conv(g, p, xn, conv_weight))
-    x = _sandwich_block(g, "/blocks.1/", x, lambda g, p, xn: _gated_attention(g, p, xn, rope_inputs))
+    short_conv = lambda g, p, xn: _short_conv(g, p, xn, conv_weight)
+    if partial:
+        # Two linked blocks, one block the matcher rejects, then one more block.
+        for i in range(4):
+            x = _sandwich_block(g, "/blocks.%d/" % i, x, short_conv, detour=(i == 2))
+    else:
+        rope_inputs = [g.input("rope_cos", [1, 1, HEAD_DIM]), g.input("rope_sin", [1, 1, HEAD_DIM]),
+                       g.input("mask", [1, 1, 1, 1])]
+        x = _sandwich_block(g, "/blocks.0/", x, short_conv)
+        x = _sandwich_block(g, "/blocks.1/", x, lambda g, p, xn: _gated_attention(g, p, xn, rope_inputs))
     out = g.add(_unary("sink", x, g.tensor("sink"), "ABS"))
     return {
         "oplists": g.ops,
@@ -336,6 +348,7 @@ def main():
         on_main, on_sub, on_n = count_fused(convert(mnnconvert, workdir, build_model(), "on", 1)[0])
         off_main, off_sub, off_n = count_fused(convert(mnnconvert, workdir, build_model(), "off", 0)[0])
         lfm3, lfm3_log = convert(mnnconvert, workdir, build_lfm3_model(), "lfm3")
+        partial, partial_log = convert(mnnconvert, workdir, build_lfm3_model(partial=True), "partial")
 
     print("flag=1: main FusedLinear=%d, subgraph FusedLinear=%d (%d subgraphs)"
           % (on_main, on_sub, on_n))
@@ -358,11 +371,12 @@ def main():
     if off_main != 0:
         failures.append("--transformerFuseGateUpProj=0 ignored in the main graph")
 
-    # LFM3: the region is all-or-nothing, so one unmatched block keeps every
-    # projection's convert/reshape pair and every residual Add.
-    ops = lfm3["oplists"]
-    adds = sum(1 for o in ops if o["type"] == "BinaryOp" and o["main"]["opType"] == "ADD")
-    converts = sum(1 for o in ops if o["type"] == "ConvertTensor")
+    # LFM3: an unmatched block keeps its projections' convert/reshape pairs and its residual Adds.
+    def count(graph):
+        ops = graph["oplists"]
+        adds = sum(1 for o in ops if o["type"] == "BinaryOp" and o["main"]["opType"] == "ADD")
+        return ops, adds, sum(1 for o in ops if o["type"] == "ConvertTensor")
+    ops, adds, converts = count(lfm3)
     print("lfm3: %d ops, %d ADD, %d ConvertTensor" % (len(ops), adds, converts))
     if "matched only" in lfm3_log:
         failures.append("LFM3 sandwich-norm blocks not matched by the hidden-state C4 region")
@@ -377,9 +391,18 @@ def main():
     if len(back) != 1 or len(back[0]["inputIndexes"]) != 1:
         failures.append("LFM3 head gate view-back still reads a runtime shape")
 
-    # 8 assertions: 2 controls (subgraph survives, flag=1 fuses both), the
-    # 2 flag=0 checks and 4 LFM3 checks. Reported the way the CI summary collects results.
-    total = 8
+    # Blocks 0-1 and block 3 form two runs, each with its own entry and exit convert. Block 2
+    # keeps 6 converts and both Adds; each run keeps its last Add (unfused: 36 converts, 8 Adds).
+    ops, adds, converts = count(partial)
+    print("partial: %d ops, %d ADD, %d ConvertTensor" % (len(ops), adds, converts))
+    if "matched only 3 / 4" not in partial_log:
+        failures.append("partial LFM3 expected 3 of 4 blocks matched")
+    if converts != 10 or adds != 4:
+        failures.append("partial LFM3 expected 10 ConvertTensor and 4 ADD, got %d and %d" % (converts, adds))
+
+    # 10 assertions: 2 controls (subgraph survives, flag=1 fuses both), the
+    # 2 flag=0 checks, 4 LFM3 checks and 2 partial LFM3 checks. Reported the way the CI summary collects results.
+    total = 10
     for f in failures:
         print("FAIL: " + f)
     print('TEST_NAME_MODULE: FuseTransformerC4 开关测试\n'

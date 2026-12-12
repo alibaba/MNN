@@ -19,7 +19,7 @@ from utils.tokenizer import LlmTokenizer
 from utils.spinner import spinner_run
 from utils.custom_op import FakeLinear
 from utils.onnx_rebuilder import OnnxRebuilder
-from utils.mnn_converter import MNNConverter
+from utils.mnn_converter import MNNConverter, C4_MATCH_WARNINGS
 from utils.awq_quantizer import AwqQuantizer
 from utils.smooth_quantizer import SmoothQuantizer
 from utils.omni_quantizer import OmniQuantizer
@@ -1151,6 +1151,7 @@ def run_export(args, cli=False):
 def run_exporter(args, cli):
     if args.generate_for_npu:
         args.transformer_c4 = False
+    C4_MATCH_WARNINGS.clear()
 
     model_path = args.path
 
@@ -1169,6 +1170,8 @@ def run_exporter(args, cli):
                 llm_exporter.export(args.export)
         else:
             llm_exporter.export(args.export)
+    for line in C4_MATCH_WARNINGS:
+        print('WARNING: ' + line)
 
 def main():
     parser = argparse.ArgumentParser(description='llm_exporter', formatter_class=argparse.RawTextHelpFormatter)
