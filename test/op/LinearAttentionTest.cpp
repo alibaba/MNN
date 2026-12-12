@@ -3321,7 +3321,7 @@ class LinearAttentionC4ModelShapeTest : public MNNTestCase {
         const int D = 3 * H;
         std::vector<float> convW(H * K), state(H * (K - 1), 0.0f);
         fillConvWeight(convW.data(), (int)convW.size());
-        auto module = _makeLinearAttentionModule(1, 1, H, H, false, "short_conv");
+        auto module = _makeLinearAttentionModule(1, 1, H, H, false, "short_conv", true);
         if (!module) {
             return false;
         }
@@ -3366,6 +3366,8 @@ public:
     virtual bool run(int precision) {
         // Every case runs so one failure does not hide the others.
         bool ok = runShortConv("short-conv", 128, 3, {11, 1, 1});
+        // LFM2/LFM3 hidden size: OpenCL must build short_conv without the head_k_dim-sized local arrays.
+        ok = runShortConv("short-conv-h2048", 2048, 3, {11, 1, 1}) && ok;
         ok = runDelta("gdr-decode-first", 1, 2, 64, 128, 4, true, {1, 1}) && ok;
         ok = runDelta("gdr-c4-channel-tail", 1, 1, 5, 7, 4, false, {19, 1, 1}) && ok;
         ok = runDelta("gdr-gqa", 2, 4, 128, 64, 4, false, {9, 1, 1, 1}) && ok;

@@ -155,6 +155,8 @@ __kernel void linear_attn_conv_state_update(
 // Kernel 3: Gated Delta Rule (Steps 2-5 fused)
 // Each work-item processes one (batch, head) pair across all timesteps.
 // Uses float32 exclusively for numerical stability of the recurrence.
+// short_conv builds this program without K_SIZE, so it never compiles these K_SIZE-sized __local arrays.
+#ifdef K_SIZE
 __kernel void linear_attn_gated_delta_rule(
     __global const FLOAT* conv_out,
     __global const FLOAT* gate,
@@ -387,6 +389,7 @@ __kernel void l2_norm(__global const FLOAT* input,
     }
     #endif
 }
+#endif // K_SIZE
 
 inline float linear_attn_short_input(__global const FLOAT* qkv, int b, int h, int l, int batch, int conv_dim,
                                      int seq_len, int hidden) {
