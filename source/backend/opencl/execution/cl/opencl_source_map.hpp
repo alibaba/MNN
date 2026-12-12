@@ -456,7 +456,7 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map = {
     {"gemv_conv1x1_buf", "e5152c7ffc837ed70418fd4360473c3f"},
     {"raster", "0cf8ee1f7927d0027ce0f07ad564266e"},
     {"conv_2d_c1_subgroup_buf", "04a28a410c79fa6917827d16e189f322"},
-    {"linear_attention_buf", "3fdd363d874924c3a671cf1d41588ac9"},
+    {"linear_attention_buf", "e9ad9ee46ff8ba761ad4d4ea863734cf"},
     {"matmul_local_buf", "2497e20b734f5b77d021524648437b75"},
     {"conv_2d_int_buf", "07508b89eac7049163d7589a2ecc45c9"},
     {"interp_buf", "2e5ff1b5184be705580ab6a221864a0c"},
