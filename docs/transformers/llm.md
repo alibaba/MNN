@@ -527,7 +527,7 @@ node llm_demo.js ~/qwen2.0_1.5b/config.json ~/qwen2.0_1.5b/prompt.txt
 - 推理配置
   - max_new_tokens: 生成时最大token数，默认为`512`
   - reuse_kv: 多轮对话时是否复用之前对话的`kv cache`，默认为`false`.
-  - prompt_cache: `response(ChatMessages)` 多轮对话时保留`kv cache`中与新 prompt token 序列的最长公共前缀，只 prefill 其余 token，默认为`false`。含 linear attention（short_conv、gated delta）的模型无法回退状态，前缀不完整时整段重新 prefill.
+  - prompt_cache: `response(ChatMessages)` 多轮对话时保留`kv cache`中与新 prompt token 序列的最长公共前缀，只 prefill 其余 token，默认为`false`。含 linear attention（short_conv、gated delta）的模型无法回退状态，前缀不完整时整段重新 prefill；Omni 模型在 prompt 含媒体标签、加载 talker 或使用相对空间位置（Hunyuan）时也整段重新 prefill.
   - quant_qkv: 选项废弃，请使用 `attention_mode`
   - attention_mode:
     - CPU attention 算子中KV Cache量化方式和FlashAttention开关，编码规则为 `attention_mode = flash_attention * 8 + kv_quant_mode`，默认为`8`

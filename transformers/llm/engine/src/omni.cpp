@@ -2777,7 +2777,9 @@ VARP Omni::embedding(const std::vector<int>& input_ids) {
 }
 
 size_t Omni::preparePromptCache(const std::string& prompt, const std::vector<int>& tokens) {
-    if (std::regex_search(prompt, std::regex(kOmniMultimodalRegex))) {
+    // A suffix prefill bypasses Omni::response (talker setup) and offsets relative spatial positions from 0.
+    if (mTalker || (mVisionProcessor && mVisionProcessor->relativeSpatialPositions()) ||
+        std::regex_search(prompt, std::regex(kOmniMultimodalRegex))) {
         return 0;
     }
     if (!mLfm3Speech) {
