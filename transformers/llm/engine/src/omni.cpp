@@ -2788,8 +2788,10 @@ VARP Omni::embedding(const std::vector<int>& input_ids) {
 }
 
 size_t Omni::preparePromptCache(const std::string& prompt, const std::vector<int>& tokens) {
+    // A suffix prefill bypasses Omni::response (talker setup) and offsets relative spatial positions from 0.
     // Identical placeholder IDs do not imply identical media embeddings.
-    if (std::regex_search(prompt, std::regex(kOmniMultimodalRegex))) {
+    if (mTalker || (mVisionProcessor && mVisionProcessor->relativeSpatialPositions()) ||
+        std::regex_search(prompt, std::regex(kOmniMultimodalRegex))) {
         return 0;
     }
     if (!mLfm3Speech) {
