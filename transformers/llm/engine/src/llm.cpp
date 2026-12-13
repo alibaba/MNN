@@ -904,8 +904,6 @@ std::vector<Express::VARP> Llm::forwardRaw(Express::VARP hiddenState, Express::V
         }
     }
 #endif
-    // A successful chat response will re-render the cache for the new KV contents.
-    mCachedPromptText.clear();
     // An erase can be replaced before the next forward. Apply only the committed edit to token history.
     if (mPendingEraseEnd) {
         const size_t begin = mMeta->previous - mMeta->remove;
@@ -1099,7 +1097,6 @@ void Llm::reset() {
     mContext->audio_us = 0;
     mContext->audio_input_s = 0.0f;
     setKVCacheInfo(0, mMeta->previous);
-    mCachedPromptText.clear();
 }
 
 void Llm::generate_init(std::ostream* os, const char* end_with) {
@@ -1177,7 +1174,6 @@ void Llm::eraseHistory(size_t begin, size_t end) {
         if (end == mMeta->previous && history.size() < end) {
             // A raw embedding or rejected draft need not have a matching history entry.
             history.resize(std::min(begin, history.size()));
-            mCachedPromptText.clear();
             mContext->all_seq_len = begin;
             setKVCacheInfo(0, mMeta->previous - begin);
             return;
@@ -1251,7 +1247,6 @@ bool Llm::replayKeptHistory(size_t begin, size_t end, size_t previous, std::vect
     mContext->status = LlmStatus::RUNNING;
     mContext->gen_seq_len = 0;
     mContext->all_seq_len = prefix;
-    mCachedPromptText.clear();
     setKVCacheInfo(0, mMeta->previous - prefix);
     auto outputs = forwardVec(embeds);
     mContext->gen_seq_len = genSeqLen;
@@ -1559,99 +1554,11 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
     std::string prompt = apply_chat_template(chat_prompts);
     const bool add_special_tokens = mTokenizer->chat_template().empty();
 
-    // A text prefix alone cannot restore the PLE convolution and n-gram history.
-    const bool cachePrompt = mConfig->prompt_cache() && !mNgramEmbedding;
-    if (cachePrompt && !mCachedPromptText.empty()) {
-        // An edited KV prefix may no longer match the previously rendered chat.
-        const bool edited = hasPendingHistoryErase();
-        bool reuse = !edited || reusableHistoryPrefix() > 0;
-        if (!edited) {
-            // Omit the generation prompt to compare historical assistant messages consistently.
-            const auto rendered = mTokenizer->apply_chat_template(chat_prompts, false);
-            reuse = rendered.compare(0, mCachedPromptText.size(), mCachedPromptText) == 0;
-        }
-        reuse = reuse && preparePromptCache(prompt);
-        auto full_tokens = tokenizer_encode(prompt, add_special_tokens);
-        size_t token_split = 0;
-        if (reuse && edited) {
-            std::lock_guard<std::mutex> lock(mContext->mutex);
-            auto& history = mContext->history_tokens;
-            token_split = matchEditedPromptPrefix(history, full_tokens, *mMeta, mPendingEraseEnd);
-            reuse = token_split != 0;
-            if (reuse) {
-                // The rendered prompt supplies the entire suffix, including any retained tokens.
-                mPendingEraseEnd = mMeta->previous;
-                mContext->all_seq_len = token_split;
-            }
-        }
-        if (!reuse) {
-            mCachedPromptText.clear();
-            mContext->all_seq_len = 0;
-            {
-                std::lock_guard<std::mutex> lock(mContext->mutex);
-                mContext->history_tokens.clear();
-            }
-            setKVCacheInfo(0, mMeta->previous);
-            response(full_tokens, os, end_with, max_new_tokens);
-            updateCachedPromptText(chat_prompts, full_tokens.size());
-            return;
-        }
-
-        if (!edited) {
-            // Split the full encoding at a token boundary, including automatically inserted prefix tokens.
-            token_split = tokenizer_encode("", add_special_tokens).size();
-            size_t char_pos = 0;
-            while (token_split < full_tokens.size()) {
-                const auto piece = tokenizer_decode(full_tokens[token_split]);
-                if (char_pos + piece.size() > mCachedPromptText.size()) {
-                    break;
-                }
-                char_pos += piece.size();
-                ++token_split;
-            }
-        }
-        std::vector<int> delta(full_tokens.begin() + token_split, full_tokens.end());
-        MNN_PRINT("[prompt_cache] cached=%d, edited=%d, token_split=%d, delta=%d\n",
-                  (int)mCachedPromptText.size(), (int)edited, (int)token_split, (int)delta.size());
-
-        // Save/restore KV state across generate_init — only the delta path
-        // should preserve KV; other response() overloads clear as normal.
-        // Also preserve mMeta->remove so that a pending eraseHistory() (from
-        // a prior cancelled decode) is not silently cleared before sync().
-        int saved_all_seq_len = mContext->all_seq_len;
-        std::vector<int> saved_history;
-        {
-            std::lock_guard<std::mutex> _l(mContext->mutex);
-            saved_history = std::move(mContext->history_tokens);
-        }
-        const auto savedRemove = mMeta->remove;
-        const auto savedAdd = mMeta->add;
-        auto savedReserve = mMeta->reserve;
-        const int savedCount = mMeta->n_reserve;
-        const auto savedEraseEnd = mPendingEraseEnd;
-        generate_init(os, end_with);
-        mContext->all_seq_len = saved_all_seq_len;
-        {
-            std::lock_guard<std::mutex> _l(mContext->mutex);
-            mContext->history_tokens = std::move(saved_history);
-        }
-        setKVCacheInfo(savedAdd, savedRemove, savedReserve, savedCount);
-        mPendingEraseEnd = savedEraseEnd;
-        CHECK_LLM_RUNNING(mContext);
-        // After the erase commits, only the matched prefix and delta precede the reply.
-        const size_t history_before = edited ? full_tokens.size() : mContext->history_tokens.size() + delta.size();
-        generate(delta, max_new_tokens);
-        if (mPendingEraseEnd) {
-            return;
-        }
-
-        // Update cache after generation so non-Android callers (llm_demo,
-        // mls) don't need to call syncPromptCache() externally.
-        updateCachedPromptText(chat_prompts, history_before);
-    } else {
-        // First turn or prompt_cache disabled: full tokenization, full prefill.
-        // Clear any existing KV state before a full re-prefill. generate_init()
-        // only clears KV when reuse_kv=false, so handle reuse_kv=true here.
+    std::vector<int> input_ids = tokenizer_encode(prompt, add_special_tokens);
+    // A token prefix alone cannot restore the PLE convolution and n-gram history.
+    const size_t keep = mConfig->prompt_cache() && !mNgramEmbedding ? preparePromptCache(prompt, input_ids) : 0;
+    if (keep == 0) {
+        // generate_init() only clears KV when reuse_kv=false, so handle reuse_kv=true here.
         if (mContext->all_seq_len > 0 || hasPendingHistoryErase()) {
             mContext->all_seq_len = 0;
             {
@@ -1660,48 +1567,25 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
             }
             setKVCacheInfo(0, mMeta->previous);
         }
-        std::vector<int> input_ids = tokenizer_encode(prompt, add_special_tokens);
-        // history_before accounts for input_ids that generate() pushes first
-        size_t history_before = input_ids.size();
         response(input_ids, os, end_with, max_new_tokens);
-        if (cachePrompt) {
-            updateCachedPromptText(chat_prompts, history_before);
-        } else {
-            // Cache text must not survive while caching is disabled —
-            // if re-enabled later, stale text would mismatch the KV state
-            // that was rebuilt from scratch on each turn while disabled.
-            mCachedPromptText.clear();
-        }
-    }
-}
-
-void Llm::updateCachedPromptText(const ChatMessages& chat_prompts, size_t history_before) {
-    if (hasPendingHistoryErase() || mContext->status == LlmStatus::INTERNAL_ERROR) {
-        mCachedPromptText.clear();
         return;
     }
-    // Re-render the template with the assistant response included.
-    // Response tokens = history_tokens[history_before:] — the entries added
-    // during generate(). Using history_before (snapshot before generate) rather
-    // than gen_seq_len because Eagle's gen_seq_len can be stale on the final
-    // accepted batch (updateDraft is not called on the terminal iteration).
-    // history_tokens is correct for ALL decode paths:
-    // - ArGeneration, Lookahead, MTP, Eagle all write to it
-    // - Eagle's step counter is only in output_tokens, not history_tokens
-    // - mTokenizer->is_stop() avoids Llm::is_stop() TIMEOUT/CANCEL guard
-    ChatMessages msgs_with_response(chat_prompts.begin(), chat_prompts.end());
-    std::string response_text;
-    for (size_t i = history_before; i < mContext->history_tokens.size(); i++) {
-        int tok = mContext->history_tokens[i];
-        if (mTokenizer->is_stop(tok)) {
-            continue;
-        }
-        response_text += tokenizer_decode(tok);
+    // Keep the first `keep` KV entries and prefill the rest; generate_init() would drop them when reuse_kv=false.
+    std::vector<int> kept;
+    {
+        std::lock_guard<std::mutex> _l(mContext->mutex);
+        kept.assign(mContext->history_tokens.begin(), mContext->history_tokens.begin() + keep);
     }
-    if (!response_text.empty()) {
-        msgs_with_response.emplace_back("assistant", response_text);
+    generate_init(os, end_with);
+    mContext->all_seq_len = keep;
+    {
+        std::lock_guard<std::mutex> _l(mContext->mutex);
+        mContext->history_tokens = std::move(kept);
     }
-    syncPromptCache(msgs_with_response);
+    // Dropping everything past the prefix also replaces a pending erase.
+    setKVCacheInfo(0, mMeta->previous - keep);
+    CHECK_LLM_RUNNING(mContext);
+    generate(std::vector<int>(input_ids.begin() + keep, input_ids.end()), max_new_tokens);
 }
 
 Llm::Llm(std::shared_ptr<LlmConfig> config) : mConfig(config) {
@@ -1837,34 +1721,25 @@ void Llm::completePrefixWrite() {
 
 bool Llm::reuse_kv() { return mConfig->reuse_kv(); }
 
-bool Llm::preparePromptCache(const std::string& prompt) {
-    if (!mConfig->prompt_cache_preserve_template()) {
-        return true;
-    }
-    const auto tokens = Llm::tokenizer_encode(prompt);
-    const size_t cached = mContext->all_seq_len;
+size_t Llm::preparePromptCache(const std::string&, const std::vector<int>& tokens) {
     std::lock_guard<std::mutex> lock(mContext->mutex);
-    auto& history = mContext->history_tokens;
-    if (mMeta->remove != 0 || cached == 0 || cached >= tokens.size() || cached > history.size() ||
-        !std::equal(history.begin(), history.begin() + cached, tokens.begin())) {
-        return false;
+    const auto& history = mContext->history_tokens;
+    const bool pending = hasPendingHistoryErase();
+    // A pending erase leaves history holding every KV entry. Otherwise history[0, all_seq_len) is what KV holds and
+    // rejected drafts sit past it.
+    const bool aligned =
+        pending ? history.size() >= mMeta->previous : mMeta->previous - mMeta->remove == size_t(mContext->all_seq_len);
+    if (mMeta->n_reserve != 0 || !aligned) {
+        return 0;
     }
-    history.resize(cached);
-    return true;
-}
-
-void Llm::syncPromptCache(const ChatMessages& chat_prompts) {
-    if (mNgramEmbedding || !mConfig->prompt_cache() || chat_prompts.empty()) {
-        return;
+    const size_t keep = matchPromptPrefix(history, tokens, *mMeta);
+    // Conv and recurrent state cannot roll back to a shorter prefix.
+    if (keep < mMeta->previous && (!inspectCacheLayout() || mHasLinearAttention)) {
+        return 0;
     }
-    mCachedPromptText = mTokenizer->apply_chat_template(chat_prompts, false);
-    if (mConfig->prompt_cache_preserve_template()) {
-        mCachedPromptText = evaluatedPromptText(mCachedPromptText, mContext->history_tokens, mContext->all_seq_len,
-                                              Llm::tokenizer_encode("").size(),
-                                              [this](int token) { return tokenizer_decode(token); });
-    } else {
-        MNN::Transformer::stripThinkBlocks(mCachedPromptText);
-    }
+    // Cutting into KV is an erase, which keeps no quantized prefix. Dropping rejected drafts is not a cut.
+    const bool cut = pending || keep < mMeta->previous - mMeta->remove;
+    return cut && reusableHistoryPrefix() < keep ? 0 : keep;
 }
 
 static inline bool needNewVar(VARP var, int axis, int seq_len, int kv_seq_len = 0) {
