@@ -325,21 +325,11 @@ const MNN::Transformer::LlmContext * LlmSession::Response(const std::string &pro
     if (!stop_requested_ && enable_audio_output_) {
         llm_->generateWavform();
     }
-    // Two post-decode outcomes:
-    // 1. Natural <eop>: finalizePendingEop fires the on_response_complete
-    //    callback which adds the assistant reply to history_ — sync cache.
-    // 2. No <eop> (max-tokens truncation OR user cancel): the partial
-    //    response was streamed to the UI and the caller always persists
-    //    the assistant item, so add it to history_ and sync to keep
-    //    engine state aligned with the visible conversation.
+    // On a natural <eop>, finalizePendingEop fires the on_response_complete callback, which adds the reply to
+    // history_. Without <eop> (max tokens or cancel) the UI still persists the partial reply, so add it here.
     size_t history_after = history_.size();
     stream_state.finalizePendingEop();
-    if (history_.size() > history_after) {
-        // (1) Natural <eop> — callback already added the assistant reply
-        llm_->syncPromptCache(history_);
-    } else if (current_size > 0) {
-        // (2) No <eop> — add the partial response to history_ using the
-        //     same processing as the on_response_complete callback.
+    if (history_.size() == history_after && current_size > 0) {
         std::string response_result = response_buffer.str();
         if (is_r1_) {
             auto& last_message = history_.at(history_.size() - 1);
@@ -353,7 +343,6 @@ const MNN::Transformer::LlmContext * LlmSession::Response(const std::string &pro
         if (!response_result.empty()) {
             history_.emplace_back("assistant", response_result);
         }
-        llm_->syncPromptCache(history_);
     }
 
     auto context = llm_->getContext();
@@ -529,22 +518,8 @@ const MNN::Transformer::LlmContext * LlmSession::ResponseWithHistory(
         llm_->generateWavform();
     }
 
-    // Sync prompt cache if generation completed normally: either by <eop>
-    // (generate_text_end_) or by reaching max_new_tokens. Only skip sync
-    // when explicitly stopped (disconnect/cancel) since the caller typically
-    // won't include that partial reply in the next request.
     stream_state.finalizePendingEop();  // flush any pending eop
-    if (!stop_requested_) {
-        std::string response_result = response_buffer.str();
-        if (is_r1_) {
-            response_result = getR1AssistantString(response_result);
-        }
-        response_result = trimLeadingWhitespace(deleteThinkPart(response_result));
-        if (!response_result.empty()) {
-            temp_history.emplace_back("assistant", response_result);
-        }
-        llm_->syncPromptCache(temp_history);
-    } else if (current_size > 0) {
+    if (stop_requested_ && current_size > 0) {
         // Cancelled — engine's KV/history is ahead of what the caller will
         // include in the next request. Roll back to pre-decode state.
         llm_->eraseHistory(kv_before_decode, 0);

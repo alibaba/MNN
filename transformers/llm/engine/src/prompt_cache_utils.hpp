@@ -144,38 +144,6 @@ inline bool validatePrefixCacheFiles(const std::string& modelPath, const std::st
     return true;
 }
 
-// Strip <think>...</think> blocks from cached prompt text.
-// When enable_thinking is active, the template appends <think>...</think>
-// to the last assistant message only. Since it won't be last on the next
-// turn, stripping ensures the cached text matches the next turn's rendering.
-inline void stripThinkBlocks(std::string& text) {
-    while (true) {
-        auto start = text.find("<think>");
-        if (start == std::string::npos)
-            break;
-        auto end = text.find("</think>", start);
-        if (end == std::string::npos)
-            break;
-        end += 8;
-        while (end < text.size() && (text[end] == '\n' || text[end] == '\r'))
-            end++;
-        text.erase(start, end - start);
-    }
-}
-
-template <typename Decode>
-inline std::string evaluatedPromptText(const std::string& rendered, const std::vector<int>& history,
-                                       size_t evaluatedTokens, size_t prefixTokens, Decode decode) {
-    if (evaluatedTokens == 0 || evaluatedTokens > history.size() || prefixTokens > evaluatedTokens) {
-        return {};
-    }
-    std::string text;
-    for (size_t i = prefixTokens; i < evaluatedTokens; ++i) {
-        text += decode(history[i]);
-    }
-    return rendered.compare(0, text.size(), text) == 0 ? text : std::string();
-}
-
 }  // namespace Transformer
 }  // namespace MNN
 
