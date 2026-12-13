@@ -1160,8 +1160,6 @@ std::vector<Express::VARP> Llm::forwardRaw(Express::VARP hiddenState, Express::V
         mContext->status = LlmStatus::INTERNAL_ERROR;
         return {};
     }
-    // A successful chat response will re-render the cache for the new KV contents.
-    mCachedPromptText.clear();
     // An erase can be replaced before the next forward. Apply only the committed edit to token history.
     if (editedLength > 0) {
         std::lock_guard<std::mutex> lock(mContext->mutex);
@@ -1396,7 +1394,6 @@ void Llm::clearGenerationHistory() {
     mContext->audio_us = 0;
     mContext->audio_input_s = 0.0f;
     mHistoryTokensAligned = true;
-    mCachedPromptText.clear();
     mGenerateParam->clearForward();
     mGenerateParam->input_ids.clear();
 }
@@ -1523,7 +1520,6 @@ void Llm::eraseHistory(size_t begin, size_t end) {
             }
             // A raw embedding can be truncated without reconstructing its tokens.
             history.resize(std::min(begin, history.size()));
-            mCachedPromptText.clear();
             mGenerateParam->clearForward();
             sequence.setEraseTail(physicalLength - begin);
         } else {
@@ -1688,7 +1684,6 @@ void Llm::replayRecurrentHistory(const ModuleContext& context, size_t begin, siz
         updateContext(static_cast<int>(end - start), 0);
         start = end;
     }
-    mCachedPromptText.clear();
     mGenerateParam->input_ids.clear();
     mGenerateParam->max_new_tokens = 0;
     const bool success = replayed && mContext->status == LlmStatus::RUNNING &&
@@ -2070,108 +2065,49 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
     }
     std::string prompt = apply_chat_template(chat_prompts);
     const bool add_special_tokens = mTokenizer->chat_template().empty();
-
-    // A text prefix alone cannot restore the PLE convolution and n-gram history.
-    const bool cachePrompt = mConfig->prompt_cache() && !mNgramEmbedding;
-    const bool edited = hasPendingHistoryErase();
-    bool reuse = cachePrompt && !mCachedPromptText.empty();
-    if (reuse && !edited) {
-        const auto rendered = mTokenizer->apply_chat_template(chat_prompts, false);
-        reuse = rendered.compare(0, mCachedPromptText.size(), mCachedPromptText) == 0;
-    }
-    reuse = reuse && (!edited || canReuseHistoryPrefix()) && preparePromptCache(prompt);
     auto full_tokens = tokenizer_encode(prompt, add_special_tokens);
-    size_t token_split = 0;
-    if (reuse) {
-        std::lock_guard<std::mutex> lock(mContext->mutex);
-        auto& history = mContext->history_tokens;
-        token_split = matchPromptPrefix(history, full_tokens, sequence);
-        if (token_split && !edited) {
-            history.resize(token_split); // The template supplies any unevaluated token, including EOS.
-        }
-    }
-    if (!token_split) {
+    // A token prefix alone cannot restore the PLE convolution and n-gram history.
+    const size_t keep = mConfig->prompt_cache() && !mNgramEmbedding ? preparePromptCache(prompt, full_tokens) : 0;
+    if (!keep) {
         // A complete chat replaces earlier turns even when reuse_kv is enabled.
-        mCachedPromptText.clear();
-        if (mContext->all_seq_len > 0 || edited) {
+        if (mContext->all_seq_len > 0 || hasPendingHistoryErase()) {
             mContext->all_seq_len = 0;
             std::lock_guard<std::mutex> lock(mContext->mutex);
             mContext->history_tokens.clear();
             sequence.eraseHistory();
         }
         response(full_tokens, os, end_with, max_new_tokens);
-    } else {
-        std::vector<int> delta(full_tokens.begin() + token_split, full_tokens.end());
-        MNN_PRINT("[prompt_cache] cached=%d, edited=%d, token_split=%d, delta=%d\n",
-                  (int)mCachedPromptText.size(), (int)edited, (int)token_split, (int)delta.size());
-
-        // Save/restore KV state across generate_init — only the delta path
-        // should preserve KV; other response() overloads clear as normal.
-        // Also preserve sequence.actions() so that a pending eraseHistory() (from
-        // a prior cancelled decode) is not silently cleared before sync().
-        int saved_all_seq_len = mContext->all_seq_len;
-        std::vector<int> saved_history;
-        {
-            std::lock_guard<std::mutex> _l(mContext->mutex);
-            saved_history = std::move(mContext->history_tokens);
-        }
-        auto savedActions = sequence.actions();
-        generate_init(os, end_with);
-        mContext->all_seq_len = saved_all_seq_len;
-        {
-            std::lock_guard<std::mutex> _l(mContext->mutex);
-            mContext->history_tokens = std::move(saved_history);
-        }
-        if (edited && mContext->status == LlmStatus::RUNNING) {
-            // The rendered prompt supplies the entire suffix. Keep the original edit until commit.
-            sequence.setActions(savedActions);
-            queueHistoryEdit(sequence, token_split);
-            mContext->all_seq_len = token_split;
-        } else {
-            sequence.setActions(std::move(savedActions));
-        }
-        CHECK_LLM_RUNNING(mContext);
-        generate(delta, max_new_tokens);
-        if (hasPendingHistoryErase()) {
-            sequence.setActions(std::move(savedActions));
-            mContext->all_seq_len = saved_all_seq_len;
-            return;
-        }
-
-    }
-    if (cachePrompt) {
-        updateCachedPromptText(chat_prompts, full_tokens.size());
-    }
-}
-
-void Llm::updateCachedPromptText(const ChatMessages& chat_prompts, size_t history_before) {
-    if (hasPendingHistoryErase() || mContext->status == LlmStatus::INTERNAL_ERROR) {
-        mCachedPromptText.clear();
         return;
     }
-    // Re-render the template with the assistant response included.
-    // Response tokens = history_tokens[history_before:] — the entries added
-    // during generate(). Using history_before (snapshot before generate) rather
-    // than gen_seq_len also handles speculative paths that leave a final budget
-    // token unevaluated and Eagle's step counter in output_tokens.
-    // history_tokens is correct for ALL decode paths:
-    // - ArGeneration, Lookahead, MTP, Eagle all write to it
-    // - Eagle's step counter is only in output_tokens, not history_tokens
-    // - mTokenizer->is_stop() avoids Llm::is_stop() TIMEOUT/CANCEL guard
-    ChatMessages msgs_with_response(chat_prompts.begin(), chat_prompts.end());
-    std::string response_text;
-    const auto& tokens = mContext->history_tokens;
-    for (size_t i = history_before; i < tokens.size(); i++) {
-        int tok = tokens[i];
-        if (mTokenizer->is_stop(tok)) {
-            continue;
-        }
-        response_text += tokenizer_decode(tok);
+    // generate_init() drops KV when reuse_kv is false. Keep the evaluated rows and any pending edit across it.
+    const int saved_all_seq_len = mContext->all_seq_len;
+    const size_t evaluated = evaluatedHistoryLength(sequence);
+    std::vector<int> saved_history;
+    {
+        std::lock_guard<std::mutex> _l(mContext->mutex);
+        saved_history = std::move(mContext->history_tokens);
     }
-    if (!response_text.empty()) {
-        msgs_with_response.emplace_back("assistant", response_text);
+    saved_history.resize(evaluated); // The prompt supplies any sampled token without a KV row, including EOS.
+    const auto savedActions = sequence.actions();
+    generate_init(os, end_with);
+    mContext->all_seq_len = saved_all_seq_len;
+    {
+        std::lock_guard<std::mutex> _l(mContext->mutex);
+        mContext->history_tokens = std::move(saved_history);
     }
-    syncPromptCache(msgs_with_response);
+    sequence.setActions(savedActions);
+    if (keep < evaluated && mContext->status == LlmStatus::RUNNING) {
+        // Erase KV past the common prefix, replacing a pending edit. History keeps the old rows until commit.
+        queueHistoryEdit(sequence, keep);
+        mContext->all_seq_len = keep;
+    }
+    CHECK_LLM_RUNNING(mContext);
+    generate(std::vector<int>(full_tokens.begin() + keep, full_tokens.end()), max_new_tokens);
+    if (hasPendingHistoryErase()) {
+        // Nothing committed. Restore the state before this call so it can be retried.
+        sequence.setActions(savedActions);
+        mContext->all_seq_len = saved_all_seq_len;
+    }
 }
 
 Llm::Llm(std::shared_ptr<LlmConfig> config)
@@ -2336,26 +2272,28 @@ void Llm::completePrefixWrite(const ModuleContext& context) {
 
 bool Llm::reuse_kv() { return mConfig->reuse_kv(); }
 
-bool Llm::preparePromptCache(const std::string& prompt) {
-    if (!mConfig->prompt_cache_preserve_template()) {
-        return true;
+size_t Llm::preparePromptCache(const std::string&, const std::vector<int>& tokens) {
+    const auto& sequence = *mModuleContext->get<SequenceStatePolicy>();
+    size_t keep = 0;
+    {
+        std::lock_guard<std::mutex> lock(mContext->mutex);
+        // After a raw embedding forward, history no longer maps to KV rows.
+        if (!mHistoryTokensAligned) {
+            return 0;
+        }
+        keep = matchPromptPrefix(mContext->history_tokens, tokens, sequence);
     }
-    return mModule && mModuleContext->get<SequenceStatePolicy>()->totalErased() == 0;
+    if (keep == 0 || keep == size_t(evaluatedHistoryLength(sequence))) {
+        return keep;
+    }
+    // A shorter prefix is a history edit. Conv and recurrent state cannot roll back, and a quantized or
+    // speculative-replay prefix keeps none.
+    const bool editable = inspectCacheLayout() && mAttentionStates->model.supported &&
+                          !mAttentionStates->needsReplayOnErase() && canReuseHistoryPrefix();
+    return editable ? keep : 0;
 }
 
-void Llm::syncPromptCache(const ChatMessages& chat_prompts) {
-    if (mNgramEmbedding || !mConfig->prompt_cache() || chat_prompts.empty()) {
-        return;
-    }
-    mCachedPromptText = mTokenizer->apply_chat_template(chat_prompts, false);
-    if (mConfig->prompt_cache_preserve_template()) {
-        mCachedPromptText = evaluatedPromptText(mCachedPromptText, mContext->history_tokens, mContext->all_seq_len,
-                                              Llm::tokenizer_encode("").size(),
-                                              [this](int token) { return tokenizer_decode(token); });
-    } else {
-        MNN::Transformer::stripThinkBlocks(mCachedPromptText);
-    }
-}
+void Llm::syncPromptCache(const ChatMessages&) {}
 
 static inline bool needNewVar(VARP var, int axis, int seq_len, int kv_seq_len = 0) {
     if (var == nullptr) {
