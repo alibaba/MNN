@@ -36,7 +36,7 @@ struct ngram_key {
             keys[i] = -1;
         }
     }
-    ngram_key(int *ptr, const int ngram_key_size) {
+    ngram_key(const int *ptr, const int ngram_key_size) {
         for(int i = 0; i < ngram_key_size; i++) {
             keys[i] = ptr[i];
         }
@@ -73,7 +73,6 @@ struct ngram_hash_function {
 typedef std::unordered_map<int, int> ngram_value;
 // save token id in order
 typedef std::vector<int> ngram_ordered_value;
-//typedef std::unordered_map<ngram_key, ngram_value, ngram_hash_function> ngram_cache;
 template<typename ValueType>
 using ngram_cache = std::unordered_map<ngram_key, ValueType, ngram_hash_function>;
 
@@ -115,7 +114,7 @@ void ngram_add<ngram_ordered_value>(ngram_cache<ngram_ordered_value> &data, ngra
 }
     
 template<typename ValueType>
-void ngram_cache_update(ngram_cache<ValueType> &data, int ngram_key_min, int ngram_key_max, std::vector<int> tokens, int new_count) {
+void ngram_cache_update(ngram_cache<ValueType> &data, int ngram_key_min, int ngram_key_max, const std::vector<int>& tokens, int new_count) {
     const int token_num = tokens.size();
     for(int ngram_key_size = ngram_key_min; ngram_key_size <= ngram_key_max; ngram_key_size++) {
         int pos_start = std::max(token_num - new_count, ngram_key_size);
@@ -123,36 +122,102 @@ void ngram_cache_update(ngram_cache<ValueType> &data, int ngram_key_min, int ngr
             int token = tokens[i];
             int ngram_start_idx = i - ngram_key_size;
             ngram_key ngram(tokens.data() + ngram_start_idx, ngram_key_size);
-            if(std::is_same<ValueType, ngram_value>::value) {
-                ngram_add(*(ngram_cache<ngram_value> *)(&data), ngram, token);
-            } else {
-                // save in order
-                ngram_add(*(ngram_cache<ValueType> *)(&data), ngram, token);
-            }
+            ngram_add(data, ngram, token);
         }
     }
 }
 
+inline bool ngram_select_candidate(const ngram_ordered_value& values, int /*ngram_key_size*/,
+                                   MatchStrictLevel /*adopt_strictness*/, int& token_draft, int& /*max_score*/) {
+    if (!values.empty()) {
+        token_draft = values.front();
+        return true;
+    }
+    return false;
+}
+
+inline bool ngram_select_candidate(const ngram_value& real_value, int ngram_key_size,
+                                   MatchStrictLevel adopt_strictness, int& token_draft, int& max_score) {
+    int total_count = 0;
+    int max_count = 0;
+    for (const auto& iter_value : real_value) {
+        int token = iter_value.first;
+        int count = iter_value.second;
+        /** adopt_strictness:
+         0 -> adopt draft as long as ngram matched
+         1 -> adopt draft not only ngram matched, but also check ngram match size and concentration degree
+         2 -> adopt draft not only ngram matched, but also check ngram match size and concentration degree strictly
+         not adopted currently
+         */
+        #ifdef ADOPT_STRICT_DRAFT_CONCENTRATION
+        bool abandon = false;
+        switch (adopt_strictness) {
+            case MatchStrictLevel::MEDIUM_LEVEL:
+                if (count < match_ngram_size_balance[ngram_key_size - 1]) {
+                    abandon = true;
+                }
+                break;
+            case MatchStrictLevel::HIGH_LEVEL:
+                if (count < match_ngram_size_strict[ngram_key_size - 1]) {
+                    abandon = true;
+                }
+                break;
+            default:
+                break;
+        }
+        if (abandon) {
+            continue;
+        }
+        #endif
+        total_count += count;
+        // occur times * matched length -> the score, higher is better
+        int score = count * ngram_key_size;
+        if (score > max_score) {
+            token_draft = token;
+            max_score = score;
+            max_count = count;
+        }
+    }
+    if (max_count != 0 && adopt_strictness != MatchStrictLevel::LOW_LEVEL) {
+        float ratio = 100.0f * max_count / total_count;
+        switch (adopt_strictness) {
+            case MatchStrictLevel::MEDIUM_LEVEL:
+                if (ratio < min_draft_percent_balance[ngram_key_size - 1]) {
+                    token_draft = -1;
+                }
+                break;
+            case MatchStrictLevel::HIGH_LEVEL:
+                if (ratio < min_draft_percent_strict[ngram_key_size - 1]) {
+                    token_draft = -1;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
 template<typename ValueType>
-    void ngram_cache_search(ngram_cache<ValueType> &data, int ngram_key_min, int ngram_key_max, std::vector<int> tokens, std::vector<int> &drafts, int max_draft_size, MatchStrictLevel adopt_strictness) {
+void ngram_cache_search(ngram_cache<ValueType> &data, int ngram_key_min, int ngram_key_max, const std::vector<int>& tokens, std::vector<int> &drafts, int max_draft_size, MatchStrictLevel adopt_strictness) {
     MNN_ASSERT(drafts.size() == 1);
 
-    while(drafts.size() < max_draft_size) {
+    while(drafts.size() < static_cast<size_t>(max_draft_size)) {
         // if get first draft, then set adopt_strictness = 0.
-        // reason is :  only support seq_len = 1 and MAX_DRAFT_SIZE two kinds of decoding currenctly
+        // reason is : only support seq_len = 1 and MAX_DRAFT_SIZE two kinds of decoding currently
         if(drafts.size() > 1) {
             adopt_strictness = MatchStrictLevel::LOW_LEVEL;
         }
         int token_draft = -1;
         int max_score = 0;
         for(int ngram_key_size = ngram_key_max; ngram_key_size >= ngram_key_min; ngram_key_size--) {
-            int ngram_start_idx = tokens.size() - ngram_key_size + drafts.size();
+            if (tokens.size() + drafts.size() < static_cast<size_t>(ngram_key_size)) {
+                continue;
+            }
+            int ngram_start_idx = static_cast<int>(tokens.size() + drafts.size()) - ngram_key_size;
             ngram_key ngram;
             int i = ngram_start_idx;
-            if(i < 0) {
-                i = 0;
-            }
-            for(; i < tokens.size(); i++) {
+            for(; i < static_cast<int>(tokens.size()); i++) {
                 ngram.keys[i - ngram_start_idx] = tokens[i];
             }
             for(; i < ngram_start_idx + ngram_key_size; i++) {
@@ -163,75 +228,8 @@ template<typename ValueType>
             if(iter == data.end()) {
                 continue;
             }
-            
-            
-            if(std::is_same<ValueType, ngram_ordered_value>::value) {
-                ngram_ordered_value real_value = *((ngram_ordered_value *)&(iter->second));
-                token_draft = real_value.at(0);
-                real_value.erase(real_value.begin());
+            if (ngram_select_candidate(iter->second, ngram_key_size, adopt_strictness, token_draft, max_score)) {
                 break;
-            } else {
-                
-                int total_count = 0;
-                int max_count = 0;
-                
-                ngram_value real_value = *((ngram_value *)&(iter->second));
-                for(auto &iter_value : real_value) {
-                    int token = iter_value.first;
-                    int count = iter_value.second;
-                    /** adopt_strictness:
-                     0 -> adopt draft as long as ngram matched
-                     1 -> adopt draft not only ngram matched, but also check ngram match size and concentration degree
-                     2 -> adopt draft not only ngram matched, but also check ngram match size and concentration degree strictly
-                     not adopted currenctly
-                     */
-                    #ifdef ADOPT_STRICT_DRAFT_CONCENTRATION
-                    bool abandon = false;
-                    switch (adopt_strictness) {
-                        case MatchStrictLevel::MEDIUM_LEVEL:
-                            if(count < match_ngram_size_balance[ngram_key_size - 1]) {
-                                abandon = true;
-                            }
-                            break;
-                        case MatchStrictLevel::HIGH_LEVEL:
-                            if(count < match_ngram_size_strict[ngram_key_size - 1]) {
-                                abandon = true;
-                            }
-                            break;
-                        default:
-                            break;
-                    }
-                    if(abandon) {
-                        continue;
-                    }
-                    #endif
-                    total_count += count;
-                    // occur times * matched length -> the score, higher is better
-                    int score = count * ngram_key_size;
-                    if(score > max_score) {
-                        token_draft = token;
-                        max_score = score;
-                        max_count = count;
-                    }
-                }
-                
-                if(max_count != 0 && adopt_strictness != MatchStrictLevel::LOW_LEVEL) {
-                    float ratio = 100.0 * max_count / total_count;
-                    switch (adopt_strictness) {
-                        case MatchStrictLevel::MEDIUM_LEVEL:
-                            if(ratio < min_draft_percent_balance[ngram_key_size - 1]) {
-                                token_draft = -1;
-                            }
-                            break;
-                        case MatchStrictLevel::HIGH_LEVEL:
-                            if(ratio < min_draft_percent_strict[ngram_key_size - 1]) {
-                                token_draft = -1;
-                            }
-                            break;
-                        default:
-                            break;
-                    }
-                }
             }
         }
 
@@ -240,14 +238,6 @@ template<typename ValueType>
         }
         drafts.push_back(token_draft);
     }
-
-    // if not one, pad to max_draft_size
-    if(drafts.size() > 1) {
-        for(int i = drafts.size(); i < max_draft_size; i++) {
-            drafts.push_back(0);
-        }
-    }
-
 }
     
 } // Transformer

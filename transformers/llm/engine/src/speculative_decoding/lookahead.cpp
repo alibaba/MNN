@@ -5,6 +5,7 @@
 //
 
 #include "ngram.hpp"
+#include <algorithm>
 #include "lookahead.hpp"
 #include "generate.hpp"
 
@@ -16,226 +17,245 @@ namespace Transformer {
 
 LookaheadGeneration::LookaheadGeneration(Llm* llm, std::shared_ptr<LlmContext> context, std::shared_ptr<LlmConfig> config) : Generation(llm, context) {
     mNgramKeyMaxLen = config->ngram_match_maxlen();
-    if(mNgramKeyMaxLen > 8) {
-        MNN_PRINT("Warning: ngram match key length maybe too large!\n");
+    if (mNgramKeyMaxLen < 1 || mNgramKeyMaxLen > MNN_NGRAM_KEY_MAX) {
+        MNN_PRINT("Warning: clamping ngram_match_maxlen to [1, %d]\n", MNN_NGRAM_KEY_MAX);
+        mNgramKeyMaxLen = std::max(1, std::min(mNgramKeyMaxLen, MNN_NGRAM_KEY_MAX));
     }
     auto strictness = config->draft_match_strictness();
     mStrictLevel = MatchStrictLevel::LOW_LEVEL;
-    if(strictness == "high") {
+    if (strictness == "high") {
         mStrictLevel = MatchStrictLevel::HIGH_LEVEL;
-    } else if(strictness == "medium") {
+    } else if (strictness == "medium") {
         mStrictLevel = MatchStrictLevel::MEDIUM_LEVEL;
-    } else if(strictness == "low"){
+    } else if (strictness == "low") {
         mStrictLevel = MatchStrictLevel::LOW_LEVEL;
     } else {
         MNN_PRINT("Warning: draft_match_strictness value set error!, use default param instead\n");
     }
-    
+
     auto selectRule = config->draft_selection_rule();
     mSelectRule = NgramSelectRule::FreqxLen_RULE;
-    if(selectRule == "fcfs") {
+    if (selectRule == "fcfs") {
         mSelectRule = NgramSelectRule::FCFS_RULE;
-    } else if(selectRule == "freqxlen"){
+    } else if (selectRule == "freqxlen") {
         mSelectRule = NgramSelectRule::FreqxLen_RULE;
     } else {
         MNN_PRINT("Warning: draft_selection_rule value set error!, use default param instead\n");
     }
     mUpdateNgram = config->ngram_update();
 }
-    
+
 void LookaheadGeneration::generate(GenerationParams& param) {
-    if (-1 == mContext->current_token) {
-        mContext->current_token = mLlm->sample(param.outputs[0]);
+    const int limit = param.max_new_tokens;
+    auto interrupted = [&]() {
+        return mContext->status == LlmStatus::USER_CANCEL ||
+               mContext->status == LlmStatus::INTERNAL_ERROR ||
+               mContext->status == LlmStatus::TIMEOUT;
+    };
+    if (limit <= 0 || interrupted()) {
+        return;
     }
-    int max_token = param.max_new_tokens;
+    // An oversized draft can never fit the remaining output budget.
+    const int width = (mLlm->mDraftLength > 0 && mLlm->mDraftLength < limit) ? (mLlm->mDraftLength + 1) : 1;
+    const bool freq = (mSelectRule == NgramSelectRule::FreqxLen_RULE);
     int len = 0;
-    ngram_cache<ngram_value> prompt_ngram_cache;
-    ngram_cache<ngram_ordered_value> prompt_ngram_ordered_cache;
-
-    if(mSelectRule == NgramSelectRule::FreqxLen_RULE) {
-        ngram_cache_update(prompt_ngram_cache, 1, mNgramKeyMaxLen, mContext->history_tokens, mContext->history_tokens.size());
-    } else {
-        ngram_cache_update(prompt_ngram_ordered_cache, 1, mNgramKeyMaxLen, mContext->history_tokens, mContext->history_tokens.size());
-    }
-    
-    // user provided info to create ngram
-    {
-        auto prior_prompt_file = mLlm->mConfig->lookup_file();
-        std::ifstream file(prior_prompt_file);
-
-        if (file.is_open()) {
-            std::stringstream buffer;
-            buffer << file.rdbuf();
-            std::string user_set_prompt = buffer.str();
-            file.close();
-            std::vector<int> user_ids = mLlm->tokenizer_encode(user_set_prompt);
-            
-            if(mSelectRule == NgramSelectRule::FreqxLen_RULE) {
-                ngram_cache_update(prompt_ngram_cache, 1, mNgramKeyMaxLen, user_ids, user_ids.size());
-            } else {
-                ngram_cache_update(prompt_ngram_ordered_cache, 1, mNgramKeyMaxLen, user_ids, user_ids.size());
+#ifdef DUMP_PROFILE_INFO
+    int spl_decode = 0;
+    int spl_accept = 0;
+    int arg_count = 0;
+    int spl_count = 0;
+#endif
+    ngram_cache<ngram_value> counts;
+    ngram_cache<ngram_ordered_value> ordered;
+    auto index = [&](const std::vector<int>& ids, int added) {
+        if (freq) {
+            ngram_cache_update(counts, 1, mNgramKeyMaxLen, ids, added);
+        } else {
+            ngram_cache_update(ordered, 1, mNgramKeyMaxLen, ids, added);
+        }
+    };
+    // Avoid rebuilding the prompt n-gram index on single-step generate(1) calls.
+    const bool canBatch = width > 1 && width <= limit && (mLlm->mBlockSize == 0 || width <= mLlm->mBlockSize);
+    if (canBatch) {
+        index(mContext->history_tokens, mContext->history_tokens.size());
+        const auto path = mLlm->mConfig->lookup_file();
+        if (!path.empty() && path.back() != '/' && path.back() != '\\') {
+            std::ifstream file(path);
+            if (file) {
+                std::stringstream buffer;
+                buffer << file.rdbuf();
+                const auto ids = mLlm->tokenizer_encode(buffer.str());
+                index(ids, ids.size());
             }
         }
     }
-    bool stop = false;
-    // speculative total decode token numbers
-    int spl_decode = 0;
-    // speculative accept token numbers
-    int spl_accept = 0;
-    // autoregression number of times
-    int arg_count = 0;
-    // speculative number of times
-    int spl_count = 0;
-    int verify_len = mLlm->mDraftLength + 1;
-    while (len < max_token) {
-        if(mContext->status == LlmStatus::USER_CANCEL || mContext->status == LlmStatus::INTERNAL_ERROR) {
-            break;
+
+    // Single commit path for current tokens, accepted drafts, and stop IDs.
+    // Release the context mutex before writing to the user stream.
+    auto emit = [&](int token, const std::string& text, bool eos) {
+        {
+            std::lock_guard<std::mutex> lock(mContext->mutex);
+            mContext->history_tokens.push_back(token);
+            mContext->output_tokens.push_back(token);
+            if (!eos) {
+                mContext->generate_str += text;
+            }
         }
+        mLlm->updateContext(0, 1);
+        ++len;
+        if (mContext->os) {
+            *mContext->os << (eos ? mContext->end_with : text) << std::flush;
+        }
+    };
+
+    // Both prefill and resumed calls may index into a multi-row logits tensor.
+    if (param.outputs.empty() || !param.outputs[0].get()) {
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return;
+    }
+    mContext->current_token = mLlm->sample(param.outputs[0], param.validLogitStart, param.validLogitSize);
+
+    std::vector<int> drafts;
+    if (canBatch) {
+        drafts.reserve(width);
+    }
+    while (len < limit && !interrupted()) {
         if (param.timeout_ms > 0 && (mContext->prefill_us + mContext->decode_us) / 1000 >= param.timeout_ms) {
             mContext->status = LlmStatus::TIMEOUT;
             break;
         }
-        MNN::Timer _t;
-        std::vector<int> drafts;
-        drafts.push_back(mContext->current_token);
-        
-        auto decodeStr = mLlm->tokenizer_decode(mContext->current_token);
-        {
-            std::lock_guard<std::mutex> _l(mContext->mutex);
-            mContext->generate_str += decodeStr;
+        MNN::Timer timer;
+        const int current = mContext->current_token;
+        if (current < 0) {
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            break;
         }
-        if (nullptr != mContext->os) {
-            *mContext->os << decodeStr;
-            *mContext->os << std::flush;
+        if (mLlm->is_stop(current)) {
+            if (!interrupted()) {
+                emit(current, "", true);
+            }
+            break;
         }
-        // mContext->current_token add to gen_seq_len
-        mLlm->updateContext(0, 1);
-
-        {
-            // draft is "," or "." or ":" or "、", match maybe confusion
-            bool confuse = decodeStr == "," || decodeStr == "." || decodeStr == ":" || \
-                decodeStr == "、" || decodeStr == ";" || \
-                decodeStr == "，" || decodeStr == "。" || decodeStr == "：" || \
-                // Chinese comma and semicolon
-                decodeStr == "、" || decodeStr == "；";
-            MatchStrictLevel level = mStrictLevel;
-            // for confuse key, set match_strictness to high
-            if(confuse) {
-                level = MatchStrictLevel::HIGH_LEVEL;
-            }
-            // generate draft tokens
-            if(mSelectRule == NgramSelectRule::FreqxLen_RULE) {
-                ngram_cache_search(prompt_ngram_cache, 1, mNgramKeyMaxLen, mContext->history_tokens, drafts, verify_len, level);
+        const auto text = mLlm->tokenizer_decode(current);
+        drafts.clear();
+        drafts.push_back(current);
+        if (canBatch && limit - len >= width) {
+            const bool punctuation = text == "," || text == "." || text == ":" || text == ";" ||
+                text == "、" || text == "，" || text == "。" || text == "：" || text == "；";
+            const auto level = punctuation ? MatchStrictLevel::HIGH_LEVEL : mStrictLevel;
+            if (freq) {
+                ngram_cache_search(counts, 1, mNgramKeyMaxLen, mContext->history_tokens, drafts, width, level);
             } else {
-                ngram_cache_search(prompt_ngram_ordered_cache, 1, mNgramKeyMaxLen, mContext->history_tokens, drafts, verify_len, level);
+                ngram_cache_search(ordered, 1, mNgramKeyMaxLen, mContext->history_tokens, drafts, width, level);
             }
-            
-            mLlm->mMeta->add = drafts.size();
+        }
+        const int valid = static_cast<int>(drafts.size());
+        if (valid > 1) {
+            drafts.resize(width, 0);
+        }
+        const int sent = static_cast<int>(drafts.size());
+        emit(current, text, false);
+        if (interrupted()) {
+            break;
+        }
 
-            AUTOTIME;
-            // do draft token parallel verify
-            auto outputs = mLlm->forwardVec(drafts);
-            if(outputs.empty()) {
+        AUTOTIME;
+        auto outputs = mLlm->forwardVec(drafts);
+        if (outputs.empty() || !outputs[0].get() || !outputs[0]->getInfo() ||
+            outputs[0]->getInfo()->dim.empty()) {
+            if (!interrupted()) {
+                mContext->status = LlmStatus::INTERNAL_ERROR;
+            }
+            break;
+        }
+        auto logits = outputs[0];
+        const auto info = logits->getInfo();
+        const int vocab = info->dim.back();
+        // chunk_limits may append padding rows after the actual verification block.
+        const int totalSize = static_cast<int>(info->size);
+        const int endRow = param.validLogitSize ? param.validLogitStart + param.validLogitSize : totalSize;
+        if (vocab <= 0 || endRow > totalSize || endRow / vocab < sent || endRow % vocab != 0) {
+            mLlm->mMeta->remove = sent;
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            break;
+        }
+
+        int committed = 1;
+        bool stop = false;
+        while (!interrupted()) {
+            const int offset = endRow - (sent - committed + 1) * vocab;
+            if (len == limit) {
+                // Keep current_token as the last committed token for stoped().
+                // The next generate() call will sample this unsampled row once.
+                param.validLogitStart = offset;
+                param.validLogitSize = vocab;
                 break;
             }
-            auto logits = outputs[0];
-            if (nullptr == logits.get()) {
+            const int next = mLlm->sample(logits, offset, vocab);
+            if (interrupted()) {
                 break;
             }
-            if (logits->getInfo()->size == 0) {
+            if (next < 0) {
+                mContext->status = LlmStatus::INTERNAL_ERROR;
                 break;
             }
-
-            // verify draft token whether be accepted
-            int i_dft = draftVerify(logits, drafts, stop);
-
-            // update ngram for each decoding
-            if(!stop && mUpdateNgram) {
-                if(mSelectRule == NgramSelectRule::FreqxLen_RULE) {
-                    ngram_cache_update(prompt_ngram_cache, 1, mNgramKeyMaxLen, mContext->history_tokens, i_dft);
-                } else {
-                    ngram_cache_update(prompt_ngram_ordered_cache, 1, mNgramKeyMaxLen, mContext->history_tokens, i_dft);
+            mContext->current_token = next;
+            if (mLlm->is_stop(next)) {
+                if (!interrupted()) {
+                    emit(next, "", true);
                 }
-            }
-
-            // clear dirty kv-cache
-            mLlm->mMeta->remove = drafts.size() - i_dft;
-            len += i_dft;
-            
-            // update context state
-            int seq_len = i_dft;
-            int gen_len = i_dft - 1; // current_token has been added, add others
-            mLlm->updateContext(seq_len, gen_len);
-            
-            // count time cost
-            mContext->decode_us += _t.durationInUs();
-
-            // add all accept tokens to string
-            mContext->history_tokens.insert(mContext->history_tokens.end(), drafts.begin(), drafts.begin() + i_dft);
-            mContext->output_tokens.insert(mContext->output_tokens.end(), drafts.begin(), drafts.begin() + i_dft);
-            
-        #ifdef DUMP_PROFILE_INFO
-            MNN_PRINT("\ndraft num:%d, adopt num:%d\n", drafts.size(), i_dft);
-            if(drafts.size() > 1) {
-                spl_decode += drafts.size();
-                spl_accept += i_dft;
-                spl_count++;
-            } else {
-                arg_count++;
-            }
-        #endif
-            if(stop) {
-                {
-                    std::lock_guard<std::mutex> _l(mContext->mutex);
-                    mContext->history_tokens.push_back(mContext->current_token);
-                    mContext->output_tokens.push_back(mContext->current_token);
-                }
-                mLlm->updateContext(0, 1);
+                stop = true;
                 break;
             }
-            if (mLlm->is_stop(mContext->current_token)) {
-                {
-                    std::lock_guard<std::mutex> _l(mContext->mutex);
-                    mContext->history_tokens.push_back(mContext->current_token);
-                    mContext->output_tokens.push_back(mContext->current_token);
-                }
-                mLlm->updateContext(0, 1);
-                if (nullptr != mContext->os) {
-                    *mContext->os << mContext->end_with << std::flush;
-                }
+            // Never accept padding slots, even if the model predicts token ID 0.
+            if (committed == valid || next != drafts[committed]) {
                 break;
             }
+            ++committed;
+            emit(next, mLlm->tokenizer_decode(next), false);
+        }
+
+        mLlm->mMeta->remove = sent - committed;
+        mLlm->updateContext(committed, 0);
+        if (!stop && !interrupted() && mUpdateNgram && canBatch && limit - len >= width) {
+            index(mContext->history_tokens, committed);
+        }
+        mContext->decode_us += timer.durationInUs();
+#ifdef DUMP_PROFILE_INFO
+        MNN_PRINT("\ndraft num:%d, adopt num:%d\n", sent, committed);
+        if (sent > 1) {
+            spl_decode += sent;
+            spl_accept += committed;
+            spl_count++;
+        } else {
+            arg_count++;
+        }
+#endif
+        if (stop) {
+            break;
         }
     }
-    if(len >= max_token) {
+    if (len == limit && !interrupted() && mContext->status != LlmStatus::NORMAL_FINISHED) {
         mContext->status = LlmStatus::MAX_TOKENS_FINISHED;
     }
 #ifdef DUMP_PROFILE_INFO
-    // adopt speculative decoding rate
-    float spl_rate = 100.0 * spl_count / (spl_count + arg_count);
-    // draft accept rate if adopt speculative decoding
-    float spl_accept_rate = 100.0 * spl_accept / spl_decode;
-    
-    MNN_PRINT("\n============== Speculative Decoding Statistics Start ===============\n");
-    MNN_PRINT("Adopt speculative decode rate: %.2f%%\n", spl_rate);
-    MNN_PRINT("Average speculative decode accept rate: %.2f%%\n", spl_accept_rate);
-
-    // speculative decoding vs autoregressive decoding cost time rate
-    // assume add 10% time with every additional token decoding
-    float spl_cost_rate = 1.0 + (verify_len * 0.1);
-    // original autoregressive decoding cost times
-    float arg_time = spl_accept + arg_count;
-    // speculative decoding cost times
-    float spl_time = spl_count * spl_cost_rate + arg_count;
-    float speed_up = 1.0 * arg_time / spl_time;
-    MNN_PRINT("Verify length is: %d\n", verify_len);
-    MNN_PRINT("Assume decode %d token is %.2f times consumption than single token decoding\n", verify_len, spl_cost_rate);
-    MNN_PRINT("Total speed up is around: %.2fx\n", speed_up);
-    MNN_PRINT("============== Speculative Decoding Statistics End =================\n");
-
+    if (spl_count + arg_count > 0) {
+        float spl_rate = 100.0f * spl_count / (spl_count + arg_count);
+        float spl_accept_rate = spl_decode > 0 ? 100.0f * spl_accept / spl_decode : 0.0f;
+        float spl_cost_rate = 1.0f + (width * 0.1f);
+        float arg_time = spl_accept + arg_count;
+        float spl_time = spl_count * spl_cost_rate + arg_count;
+        float speed_up = spl_time > 0.0f ? arg_time / spl_time : 1.0f;
+        MNN_PRINT("\n============== Speculative Decoding Statistics Start ===============\n");
+        MNN_PRINT("Adopt speculative decode rate: %.2f%%\n", spl_rate);
+        MNN_PRINT("Average speculative decode accept rate: %.2f%%\n", spl_accept_rate);
+        MNN_PRINT("Verify length is: %d\n", width);
+        MNN_PRINT("Assume decode %d token is %.2f times consumption than single token decoding\n", width, spl_cost_rate);
+        MNN_PRINT("Total speed up is around: %.2fx\n", speed_up);
+        MNN_PRINT("============== Speculative Decoding Statistics End =================\n");
+    }
 #endif
-    return;
 }
-    
+
 } // namespace Transformer
 } // namespace MNN
