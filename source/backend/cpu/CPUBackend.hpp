@@ -16,12 +16,23 @@
 #include "core/Execution.hpp"
 #include "core/BufferAllocator.hpp"
 #include "MNN_generated.h"
+#if defined(MNN_INTERNAL_ENABLED) && defined(__aarch64__)
+#include "compute/CommonOptFunction.h"
+#endif
 
 #ifdef MNN_USE_THREAD_POOL
 #include "ThreadPool.hpp"
 #endif
 
 namespace MNN {
+#if defined(MNN_INTERNAL_ENABLED) && defined(__aarch64__)
+static inline void appendCpuIsaMetrics(int backendType, std::map<std::string, std::string>& metrics) {
+    if (backendType == MNN_FORWARD_CPU || backendType == MNN_FORWARD_CPU_EXTENSION) {
+        metrics.emplace("CPU_ISA", std::to_string(MNNGetCoreFunctions()->isaMask));
+    }
+}
+#endif
+
 class WorkerThread;
 class CPUResizeCache;
 class CPURuntime : public Runtime {

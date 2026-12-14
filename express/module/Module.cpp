@@ -263,6 +263,12 @@ public:
             metrics.emplace("Time", std::to_string((float)_time.durationInUs() / 1000.0f));
             metrics.emplace("API", "NetModule::onForward");
             if (mInfo->runTimeManager.get() != nullptr) {
+#ifdef __aarch64__
+                int backendTypes[MNN_FORWARD_ALL];
+                if (mInfo->runTimeManager->getInfo(Interpreter::BACKENDS, backendTypes)) {
+                    appendCpuIsaMetrics(backendTypes[0], metrics);
+                }
+#endif
                 float memory = 0.0f;
                 mInfo->runTimeManager->getInfo(Interpreter::MEMORY, &memory);
                 metrics.emplace("Flops", std::to_string(glo->getDebugTools()->flops));
