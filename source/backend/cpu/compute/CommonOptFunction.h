@@ -599,6 +599,7 @@ struct CoreFunctions {
     MatmulRelatedFunctions int8MatmulRelatedFunctions;
     MatmulRelatedFunctions arm82MatmulRelatedFunctions;
     bool kvUpdateConcurrent = false;
+    uint32_t isaMask = 0; // ARM dispatch features enabled by this build and runtime.
     const CPUExtension* extension = nullptr;
 };
 void MNNCoreFunctionInit();
