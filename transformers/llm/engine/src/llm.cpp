@@ -174,6 +174,8 @@ Llm* Llm::createLLM(const std::string& config_path) {
     if (config->is_visual() || config->is_audio() || config->has_talker()) {
 #if MNN_BUILD_LLM_OMNI
         llm = new Omni(config);
+#elif defined(LLM_LOG_TO_STRING)
+        _llmOrigError("Multimodal model requires MNN_BUILD_LLM_OMNI=ON.\n");
 #else
         MNN_ERROR("Multimodal model requires MNN_BUILD_LLM_OMNI=ON.\n");
 #endif
@@ -315,7 +317,9 @@ void Llm::setRuntimeHint(std::shared_ptr<Express::Executor::RuntimeManager> &rtg
     }
     if (mConfig->diskCacheEnabled() && backend_type_convert(mConfig->backend_type(mllm)) != 0) { // not cpu
         std::string cacheFilePath = tmpPath.length() != 0 ? tmpPath : ".";
-        rtg->setCache(cacheFilePath + "/mnn_cachefile.bin");
+        std::string cacheFileName =
+            (mBaseModule != nullptr || mConfig->lora_ != nullptr) ? "/mnn_cachefile_lora.bin" : "/mnn_cachefile.bin";
+        rtg->setCache(cacheFilePath + cacheFileName);
     }
     rtg->setHint(MNN::Interpreter::CPU_SME2_NEON_DIVISION_RATIO, mConfig->config_.value("cpu_sme2_neon_division_ratio", 41));
     rtg->setHint(MNN::Interpreter::MMAP_FILE_SIZE, mConfig->mmap_size());
