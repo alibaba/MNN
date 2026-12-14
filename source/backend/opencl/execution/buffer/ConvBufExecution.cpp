@@ -1127,8 +1127,16 @@ public:
 
 #ifdef MNN_LOW_MEMORY
         if (static_cast<OpenCLBackend*>(backend)->getMemory() == BackendConfig::Memory_Low) {
+            auto clBackendLow = static_cast<OpenCLBackend*>(backend);
+            const size_t winoWeightBytes =
+                static_cast<size_t>(inputChannels) * static_cast<size_t>(outputChannel) * 9 * clBackendLow->fpBytes();
+            const bool preferWinograd3x3 =
+                winoWeightBytes <= WINOGRAD_TRANSFORM_BUDGET &&
+                ConvBufWinograd::valid(conv2D->common(), inputs[0], outputs[0],
+                                       clBackendLow->getOpenCLRuntime()->getGpuType() == INTEL, 8192,
+                                       clBackendLow->fpBytes(), clBackendLow->getMemory());
             auto conv2dParams = op->main_as_Convolution2D();
-            if (conv2dParams->quanParameter() != nullptr) {
+            if (!preferWinograd3x3 && conv2dParams->quanParameter() != nullptr) {
                 if (((conv2dParams->quanParameter()->type() == 4) || (conv2dParams->quanParameter()->type() == 1) ||
                      (conv2dParams->quanParameter()->type() == 2))) {
                     if ((1 == conv2dParams->quanParameter()->type() || 2 == conv2dParams->quanParameter()->type()) &&
