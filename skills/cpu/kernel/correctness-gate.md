@@ -112,6 +112,8 @@ bool fast = (kernelCount == 1 && ROUND_UP(oc, UNIT) == oc && (ic % (blockNum * S
 | dequant 后 fp32 | scale / zero point 对不对 |
 | postprocess 后 dst | bias / min-max / add-dst 对不对 |
 
+同一算子混用两条 ISA 路径时，参考实现要显式写出每次舍入的位置。分别核对量化块内的 FMA 顺序、输出 bias 的加入时机，以及低精度乘积是在成组求和后还是逐项加入累加器。用相同逻辑输入分别验证每一条分支，覆盖主块和尾块。
+
 oracle 可以是临时 debug 代码，不必进最终提交，但**必须在写 SIMD 之前跑通**——否则「数学错」与
 「寄存器 / ABI 错」会混在一起，只能靠猜。
 

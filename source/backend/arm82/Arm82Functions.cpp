@@ -816,10 +816,11 @@ static void MNNPackedMatMulRemainFP16WithSme2PackedB_E(float* C, const float* A,
                         const auto a = aPtr + (e0 + i) * 2 + (z / 2) * aStride;
                         const float a0 = static_cast<float>(a[0]);
                         const float a1 = static_cast<float>(a[1]);
-                        sumLo[i] = vfmaq_n_f32(sumLo[i], v0lo, a0);
-                        sumHi[i] = vfmaq_n_f32(sumHi[i], v0hi, a0);
-                        sumLo[i] = vfmaq_n_f32(sumLo[i], v1lo, a1);
-                        sumHi[i] = vfmaq_n_f32(sumHi[i], v1hi, a1);
+                        // FMOPA rounds the pair's dot product before adding it to the tile.
+                        const auto pairLo = vfmaq_n_f32(vmulq_n_f32(v0lo, a0), v1lo, a1);
+                        const auto pairHi = vfmaq_n_f32(vmulq_n_f32(v0hi, a0), v1hi, a1);
+                        sumLo[i] = vaddq_f32(sumLo[i], pairLo);
+                        sumHi[i] = vaddq_f32(sumHi[i], pairHi);
                     }
                 }
             }
@@ -842,8 +843,9 @@ static void MNNPackedMatMulRemainFP16WithSme2PackedB_E(float* C, const float* A,
                 for (size_t z = 0; z < l; z += 2) {
                     const auto weight = bBase + z * 64;
                     const auto a = aBase + (z / 2) * aStride;
-                    sum += static_cast<float>(weight[0]) * static_cast<float>(a[0]);
-                    sum += static_cast<float>(weight[1]) * static_cast<float>(a[1]);
+                    const float pair = static_cast<float>(weight[0]) * static_cast<float>(a[0]) +
+                                       static_cast<float>(weight[1]) * static_cast<float>(a[1]);
+                    sum += pair;
                 }
                 cPtr[(yy / 8) * cStride + e * 8 + yy % 8] = static_cast<FLOAT16>(sum);
             }
@@ -912,28 +914,15 @@ MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal_E(float* C, const float* A, const
                     const auto raw1 = vld1q_u16(raw + 8);
                     const auto values0 = vreinterpretq_f16_u16(vuzp1q_u16(raw0, raw1));
                     const auto values1 = vreinterpretq_f16_u16(vuzp2q_u16(raw0, raw1));
-                    if (ET == 2 && eN == 2) {
-                        const auto av = vld1_f16(aPtr + e0 * 2 + (z / 2) * aStride);
-                        sumLo[j][0] = vfmlalq_lane_low_f16(sumLo[j][0], values0, av, 0);
-                        sumHi[j][0] = vfmlalq_lane_high_f16(sumHi[j][0], values0, av, 0);
-                        sumLo[j][0] = vfmlalq_lane_low_f16(sumLo[j][0], values1, av, 1);
-                        sumHi[j][0] = vfmlalq_lane_high_f16(sumHi[j][0], values1, av, 1);
-                        sumLo[j][1] = vfmlalq_lane_low_f16(sumLo[j][1], values0, av, 2);
-                        sumHi[j][1] = vfmlalq_lane_high_f16(sumHi[j][1], values0, av, 2);
-                        sumLo[j][1] = vfmlalq_lane_low_f16(sumLo[j][1], values1, av, 3);
-                        sumHi[j][1] = vfmlalq_lane_high_f16(sumHi[j][1], values1, av, 3);
-                    } else {
-                        for (int i = 0; i < ET; ++i) {
-                            if (i < eN) {
-                                const auto a = aPtr + (e0 + i) * 2 + (z / 2) * aStride;
-                                const auto a0 = vdupq_n_f16(a[0]);
-                                const auto a1 = vdupq_n_f16(a[1]);
-                                sumLo[j][i] = vfmlalq_low_f16(sumLo[j][i], values0, a0);
-                                sumHi[j][i] = vfmlalq_high_f16(sumHi[j][i], values0, a0);
-                                sumLo[j][i] = vfmlalq_low_f16(sumLo[j][i], values1, a1);
-                                sumHi[j][i] = vfmlalq_high_f16(sumHi[j][i], values1, a1);
-                            }
-                        }
+                    for (int i = 0; i < eN; ++i) {
+                        const auto a = aPtr + (e0 + i) * 2 + (z / 2) * aStride;
+                        const auto a0 = vdupq_n_f16(a[0]);
+                        const auto a1 = vdupq_n_f16(a[1]);
+                        const auto zero = vdupq_n_f32(0.0f);
+                        const auto pairLo = vfmlalq_low_f16(vfmlalq_low_f16(zero, values0, a0), values1, a1);
+                        const auto pairHi = vfmlalq_high_f16(vfmlalq_high_f16(zero, values0, a0), values1, a1);
+                        sumLo[j][i] = vaddq_f32(sumLo[j][i], pairLo);
+                        sumHi[j][i] = vaddq_f32(sumHi[j][i], pairHi);
                     }
                 }
             }
@@ -958,8 +947,9 @@ MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal_E(float* C, const float* A, const
                 for (size_t z = 0; z < l; z += 2) {
                     const auto weight = bBase + z * 64;
                     const auto a = aBase + (z / 2) * aStride;
-                    sum += static_cast<float>(weight[0]) * static_cast<float>(a[0]);
-                    sum += static_cast<float>(weight[1]) * static_cast<float>(a[1]);
+                    const float pair = static_cast<float>(weight[0]) * static_cast<float>(a[0]) +
+                                       static_cast<float>(weight[1]) * static_cast<float>(a[1]);
+                    sum += pair;
                 }
                 cPtr[(yy / 8) * cStride + e * 8 + yy % 8] = static_cast<FLOAT16>(sum);
             }
@@ -975,7 +965,11 @@ static void MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal(float* C, const float
         MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal_E<2, 16>(C, A, B, eSize, parameter, postParameters, bias, k, b);
         return;
     }
-    if (eSize <= 2) {
+    if (eSize == 1) {
+        MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal_E<1>(C, A, B, eSize, parameter, postParameters, bias, k, b);
+        return;
+    }
+    if (eSize == 2) {
         MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal_E<2>(C, A, B, eSize, parameter, postParameters, bias, k, b);
         return;
     }
