@@ -2776,42 +2776,35 @@ VARP Omni::embedding(const std::vector<int>& input_ids) {
     return mergedEmbed;
 }
 
-bool Omni::preparePromptCache(const std::string& prompt) {
-    if (mConfig->prompt_cache_preserve_template() && std::regex_search(prompt, std::regex(kOmniMultimodalRegex))) {
-        return false;
+size_t Omni::preparePromptCache(const std::string& prompt, const std::vector<int>& tokens) {
+    // A suffix prefill bypasses Omni::response (talker setup) and offsets relative spatial positions from 0.
+    if (mTalker || (mVisionProcessor && mVisionProcessor->relativeSpatialPositions()) ||
+        std::regex_search(prompt, std::regex(kOmniMultimodalRegex))) {
+        return 0;
     }
     if (!mLfm3Speech) {
-        return Llm::preparePromptCache(prompt);
+        return Llm::preparePromptCache(prompt, tokens);
     }
     if (mConfig->config_.value("audio_output", false)) {
-        return false;
+        return 0;
     }
     const auto& speech = mLfm3Speech->settings;
-    const auto tokens = Llm::tokenizer_encode(prompt);
     if (tokens.empty() || tokens.back() == speech["audio_start_token_id"].get<int>() ||
         tokens.back() == speech["mixed_start_token_id"].get<int>()) {
-        return false;
+        return 0;
     }
     const int audioOut = speech["audio_out_token_id"].get<int>();
     for (int token : tokens) {
         if (token == audioOut || token == mVisionPad || token == mAudioPad || token == mVideoPad) {
-            return false;
+            return 0;
         }
     }
-    return Llm::preparePromptCache(prompt);
-}
-
-void Omni::syncPromptCache(const ChatMessages& chat_prompts) {
-    if (mLfm3Speech) {
-        const int audioOut = mLfm3Speech->settings["audio_out_token_id"].get<int>();
-        const auto& history = mContext->history_tokens;
-        // Audio placeholders cannot reconstruct the generated codebook embeddings.
-        if (std::find(history.begin(), history.end(), audioOut) != history.end()) {
-            mCachedPromptText.clear();
-            return;
-        }
+    // Audio placeholders cannot reconstruct the generated codebook embeddings.
+    const auto& history = mContext->history_tokens;
+    if (std::find(history.begin(), history.end(), audioOut) != history.end()) {
+        return 0;
     }
-    Llm::syncPromptCache(chat_prompts);
+    return Llm::preparePromptCache(prompt, tokens);
 }
 
 bool Omni::prepareHistoryReplay(const std::vector<int>& input_ids) {

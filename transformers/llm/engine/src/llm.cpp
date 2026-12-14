@@ -1041,7 +1041,6 @@ void Llm::reset() {
     mContext->audio_us = 0;
     mContext->audio_input_s = 0.0f;
     mMeta->remove = mMeta->previous;
-    mCachedPromptText.clear();
 }
 
 void Llm::generate_init(std::ostream* os, const char* end_with) {
@@ -1092,15 +1091,9 @@ void Llm::eraseHistory(size_t begin, size_t end) {
         MNN_ERROR("MNN-LLM: erase history hasn't been executed by response, override erase info\n");
     }
     if (begin > 0 || end < mMeta->previous) {
-        if (mHasLinearAttention < 0) {
-            bool graphValid = false;
-            const auto graph = mConfig->resource(mConfig->llm_model());
-            const bool hasLinear = modelHasLinearAttention(graph.filePath(), graph.data, graph.size, &graphValid);
-            if (!graphValid) {
-                MNN_ERROR("Cannot inspect model graph for partial history removal.\n");
-                return;
-            }
-            mHasLinearAttention = hasLinear ? 1 : 0;
+        if (!scanLinearAttention()) {
+            MNN_ERROR("Cannot inspect model graph for partial history removal.\n");
+            return;
         }
         if (mHasLinearAttention == 1 && replayKeptHistory(begin, end)) {
             return;
@@ -1122,6 +1115,19 @@ void Llm::eraseHistory(size_t begin, size_t end) {
         std::lock_guard<std::mutex> _l(mContext->mutex);
         mContext->history_tokens.resize(mContext->history_tokens.size() - mMeta->remove);
     }
+}
+
+bool Llm::scanLinearAttention() {
+    if (mHasLinearAttention < 0) {
+        bool graphValid = false;
+        const auto graph = mConfig->resource(mConfig->llm_model());
+        const bool hasLinear = modelHasLinearAttention(graph.filePath(), graph.data, graph.size, &graphValid);
+        if (!graphValid) {
+            return false;
+        }
+        mHasLinearAttention = hasLinear ? 1 : 0;
+    }
+    return true;
 }
 
 // Linear-attention state folds every past token and cannot drop a span, so the kept tokens are prefilled again
@@ -1449,91 +1455,10 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
     std::string prompt = apply_chat_template(chat_prompts);
     const bool add_special_tokens = mTokenizer->chat_template().empty();
 
-    // Prompt cache: compare current prompt text against the previous turn's to
-    // find the common prefix, then only tokenize and prefill the new suffix.
-    if (mConfig->prompt_cache() && !mCachedPromptText.empty()) {
-        // Use add_generation_prompt=false for comparison to avoid enable_thinking
-        // asymmetry: the template adds <think> to the LAST assistant message only
-        // when true. Using false renders all messages consistently.
-        std::string prompt_for_compare = mTokenizer->apply_chat_template(chat_prompts, false);
-        size_t text_common = 0;
-        size_t text_max = std::min(mCachedPromptText.size(), prompt_for_compare.size());
-        while (text_common < text_max && mCachedPromptText[text_common] == prompt_for_compare[text_common])
-            text_common++;
-
-        // If history was trimmed (text_common < cached), fall back to full
-        // re-prefill rather than conditioning on stale KV entries.
-        if (text_common < mCachedPromptText.size() || !preparePromptCache(prompt)) {
-            // History was trimmed — clear all stale state and do full re-prefill.
-            mCachedPromptText.clear();
-            mContext->all_seq_len = 0;
-            {
-                std::lock_guard<std::mutex> _l(mContext->mutex);
-                mContext->history_tokens.clear();
-            }
-            mMeta->remove = mMeta->previous;
-            std::vector<int> input_ids = tokenizer_encode(prompt, add_special_tokens);
-            size_t history_before = input_ids.size(); // generate() pushes these first
-            response(input_ids, os, end_with, max_new_tokens);
-            if (mConfig->prompt_cache()) {
-                updateCachedPromptText(chat_prompts, history_before);
-            }
-            return;
-        }
-
-        // Tokenize the full prompt and split at a token boundary rather than
-        // tokenizing a text substring (which can land mid-token for BPE/UTF-8).
-        std::vector<int> full_tokens = tokenizer_encode(prompt, add_special_tokens);
-        // Template control tokens correspond to text bytes; only skip automatically inserted tokens.
-        size_t prefix_count = tokenizer_encode("", add_special_tokens).size();
-        size_t char_pos = 0;
-        size_t token_split = prefix_count; // start after prefix tokens
-        for (size_t i = prefix_count; i < full_tokens.size(); i++) {
-            std::string piece = tokenizer_decode(full_tokens[i]);
-            if (char_pos + piece.size() > text_common)
-                break;
-            char_pos += piece.size();
-            token_split++;
-        }
-        std::vector<int> delta(full_tokens.begin() + token_split, full_tokens.end());
-        MNN_PRINT("[prompt_cache] cached=%d, compare=%d, common=%d, token_split=%d, delta=%d\n",
-                  (int)mCachedPromptText.size(), (int)prompt_for_compare.size(), (int)text_common, (int)token_split,
-                  (int)delta.size());
-
-        // Save/restore KV state across generate_init — only the delta path
-        // should preserve KV; other response() overloads clear as normal.
-        // Also preserve mMeta->remove so that a pending eraseHistory() (from
-        // a prior cancelled decode) is not silently cleared before sync().
-        int saved_all_seq_len = mContext->all_seq_len;
-        std::vector<int> saved_history;
-        {
-            std::lock_guard<std::mutex> _l(mContext->mutex);
-            saved_history = std::move(mContext->history_tokens);
-        }
-        size_t saved_previous = mMeta->previous;
-        size_t saved_remove = mMeta->remove;
-        generate_init(os, end_with);
-        mContext->all_seq_len = saved_all_seq_len;
-        {
-            std::lock_guard<std::mutex> _l(mContext->mutex);
-            mContext->history_tokens = std::move(saved_history);
-        }
-        mMeta->previous = saved_previous;
-        mMeta->remove = saved_remove;
-        CHECK_LLM_RUNNING(mContext);
-        // history_before must account for the delta tokens that generate()
-        // pushes into history_tokens before decode starts, so that
-        // updateCachedPromptText only sees the assistant response tokens.
-        size_t history_before = mContext->history_tokens.size() + delta.size();
-        generate(delta, max_new_tokens);
-
-        // Update cache after generation so non-Android callers (llm_demo,
-        // mls) don't need to call syncPromptCache() externally.
-        updateCachedPromptText(chat_prompts, history_before);
-    } else {
-        // First turn or prompt_cache disabled: full tokenization, full prefill.
-        // Clear any existing KV state before a full re-prefill. generate_init()
-        // only clears KV when reuse_kv=false, so handle reuse_kv=true here.
+    std::vector<int> input_ids = tokenizer_encode(prompt, add_special_tokens);
+    const size_t keep = mConfig->prompt_cache() ? preparePromptCache(prompt, input_ids) : 0;
+    if (keep == 0) {
+        // generate_init() only clears KV when reuse_kv=false, so handle reuse_kv=true here.
         if (mContext->all_seq_len > 0) {
             mContext->all_seq_len = 0;
             {
@@ -1542,43 +1467,24 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
             }
             mMeta->remove = mMeta->previous;
         }
-        std::vector<int> input_ids = tokenizer_encode(prompt, add_special_tokens);
-        // history_before accounts for input_ids that generate() pushes first
-        size_t history_before = input_ids.size();
         response(input_ids, os, end_with, max_new_tokens);
-        if (mConfig->prompt_cache()) {
-            updateCachedPromptText(chat_prompts, history_before);
-        } else {
-            // Cache text must not survive while caching is disabled —
-            // if re-enabled later, stale text would mismatch the KV state
-            // that was rebuilt from scratch on each turn while disabled.
-            mCachedPromptText.clear();
-        }
+        return;
     }
-}
-
-void Llm::updateCachedPromptText(const ChatMessages& chat_prompts, size_t history_before) {
-    // Re-render the template with the assistant response included.
-    // Response tokens = history_tokens[history_before:] — the entries added
-    // during generate(). Using history_before (snapshot before generate) rather
-    // than gen_seq_len because Eagle's gen_seq_len can be stale on the final
-    // accepted batch (updateDraft is not called on the terminal iteration).
-    // history_tokens is correct for ALL decode paths:
-    // - ArGeneration, Lookahead, MTP, Eagle all write to it
-    // - Eagle's step counter is only in output_tokens, not history_tokens
-    // - mTokenizer->is_stop() avoids Llm::is_stop() TIMEOUT/CANCEL guard
-    ChatMessages msgs_with_response(chat_prompts.begin(), chat_prompts.end());
-    std::string response_text;
-    for (size_t i = history_before; i < mContext->history_tokens.size(); i++) {
-        int tok = mContext->history_tokens[i];
-        if (mTokenizer->is_stop(tok))
-            continue;
-        response_text += tokenizer_decode(tok);
+    // Keep the first `keep` KV entries and prefill the rest; generate_init() would drop them when reuse_kv=false.
+    std::vector<int> kept;
+    {
+        std::lock_guard<std::mutex> _l(mContext->mutex);
+        kept.assign(mContext->history_tokens.begin(), mContext->history_tokens.begin() + keep);
     }
-    if (!response_text.empty()) {
-        msgs_with_response.emplace_back("assistant", response_text);
+    generate_init(os, end_with);
+    mContext->all_seq_len = keep;
+    {
+        std::lock_guard<std::mutex> _l(mContext->mutex);
+        mContext->history_tokens = std::move(kept);
     }
-    syncPromptCache(msgs_with_response);
+    mMeta->remove = mMeta->previous - keep;
+    CHECK_LLM_RUNNING(mContext);
+    generate(std::vector<int>(input_ids.begin() + keep, input_ids.end()), max_new_tokens);
 }
 
 Llm::Llm(std::shared_ptr<LlmConfig> config) : mConfig(config) {
@@ -1715,33 +1621,23 @@ void Llm::completePrefixWrite() {
 
 bool Llm::reuse_kv() { return mConfig->reuse_kv(); }
 
-bool Llm::preparePromptCache(const std::string& prompt) {
-    if (!mConfig->prompt_cache_preserve_template()) {
-        return true;
-    }
-    const auto tokens = Llm::tokenizer_encode(prompt);
+size_t Llm::preparePromptCache(const std::string&, const std::vector<int>& tokens) {
     const size_t cached = mContext->all_seq_len;
     std::lock_guard<std::mutex> lock(mContext->mutex);
-    auto& history = mContext->history_tokens;
-    if (mMeta->remove != 0 || cached == 0 || cached >= tokens.size() || cached > history.size() ||
-        !std::equal(history.begin(), history.begin() + cached, tokens.begin())) {
-        return false;
+    const auto& history = mContext->history_tokens;
+    // history[0, cached) is the KV content, allowing a pending tail erase; a sampled stop token was never forwarded.
+    if (tokens.empty() || cached == 0 || mMeta->n_reserve != 0 || mMeta->previous - mMeta->remove != cached ||
+        cached > history.size()) {
+        return 0;
     }
-    history.resize(cached);
-    return true;
-}
-
-void Llm::syncPromptCache(const ChatMessages& chat_prompts) {
-    if (!mConfig->prompt_cache() || chat_prompts.empty())
-        return;
-    mCachedPromptText = mTokenizer->apply_chat_template(chat_prompts, false);
-    if (mConfig->prompt_cache_preserve_template()) {
-        mCachedPromptText = evaluatedPromptText(mCachedPromptText, mContext->history_tokens, mContext->all_seq_len,
-                                              Llm::tokenizer_encode("").size(),
-                                              [this](int token) { return tokenizer_decode(token); });
-    } else {
-        MNN::Transformer::stripThinkBlocks(mCachedPromptText);
+    // At least one prompt token is prefilled so the last position yields logits.
+    const size_t limit = std::min(cached, tokens.size() - 1);
+    const size_t keep = std::mismatch(history.begin(), history.begin() + limit, tokens.begin()).first - history.begin();
+    // Conv and recurrent state cannot roll back to a shorter prefix.
+    if (keep < mMeta->previous && (!scanLinearAttention() || mHasLinearAttention == 1)) {
+        return 0;
     }
+    return keep;
 }
 
 static inline bool needNewVar(VARP var, int axis, int seq_len, int kv_seq_len = 0) {
