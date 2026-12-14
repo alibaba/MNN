@@ -858,9 +858,13 @@ std::vector<Express::VARP> StaticModule::onForward(const std::vector<Express::VA
         return {};
     }
     auto& pipelineInfo = mSession->getPipelineInfo(0);
+    if (mHostReadbackPool == nullptr) {
+        mHostReadbackPool = std::make_shared<Express::HostReadbackPool>();
+    }
     for (int i = 0; i < mOutputTensors.size(); ++i) {
         auto tensor = Tensor::clone(mOutputTensors[i]);
         outputs[mResource->mOutputFromTensor[i]] = Express::Variable::create(Express::Expr::create(tensor, true));
+        outputs[mResource->mOutputFromTensor[i]]->expr().first->inside()->mHostReadbackPool = mHostReadbackPool;
         auto backend = TensorUtils::getDescribeOrigin(tensor)->getBackend();
         if (backend == pipelineInfo.first.cache.first.get()) {
             outputs[mResource->mOutputFromTensor[i]]->expr().first->inside()->mHoldBackend =

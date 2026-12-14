@@ -19,6 +19,7 @@ class Session;
 class Backend;
 struct BufferStorage;
 namespace Express {
+struct HostReadbackPool;
 class StaticModule : public Module {
 public:
     StaticModule(std::vector<int> inputs, std::vector<int> outputs, std::vector<std::shared_ptr<BufferStorage>>&& buffer, Schedule::ScheduleInfo&& scheduleInfo, std::shared_ptr<Schedule::ScheduleInfo> sharedConst, Session::ModeGroup&& mode, std::shared_ptr<Executor::RuntimeManager> rt, const Module::Config& config);
@@ -62,6 +63,7 @@ private:
     std::shared_ptr<Resource> mResource;
     bool mShapeInferSeperate = false;
     std::vector<MNN::Express::VARP> mOutputVars;
+    std::shared_ptr<MNN::Express::HostReadbackPool> mHostReadbackPool;
     std::shared_ptr<MNN::Express::Executor::RuntimeManager> mRuntimeManager;
 };
 }
