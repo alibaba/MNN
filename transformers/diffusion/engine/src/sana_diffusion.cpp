@@ -28,8 +28,12 @@
 #undef min
 #undef max
 #else
+#include <sys/stat.h>
 #include <sys/time.h>
+#include <unistd.h>
 #endif
+#include <cstdlib>
+#include <cstring>
 
 using namespace CV;
 
@@ -38,9 +42,47 @@ namespace MNN
     namespace DIFFUSION
     {
 
+        namespace
+        {
+            bool isDirWritable(const std::string &dir)
+            {
+                if (dir.empty()) return false;
+#if defined(_MSC_VER)
+                return true;
+#else
+                return ::access(dir.c_str(), W_OK) == 0;
+#endif
+            }
+
+            uint64_t hashFloatBuffer(const float *data, size_t count)
+            {
+                uint64_t h = 14695981039346656037ULL;
+                const auto *bytes = reinterpret_cast<const uint8_t *>(data);
+                const size_t nbytes = count * sizeof(float);
+                const size_t step = (nbytes > 4096) ? (nbytes / 2048) : 1;
+                for (size_t i = 0; i < nbytes; i += step)
+                {
+                    h ^= static_cast<uint64_t>(bytes[i]);
+                    h *= 1099511628211ULL;
+                }
+                h ^= static_cast<uint64_t>(nbytes);
+                return (h == 0) ? 1ULL : h;
+            }
+        } // namespace
+
         SanaDiffusion::SanaDiffusion(std::string modelPath, DiffusionModelType modelType, MNNForwardType backendType, int memoryMode)
             : Diffusion(modelPath, modelType, backendType, memoryMode)
         {
+        }
+
+        std::string SanaDiffusion::resolveCacheFilePath() const
+        {
+            if (isDirWritable(mCacheDir)) return mCacheDir + "/.sana_opencl.mnncache";
+            if (isDirWritable(mModelPath)) return mModelPath + "/.sana_opencl.mnncache";
+            const char *tmpdir = std::getenv("TMPDIR");
+            if (tmpdir && isDirWritable(tmpdir)) return std::string(tmpdir) + "/.sana_opencl.mnncache";
+            if (isDirWritable("/data/local/tmp")) return "/data/local/tmp/.sana_opencl.mnncache";
+            return ".tempcache";
         }
 
         bool SanaDiffusion::load()
@@ -59,6 +101,8 @@ namespace MNN
             }
             else if (config.type == MNN_FORWARD_OPENCL)
             {
+                // Sana ReLU LinearAttention K^T*V exceeds FP16 max (65504), matching Metal Precision_High.
+                backendConfig.precision = BackendConfig::Precision_High;
                 config.mode = MNN_GPU_MEMORY_BUFFER | MNN_GPU_TUNING_FAST;
             }
             else if (config.type == MNN_FORWARD_METAL)
@@ -93,8 +137,11 @@ namespace MNN
 
             if (config.type == MNN_FORWARD_OPENCL)
             {
-                const char *cacheFileName = ".tempcache";
-                runtime_manager_->setCache(cacheFileName);
+                std::string cacheFilePath = resolveCacheFilePath();
+                runtime_manager_->setCache(cacheFilePath.c_str());
+                mOpenCLCacheDirty = true;
+                mCachedEmbedsHash = 0;
+                mCachedPromptEmbeds = nullptr;
             }
 
             // 加载模型组件
@@ -151,6 +198,13 @@ namespace MNN
         VARP SanaDiffusion::vae_decoder(VARP latent)
         {
             AUTOTIME;
+            if (mModules[3] == nullptr)
+            {
+                Module::Config module_config;
+                module_config.shapeMutable = false;
+                std::string model_path = mModelPath + "/vae_decoder.mnn";
+                mModules[3].reset(Module::load({"latent_sample"}, {"sample"}, model_path.c_str(), runtime_manager_, &module_config));
+            }
 
             // 反归一化latent (scaling_factor = 0.41407)
             latent = latent / _Const(0.41407f);
@@ -369,73 +423,102 @@ namespace MNN
             // ========== 步骤2: LLM特征桥接 ==========
             // Qwen3-0.6B输出 -> Connector -> Projector -> prompt_embeds
             auto llm_out = input_embeds;
-
-            // Connector: 初步转换LLM特征
-            MNN_PRINT("Running Connector...\n");
-            auto connector_res = mModules[0]->onForward({llm_out});
-            auto connector_out = connector_res[0];
-
-            if (mMemoryMode != 1)
+            if (llm_out.get() == nullptr || llm_out->getInfo() == nullptr)
             {
-                ((MNN::Tensor *)(connector_out->getTensor()))->wait(Tensor::MAP_TENSOR_READ, true);
-                mModules[0].reset();
+                MNN_ERROR("Error: input_embeds is null\n");
+                return false;
             }
+            const float *llm_ptr = llm_out->readMap<float>();
+            const size_t llm_cnt = llm_out->getInfo()->size;
+            const uint64_t curEmbedsHash = llm_ptr ? (hashFloatBuffer(llm_ptr, llm_cnt) ^ (use_cfg ? 0x9e3779b97f4a7c15ULL : 0ULL)) : 0ULL;
 
-            // Projector: 投影到Diffusion特征空间
-            MNN_PRINT("Running Projector...\n");
-            auto projector_res = mModules[1]->onForward({connector_out});
-            auto prompt_embeds = projector_res[0];
-
-            if (mMemoryMode != 1)
-            {
-                ((MNN::Tensor *)(prompt_embeds->getTensor()))->wait(Tensor::MAP_TENSOR_READ, true);
-                mModules[1].reset();
-            }
-
-            // ========== 步骤3: 处理CFG（Classifier-Free Guidance） ==========
-            auto prompt_info = prompt_embeds->getInfo();
-            int batch_size = 1;
-            if (prompt_info && prompt_info->dim.size() > 0)
-            {
-                batch_size = prompt_info->dim[0];
-            }
+            VARP prompt_embeds;
             int seq_len = 256;
-            if (prompt_info && prompt_info->dim.size() > 1)
+            if (mMemoryMode == 1 && curEmbedsHash != 0 && curEmbedsHash == mCachedEmbedsHash && mCachedPromptEmbeds.get() != nullptr)
             {
-                seq_len = prompt_info->dim[1];
-            }
-
-            // 处理CFG：根据use_cfg和batch_size调整prompt_embeds
-            if (use_cfg)
-            {
-                if (batch_size != 2)
-                {
-                    MNN_ERROR("Error: CFG requires batch_size=2 (negative and positive prompts).\n");
-                    return false;
-                }
-
-                MNN_PRINT("Using CFG with scale=%.2f\n", cfg_scale);
-
-                // Reorder embeddings for CFG: [Neg, Pos]
-                // Input order from LLM is [Pos, Neg], we need to swap
-                auto split_res = _Split(prompt_embeds, {2}, 0);
-                auto prompt_embeds_pos = split_res[0]; // First is positive
-                auto prompt_embeds_neg = split_res[1]; // Second is negative
-
-                // Reorder: [Neg, Pos]
-                prompt_embeds = _Concat({prompt_embeds_neg, prompt_embeds_pos}, 0);
+                prompt_embeds = mCachedPromptEmbeds;
+                auto pinfo = prompt_embeds->getInfo();
+                if (pinfo && pinfo->dim.size() > 1) seq_len = pinfo->dim[1];
             }
             else
             {
-                if (batch_size == 2)
+                Module::Config module_config;
+                module_config.shapeMutable = false;
+                if (mModules[0] == nullptr)
                 {
-                    MNN_PRINT("Warning: batch_size=2 but use_cfg=false, using only first prompt.\n");
-                    auto split_res = _Split(prompt_embeds, {2}, 0);
-                    prompt_embeds = split_res[0]; // Use only positive prompt
-                    batch_size = 1;
-                    seq_len = prompt_embeds->getInfo()->dim[1];
+                    std::string model_path = mModelPath + "/connector.mnn";
+                    mModules[0].reset(Module::load({"llm_out"}, {"connector_out"}, model_path.c_str(), runtime_manager_, &module_config));
                 }
-                MNN_PRINT("Not using CFG\n");
+                if (mModules[1] == nullptr)
+                {
+                    std::string model_path = mModelPath + "/projector.mnn";
+                    mModules[1].reset(Module::load({"connector_out"}, {"prompt_embeds"}, model_path.c_str(), runtime_manager_, &module_config));
+                }
+
+                // Connector: 初步转换LLM特征
+                MNN_PRINT("Running Connector...\n");
+                auto connector_res = mModules[0]->onForward({llm_out});
+                auto connector_out = connector_res[0];
+
+                if (mMemoryMode != 1)
+                {
+                    ((MNN::Tensor *)(connector_out->getTensor()))->wait(Tensor::MAP_TENSOR_READ, true);
+                    mModules[0].reset();
+                }
+
+                // Projector: 投影到Diffusion特征空间
+                MNN_PRINT("Running Projector...\n");
+                auto projector_res = mModules[1]->onForward({connector_out});
+                prompt_embeds = projector_res[0];
+
+                if (mMemoryMode != 1)
+                {
+                    ((MNN::Tensor *)(prompt_embeds->getTensor()))->wait(Tensor::MAP_TENSOR_READ, true);
+                    mModules[1].reset();
+                }
+
+                // ========== 步骤3: 处理CFG（Classifier-Free Guidance） ==========
+                auto prompt_info = prompt_embeds->getInfo();
+                int batch_size = (prompt_info && prompt_info->dim.size() > 0) ? prompt_info->dim[0] : 1;
+                if (prompt_info && prompt_info->dim.size() > 1) seq_len = prompt_info->dim[1];
+
+                if (use_cfg)
+                {
+                    if (batch_size != 2)
+                    {
+                        MNN_ERROR("Error: CFG requires batch_size=2 (negative and positive prompts).\n");
+                        return false;
+                    }
+                    MNN_PRINT("Using CFG with scale=%.2f\n", cfg_scale);
+                    auto split_res = _Split(prompt_embeds, {2}, 0);
+                    prompt_embeds = _Concat({split_res[1], split_res[0]}, 0);
+                }
+                else
+                {
+                    if (batch_size == 2)
+                    {
+                        auto split_res = _Split(prompt_embeds, {2}, 0);
+                        prompt_embeds = split_res[0];
+                        seq_len = prompt_embeds->getInfo()->dim[1];
+                    }
+                    MNN_PRINT("Not using CFG\n");
+                }
+                prompt_embeds.fix(VARP::CONSTANT);
+                if (mMemoryMode == 1 && curEmbedsHash != 0)
+                {
+                    mCachedEmbedsHash = curEmbedsHash;
+                    mCachedPromptEmbeds = prompt_embeds;
+                }
+            }
+
+            if (mModules[2] == nullptr)
+            {
+                Module::Config module_config;
+                module_config.shapeMutable = false;
+                std::string model_path = mModelPath + "/transformer.mnn";
+                mModules[2].reset(Module::load(
+                    {"sample", "encoder_hidden_states", "timestep", "encoder_attention_mask", "ref_latents"},
+                    {"noise_pred"}, model_path.c_str(), runtime_manager_, &module_config));
             }
 
             // ========== 步骤4: 初始化Latent ==========
@@ -609,6 +692,10 @@ namespace MNN
                     sample = sample_split[0];
                     sample = _Concat({sample, sample}, 0);
                 }
+                if (progressCallback)
+                {
+                    progressCallback(((i + 1) * 100) / std::max(1, num_inference_steps));
+                }
             }
 
             if (mMemoryMode != 1)
@@ -644,6 +731,11 @@ namespace MNN
             if (mMemoryMode != 1)
             {
                 mModules[3].reset();
+            }
+            if (mOpenCLCacheDirty && runtime_manager_.get() != nullptr)
+            {
+                runtime_manager_->updateCache();
+                mOpenCLCacheDirty = false;
             }
 
             return true;

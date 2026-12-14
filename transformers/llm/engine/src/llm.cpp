@@ -525,8 +525,13 @@ bool Llm::load() {
         needHiddenState = true;
     }
 #endif
+    const bool enableLogits = mConfig->config_.value("enable_logits", true);
     if (needHiddenState) {
-        outputNames.emplace_back("hidden_states");
+        if (!enableLogits) {
+            outputNames = {"hidden_states"};
+        } else {
+            outputNames.emplace_back("hidden_states");
+        }
     }
 
     if (mConfig->has_deepstack()) {
@@ -537,6 +542,11 @@ bool Llm::load() {
     }
     mModule.reset(
         mConfig->loadModule(inputNames, outputNames, model_path, mRuntimeManager, &module_config, weight_path));
+    if (nullptr == mModule && needHiddenState && !enableLogits) {
+        outputNames = {"logits", "hidden_states"};
+        mModule.reset(
+            mConfig->loadModule(inputNames, outputNames, model_path, mRuntimeManager, &module_config, weight_path));
+    }
     if(nullptr == mModule) {
         MNN_ERROR("[Error]: Load module failed, please check model.\n");
         if(outputNames.size() > 1) {

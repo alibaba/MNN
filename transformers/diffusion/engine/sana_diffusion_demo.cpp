@@ -60,8 +60,16 @@ int main(int argc, const char* argv[]) {
     bool use_cfg = (argc > 10) ? (atoi(argv[10]) != 0) : false;
     float cfg_scale = (argc > 11) ? atof(argv[11]) : 4.5f;
     
-    int memory_mode = 2; // standard，0:卸载
-    int backend_type = MNN_FORWARD_CPU;
+    std::string backend_name = (argc > 12) ? argv[12] : "opencl";
+    int memory_mode = (argc > 13) ? atoi(argv[13]) : 2;
+    int backend_type = MNN_FORWARD_OPENCL;
+    if (backend_name == "cpu") {
+        backend_type = MNN_FORWARD_CPU;
+    } else if (backend_name == "metal") {
+        backend_type = MNN_FORWARD_METAL;
+    } else if (backend_name == "vulkan") {
+        backend_type = MNN_FORWARD_VULKAN;
+    }
     
     // 验证mode参数
     if (mode != "text2img" && mode != "img2img") {
