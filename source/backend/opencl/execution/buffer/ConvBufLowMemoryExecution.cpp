@@ -23,17 +23,15 @@ static int storageBits(int bits) {
 
 static const char* lowMemoryGemmProgram(int quantBit, int batchTile) {
     if (quantBit == 8) {
-        return "gemm_conv1x1_int8_b4_buf";
+        return batchTile == 8 ? "gemm_conv1x1_int8_b8_buf" : "gemm_conv1x1_int8_b4_buf";
     }
     return batchTile == 8 ? "gemm_conv1x1_int4_b8_buf" : "gemm_conv1x1_int4_b4_buf";
 }
 
-// Measured winners for the int4 gemm kernels; handing them to the tuner keeps Wide from sweeping the
-// full grid. Only the 4-bit programs have a shortlist, so 8-bit weights fall back to the full sweep.
+// Measured winners for the int4/int8 gemm kernels; handing them to the tuner keeps Wide/Fast from sweeping
+// the full 2D grid.
 static LwsShortlist2D lowMemoryGemmLwsShortlist(GpuType gpuType, int quantBit, int batchTile) {
-    if (quantBit == 8) {
-        return LwsShortlist2D();
-    }
+    (void)quantBit;
     static const uint32_t adrenoB4[][2] = {{4, 32}, {4, 64}, {1, 128}, {2, 128}, {2, 256}};
     static const uint32_t adrenoB8[][2] = {{8, 8}, {8, 16}, {2, 64}, {1, 128}};
     static const uint32_t maliB4[][2] = {{1, 16}, {2, 16}, {1, 32}, {1, 64}};
@@ -1112,8 +1110,8 @@ void ConvBufLowMemoryExecution::tuneGemmLowMemory(Tensor* input, Tensor* output)
     std::set<std::string> buildOption = mResource->mBuildOptions;
     int inputChannelLeaves = 0;
     int batchTile = 4;
-    // Use b8 kernel for int4 when batch is large enough
-    if (mResource->mNumQuantBit == 4 && global_y >= 32) {
+    // Use b8 kernel for int4/int8 when batch is large enough
+    if ((mResource->mNumQuantBit == 4 || mResource->mNumQuantBit == 8) && global_y >= 32) {
         batchTile = 8;
         kernelName = "gemm_b8_c8";
     }
@@ -1340,12 +1338,14 @@ void ConvBufLowMemoryExecution::tuneGemmLowMemory(Tensor* input, Tensor* output)
             }
         }
     }
-    // Tune b4 vs b8 for int4 when tuning is enabled
-    if (mResource->mNumQuantBit == 4 && global_y >= 8 && mOpenCLBackend->getCLTuneLevel() != None) {
+    // Tune b4 vs b8 for int4/int8 when profiled LWS tuning is active (Fast uses heuristic LWS with timeCost=0)
+    if ((mResource->mNumQuantBit == 4 || mResource->mNumQuantBit == 8) && global_y >= 8 &&
+        mOpenCLBackend->getCLTuneLevel() != None && mOpenCLBackend->getCLTuneLevel() != Fast) {
+        const int qbit = mResource->mNumQuantBit;
         int minTime = INT_MAX;
         int bestBatchTile = batchTile;
         for (int bt : {4, 8}) {
-            std::string kn = "gemm_b" + std::to_string(bt) + "_c8_int4_buf";
+            std::string kn = "gemm_b" + std::to_string(bt) + "_c8_int" + std::to_string(qbit) + "_buf";
             int leaves = global_y % bt;
             std::set<std::string> opt = mResource->mBuildOptions;
             opt.emplace("-DINPUT_CHANNEL_LEAVES_NUM=" + std::to_string(inputChannelLeaves));
@@ -1354,7 +1354,7 @@ void ConvBufLowMemoryExecution::tuneGemmLowMemory(Tensor* input, Tensor* output)
                 opt.emplace("-DUSE_IMAGE");
             if (mGemmInputImage1d != nullptr)
                 opt.emplace("-DUSE_IMAGE1D_INPUT");
-            const char* programName = lowMemoryGemmProgram(4, bt);
+            const char* programName = lowMemoryGemmProgram(qbit, bt);
             auto tuneKernel =
                 mOpenCLBackend->getOpenCLRuntime()->buildKernel(programName, kn, opt, mOpenCLBackend->getPrecision());
             if (nullptr == tuneKernel) {
@@ -1392,7 +1392,7 @@ void ConvBufLowMemoryExecution::tuneGemmLowMemory(Tensor* input, Tensor* output)
             auto retTune =
                 localWS2DDefault(gws, maxWGS, mOpenCLBackend->getOpenCLRuntime(), kn + info, tuneKernel,
                                  mOpenCLBackend->getCLTuneLevel(), programName,
-                                 lowMemoryGemmLwsShortlist(mOpenCLBackend->getOpenCLRuntime()->getGpuType(), 4, bt));
+                                 lowMemoryGemmLwsShortlist(mOpenCLBackend->getOpenCLRuntime()->getGpuType(), qbit, bt));
             if (retTune.second < minTime) {
                 minTime = retTune.second;
                 bestBatchTile = bt;
@@ -1400,7 +1400,7 @@ void ConvBufLowMemoryExecution::tuneGemmLowMemory(Tensor* input, Tensor* output)
         }
         // Update selection based on tuning result
         batchTile = bestBatchTile;
-        kernelName = "gemm_b" + std::to_string(batchTile) + "_c8_int4_buf";
+        kernelName = "gemm_b" + std::to_string(batchTile) + "_c8_int" + std::to_string(qbit) + "_buf";
         inputBatchLeaves = global_y % batchTile;
         buildOption = mResource->mBuildOptions;
         buildOption.emplace("-DINPUT_CHANNEL_LEAVES_NUM=" + std::to_string(inputChannelLeaves));
@@ -1604,11 +1604,11 @@ void ConvBufLowMemoryExecution::submitPrebuildPrograms(const std::vector<Tensor*
             options.emplace("-DINPUT_BATCH_LEAVES_NUM=" + std::to_string(globalY % batchTile));
             submitNativeGemm(lowMemoryGemmProgram(mResource->mNumQuantBit, batchTile), options);
         };
-        if (mResource->mNumQuantBit == 4 && tuneGemmPaths) {
+        if ((mResource->mNumQuantBit == 4 || mResource->mNumQuantBit == 8) && tuneGemmPaths) {
             submitNativeGemmTile(4);
             submitNativeGemmTile(8);
         } else {
-            submitNativeGemmTile(mResource->mNumQuantBit == 4 && globalY >= 32 ? 8 : 4);
+            submitNativeGemmTile((mResource->mNumQuantBit == 4 || mResource->mNumQuantBit == 8) && globalY >= 32 ? 8 : 4);
         }
     }
     if (mayUseFpGemm) {
@@ -1768,7 +1768,7 @@ ErrorCode ConvBufLowMemoryExecution::onResize(const std::vector<Tensor*>& inputs
                                         ? "gemm_conv1x1_int4_b4_buf;gemm_conv1x1_int4_b8_buf;"
                                           "gemm_conv1x1_inverse_quant_buf;gemm_buf;"
                                           "matmul_params_buf;strassen_binary_buf"
-                                        : "gemm_conv1x1_int8_b4_buf;gemm_conv1x1_inverse_quant_buf;"
+                                        : "gemm_conv1x1_int8_b4_buf;gemm_conv1x1_int8_b8_buf;gemm_conv1x1_inverse_quant_buf;"
                                           "gemm_buf;matmul_params_buf;strassen_binary_buf";
                                 setTunedInfo(info, {static_cast<unsigned int>(batch)}, tuneInfoTmp,
                                              mOpenCLBackend->getOpenCLRuntime(), tunePrograms);

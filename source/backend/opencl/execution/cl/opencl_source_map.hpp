@@ -128,6 +128,7 @@ extern const char* buffer_convert_subgroup_buf;
 #endif
 #ifndef MNN_OPENCL_BUFFER_CLOSED
 extern const char* gemm_conv1x1_int8_b4_buf;
+extern const char* gemm_conv1x1_int8_b8_buf;
 #endif
 #ifndef MNN_OPENCL_BUFFER_CLOSED
 extern const char* groupnorm_buf;
@@ -345,6 +346,7 @@ const std::map<std::string, const char*> OpenCLProgramMap = {
 #endif
 #ifndef MNN_OPENCL_BUFFER_CLOSED
     {"gemm_conv1x1_int8_b4_buf", gemm_conv1x1_int8_b4_buf},
+    {"gemm_conv1x1_int8_b8_buf", gemm_conv1x1_int8_b8_buf},
 #endif
 #ifndef MNN_OPENCL_BUFFER_CLOSED
     {"groupnorm_buf", groupnorm_buf},
@@ -491,6 +493,7 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map = {
     {"argmax_buf", "ae4a1ae3461b2758609022ac7569b11b"},
     {"buffer_convert_subgroup_buf", "d968b717e537464a7fa08e742c9a0319"},
     {"gemm_conv1x1_int8_b4_buf", "d88c8970d79335d2d22ed6c0871eb0c6"},
+    { "gemm_conv1x1_int8_b8_buf", "278fe8a2a04dda13dae8d91b9ecf977b" },
     {"groupnorm_buf", "7f4b041b77ba98165ab624d94444f327"},
     {"attention_flash_decode_reduce_buf", "ee5863a2929f49be765aa9eb74e48b94"},
     {"unary_subgroup_buf", "31e3768f899da6da45084f617b13c282"},
