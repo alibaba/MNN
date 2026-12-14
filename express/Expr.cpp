@@ -817,8 +817,16 @@ void* Variable::readInternal(bool forShape) {
             inside->mHostTensor = new Tensor;
             TensorUtils::copyShape(originTensor, inside->mHostTensor, true);
             inside->mHostTensor->buffer().type = originTensor->getType();
-            inside->mHostTensor->buffer().host = (uint8_t*)MNNMemoryAllocAlign(inside->mHostTensor->size(), MNN_MEMORY_ALIGN_DEFAULT);
-            TensorUtils::getDescribe(inside->mHostTensor)->memoryType = Tensor::InsideDescribe::MEMORY_HOST;
+            const size_t hostSize = inside->mHostTensor->size();
+            if (inside->mHostReadbackPool != nullptr && hostSize > 0) {
+                inside->mHostTensor->buffer().host =
+                    inside->mHostReadbackPool->acquire(hostSize, inside->mHostTensorCapacity);
+                TensorUtils::getDescribe(inside->mHostTensor)->memoryType = Tensor::InsideDescribe::MEMORY_OUTSIDE;
+            } else {
+                inside->mHostTensor->buffer().host =
+                    hostSize > 0 ? (uint8_t*)MNNMemoryAllocAlign(hostSize, MNN_MEMORY_ALIGN_DEFAULT) : nullptr;
+                TensorUtils::getDescribe(inside->mHostTensor)->memoryType = Tensor::InsideDescribe::MEMORY_HOST;
+            }
             originTensor->copyToHostTensor(inside->mHostTensor);
             bool hasNoExecution = false;
             if (nullptr != originTensor) {
