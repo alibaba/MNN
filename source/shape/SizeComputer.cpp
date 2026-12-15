@@ -42,7 +42,11 @@ void SizeComputerSuite::insert(SizeComputer* t, OpType type) {
 }
 
 SizeComputer* SizeComputerSuite::search(OpType name) {
-    auto iter = mRegistry[name];
+    const int idx = static_cast<int>(name);
+    if (idx < 0 || static_cast<size_t>(idx) >= mRegistry.size()) {
+        return nullptr;
+    }
+    auto iter = mRegistry[idx];
     if (iter == nullptr) {
         return nullptr;
     }
@@ -132,7 +136,8 @@ bool SizeComputer::computeOutputSize(const MNN::Op* op, const std::vector<Tensor
         // For Loop Op
         if (op->type() == OpType_While && op->main_type() == OpParameter_LoopParam) {
             auto loop = op->main_as_LoopParam();
-            if (nullptr == loop || loop->extraTensorInfos() == nullptr || loop->extraTensorInfos()->size() != outputs.size()) {
+            if (nullptr == loop || loop->extraTensorInfos() == nullptr ||
+                loop->extraTensorInfos()->size() < outputs.size()) {
                 return false;
             }
             for (int i=0; i<outputs.size(); ++i) {

@@ -7,6 +7,8 @@
 //
 
 #include "OpCommonUtils.hpp"
+#include <climits>
+#include <cstdint>
 #include "core/Execution.hpp"
 #include "MNN_generated.h"
 #include "Macro.h"
@@ -38,6 +40,59 @@ int OpCommonUtils::layerNormWeightCount(const LayerNorm* param, bool useExternal
     return static_cast<int>(count);
 }
 
+#ifndef MNN_SKIPBUILD_GEOMETRY
+static bool _checkOpIndicesAndShape(const Op* op, size_t tensorCount) {
+    if (nullptr == op) {
+        return false;
+    }
+    const int opType = static_cast<int>(op->type());
+    if (opType < OpType_MIN || opType > OpType_MAX) {
+        return false;
+    }
+    if (auto inputs = op->inputIndexes()) {
+        for (uint32_t i = 0; i < inputs->size(); ++i) {
+            const int idx = inputs->Get(i);
+            // -1 is used as an optional/null input placeholder by Express/Converter.
+            if (idx < -1 || (idx >= 0 && static_cast<size_t>(idx) >= tensorCount)) {
+                return false;
+            }
+        }
+    }
+    if (auto outputs = op->outputIndexes()) {
+        for (uint32_t i = 0; i < outputs->size(); ++i) {
+            const int idx = outputs->Get(i);
+            if (idx < 0 || static_cast<size_t>(idx) >= tensorCount) {
+                return false;
+            }
+        }
+    }
+    if (OpType_Const == op->type() || OpType_TrainableParam == op->type()) {
+        if (nullptr == op->outputIndexes() || op->outputIndexes()->size() == 0) {
+            return false;
+        }
+        if (OpParameter_Blob != op->main_type() || nullptr == op->main_as_Blob()) {
+            return false;
+        }
+        auto dims = op->main_as_Blob()->dims();
+        if (nullptr != dims && dims->size() > MNN_MAX_TENSOR_DIM) {
+            return false;
+        }
+    } else if (OpType_Input == op->type()) {
+        if (nullptr == op->outputIndexes() || op->outputIndexes()->size() == 0) {
+            return false;
+        }
+        if (OpParameter_Input != op->main_type() || nullptr == op->main_as_Input()) {
+            return false;
+        }
+        auto dims = op->main_as_Input()->dims();
+        if (nullptr != dims && dims->size() > MNN_MAX_TENSOR_DIM) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 bool OpCommonUtils::checkNet(const void* buffer, size_t length) {
     // For mnn build mini, skip check buffer, it will reduce 100k size
 #ifndef MNN_SKIPBUILD_GEOMETRY
@@ -51,6 +106,60 @@ bool OpCommonUtils::checkNet(const void* buffer, size_t length) {
     if (nullptr == net->oplists() || nullptr == net->tensorName()) {
         MNN_ERROR("Invalid net, for null oplist or tensorName\n");
         return false;
+    }
+    const size_t tensorCount = net->tensorName()->size();
+    for (uint32_t i = 0; i < net->oplists()->size(); ++i) {
+        if (!_checkOpIndicesAndShape(net->oplists()->GetAs<Op>(i), tensorCount)) {
+            MNN_ERROR("Invalid net, op %u failed semantic check\n", i);
+            return false;
+        }
+    }
+    if (auto describes = net->extraTensorDescribe()) {
+        for (uint32_t i = 0; i < describes->size(); ++i) {
+            auto des = describes->GetAs<TensorDescribe>(i);
+            if (nullptr == des || des->index() < 0 || static_cast<size_t>(des->index()) >= tensorCount) {
+                MNN_ERROR("Invalid net, extraTensorDescribe %u index out of range\n", i);
+                return false;
+            }
+            if (auto blob = des->blob()) {
+                if (auto dims = blob->dims()) {
+                    if (dims->size() > MNN_MAX_TENSOR_DIM) {
+                        MNN_ERROR("Invalid net, extraTensorDescribe %u dims overflow\n", i);
+                        return false;
+                    }
+                }
+            }
+            if (auto regions = des->regions()) {
+                for (uint32_t r = 0; r < regions->size(); ++r) {
+                    auto region = regions->GetAs<Region>(r);
+                    if (nullptr == region || region->origin() < 0 ||
+                        static_cast<size_t>(region->origin()) >= tensorCount || nullptr == region->src() ||
+                        nullptr == region->dst() || nullptr == region->size() || region->size()->size() < 3 ||
+                        nullptr == region->src()->stride() || region->src()->stride()->size() < 3 ||
+                        nullptr == region->dst()->stride() || region->dst()->stride()->size() < 3) {
+                        MNN_ERROR("Invalid net, extraTensorDescribe %u region %u invalid\n", i, r);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if (auto subgraphs = net->subgraphs()) {
+        for (uint32_t g = 0; g < subgraphs->size(); ++g) {
+            auto graph = subgraphs->GetAs<SubGraphProto>(g);
+            if (nullptr == graph) {
+                return false;
+            }
+            if (auto nodes = graph->nodes()) {
+                const size_t subTensorCount = graph->tensors() ? graph->tensors()->size() : 0;
+                for (uint32_t i = 0; i < nodes->size(); ++i) {
+                    if (!_checkOpIndicesAndShape(nodes->GetAs<Op>(i), subTensorCount)) {
+                        MNN_ERROR("Invalid net, subgraph %u op %u failed semantic check\n", g, i);
+                        return false;
+                    }
+                }
+            }
+        }
     }
 #endif
     return true;
@@ -78,13 +187,21 @@ bool OpCommonUtils::loadBlobData(FileLoader* loader, const Op* op, char* ptr, in
         return false;
     }
     auto b = op->main_as_Blob();
-    if (nullptr == b || nullptr == ptr || size < 0) {
+    if (nullptr == b || size < 0) {
         return false;
     }
     if (0 == size) {
         return true;
     }
+    if (nullptr == ptr) {
+        return false;
+    }
     if (USE_EXTERNAL_DATA(b)) {
+        const int64_t extLen = b->external()->data()[1];
+        if (extLen < 0 || extLen > static_cast<int64_t>(size)) {
+            MNN_ERROR("Invalid blob external data length %lld for buffer size %d\n", (long long)extLen, size);
+            return false;
+        }
         if (op->externalPath() != nullptr) {
             loader = new FileLoader(op->externalPath()->c_str());
         }
@@ -130,14 +247,14 @@ bool OpCommonUtils::loadBlobData(FileLoader* loader, const Op* op, char* ptr, in
             break;
         default:
             MNN_ASSERT(false);
-            break;
+            return false;
     }
     if (nullptr == result || availableBytes < static_cast<size_t>(size)) {
         MNN_ERROR("OpCommonUtils::loadBlobData: invalid or truncated blob data (type=%d, need=%d, available=%zu)\n",
                   b->dataType(), size, availableBytes);
         return false;
     }
-    ::memcpy(ptr, result, size);
+    ::memcpy(ptr, result, static_cast<size_t>(size));
     return true;
 }
 
