@@ -28,7 +28,21 @@ public:
 
         auto opType = BinaryOpOperation_MOD;
         if (fmod) {
-            const auto* info = inputs[0]->getInfo();
+            // Mod operands have the same element type. A runtime Reshape can
+            // hide its output shape, but it preserves the data input's type.
+            const Variable::Info* info = nullptr;
+            for (auto input : inputs) {
+                while (auto producer = input->expr().first) {
+                    if (!producer->get() || producer->get()->type() != OpType_Reshape || producer->inputs().empty()) {
+                        break;
+                    }
+                    input = producer->inputs()[0];
+                }
+                info = input->getInfo();
+                if (info != nullptr) {
+                    break;
+                }
+            }
             if (info == nullptr) {
                 return nullptr;
             }
