@@ -412,9 +412,16 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
     int8_t *blob = nullptr;
     // 1. weights blob shape(unsigned int32)
     int ShapeDim = ReadBlobDim(myfile, shape, 32, useInt32);
-    size_t Size     = sizeof(int8_t);
-    for (int i = 0; i < ShapeDim; i++)
+    if (ShapeDim <= 0 || ShapeDim > 32) {
+        return nullptr;
+    }
+    size_t Size = sizeof(int8_t);
+    for (int i = 0; i < ShapeDim; i++) {
+        if (shape[i] == 0 || Size > SIZE_MAX / shape[i]) {
+            return nullptr;
+        }
         Size *= shape[i];
+    }
     bool canSetOutputPtr =  outputPtr != nullptr;
     if(!forceQuant && (forceFloat || !quan->has_scaleInt())) {
         canSetOutputPtr = false;
@@ -426,37 +433,61 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
     }
     if (blob == nullptr)
         return nullptr;
+    auto freeBlob = [&]() {
+        if (!canSetOutputPtr && blob != nullptr) {
+            MNNMemoryFreeAlign(blob);
+            blob = nullptr;
+        }
+    };
     // 2. nnz
-    myfile->read((char *)&nnz, 4);
+    if (!myfile->read((char *)&nnz, 4) || nnz > static_cast<unsigned int>(INT_MAX)) {
+        freeBlob();
+        return nullptr;
+    }
     // 3. max_step use # bits () (unsigned char)
-    myfile->read((char *)&iIdxNeedBits, 1);
+    if (!myfile->read((char *)&iIdxNeedBits, 1) || iIdxNeedBits > 8) {
+        freeBlob();
+        return nullptr;
+    }
     // read idx array
     // 4. buf for steps ceil(nnz*step need bits/8)
     AutoStorage<unsigned char> arrIdxBuffer(nnz);
     unsigned char *arrIdx = arrIdxBuffer.get();
-    if (nullptr == arrIdx) {
+    if (nnz > 0 && nullptr == arrIdx) {
+        freeBlob();
         return nullptr;
     }
     {
         size_t bufLen = (size_t)(ceil(0.125 * iIdxNeedBits * nnz));
         char *buf     = (char *)MNNMemoryAllocAlignZeroAlign(bufLen * sizeof(char));
-        if (nullptr == buf) {
+        if (bufLen > 0 && nullptr == buf) {
+            freeBlob();
             return nullptr;
         }
-        myfile->read((char *)buf, bufLen);
+        if (bufLen > 0 && !myfile->read((char *)buf, bufLen)) {
+            MNNMemoryFreeAlign(buf);
+            freeBlob();
+            return nullptr;
+        }
         SplitBufToArray((uint8_t *)buf, (uint32_t)bufLen, (uint8_t *)arrIdx, (uint32_t)nnz, (uint32_t)iIdxNeedBits);
         MNNMemoryFreeAlign(buf);
     }
     // 5. Avalable values Count(unsigned char)
-    myfile->read((char *)&ucMapSize, 1);
+    if (!myfile->read((char *)&ucMapSize, 1)) {
+        freeBlob();
+        return nullptr;
+    }
     if (0 == ucMapSize) {
         ucMapSize = 256;
     }
     result->weightMap.resize(ucMapSize);
     // 6. valueset(signed char * valueset_size)
-    for (int i = 0; i < ucMapSize; i++) {
+    for (uint32_t i = 0; i < ucMapSize; i++) {
         int8_t tmp;
-        myfile->read((char *)&tmp, 1);
+        if (!myfile->read((char *)&tmp, 1)) {
+            freeBlob();
+            return nullptr;
+        }
         InsertSimpleSet(setWeight, tmp);
         result->weightMap[i] = tmp;
     }
@@ -464,6 +495,7 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
     // map<unsigned char, signed char> mapWeight;
     PSIMPLE_MAP mapWeight = CreateSimpleMap(256);
     if (mapWeight == nullptr) {
+        freeBlob();
         return nullptr;
     }
     std::shared_ptr<unsigned int> __autoReleaseMapWeight(nullptr, [mapWeight](void *) { DestroySimpleMap(mapWeight); });
@@ -475,7 +507,8 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
     // 7. none zero weights indexes(nnz*ceil(log2(Avalable_values_Count))/8)
     AutoStorage<unsigned char> arrWeightIdxBuffer(nnz);
     unsigned char *arrWeightIdx = arrWeightIdxBuffer.get();
-    if (nullptr == arrWeightIdx) {
+    if (nnz > 0 && nullptr == arrWeightIdx) {
+        freeBlob();
         return nullptr;
     }
     int iDataNeedBits = (int)ceil(_log2(ucMapSize));
@@ -483,21 +516,26 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
     {
         size_t bufLen     = (size_t)(ceil(0.125 * iDataNeedBits * nnz));
         char *buf         = (char *)MNNMemoryAllocAlignZeroAlign(bufLen * sizeof(char));
-        if (nullptr == buf) {
+        if (bufLen > 0 && nullptr == buf) {
+            freeBlob();
             return nullptr;
         }
-        myfile->read((char *)buf, bufLen);
+        if (bufLen > 0 && !myfile->read((char *)buf, bufLen)) {
+            MNNMemoryFreeAlign(buf);
+            freeBlob();
+            return nullptr;
+        }
         SplitBufToArray((uint8_t *)buf, (uint32_t)bufLen, (uint8_t *)arrWeightIdx, (uint32_t)nnz,
                         (uint32_t)iDataNeedBits);
         MNNMemoryFreeAlign(buf);
     }
     // set blob data with idx and weight idx
     {
-        if (alpha_size == 2 * shape[0]) {
+        if (alpha_ptr != nullptr && alpha_size == 2 * shape[0]) {
             const int min_value = -(1 << (iDataNeedBits - 1));
             auto alphaPtr = alpha_ptr;
             auto area = Size / shape[0];
-            for (int i = 0; i < shape[0]; i++) {
+            for (uint32_t i = 0; i < shape[0]; i++) {
                 float min = alphaPtr[2*i];
                 float scale = alphaPtr[2*i+1];
                 int zeroQuant = min_value;
@@ -509,14 +547,19 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
         } else {
             memset(blob, 0, Size * sizeof(signed char)); //backward compability with previous symmetric weight quant
         }
-        int iPreIdx = 0;
-        for (int i = 0; i < nnz; i++) {
+        size_t iPreIdx = 0;
+        for (uint32_t i = 0; i < nnz; i++) {
+            if (static_cast<size_t>(arrIdx[i]) >= Size - iPreIdx) {
+                MNN_ERROR("Sparse quan weight index out of range\n");
+                freeBlob();
+                return nullptr;
+            }
             iPreIdx += arrIdx[i];
             int found    = 0;
             int8_t value = FindInMap(mapWeight, arrWeightIdx[i], &found);
             if (!found && outputPtr == nullptr) {
                 MNN_ERROR("Read quan weights error with idx:%d\n", arrWeightIdx[i]);
-                MNNMemoryFreeAlign(blob);
+                freeBlob();
                 return nullptr;
             }
             blob[iPreIdx] = value;
@@ -725,15 +768,20 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
     if (quan->index() != nullptr) {
         if (forceFloat) {
             // Expand sparse to dense
+            const int weightSize = quan->weightSize();
+            if (weightSize <= 0) {
+                MNN_ERROR("Invalid sparse weightSize: %d\n", weightSize);
+                return nullptr;
+            }
             if(weightPtr != nullptr) {
                 result->weightFloat.set((float *)weightPtr, false);
             } else {
-                result->weightFloat.reset(quan->weightSize());
+                result->weightFloat.reset(weightSize);
             }
             if (nullptr == result->weightFloat.get()) {
                 return nullptr;
             }
-            ::memset(result->weightFloat.get(), 0, quan->weightSize() * sizeof(float));
+            ::memset(result->weightFloat.get(), 0, static_cast<size_t>(weightSize) * sizeof(float));
             auto index = quan->index()->data();
             auto indexSize = quan->index()->size();
             if (nullptr == alpha_ptr || alpha_size != indexSize) {
@@ -741,13 +789,17 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
                 return nullptr;
             }
             for (uint32_t i=0; i<indexSize; ++i) {
+                if (index[i] >= static_cast<uint32_t>(weightSize)) {
+                    MNN_ERROR("Sparse weight index %u exceeds weightSize %d\n", index[i], weightSize);
+                    return nullptr;
+                }
                 result->weightFloat.get()[index[i]] = alpha_ptr[i];
             }
         } // Otherwise needn't treat, just return result with quan info
         return result;
     }
 
-    std::unique_ptr<MemoryLoader> originBuffer(new MemoryLoader((unsigned char*)buffer_ptr));
+    std::unique_ptr<MemoryLoader> originBuffer(new MemoryLoader((unsigned char*)buffer_ptr, buffer_size));
     if (1 == quan->type() && weightLength == 0) {
         buffer = IDSTDecoder::ReadQuanData_c(originBuffer.get(), &weightLength, result.get(), quan, forceInt8, forceFloat, weightPtr);
     }
@@ -947,7 +999,14 @@ bool ConvolutionCommon::getConvInt8Parameters(const MNN::Op* op, std::shared_ptr
                                               const int8_t*& weight, int& weightSize, float* scale, int32_t* bias, int ocUpHp) {
     // Compability for old quant model
     auto conv2d = op->main_as_Convolution2D();
+    if (nullptr == conv2d || nullptr == conv2d->common()) {
+        return false;
+    }
     int outputCount = conv2d->common()->outputCount();
+    if (outputCount <= 0 || ocUpHp < outputCount) {
+        MNN_ERROR("ConvolutionCommon::getConvInt8Parameters: Invalid outputCount %d (ocUpHp %d)\n", outputCount, ocUpHp);
+        return false;
+    }
     weightSize = 0;
     if (conv2d->symmetricQuan() && conv2d->symmetricQuan()->weight() != nullptr) {
         weight = conv2d->symmetricQuan()->weight()->data();
@@ -957,7 +1016,10 @@ bool ConvolutionCommon::getConvInt8Parameters(const MNN::Op* op, std::shared_ptr
         if (quanCommon.get() == nullptr) {
             quanCommon = ConvolutionCommon::load(op, backend, false, true);
         }
-        MNN_ASSERT(quanCommon != nullptr);
+        if (quanCommon == nullptr) {
+            MNN_ERROR("ConvolutionCommon::getConvInt8Parameters: Failed to load quantized weights!\n");
+            return false;
+        }
         weight = quanCommon->weight.get();
         weightSize = quanCommon->weight.size();
     }
@@ -972,16 +1034,24 @@ bool ConvolutionCommon::getConvInt8Parameters(const MNN::Op* op, std::shared_ptr
 
     if (conv2d->symmetricQuan() && conv2d->symmetricQuan()->bias() && conv2d->symmetricQuan()->scale()) {
         // Compability for old model
-        MNN_ASSERT(conv2d->symmetricQuan()->bias()->size() == outputCount && conv2d->symmetricQuan()->scale()->size() == outputCount);
+        if (conv2d->symmetricQuan()->bias()->size() < static_cast<uint32_t>(outputCount) ||
+            conv2d->symmetricQuan()->scale()->size() < static_cast<uint32_t>(outputCount)) {
+            MNN_ERROR("ConvolutionCommon::getConvInt8Parameters: Invalid symmetricQuan bias/scale size!\n");
+            return false;
+        }
         ::memcpy(bias, conv2d->symmetricQuan()->bias()->data(), outputCount * sizeof(int32_t));
         ::memcpy(scale, conv2d->symmetricQuan()->scale()->data(), outputCount * sizeof(float));
         return true;
     }
-    if (conv2d->bias()) {
+    if (conv2d->bias() && conv2d->bias()->size() > 0) {
+        if (conv2d->bias()->size() < static_cast<uint32_t>(outputCount)) {
+            MNN_ERROR("ConvolutionCommon::getConvInt8Parameters: Invalid bias size!\n");
+            return false;
+        }
         ::memcpy(bias, conv2d->bias()->data(), outputCount * sizeof(float));
     }
-    if ((conv2d->quanParameter() && conv2d->quanParameter()->alpha()) || quanCommon->alpha.get() ||
-        quanCommon->alphaHalf.get()) {
+    if ((conv2d->quanParameter() && conv2d->quanParameter()->alpha()) ||
+        (quanCommon && (quanCommon->alpha.get() || quanCommon->alphaHalf.get()))) {
         int quantCount;
         const float* alpha = nullptr;
         if (conv2d->quanParameter() && conv2d->quanParameter()->alpha()) {
@@ -994,9 +1064,17 @@ bool ConvolutionCommon::getConvInt8Parameters(const MNN::Op* op, std::shared_ptr
         }
 
         if (false == weightAsy) { // symmetric quant
+            if (quantCount < 0 || quantCount > ocUpHp) {
+                MNN_ERROR("ConvolutionCommon::getConvInt8Parameters: alpha size %d exceeds capacity %d\n", quantCount, ocUpHp);
+                return false;
+            }
             ::memcpy(scale, alpha, quantCount * sizeof(float));
         } else if (true == weightAsy) { // asymmetric
             int scaleSize = quantCount / 2;
+            if (quantCount < 0 || scaleSize > ocUpHp) {
+                MNN_ERROR("ConvolutionCommon::getConvInt8Parameters: asymmetric alpha size %d exceeds capacity %d\n", quantCount, ocUpHp);
+                return false;
+            }
             for (int i = 0; i < scaleSize; ++i) {
                 scale[i] = alpha[2 * i + 1];
                 scale[i + ocUpHp] = alpha[2 * i];
