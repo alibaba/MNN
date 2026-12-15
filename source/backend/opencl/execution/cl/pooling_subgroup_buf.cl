@@ -11,7 +11,7 @@
 __kernel void pooling_c4_c4(GLOBAL_SIZE_3_DIMS __global const FLOAT *input,
                       __private const int2 input_shape,
                       __private const int2 output_shape,
-                      __private const int2 pad_shape,
+                      __private const int4 pad_shape,
                       __global FLOAT *output,
                       __global FLOAT *rediceOutput,
                       __private const int channel,
@@ -38,7 +38,7 @@ __kernel void pooling_c4_c4(GLOBAL_SIZE_3_DIMS __global const FLOAT *input,
     COMPUTE_FLOAT4 result = (COMPUTE_FLOAT4)(0);
     const int inp_offset = (((b_idx+c_idx*batch)*input_shape.x+ih_start)*input_shape.y+iw_start+input_pad_left)*4;
 #ifdef COUNT_INCLUDE_PADDING
-    int total_count = (min(ih_start + KERNEL_Y, input_shape.x + pad_shape.x) - ih_start) * (min(iw_start + KERNEL_X, input_shape.y + pad_shape.y) - iw_start);
+    int total_count = (min(ih_start + KERNEL_Y, input_shape.x + pad_shape.z) - ih_start) * (min(iw_start + KERNEL_X, input_shape.y + pad_shape.w) - iw_start);
 #else
     int total_count = 0;
 #endif
@@ -95,7 +95,7 @@ __kernel void pooling_c4_c4(GLOBAL_SIZE_3_DIMS __global const FLOAT *input,
 __kernel void pooling_c4_c16(GLOBAL_SIZE_3_DIMS __global const FLOAT *input,
                       __private const int2 input_shape,
                       __private const int2 output_shape,
-                      __private const int2 pad_shape,
+                      __private const int4 pad_shape,
                       __global FLOAT *output,
                       __global FLOAT *rediceOutput,
                       __private const int channel,
@@ -123,7 +123,7 @@ __kernel void pooling_c4_c16(GLOBAL_SIZE_3_DIMS __global const FLOAT *input,
     COMPUTE_FLOAT4 result = (COMPUTE_FLOAT4)(0);
     const int inp_offset = (((b_idx+c_idx*batch)*input_shape.x+ih_start)*input_shape.y+iw_start+input_pad_left)*4;
  #ifdef COUNT_INCLUDE_PADDING
-    int total_count = (min(ih_start + KERNEL_Y, input_shape.x + pad_shape.x) - ih_start) * (min(iw_start + KERNEL_X, input_shape.y + pad_shape.y) - iw_start);
+    int total_count = (min(ih_start + KERNEL_Y, input_shape.x + pad_shape.z) - ih_start) * (min(iw_start + KERNEL_X, input_shape.y + pad_shape.w) - iw_start);
 #else
     int total_count = 0;
 #endif
@@ -192,7 +192,7 @@ __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void pooling_c16_c16(GLOBAL_SIZE_3_DIMS __global const FLOAT *input,
                       __private const int2 input_shape,
                       __private const int2 output_shape,
-                      __private const int2 pad_shape,
+                      __private const int4 pad_shape,
                       __global FLOAT *output,
                       __global FLOAT *rediceOutput,
                       __private const int channel,
@@ -220,8 +220,8 @@ __kernel void pooling_c16_c16(GLOBAL_SIZE_3_DIMS __global const FLOAT *input,
     COMPUTE_FLOAT8 result = (COMPUTE_FLOAT8)(0);
     COMPUTE_FLOAT8 w_start = (COMPUTE_FLOAT8)(iw_start, iw_start + STRIDE_X, iw_start + STRIDE_X * 2, iw_start + STRIDE_X * 3, iw_start + STRIDE_X * 4, iw_start + STRIDE_X * 5, iw_start + STRIDE_X * 6, iw_start + STRIDE_X * 7);
 #ifdef COUNT_INCLUDE_PADDING
-    COMPUTE_FLOAT8 w_size      = fmin(w_start + KERNEL_X, input_shape.y + pad_shape.y) - w_start;
-    COMPUTE_FLOAT8 total_count = (COMPUTE_FLOAT8)(min(ih_start + KERNEL_Y, input_shape.x + pad_shape.x) - ih_start) * w_size;
+    COMPUTE_FLOAT8 w_size      = fmin(w_start + KERNEL_X, input_shape.y + pad_shape.w) - w_start;
+    COMPUTE_FLOAT8 total_count = (COMPUTE_FLOAT8)(min(ih_start + KERNEL_Y, input_shape.x + pad_shape.z) - ih_start) * w_size;
 #else
     w_start = fmax(w_start, (COMPUTE_FLOAT8)0);
     COMPUTE_FLOAT8 w_end = fmin(w_start + KERNEL_X, (COMPUTE_FLOAT8)input_shape.y);
@@ -342,7 +342,7 @@ __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void pooling_c16_c4(GLOBAL_SIZE_3_DIMS __global const FLOAT *input,
                       __private const int2 input_shape,
                       __private const int2 output_shape,
-                      __private const int2 pad_shape,
+                      __private const int4 pad_shape,
                       __global FLOAT *output,
                       __global FLOAT *rediceOutput,
                       __private const int channel,
@@ -369,8 +369,8 @@ __kernel void pooling_c16_c4(GLOBAL_SIZE_3_DIMS __global const FLOAT *input,
     COMPUTE_FLOAT8 result = (COMPUTE_FLOAT8)(0);
     COMPUTE_FLOAT8 w_start = (COMPUTE_FLOAT8)(iw_start, iw_start + STRIDE_X, iw_start + STRIDE_X * 2, iw_start + STRIDE_X * 3, iw_start + STRIDE_X * 4, iw_start + STRIDE_X * 5, iw_start + STRIDE_X * 6, iw_start + STRIDE_X * 7);
 #ifdef COUNT_INCLUDE_PADDING
-    COMPUTE_FLOAT8 w_size      = fmin(w_start + KERNEL_X, input_shape.y + pad_shape.y) - w_start;
-    COMPUTE_FLOAT8 total_count = (COMPUTE_FLOAT8)(min(ih_start + KERNEL_Y, input_shape.x + pad_shape.x) - ih_start) * w_size;
+    COMPUTE_FLOAT8 w_size      = fmin(w_start + KERNEL_X, input_shape.y + pad_shape.w) - w_start;
+    COMPUTE_FLOAT8 total_count = (COMPUTE_FLOAT8)(min(ih_start + KERNEL_Y, input_shape.x + pad_shape.z) - ih_start) * w_size;
 #else
     w_start = fmax(w_start, (COMPUTE_FLOAT8)0);
     COMPUTE_FLOAT8 w_end = fmin(w_start + KERNEL_X, (COMPUTE_FLOAT8)input_shape.y);

@@ -10,6 +10,8 @@
 
 #include "backend/opencl/execution/buffer/PoolBufExecution.hpp"
 
+#include <algorithm>
+
 namespace MNN {
 namespace OpenCL {
 
@@ -83,11 +85,14 @@ ErrorCode PoolBufExecution::onEncode(const std::vector<Tensor *> &inputs, const 
         mPaddings[0] = mPaddings[1] = 0;
     }
 
-    auto countType         = mPoolParams->countType();
-    if (!mPoolParams->isGlobal() && mPoolParams->pads() != nullptr && padType == PoolPadType_CAFFE) {
-        if (mPoolParams->pads()->size() == 4) {
-            mPaddings[0] = mPoolParams->pads()->data()[0] * 2;
-            mPaddings[1] = mPoolParams->pads()->data()[1] * 2;
+    const int padTop = mPaddings[0] / 2;
+    const int padLeft = mPaddings[1] / 2;
+    int paddingShape[4] = {padTop, padLeft, padTop, padLeft};
+    auto countType = mPoolParams->countType();
+    auto pads = mPoolParams->pads();
+    if (!mPoolParams->isGlobal() && pads != nullptr && padType == PoolPadType_CAFFE) {
+        if (pads->size() == 4) {
+            std::copy_n(pads->data(), 4, paddingShape);
         }
         padType = PoolPadType_VALID;
     }
@@ -148,7 +153,6 @@ ErrorCode PoolBufExecution::onEncode(const std::vector<Tensor *> &inputs, const 
 
     int inputImageShape[2] = {inputHeight, inputWidth};
     int outputImageShape[2] = {outputHeight, outputWidth};
-    int paddingShape[2]    = {mPaddings[0] / 2, mPaddings[1] / 2};
     int strideShape[2]     = {mStrides[0], mStrides[1]};
     int kernelShape[2]     = {mKernels[0], mKernels[1]};
 
@@ -213,11 +217,14 @@ ErrorCode PoolBufExecution::SubgrouponResize(const std::vector<Tensor *> &inputs
         mPaddings[0] = mPaddings[1] = 0;
     }
 
+    const int padTop = mPaddings[0] / 2;
+    const int padLeft = mPaddings[1] / 2;
+    int paddingShape[4] = {padTop, padLeft, padTop, padLeft};
     auto countType = mPoolParams->countType();
-    if (!mPoolParams->isGlobal() && mPoolParams->pads() != nullptr && padType == PoolPadType_CAFFE) {
-        if (mPoolParams->pads()->size() == 4) {
-            mPaddings[0] = mPoolParams->pads()->data()[0] * 2;
-            mPaddings[1] = mPoolParams->pads()->data()[1] * 2;
+    auto pads = mPoolParams->pads();
+    if (!mPoolParams->isGlobal() && pads != nullptr && padType == PoolPadType_CAFFE) {
+        if (pads->size() == 4) {
+            std::copy_n(pads->data(), 4, paddingShape);
         }
         padType = PoolPadType_VALID;
     }
@@ -250,7 +257,6 @@ ErrorCode PoolBufExecution::SubgrouponResize(const std::vector<Tensor *> &inputs
     
     int inputImageShape[2] = {inputHeight, inputWidth};
     int outputImageShape[2] = {outputHeight, outputWidth};
-    int paddingShape[2] = {mPaddings[0] / 2, mPaddings[1] / 2};
     int strideShape[2] = {mStrides[0], mStrides[1]};
     int kernelShape[2] = {mKernels[0], mKernels[1]};
     int in_channel_block    = UP_DIV(channels, input_c_pack);

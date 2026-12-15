@@ -10,7 +10,7 @@
 __constant sampler_t SAMPLER = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;
 
 __kernel void pooling(GLOBAL_SIZE_3_DIMS __read_only image2d_t input,
-                      __private const int2 input_shape, __private const int output_height, __private const int2 pad_shape,
+                      __private const int2 input_shape, __private const int output_height, __private const int4 pad_shape,
                       __private const int2 stride_shape,
                       __private const int2 kernel_shape,
                       __write_only image2d_t output,
@@ -33,27 +33,19 @@ __kernel void pooling(GLOBAL_SIZE_3_DIMS __read_only image2d_t input,
     int4 redice = (int4)0;
     #endif
 #ifdef POOL_AVG
-    FLOAT4 output_result = 0;
-    for (int height = 0; height < kernel_shape.x; height++) {
-        int input_height_idx = input_height_start + height;
-        input_height_idx =
-            select(input_start + input_height_idx, -1, (input_height_idx < 0 || input_height_idx >= input_shape.x));
-        for (int width = 0; width < kernel_shape.y; width++) {
-            int input_width_idx = input_width_start + width;
-            input_width_idx =
-                select(input_channel_start + input_width_idx, -1, (input_width_idx < 0 || input_width_idx >= input_shape.y));
-
-            FLOAT4 input_data = RI_F(input, SAMPLER, (int2)(input_width_idx, input_height_idx));
-            output_result         = output_result + input_data;
-        }
-    }
-
     const int kernel_height_start = max(0, input_height_start);
     const int kernel_width_start  = max(0, input_width_start);
     const int kernel_height_end   = min(input_height_start + kernel_shape.x, input_shape.x);
     const int kernel_width_end    = min(input_width_start + kernel_shape.y, input_shape.y);
+    FLOAT4 output_result = 0;
+    for (int height = kernel_height_start; height < kernel_height_end; ++height) {
+        for (int width = kernel_width_start; width < kernel_width_end; ++width) {
+            output_result += RI_F(input, SAMPLER, (int2)(input_channel_start + width, input_start + height));
+        }
+    }
+
     #ifdef COUNT_INCLUDE_PADDING
-    const int block_size = (min(input_height_start + kernel_shape.x, input_shape.x + pad_shape.x) - input_height_start) * (min(input_width_start + kernel_shape.y, input_shape.y + pad_shape.y) - input_width_start);
+    const int block_size = (min(input_height_start + kernel_shape.x, input_shape.x + pad_shape.z) - input_height_start) * (min(input_width_start + kernel_shape.y, input_shape.y + pad_shape.w) - input_width_start);
     #else
     const int block_size = mul24((kernel_height_end - kernel_height_start), (kernel_width_end - kernel_width_start));
     #endif
@@ -92,7 +84,7 @@ __kernel void pooling(GLOBAL_SIZE_3_DIMS __read_only image2d_t input,
 
 #if LOCAL_SIZE > 1
 __kernel void global_pooling(GLOBAL_SIZE_3_DIMS __read_only image2d_t input,
-                            __private const int2 input_shape, __private const int output_height, __private const int2 pad_shape,
+                            __private const int2 input_shape, __private const int output_height, __private const int4 pad_shape,
                             __private const int2 stride_shape,
                             __private const int2 kernel_shape,
                             __write_only image2d_t output,

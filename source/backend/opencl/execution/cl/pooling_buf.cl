@@ -11,7 +11,7 @@
 __kernel void pooling(GLOBAL_SIZE_3_DIMS __global const FLOAT *input,
                       __private const int2 input_shape,
                       __private const int2 output_shape,
-                      __private const int2 pad_shape,
+                      __private const int4 pad_shape,
                       __private const int2 stride_shape,
                       __private const int2 kernel_shape,
                       __global FLOAT *output,
@@ -36,7 +36,7 @@ __kernel void pooling(GLOBAL_SIZE_3_DIMS __global const FLOAT *input,
     COMPUTE_FLOAT4 result = (COMPUTE_FLOAT4)(0);
     const int inp_offset = (((b_idx+c_idx*batch)*input_shape.x+ih_start)*input_shape.y+iw_start)*4;
     #ifdef COUNT_INCLUDE_PADDING
-    int total_count = (min(ih_start + kernel_shape.x, input_shape.x + pad_shape.x) - ih_start) * (min(iw_start + kernel_shape.y, input_shape.y + pad_shape.y) - iw_start);
+    int total_count = (min(ih_start + kernel_shape.x, input_shape.x + pad_shape.z) - ih_start) * (min(iw_start + kernel_shape.y, input_shape.y + pad_shape.w) - iw_start);
     #else
     int total_count = 0;
     #endif
@@ -91,7 +91,7 @@ __kernel void pooling(GLOBAL_SIZE_3_DIMS __global const FLOAT *input,
 __kernel void global_pooling_buf(GLOBAL_SIZE_3_DIMS __global const FLOAT *input,
                                 __private const int2 input_shape,
                                 __private const int2 output_shape,
-                                __private const int2 pad_shape,
+                                __private const int4 pad_shape,
                                 __private const int2 stride_shape,
                                 __private const int2 kernel_shape,
                                 __global FLOAT *output,
