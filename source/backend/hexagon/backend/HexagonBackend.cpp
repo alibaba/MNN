@@ -5,11 +5,13 @@
 #include "HexagonRuntime.hpp"
 #include "HexagonExecutionFactory.hpp"
 #include "HexagonCommand.hpp"
+#include "HexagonQuantization.hpp"
 #include <MNN/AutoTime.hpp>
 #include "MNN_generated.h"
 #include "schema/current/Command_generated.h"
 #include <memory>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -215,6 +217,9 @@ ErrorCode HexagonBackend::onResizeEnd() {
         MNN_ERROR("[HexagonBackend] DSP submission failed earlier; aborting resize\n");
         return CALL_BACK_STOP;
     }
+    if (mRuntime->consumeCommandStatus() != 0) {
+        return INVALID_VALUE;
+    }
     auto res = mDynamicAlloc->compute();
     if (res != NO_ERROR) {
         MNN_ERROR("[HexagonBackend] dynamic defer compute failed: %d\n", res);
@@ -223,6 +228,10 @@ ErrorCode HexagonBackend::onResizeEnd() {
 }
 
 void HexagonBackend::onExecuteBegin() const {
+    if (mRuntime->consumeCommandStatus() != 0) {
+        mRuntime->pCurrentStatus = INVALID_VALUE;
+        return;
+    }
     auto res = mDynamicAlloc->apply();
     if (res != NO_ERROR) {
         MNN_ERROR("[HexagonBackend] dynamic defer apply failed: %d\n", res);
@@ -311,7 +320,8 @@ void HexagonBackend::asanClearDynamicTensorGuards() const {
 int HexagonBackend::getBytes(const Tensor* tensor) {
     int bytes = tensor->getType().bytes();
     if (tensor->getType().code == halide_type_float) {
-        bytes = 2;
+        const auto describe = TensorUtils::getDescribe(tensor);
+        bytes = describe->quantAttr != nullptr && describe->applyQuant ? 1 : 2;
     }
     return bytes;
 }
@@ -610,7 +620,7 @@ Backend::MemObj* HexagonBackend::onAcquire(const Tensor* tensor, StorageType sto
 }
 
 bool HexagonBackend::onClearBuffer() {
-    flushCommand();
+    const bool flushOk = flushCommand();
 #ifdef MNN_HEXAGON_ASAN
     asanClearDynamicTensorGuards();
 #endif
@@ -618,7 +628,8 @@ bool HexagonBackend::onClearBuffer() {
     mDynamicAlloc->release(true);
     ++(*mSeparateGeneration);
     mSeparateAlloc->release(true);
-    return true;
+    const int status = mRuntime->consumeCommandStatus();
+    return flushOk && status == 0;
 }
 
 static bool isNc4hw4Tensor(const Tensor* tensor) {
@@ -931,6 +942,10 @@ void HexagonBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTens
 #define MNN_HEXAGON_RECORD_COPY_BUFFER() do {} while (0)
 #define MNN_HEXAGON_PROFILE_FLUSH_COMMAND() flushCommand()
 #endif
+    const bool srcIsQuantizedPhysical = srcType == MNN_FORWARD_HEXAGON && getBytes(srcTensor) == 1;
+    const bool dstIsQuantizedPhysical = dstType == MNN_FORWARD_HEXAGON && getBytes(dstTensor) == 1;
+    const bool srcHasAppliedQuant = TensorUtils::getDescribe(srcTensor)->applyQuant;
+    const bool dstHasAppliedQuant = TensorUtils::getDescribe(dstTensor)->applyQuant;
     if ((srcType == MNN_FORWARD_HEXAGON || dstType == MNN_FORWARD_HEXAGON) && mRuntime->dspFailed()) {
         MNN_ERROR("[Hexagon] onCopyBuffer skipped after DSP failure\n");
         MNN_HEXAGON_RECORD_COPY_BUFFER();
@@ -954,11 +969,12 @@ void HexagonBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTens
                   {const_cast<Tensor*>(srcTensor)}, {const_cast<Tensor*>(dstTensor)});
         if (cmd.execute(true) != 0) {
             MNN_ERROR("[Hexagon] device-to-device copy enqueue failed\n");
+            mRuntime->latchCommandStatus(INVALID_VALUE);
             MNN_HEXAGON_RECORD_COPY_BUFFER();
             return;
         }
         // Refresh dense-K NCHW staging after a D2D copy.
-        if (dstIsNc4hw4 && dstTensor->dimensions() == 4 && hasUploadStaging(dstTensor)) {
+        if (dstIsNc4hw4 && !dstIsQuantizedPhysical && dstTensor->dimensions() == 4 && hasUploadStaging(dstTensor)) {
             auto sit = mUploadStaging.find(stagingKey(dstTensor));
             const int n = dstTensor->length(0);
             const int c = dstTensor->length(1);
@@ -989,8 +1005,9 @@ void HexagonBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTens
             return;
         }
     }
-    if (srcType != MNN_FORWARD_HEXAGON && dstType == MNN_FORWARD_HEXAGON &&
-        srcIsFloat && dstIsFloat && dstIsNc4hw4 && !srcIsNc4hw4 && srcTensor->host<uint8_t>() != nullptr) {
+    if (srcType != MNN_FORWARD_HEXAGON && dstType == MNN_FORWARD_HEXAGON && srcIsFloat && dstIsFloat && dstIsNc4hw4 &&
+        !srcIsNc4hw4 && !dstIsQuantizedPhysical && !srcHasAppliedQuant && !dstHasAppliedQuant &&
+        srcTensor->host<uint8_t>() != nullptr) {
         // Staged upload updates dstTensor via DSP command order, so dstTensor needs no host-write pre-flush.
         if (stagedNchwUpload(srcTensor, dstTensor, pack, srcTensor->host<uint8_t>())) {
             MNN_HEXAGON_RECORD_COPY_BUFFER();
@@ -1034,6 +1051,58 @@ void HexagonBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTens
     }
     uint8_t* srcHost = srcType == MNN_FORWARD_HEXAGON ? getPtr(srcTensor) : srcTensor->host<uint8_t>();
     uint8_t* dstHost = dstType == MNN_FORWARD_HEXAGON ? getPtr(dstTensor) : dstTensor->host<uint8_t>();
+    if (srcIsQuantizedPhysical && dstType != MNN_FORWARD_HEXAGON) {
+        if (!dstIsFloat || dstHasAppliedQuant) {
+            MNN_ERROR(
+                "[MNN::Hexagon] unsupported copy from quantized Hexagon tensor to non-float or quantized host "
+                "tensor\n");
+            mRuntime->latchCommandStatus(INVALID_VALUE);
+            MNN_HEXAGON_RECORD_COPY_BUFFER();
+            return;
+        }
+        const auto attr = TensorUtils::getDescribe(srcTensor)->quantAttr;
+        const bool ok =
+            attr != nullptr &&
+            unpackInt8NcToFloat(reinterpret_cast<const int8_t*>(srcHost), reinterpret_cast<float*>(dstHost),
+                                srcTensor->batch(), srcTensor->channel(), srcTensor->height(), srcTensor->width(), pack,
+                                dstIsNc4hw4 ? 4 : 1, attr->scale, static_cast<int32_t>(std::nearbyint(attr->zero)),
+                                TensorUtils::getDescribe(dstTensor)->dimensionFormat == MNN_DATA_FORMAT_NHWC);
+        if (!ok) {
+            MNN_ERROR("[MNN::Hexagon] failed to unpack quantized tensor\n");
+            mRuntime->latchCommandStatus(INVALID_VALUE);
+        }
+        MNN_HEXAGON_RECORD_COPY_BUFFER();
+        return;
+    }
+    if (dstIsQuantizedPhysical && srcType != MNN_FORWARD_HEXAGON) {
+        if (!srcIsFloat || srcHasAppliedQuant) {
+            MNN_ERROR(
+                "[MNN::Hexagon] unsupported copy to quantized Hexagon tensor from non-float or quantized host "
+                "tensor\n");
+            mRuntime->latchCommandStatus(INVALID_VALUE);
+            MNN_HEXAGON_RECORD_COPY_BUFFER();
+            return;
+        }
+        const auto attr = TensorUtils::getDescribe(dstTensor)->quantAttr;
+        const bool ok =
+            attr != nullptr &&
+            packFloatToInt8Nc(reinterpret_cast<const float*>(srcHost), reinterpret_cast<int8_t*>(dstHost),
+                              dstTensor->batch(), dstTensor->channel(), dstTensor->height(), dstTensor->width(), pack,
+                              srcIsNc4hw4 ? 4 : 1, attr->scale, static_cast<int32_t>(std::nearbyint(attr->zero)),
+                              static_cast<int32_t>(std::nearbyint(attr->min)),
+                              static_cast<int32_t>(std::nearbyint(attr->max)),
+                              TensorUtils::getDescribe(srcTensor)->dimensionFormat == MNN_DATA_FORMAT_NHWC);
+        if (!ok) {
+            MNN_ERROR("[MNN::Hexagon] failed to pack quantized tensor\n");
+            mRuntime->latchCommandStatus(INVALID_VALUE);
+        } else {
+            const auto dev = getDevicePtr(dstTensor);
+            mRuntime->invalidateZeroedHostWrites(dev.first, dev.second, (int)getSize(dstTensor));
+            markHostInput(dstTensor);
+        }
+        MNN_HEXAGON_RECORD_COPY_BUFFER();
+        return;
+    }
     if (!srcIsFloat || !dstIsFloat) {
         size_t bytes = srcTensor->elementSize() * srcTensor->getType().bytes();
         memcpy(dstHost, srcHost, bytes);
@@ -1156,9 +1225,10 @@ void HexagonBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTens
 
 int HexagonBackend::onSync(Tensor::MapType mtype, bool toCpu, const Tensor* dstTensor) {
     if (toCpu && !flushCommand()) {
-        return -1;
+        const int status = mRuntime->consumeCommandStatus();
+        return status != 0 ? status : -1;
     }
-    return 0;
+    return mRuntime->consumeCommandStatus();
 }
 uint8_t* HexagonBackend::getPtr(const Tensor* tensor) {
     auto offset = TensorUtils::getDescribeOrigin(tensor)->offset;
