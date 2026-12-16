@@ -6,7 +6,7 @@
 > env 开关语义以 [`metal-optimize/env-registry.md`](../metal-optimize/env-registry.md) 现表为准；
 > 越界表现为静默数值损坏而非崩溃时，一并对照 [`memory-aliasing.md`](memory-aliasing.md)。
 >
-> **边界**：不读不改 `schema/private/`、`source/internal/`。
+> 遵守[仓库访问限制](../../AGENTS.md#restricted-access)，不得读取、修改或引用受限文件。
 
 **触发**（满足以下之一强烈怀疑本类）：
 - 运行中出现 `[METAL] command buffer error`（`InnocentVictim` / `SubmissionsIgnored` / GPU restart），此后速度数字**假快数百倍**（forward 实际没跑）；

@@ -1,4 +1,4 @@
 interface:
-  display_name: "Hexagon Attention Optimization"
-  short_description: "Optimize and refactor MNN Hexagon Attention paths."
-  default_prompt: "Use Hexagon Attention Optimization to analyze and optimize MNN Hexagon Attention performance."
+  display_name: "MNN Hexagon"
+  short_description: "Profile, optimize and debug MNN on Hexagon DSP."
+  default_prompt: "Use $hexagon-optimization to profile the MNN Hexagon path and verify correctness and performance on the target device."

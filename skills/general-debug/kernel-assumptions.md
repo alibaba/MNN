@@ -6,7 +6,7 @@
 > 假设成立但数值不够用（fp16 动态范围）见 [`fp16-range.md`](fp16-range.md)；
 > 假设成立但读到脏内存见 [`memory-aliasing.md`](memory-aliasing.md)。
 >
-> **边界**：不读不改 `schema/private/`、`source/internal/`。
+> 遵守[仓库访问限制](../../AGENTS.md#restricted-access)，不得读取、修改或引用受限文件。
 
 **触发**（满足以下之一强烈怀疑本类）：
 - 加载**非标准 causal LLM**（Mistral SWA、Gemma-2 SWA、prefix LM、encoder-decoder cross-attn、BERT-family bidirectional 等）时**静默输出乱码或语义偏移**，Qwen/Llama/Phi 等纯 causal LLM 完全正常；

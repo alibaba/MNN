@@ -5,7 +5,7 @@
 > **不在本文**：fp16 动态范围不足（值太大表示不下）见 [`fp16-range.md`](fp16-range.md)；
 > 读脏内存见 [`memory-aliasing.md`](memory-aliasing.md)；shader 越界见 [`gpu-oob.md`](gpu-oob.md)。
 >
-> **边界**：不读不改 `schema/private/`、`source/internal/`。
+> 遵守[仓库访问限制](../../AGENTS.md#restricted-access)，不得读取、修改或引用受限文件。
 
 **触发**（满足以下之一强烈怀疑本类）：
 - **只有带激活（relu / relu6 / clamp）的用例才错**，无激活版"恰好"通过；

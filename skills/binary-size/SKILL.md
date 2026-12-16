@@ -1,32 +1,48 @@
 ---
 name: binary-size
-description: 评估 MNN 新功能的端侧包体成本，按宿主 LinkMap 定位 SDK 增量，或为外部用户按指定模型及必要算子裁剪推理库。用于包大小回归、零增量集成和模型专用构建；不用于压缩模型权重文件。
+description: 评估 MNN 新功能的包体成本，定位 iOS LinkMap 或 Android 共享库增量，验证集成预算，按指定模型裁剪部署包。模型权重压缩另行处理。
 ---
 
-# MNN 包体开发与裁剪
+# MNN 包大小
 
-先确认交付物：**通用 SDK 优先消除重复代码和数据；只有模型集合、后端和输入范围已约定的专用包，才按模型删能力。** 目标写成“相对哪个线上版本、哪个架构、按哪个指标、允许增加多少字节”。不要把某个 App 的零增量预算变成所有平台的默认策略。
+先确定交付物、基线、架构和预算。**提交前量本次改动，集成时按业务实际包验收。** 通用 SDK 保留已支持的模型和后端。只有部署范围明确时才[按模型和必要算子裁剪](references/model-pruning.md)。
 
-## 开发时：别等集成才算体积
+## iOS 提交前怎么量
 
-- **新增算子、模型与优化核**：先看能否复用现有实现。专用快路径值得保留时，将 creator 注册、实现、汇编核和内嵌 shader 放到同一个能力开关下；只在运行时跳过，代码仍可能被链接。跨后端尽量用一个正向语义的开关，不为每个后端再加一组 `DISABLE_*`。同时检查 CMake 与源码集成的编译列表、宏是否成对。
-- **控制变体数量**：精度 × tile × 架构的排列会成倍增加模板实例、汇编核或 shader。先从 LinkMap 看哪些变体真的进包；对同一模型做“通用实现 vs. 快路径”的体积和延迟 A/B。有速度收益的热路径保留，共用的准备、布局转换和尾部处理别复制到每个变体。
-- **区分功能和依赖**：文本 LLM 关闭 `MNN_BUILD_LLM_OMNI` 不等于关闭业务还要用的 OpenCV；投机解码和常规自回归也要分开。关闭 `MNN_SUPPORT_SUB4BIT_WEIGHT` 裁的是 2/3-bit **专用快路径**，不是禁用所有量化；检查 4/8-bit、低比特通用回退以及各后端的内存和性能。不要为了凑预算直接关 ARM82 或删还在用的模型算子。
-- **大表和字符串只存一份**：避免在公共头里实例化大表、重模板或需要动态初始化的 STL 对象。生成表优先压紧表示而不改变语义。例如 Unicode 连续区间只存终点与类别；旧 BPE 的固定模式可用等价扫描替代重型正则，但不能顺手删掉线上 `tokenizer.txt`，也不能假定任意正则都等价。
-- **内嵌 Metal kernel**：统一用 [`MNN_METAL_SHADER` 的写法](../../docs/compile/embedded_sources.md#新增-metal-shader)。只写一份明文源码，构建时打包，首次访问时解压；不要手工维护压缩副本或让明文与压缩数组同时进入产物。开关影响的是源码存储，不是 GPU 计算。
+1. 用目标分支与候选的共同祖先作基线。排查累计增长时，另取上次验收的确切提交。固定 Xcode、SDK、arm64 真机 Release、功能宏、优化级别与链接参数，记录两端有意改变的选项。
+2. 用同一份宿主目标文件分别链接两个静态 framework。让宿主实际引用业务入口，例如 LLM 的加载和生成、CV 的颜色转换。空 `main` 容易把目标代码全部裁掉。对齐 `-dead_strip`、`-ObjC` 或 `-all_load` 及 strip 方式，链接时用 `-Wl,-map,app.map` 各留一份 LinkMap。
+3. 分开报宿主 Mach-O 文件字节和 MNN 链入的符号字节。用 [compare_linkmap.py](scripts/compare_linkmap.py) 逐层查库、对象和符号。LTO 把多数实现合成 `MNN.lto.o` 时，直接看符号。
 
-## 已经超预算：先定位，再选措施
+已有两份宿主 LinkMap 时直接运行最后三条，按需展开。缺少宿主构建时，可用以下最小链接实验。假设 `build/probe.o` 引用了实际入口，两份静态 framework 分别在 `build/base` 和 `build/candidate`。部署版本、依赖和链接参数以目标应用为准。
 
-1. **复现集成配置。** 固定基线和候选的提交、架构、编译器/SDK、Release 优化级别、功能宏及宿主链接参数（尤其是 LTO、dead strip、`-ObjC`、`-all_load`）。有业务卡口或 LinkMap 就从它开始；没有时，用同一份真正引用线上 API 的宿主目标文件分别链接两个库。空 `main` 会给出虚假的节省。
-2. **分清量的是什么。** 静态 framework 里的 `.a` 是归档；zip 是分发压缩；两者都不是最终 App 增量。iOS 从同架构宿主 LinkMap 的 `# Object files:` 和 `# Symbols:` 对应到对象/符号，排除 `# Dead Stripped Symbols:`。先按功能族看正增长和抵消项，再用最大对象定位代码、只读表或 shader。符号和不等于 Mach-O 文件大小，后者还有对齐和链接元数据。
-3. **一次改一个主因。** 如果增量来自注册引用，检查可选组件有没有真的退出链接；来自大表/源码，先改表示、去重复；来自大量小函数，再比较 `-Oz`、死代码消除与 LTO。开关及约束见 [CMake 配置](../../docs/compile/cmake.md)。如果交付的是固定模型集合，转到[按模型裁剪](references/model-pruning.md)，不要把专用白名单提交为通用默认值。
+```bash
+for dir in build/base build/candidate; do
+    xcrun --sdk iphoneos clang++ -target arm64-apple-ios12.0 -Oz -ObjC -Wl,-dead_strip \
+        -Wl,-map,"$dir/app.map" build/probe.o "$dir/MNN.framework/MNN" \
+        -framework UIKit -framework Foundation -framework Metal -framework CoreGraphics -lz -o "$dir/app" || exit 1
+    xcrun strip -x "$dir/app" || exit 1
+done
+wc -c build/base/app build/candidate/app
+xcrun size -m build/base/app build/candidate/app
+python3 skills/binary-size/scripts/compare_linkmap.py build/base/app.map build/candidate/app.map
+python3 skills/binary-size/scripts/compare_linkmap.py build/base/app.map build/candidate/app.map --library MNN
+python3 skills/binary-size/scripts/compare_linkmap.py build/base/app.map build/candidate/app.map --library MNN --symbols
+```
 
-iOS 可在宿主链接时用 `-Wl,-map,app.map` 留 LinkMap，用 `xcrun size -m` 看同一架构的 Mach-O 各段。Android 比较同 ABI、同 strip 状态的 `.so`：用 NDK 的 `llvm-size -A` 区分代码与只读数据，在对应的未剥符号副本上用 `llvm-nm -S --size-sort` 找大符号。若超的是 IPA/APK 下载大小，还要单列资源、模型与压缩差异，不能全归因于引擎代码。
+脚本只计 `# Symbols:` 的存活项，按名称合计并显示变化绝对值最大的十项。核对正增长和抵消项，警惕编译器生成的符号重新编号。一次实测把 5,600 B 的 Metal 明文并入压缩块，MNN 符号少了 4,504 B，宿主 `__TEXT` 段对齐后文件大小未变。静态归档、分发 zip、IPA 下载量和业务模块卡口各有口径，分别记录。
 
-| 最近 iOS 集成中遇到的问题 | 做法和验收依据 |
+## 增量落在哪里
+
+| 线索 | 先做的改动与验证 |
 |---|---|
-| shader 源码字符串占了大量只读段 | 一次 iOS 集成的 85 段源码从 810,231 B 打包成 122,910 B。这是 **shader 数据**，不是 App 减少了同样多字节。iOS 瘦身配置用系统 libz；其他压缩配置用内置 LZ4，不要求所有宿主加依赖。压缩开/关逐字节比对每段源码、顺序和结尾 NUL；在目标设备上另测首次取用的耗时和常驻内存。 |
-| Tokenizer 减小了，但不能破坏旧词表 | 保留旧 `.txt` 和新 `.mtok` 两个入口。用同一模型和输入比较 token ID 序列，不只看能否加载或解码出的字符串；覆盖空白、标点、非 ASCII、原始字节和特殊 token。Unicode 表改布局可以穷举全部 1,114,112 个码点与旧实现对照。 |
-| 只给静态库加 `-flto`，和预链接原生库不是同一交付方式 | 前者把 LLVM bitcode 留给宿主链接器；若宿主流程不能改，可在打包机用 [iOS LTO 预链接脚本](../../package_scripts/ios/finalize_lto.py) 生成 arm64 对象，保留原生汇编、外部可链接符号及其可见性/强弱，再用普通宿主链接。不要从 framework 大小推断 LTO 的收益，也不要把上一版过卡口当作本版通过。 |
+| 模板、汇编核、注册 | 查精度、tile、架构的重复实例。共用准备和尾部处理，让可选实现、注册与数据受同一能力开关控制。对照通用路径与快路径的体积和延迟。 |
+| Metal 字符串或压缩数组 | 统一用 [MNN_METAL_SHADER](../../docs/compile/embedded_sources.md#新增-metal-shader)，检查生成表里的偏移和 LinkMap 残留明文。`MNN_METAL_COMPRESS_SHADER_SOURCE` 开启时，iOS 减包配置用系统 zlib，其余压缩配置用 LZ4。逐项比对解压结果与末尾 NUL，实测首次访问和常驻内存。 |
+| 大表和依赖 | 避免在头文件重复实例化或引入全局动态初始化。Unicode 区间可合并，旧 BPE 改扫描逻辑要用同一输入比较 token ID，兼顾 `tokenizer.txt`、`.mtok`、非 ASCII 和特殊 token。 |
+| 大量小函数 | 先查 [CMake](../../docs/compile/cmake.md) 实际选项和死代码消除。`MNN_IOS_FRAMEWORK_LTO` 用[原生预链接](../../package_scripts/ios/finalize_lto.py)保留汇编和外部符号，宿主可照常链接。只传 `-flto` 会把 bitcode 留给宿主。 |
+| 模型专用能力 | 文本包仍可能依赖 OpenCV。分开核对 `MNN_BUILD_LLM_OMNI`、`MNN_LLM_SUPPORT_SPECULATIVE_DECODING` 和 `MNN_SUPPORT_SUB4BIT_WEIGHT`（2/3-bit 专用核），保留所需 ARM82、Metal、4/8-bit 与低比特回退。改变功能或默认值前先说明代价并取得同意。 |
 
-**交付判据**：报出同口径的基线、候选和净增量（B），保留/裁掉了什么，以及实测了哪些后端。对可能受影响的路径再比模型输出、冷启动/首次使用、峰值内存和推理速度。区分“本地链接”“目标设备运行”“业务集成卡口”；没有重跑的就标未测。
+Android 固定 ABI、构建选项和 strip 状态比较 `.so`，用 `llvm-size -A` 看段，用 `llvm-nm -S --size-sort` 在保留符号的副本上定位。安装包还需单列资源和压缩变化。
+
+## 集成验收
+
+固定实际构建实例、源码提交、客户端和依赖版本。按同一次 Release 记录各模块的基线、候选、差值和合计，缺项标为未核实。按本次业务预算判断，单次 CR 无需套用历史零增长目标。一次只改一个因素，报告功能范围、体积收益和启动、内存、推理的实测代价，分清本地链接、真机运行和正式卡口。
