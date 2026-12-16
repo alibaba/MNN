@@ -54,6 +54,13 @@ public:
     };
 protected:
 #if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
+    bool emitToken(int token);
+    void traceBlock(const std::vector<int>& draft, int target, int matched, int committed) const;
+    int commitBlock(const std::vector<int>& draft, const std::vector<int>& predictions, int budget, bool& stop);
+    MNN::Express::VARP verifySerial(const std::vector<int>& draft, int budget, int hiddenIndex,
+                                   std::vector<int>& tokens, bool& stop);
+    bool mSerialVerification = false;
+    bool mTraceBlocks = false;
     Express::VARP draftEmbedding(const std::vector<int>& ids);
     Express::VARPS forwardDraft(const std::vector<int>& ids);
     void commitDraft(int verified, int accepted);
@@ -159,9 +166,7 @@ private:
         MNN::Express::VARP newHiddenStates;     // target hidden_states, for the context update
     };
     // Target verify + greedy accept + emit + KV rollback for one speculation step.
-    VerifyResult verifyAcceptCommit(const std::vector<int>& block_ids, int blockSize, int hiddenStateIndex);
-    // Longest draft prefix the target agrees with; sets mContext->current_token to the corrected/next token.
-    int acceptDraftPrefix(const std::vector<int>& targetArgmax, const std::vector<int>& block_ids, int blockSize);
+    VerifyResult verifyAcceptCommit(const std::vector<int>& blockIds, int budget);
 
     // --- Draft production and context update ---
     MNN::Express::VARP dflashForward(const std::vector<int>& block_ids);
