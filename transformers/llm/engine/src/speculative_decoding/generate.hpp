@@ -95,9 +95,14 @@ class MtpGeneration: public Generation {
 public:
     MtpGeneration(Llm* llm, std::shared_ptr<LlmContext> context, std::shared_ptr<LlmConfig> config);
     virtual ~MtpGeneration() = default;
+    void reset() override;
+    bool marksSpecBlock() const override { return mQwen35; }
     virtual bool load(Module::Config module_config) override;
     virtual void generate(GenerationParams& param) override;
 private:
+    void generateQwen35(GenerationParams& param);
+    bool mQwen35 = false;
+    int mNextDraft = -1;
     std::vector<MNN::Express::VARP> mtpForward(const std::vector<int>& input_ids, MNN::Express::VARP hidden_states);
     std::vector<MNN::Express::VARP> mtpForward(MNN::Express::VARP input_embeds, MNN::Express::VARP hidden_states);
 
