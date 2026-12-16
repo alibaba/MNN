@@ -41,7 +41,7 @@ int hmx_matmulq4block_gemv_i8(uint8_t *c, const uint8_t *a, const uint8_t *b, co
                               const uint8_t *bias, int K, int N, int scale_block_num, int scale_asymmetric);
 // FusedLinear decode: one GEMV over the members' own weight blobs with split outputs or a gate/up
 // SiLU epilogue; see DSP_OP_MATMUL_Q4A16_GEMV_I8_FUSED in htp_command.h.
-#define GEMV_I8_MAX_SEGMENTS 4
+#define GEMV_I8_MAX_SEGMENTS 5
 int hmx_matmulq4block_gemv_i8_fused(uint8_t *const *outs, const uint8_t *const *weights, const uint8_t *const *biases,
                                     const int32_t *n, int nmem, int gate_up, const uint8_t *a, int K,
                                     int scale_block_num, int scale_asymmetric);

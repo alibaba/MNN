@@ -4,6 +4,12 @@
 #define PI 3.141592653589f
 __constant sampler_t SAMPLER = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;
 
+#ifdef PROJECTION_ROW_MUL
+__kernel void projection_row_mul(read_only image2d_t projected, read_only image2d_t scales, write_only image2d_t output) {
+    const int2 pos = (int2)(get_global_id(0), get_global_id(1));
+    write_imagef(output, pos, read_imagef(projected, SAMPLER, pos) * read_imagef(scales, SAMPLER, (int2)(0, pos.y)).x);
+}
+#else
 __kernel void binary(__private int global_dim0, __private int global_dim1,
                          __read_only image2d_t input0, __read_only image2d_t input1,
                          __write_only image2d_t output,
@@ -87,3 +93,4 @@ __kernel void imageCopy(__read_only image2d_t input, __write_only image2d_t outp
     }
     WI_DATA(output, pos, CONVERT_OUTPUT_I4(RI_DATA(input, SAMPLER, pos)));
 }
+#endif

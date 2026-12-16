@@ -24,6 +24,10 @@ public:
     }
     virtual ~VulkanBasicExecution() = default;
 
+    // An encoder that updates its commands between resizes needs its own segment in batch mode.
+    virtual bool needsSeparateSegment(const std::vector<Tensor*>& inputs) const { return false; }
+    void barrierInputs(const std::vector<Tensor*>& inputs, const VulkanCommandPool::Buffer* cmdBuffer) const;
+
     virtual ErrorCode onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs,
                                const VulkanCommandPool::Buffer *cmdBuffer) = 0;
 
@@ -105,7 +109,13 @@ public:
         return true;
     }
 private:
+    friend class VulkanBackend;
+    ErrorCode record(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                     const VulkanCommandPool::Buffer* buffer);
+    std::weak_ptr<Execution> mPrevious;
+    bool mPending = false;
     std::shared_ptr<VulkanBasicExecution> mEncoder;
+    std::shared_ptr<VulkanCommandPool::Buffer> mSegment;
 };
 typedef int ivec2[2];
 typedef int ivec3[3];

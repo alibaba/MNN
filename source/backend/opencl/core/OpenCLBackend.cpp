@@ -22,10 +22,14 @@
 #include <GLES2/gl2.h>
 #endif
 // #define OPENCL_FALLBACK_LOG
+
 namespace MNN {
 namespace OpenCL {
 #ifndef MNN_OPENCL_SEP_BUILD
 void registerOpenCLOps();
+#endif
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+void registerOpenCLHyperConnection();
 #endif
 
 CLRuntime::CLRuntime(const Backend::Info& info) {
@@ -211,6 +215,7 @@ std::pair<const void*, size_t> CLRuntime::onGetCache() {
     return mOpenCLRuntime->makeCache(mTunedInfo);
 }
 
+
 Backend* CLRuntime::onCreate(const BackendConfig* config, Backend* origin) const {
     auto precision = mPrecision;
     auto memory = mMemory;
@@ -325,6 +330,9 @@ std::map<std::pair<OpType, GpuMemObject>, OpenCLBackend::Creator*>* gCreator() {
 OpenCLBackend::OpenCLBackend(BackendConfig::PrecisionMode precision, BackendConfig::MemoryMode memory, int gpuMode,
                              const CLRuntime* runtime)
     : Backend(MNN_FORWARD_OPENCL) {
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+    registerOpenCLHyperConnection();
+#endif
     mGpuMode = gpuMode;
     mCLRuntime = runtime;
     mOpenCLRuntime = mCLRuntime->mOpenCLRuntime;
@@ -855,7 +863,6 @@ void OpenCLBackend::onExecuteBegin() const {
         markExecutionFailed("inputs pending re-upload");
     }
     mOpenCLRuntime->mQueueCount = 0;
-    clearRecord();
     mOpenCLRuntime->clearEvent();
 }
 
@@ -863,7 +870,6 @@ void OpenCLBackend::onExecuteEnd() const {
     _drainDispatchError();
     mCLRuntime->mResetStatusOnNextExecute = true;
     mOpenCLRuntime->mQueueCount = 0;
-    clearRecord();
     enqeueRecord();
     mOpenCLRuntime->printEventTime();
 #ifdef ENABLE_OPENCL_TIME_PROFILER
@@ -1461,7 +1467,6 @@ void OpenCLBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTenso
 #ifdef LOG_VERBOSE
     MNN_PRINT("Start onCopyBuffer !\n");
 #endif
-    clearRecord();
     if (srcTensor->host<float>() != nullptr) {
         copyToDevice(srcTensor, dstTensor);
     } else if (dstTensor->host<void>() != nullptr) {
@@ -1537,7 +1542,6 @@ void* OpenCLBackend::onMapTensor(Tensor::MapType mtype, Tensor::DimensionType dt
         return nullptr;
     }
     auto needSize = srcTensor->size();
-    clearRecord();
     auto returnToPool = [this](void* ptr) {
         for (auto& mb : mMapBuffers) {
             if (mb.ptr == ptr) {
@@ -1789,40 +1793,6 @@ int OpenCLBackend::fpBytes() {
     return (fpType() == CL_FLOAT ? sizeof(float) : sizeof(half_float::half));
 }
 
-void OpenCLBackend::clearRecord() const {
-#if !defined(ENABLE_OPENCL_TIME_PROFILER) && defined(MNN_USE_LIB_WRAPPER)
-    if (mUseRecordQueue && mDivideOpRecord) {
-        for (int i = 0; i < mRecordings.size(); ++i) {
-            std::vector<cl_array_arg_qcom> update_kernel_args;
-            std::vector<cl_workgroup_qcom> update_global_size;
-            std::vector<cl_workgroup_qcom> update_local_size;
-            for (int j = 0; j < mRecordings[i].updateInfo.size(); ++j) {
-                for (int k = 0; k < mRecordings[i].updateInfo[j]->update_kernel_args.size(); ++k) {
-                    update_kernel_args.emplace_back(mRecordings[i].updateInfo[j]->update_kernel_args[k]);
-                    update_kernel_args.back().dispatch_index = j;
-                }
-                for (int k = 0; k < mRecordings[i].updateInfo[j]->update_global_size.size(); ++k) {
-                    update_global_size.emplace_back(mRecordings[i].updateInfo[j]->update_global_size[k]);
-                    update_global_size.back().dispatch_index = j;
-                }
-                for (int k = 0; k < mRecordings[i].updateInfo[j]->update_local_size.size(); ++k) {
-                    update_local_size.emplace_back(mRecordings[i].updateInfo[j]->update_local_size[k]);
-                    update_local_size.back().dispatch_index = j;
-                }
-            }
-            cl_int res = mOpenCLRuntime->commandQueue().EnqueueRecordingQCOM(
-                mRecordings[i].record, update_kernel_args.size(), update_kernel_args.data(), 0, nullptr,
-                update_global_size.size(), update_global_size.data(), update_local_size.size(),
-                update_local_size.data(), 0, nullptr, nullptr);
-            _recordCLError(res, "EnqueueRecordingQCOM");
-        }
-        mOpenCLRuntime->commandQueue().finish();
-        mRecordings.clear();
-        mRecordNums = 0;
-    }
-#endif
-}
-
 void OpenCLBackend::enqeueRecord() const {
 #if !defined(ENABLE_OPENCL_TIME_PROFILER) && defined(MNN_USE_LIB_WRAPPER)
     if (mUseRecordQueue && !mDivideOpRecord) {
@@ -1860,7 +1830,7 @@ void OpenCLBackend::enqeueRecord() const {
 
 void OpenCLBackend::releaseRecord() {
 #if !defined(ENABLE_OPENCL_TIME_PROFILER) && defined(MNN_USE_LIB_WRAPPER)
-    if (mUseRecordQueue && !mDivideOpRecord) {
+    if (!mRecordings.empty()) {
         // enqeueRecord no longer syncs per frame; make sure nothing is still
         // in flight before the recordings (and later the buffers) go away.
         // This runs on resize only, so the stall is rare and cheap.
@@ -1925,15 +1895,33 @@ void OpenCLBackend::endRecord(cl_recording_qcom& recording, bool flag) {
 #endif // ENABLE_OPENCL_TIME_PROFILER
 }
 
-void OpenCLBackend::addRecord(cl_recording_qcom& record, std::vector<RecordUpdateInfo*> updateInfo) {
-    if (mDivideOpRecord) {
-        RecordInfo info;
-        info.record = record;
-        for (int i = 0; i < updateInfo.size(); ++i) {
-            info.updateInfo.emplace_back(updateInfo[i]);
+void OpenCLBackend::addRecord(cl_recording_qcom record, const std::vector<RecordUpdateInfo*>& updateInfo) {
+#if !defined(ENABLE_OPENCL_TIME_PROFILER) && defined(MNN_USE_LIB_WRAPPER)
+    if (mUseRecordQueue && mDivideOpRecord) {
+        std::vector<cl_array_arg_qcom> args;
+        std::vector<cl_workgroup_qcom> globalSizes;
+        std::vector<cl_workgroup_qcom> localSizes;
+        for (cl_uint dispatch = 0; dispatch < updateInfo.size(); ++dispatch) {
+            for (auto arg : updateInfo[dispatch]->update_kernel_args) {
+                arg.dispatch_index = dispatch;
+                args.push_back(arg);
+            }
+            for (auto size : updateInfo[dispatch]->update_global_size) {
+                size.dispatch_index = dispatch;
+                globalSizes.push_back(size);
+            }
+            for (auto size : updateInfo[dispatch]->update_local_size) {
+                size.dispatch_index = dispatch;
+                localSizes.push_back(size);
+            }
         }
-        mRecordings.emplace_back(info);
+        // Keep recorded kernels ordered with kernels submitted directly and with backend copies.
+        const auto result = mOpenCLRuntime->commandQueue().EnqueueRecordingQCOM(
+            record, args.size(), args.data(), 0, nullptr, globalSizes.size(), globalSizes.data(),
+            localSizes.size(), localSizes.data(), 0, nullptr, nullptr);
+        _recordCLErrorStrict(result, "EnqueueRecordingQCOM");
     }
+#endif
 }
 
 void OpenCLBackend::recordKernel2d(const std::shared_ptr<KernelWrap>& kernelW, const std::vector<uint32_t>& gws,

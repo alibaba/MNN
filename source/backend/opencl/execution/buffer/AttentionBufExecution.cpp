@@ -2142,17 +2142,246 @@ bool AttentionBufExecution::onClone(Backend* bn, const Op* op, Execution** dst) 
     return true;
 }
 
+class SparseAttentionBufExecution : public CommonExecution {
+    struct Cache {
+        int length = 0;
+        std::shared_ptr<cl::Buffer> tokens;
+        int capacity = 0;
+        int kvDim = 0;
+        size_t elemBytes = 0;
+    };
+
+public:
+    SparseAttentionBufExecution(const MNN::Op* op, Backend* backend) : CommonExecution(backend, op) {
+        mOpenCLBackend = static_cast<OpenCLBackend*>(backend);
+        // Keep recorded producers and consumers ordered with our direct kernel submissions.
+        mOpenCLBackend->requirePerOpRecording();
+        bindSparseAttentionState(mKVCache, backend, op, backend->getRuntime());
+    }
+
+    virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override {
+        if (!dst) {
+            return true;
+        }
+        auto execution = new SparseAttentionBufExecution(op, bn);
+        execution->mKVCache.shareFrom(mKVCache);
+        *dst = execution;
+        return true;
+    }
+
+    virtual ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        if (outputs.size() != 1 || !validateIndexedSparseAttention(mOp, inputs)) {
+            return INPUT_DATA_ERROR;
+        }
+        if (inputs[0]->length(3) > 1024) {
+            return NOT_SUPPORT;
+        }
+        const bool intMask = inputs[3]->getType().code == halide_type_int;
+        if (mKernelsReady && mCachedIntMask == intMask) {
+            return NO_ERROR;
+        }
+        auto runtime = mOpenCLBackend->getOpenCLRuntime();
+        std::set<std::string> buildOptions;
+        if (intMask) {
+            buildOptions.emplace("-DINTEGER_MASK=1");
+            buildOptions.emplace("-DMASK_TYPE=int");
+        } else {
+            buildOptions.emplace("-DINTEGER_MASK=0");
+            buildOptions.emplace("-DMASK_TYPE=FLOAT");
+        }
+        mKernelCopy = runtime->buildKernel("sparse_attention_buf", "sparse_copy", buildOptions, mOpenCLBackend->getPrecision());
+        mKernelAppend = runtime->buildKernel("sparse_attention_buf", "sparse_append", buildOptions, mOpenCLBackend->getPrecision());
+        mKernelVisible = runtime->buildKernel("sparse_attention_buf", "sparse_visible", buildOptions, mOpenCLBackend->getPrecision());
+        mKernelAttention = runtime->buildKernel("sparse_attention_buf", "sparse_attention", buildOptions, mOpenCLBackend->getPrecision());
+        if (!mKernelCopy || !mKernelAppend || !mKernelVisible || !mKernelAttention) {
+            return NOT_SUPPORT;
+        }
+        mKernelsReady = true;
+        mCachedIntMask = intMask;
+        return NO_ERROR;
+    }
+
+    virtual ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        const int length = inputs[0]->length(1);
+        const int heads = inputs[0]->length(2);
+        const int headDim = inputs[0]->length(3);
+        const int kvHeads = inputs[1]->length(2);
+        const int kvDim = kvHeads * headDim;
+        const int stride = 2 * kvDim;
+        const int rowStride = inputs[4]->length(2);
+
+        auto runtime = mOpenCLBackend->getOpenCLRuntime();
+        auto& queue = runtime->commandQueue();
+        const size_t elemBytes = runtime->isSupportedFP16() && mOpenCLBackend->getPrecision() != BackendConfig::Precision_High ? 2 : 4;
+        SparseAttentionStep step;
+        auto code = planSparseAttention(mKVCache.meta(), mKVCache.length(), length, step);
+        if (code != NO_ERROR) {
+            return code;
+        }
+        const int retained = step.keptLen;
+        const int total = step.committedLen;
+        int maskMode = 0, maskStride = total, maskGap = 0;
+        code = parseSparseAttentionMaskDims(inputs[3], length, total, maskMode, maskStride, maskGap);
+        if (code != NO_ERROR) {
+            return code;
+        }
+        if (int64_t(stride) > INT_MAX / total) {
+            return NOT_SUPPORT;
+        }
+        const bool differentShape = mKVCache->kvDim != kvDim || mKVCache->elemBytes != elemBytes;
+        if (retained > 0 && differentShape) {
+            return INPUT_DATA_ERROR;
+        }
+
+        std::shared_ptr<cl::Buffer> nextTokens = mKVCache->tokens;
+        int capacity = differentShape ? 0 : mKVCache->capacity;
+        if (!nextTokens || capacity < total || step.hasCompaction() || differentShape) {
+            capacity = step.tokenCapacity(capacity, stride);
+            cl_int err = CL_SUCCESS;
+            nextTokens.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, size_t(capacity) * stride * elemBytes, nullptr, &err));
+            if (err != CL_SUCCESS || !nextTokens) {
+                return OUT_OF_MEMORY;
+            }
+            if (retained > 0 && mKVCache->tokens) {
+                auto runCopy = [&](int srcTok, int dstTok, int tokCount) {
+                    if (err != CL_SUCCESS) {
+                        return;
+                    }
+                    int cnt = tokCount * stride;
+                    auto& k = mKernelCopy->get();
+                    k.setArg(0, *mKVCache->tokens);
+                    k.setArg(1, *nextTokens);
+                    k.setArg(2, srcTok * stride);
+                    k.setArg(3, dstTok * stride);
+                    k.setArg(4, cnt);
+                    err = queue.enqueueNDRangeKernel(k, cl::NullRange, cl::NDRange(cnt), cl::NullRange);
+                };
+                step.copyRetained(runCopy);
+                if (err != CL_SUCCESS) {
+                    return INVALID_VALUE;
+                }
+            }
+        }
+        mKVCache->tokens = nextTokens;
+        mKVCache->capacity = capacity;
+        mKVCache->kvDim = kvDim;
+        mKVCache->elemBytes = elemBytes;
+
+        {
+            auto& k = mKernelAppend->get();
+            k.setArg(0, openCLBuffer(inputs[1]));
+            k.setArg(1, openCLBuffer(inputs[2]));
+            k.setArg(2, *mKVCache->tokens);
+            k.setArg(3, length);
+            k.setArg(4, retained);
+            k.setArg(5, kvDim);
+            k.setArg(6, stride);
+            if (queue.enqueueNDRangeKernel(k, cl::NullRange, cl::NDRange(size_t(length) * stride), cl::NullRange) != CL_SUCCESS) {
+                return INVALID_VALUE;
+            }
+        }
+
+        const size_t visBytes = maskMode == 0 ? size_t(length) * total * sizeof(int) : sizeof(int);
+        const size_t cntBytes = size_t(length) * sizeof(int);
+        if (!mVisibleBuf || mVisibleCap < visBytes) {
+            cl_int err = CL_SUCCESS;
+            const size_t grown = std::max(visBytes, mVisibleCap + std::max<size_t>(mVisibleCap / 2, 4096));
+            mVisibleBuf.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, grown, nullptr, &err));
+            if (err != CL_SUCCESS || !mVisibleBuf) {
+                return OUT_OF_MEMORY;
+            }
+            mVisibleCap = grown;
+        }
+        if (!mCountsBuf || mCountsCap < cntBytes) {
+            cl_int err = CL_SUCCESS;
+            const size_t grown = std::max(cntBytes, mCountsCap + std::max<size_t>(mCountsCap / 2, 4096));
+            mCountsBuf.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, grown, nullptr, &err));
+            if (err != CL_SUCCESS || !mCountsBuf) {
+                return OUT_OF_MEMORY;
+            }
+            mCountsCap = grown;
+        }
+
+        if (maskMode == 0) {
+            auto& k = mKernelVisible->get();
+            k.setArg(0, openCLBuffer(inputs[3]));
+            k.setArg(1, *mVisibleBuf);
+            k.setArg(2, *mCountsBuf);
+            k.setArg(3, length);
+            k.setArg(4, retained);
+            k.setArg(5, total);
+            k.setArg(6, maskMode);
+            k.setArg(7, maskStride);
+            k.setArg(8, maskGap);
+            if (queue.enqueueNDRangeKernel(k, cl::NullRange, cl::NDRange(length), cl::NullRange) != CL_SUCCESS) {
+                return INVALID_VALUE;
+            }
+        }
+
+        {
+            auto& k = mKernelAttention->get();
+            k.setArg(0, openCLBuffer(inputs[0]));
+            k.setArg(1, *mKVCache->tokens);
+            k.setArg(2, *mVisibleBuf);
+            k.setArg(3, *mCountsBuf);
+            k.setArg(4, openCLBuffer(inputs[4]));
+            k.setArg(5, openCLBuffer(outputs[0]));
+            k.setArg(6, length);
+            k.setArg(7, heads);
+            k.setArg(8, kvHeads);
+            k.setArg(9, headDim);
+            k.setArg(10, retained);
+            k.setArg(11, total);
+            k.setArg(12, stride);
+            k.setArg(13, maskMode);
+            k.setArg(14, rowStride);
+            if (queue.enqueueNDRangeKernel(k, cl::NullRange, cl::NDRange(size_t(heads) * 64, length), cl::NDRange(64, 1)) != CL_SUCCESS) {
+                return INVALID_VALUE;
+            }
+        }
+
+        mKVCache.stage(total);
+        return NO_ERROR;
+    }
+
+private:
+    OpenCLBackend* mOpenCLBackend;
+    RuntimeStateBinding<Cache> mKVCache;
+    std::shared_ptr<cl::Buffer> mVisibleBuf;
+    std::shared_ptr<cl::Buffer> mCountsBuf;
+    size_t mVisibleCap = 0;
+    size_t mCountsCap = 0;
+    std::shared_ptr<KernelWrap> mKernelCopy;
+    std::shared_ptr<KernelWrap> mKernelAppend;
+    std::shared_ptr<KernelWrap> mKernelVisible;
+    std::shared_ptr<KernelWrap> mKernelAttention;
+    bool mKernelsReady = false;
+    bool mCachedIntMask = false;
+};
+
 class AttentionBufCreator : public OpenCLBackend::Creator {
 public:
     virtual Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                 const MNN::Op* op, Backend* backend) const override {
+        auto param = op->main_as_AttentionParam();
+        if (!param) {
+            return nullptr;
+        }
         for (int i = 0; i < inputs.size(); ++i) {
             TensorUtils::setTensorSupportPack(inputs[i], false);
         }
         for (int i = 0; i < outputs.size(); ++i) {
             TensorUtils::setTensorSupportPack(outputs[i], false);
         }
-        auto param = op->main_as_AttentionParam();
+        if (param && param->has_token_indices()) {
+            if (inputs.size() == 6) {
+                return nullptr;
+            }
+            if (backend->getRuntime()->hint().attention.quantizedKVCache()) {
+                MNN_PRINT("Sparse attention: using native KV precision for quantized cache request.\n");
+            }
+            OPENCL_CREATOR_CHECK(new SparseAttentionBufExecution(op, backend));
+        }
         OPENCL_CREATOR_CHECK(new AttentionBufExecution(op, backend, param->output_c4()));
     }
 };

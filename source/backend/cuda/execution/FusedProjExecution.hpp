@@ -2,12 +2,7 @@
 //  FusedProjExecution.hpp
 //  MNN
 //
-//  CUDA composite execution for the fused projection op (OpType_FusedLinear).
-//  Mirrors the OpenCL FusedProjBufExecution: the member conv1x1 / binary
-//  RMSNorm / MUL_SILU ops are driven as child executions inside one execution,
-//  which is byte-for-byte the work the geometry decomposition would have
-//  emitted. Shared-input INT4 decode projections use one GEMV grid;
-//  other shapes keep the member executions.
+//  Shared-input INT4 decode projections use one GEMV grid. Other shapes use the member executions.
 //
 
 #ifndef FusedProjExecution_hpp
@@ -68,6 +63,7 @@ private:
     int mNumProjOut = 0;
 
     std::shared_ptr<FusedProjSubOps> mSubOps;
+    std::vector<Tensor*> mConvInput{nullptr}, mConvOutput{nullptr};
     std::vector<std::shared_ptr<Execution>> mConvs;
     std::shared_ptr<Execution> mMulSilu;
     std::shared_ptr<Execution> mLn;

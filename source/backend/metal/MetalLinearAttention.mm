@@ -770,7 +770,7 @@ ErrorCode MetalLinearAttention::onResize(const std::vector<Tensor *> &inputs, co
     return NO_ERROR;
 }
 
-ErrorCode MetalLinearAttention::onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+ErrorCode MetalLinearAttention::onBeforeExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
     const bool loadingFromDisk =
         mMeta != nullptr && mMeta->file_flag == KVMeta::PendingRead && !mMeta->file_name.empty();
     // Only uncommitted spec tokens can be dropped; a full reset cannot keep a reserved tail either.
@@ -863,7 +863,7 @@ ErrorCode MetalLinearAttention::onExecute(const std::vector<Tensor*>& inputs, co
             }
         }
     }
-    return MetalExecution::onExecute(inputs, outputs);
+    return NO_ERROR;
 }
 
 void MetalLinearAttention::onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, id<MTLComputeCommandEncoder> encoder) {

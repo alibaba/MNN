@@ -1,25 +1,5 @@
 #ifndef VK_GLSL_SHADER_AUTO_GENERATE_H
 #define VK_GLSL_SHADER_AUTO_GENERATE_H
-#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
-extern const unsigned char glsl_indexed_linear_route_comp[];
-extern unsigned int glsl_indexed_linear_route_comp_len;
-#endif
-#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
-extern const unsigned char glsl_indexed_linear_gemv_comp[];
-extern unsigned int glsl_indexed_linear_gemv_comp_len;
-#endif
-#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
-extern const unsigned char glsl_indexed_linear_gemv_FP16_comp[];
-extern unsigned int glsl_indexed_linear_gemv_FP16_comp_len;
-#endif
-#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
-extern const unsigned char glsl_indexed_linear_gemm_comp[];
-extern unsigned int glsl_indexed_linear_gemm_comp_len;
-#endif
-#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
-extern const unsigned char glsl_indexed_linear_gemm_FP16_comp[];
-extern unsigned int glsl_indexed_linear_gemm_FP16_comp_len;
-#endif
 #ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
 extern const unsigned char glsl_int3_weight_to_pack_comp[];
 extern unsigned int glsl_int3_weight_to_pack_comp_len;
@@ -36,6 +16,14 @@ extern const unsigned char glsl_attention_prefill_kblock_softmax_online_subgroup
 extern unsigned int glsl_attention_prefill_kblock_softmax_online_subgroup_comp_len;
 extern const unsigned char glsl_attention_prefill_kblock_softmax_online_subgroup_FP16_comp[];
 extern unsigned int glsl_attention_prefill_kblock_softmax_online_subgroup_FP16_comp_len;
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+extern const unsigned char glsl_indexed_linear_rw_reduce_comp[];
+extern unsigned int glsl_indexed_linear_rw_reduce_comp_len;
+#endif
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+extern const unsigned char glsl_indexed_linear_rw_reduce_FP16_comp[];
+extern unsigned int glsl_indexed_linear_rw_reduce_FP16_comp_len;
+#endif
 extern const unsigned char glsl_attention_prefill_kblock_softmax_online_comp[];
 extern unsigned int glsl_attention_prefill_kblock_softmax_online_comp_len;
 extern const unsigned char glsl_attention_prefill_kblock_softmax_online_FP16_comp[];
@@ -132,6 +120,10 @@ extern const unsigned char glsl_convolutionDepthwise_RELU_FP16_comp[];
 extern unsigned int glsl_convolutionDepthwise_RELU_FP16_comp_len;
 extern const unsigned char glsl_convolutionDepthwise_RELU6_FP16_comp[];
 extern unsigned int glsl_convolutionDepthwise_RELU6_FP16_comp_len;
+extern const unsigned char glsl_sparse_attention_comp[];
+extern unsigned int glsl_sparse_attention_comp_len;
+extern const unsigned char glsl_sparse_attention_FP16_comp[];
+extern unsigned int glsl_sparse_attention_FP16_comp_len;
 extern const unsigned char glsl_gridSampleBilinear_comp[];
 extern unsigned int glsl_gridSampleBilinear_comp_len;
 extern const unsigned char glsl_gridSampleBilinear_PAD_MODE_ZEROS_comp[];
@@ -266,12 +258,16 @@ extern const unsigned char glsl_convolution_RELU_FP16_comp[];
 extern unsigned int glsl_convolution_RELU_FP16_comp_len;
 extern const unsigned char glsl_convolution_RELU6_FP16_comp[];
 extern unsigned int glsl_convolution_RELU6_FP16_comp_len;
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+extern const unsigned char glsl_indexed_linear_gemv_comp[];
+extern unsigned int glsl_indexed_linear_gemv_comp_len;
+#endif
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+extern const unsigned char glsl_indexed_linear_gemv_FP16_comp[];
+extern unsigned int glsl_indexed_linear_gemv_FP16_comp_len;
+#endif
 extern const unsigned char glsl_dynamic_w8a8_coop_gemm_comp[];
 extern unsigned int glsl_dynamic_w8a8_coop_gemm_comp_len;
-extern const unsigned char glsl_dynamic_w8a8_coop_gemm_fused_comp[];
-extern unsigned int glsl_dynamic_w8a8_coop_gemm_fused_comp_len;
-extern const unsigned char glsl_dynamic_w8a8_coop_gemm_fused_FP16_comp[];
-extern unsigned int glsl_dynamic_w8a8_coop_gemm_fused_FP16_comp_len;
 extern const unsigned char glsl_attention_prefill_kblock_qk_comp[];
 extern unsigned int glsl_attention_prefill_kblock_qk_comp_len;
 extern const unsigned char glsl_attention_prefill_kblock_qk_FP16_comp[];
@@ -280,12 +276,20 @@ extern const unsigned char glsl_attention_prefill_kblock_qkv_acc_comp[];
 extern unsigned int glsl_attention_prefill_kblock_qkv_acc_comp_len;
 extern const unsigned char glsl_attention_prefill_kblock_qkv_acc_FP16_comp[];
 extern unsigned int glsl_attention_prefill_kblock_qkv_acc_FP16_comp_len;
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+extern const unsigned char glsl_indexed_linear_route_comp[];
+extern unsigned int glsl_indexed_linear_route_comp_len;
+#endif
 extern const unsigned char glsl_linear_attn_conv_state_update_comp[];
 extern unsigned int glsl_linear_attn_conv_state_update_comp_len;
 extern const unsigned char glsl_linear_attn_conv_state_update_FP16_comp[];
 extern unsigned int glsl_linear_attn_conv_state_update_FP16_comp_len;
 extern const unsigned char glsl_dynamic_quant_reduce_sum_comp[];
 extern unsigned int glsl_dynamic_quant_reduce_sum_comp_len;
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+extern const unsigned char glsl_hyper_connection_FP16_comp[];
+extern unsigned int glsl_hyper_connection_FP16_comp_len;
+#endif
 extern const unsigned char glsl_linear_attn_gated_delta_rule_decode_comp[];
 extern unsigned int glsl_linear_attn_gated_delta_rule_decode_comp_len;
 extern const unsigned char glsl_linear_attn_gated_delta_rule_decode_FP16_comp[];
@@ -538,6 +542,14 @@ extern const unsigned char glsl_resizeBilinear_comp[];
 extern unsigned int glsl_resizeBilinear_comp_len;
 extern const unsigned char glsl_resizeBilinear_FP16_comp[];
 extern unsigned int glsl_resizeBilinear_FP16_comp_len;
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+extern const unsigned char glsl_indexed_linear_gemm_comp[];
+extern unsigned int glsl_indexed_linear_gemm_comp_len;
+#endif
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+extern const unsigned char glsl_indexed_linear_gemm_FP16_comp[];
+extern unsigned int glsl_indexed_linear_gemm_FP16_comp_len;
+#endif
 extern const unsigned char glsl_cast_int_bool_comp[];
 extern unsigned int glsl_cast_int_bool_comp_len;
 extern const unsigned char glsl_nchwTonc4hw4_comp[];
@@ -556,6 +568,10 @@ extern const unsigned char glsl_rope_comp[];
 extern unsigned int glsl_rope_comp_len;
 extern const unsigned char glsl_rope_FP16_comp[];
 extern unsigned int glsl_rope_FP16_comp_len;
+extern const unsigned char glsl_sparse_attention_indexer_comp[];
+extern unsigned int glsl_sparse_attention_indexer_comp_len;
+extern const unsigned char glsl_sparse_attention_indexer_FP16_comp[];
+extern unsigned int glsl_sparse_attention_indexer_FP16_comp_len;
 extern const unsigned char glsl_C4_to_COOP_comp[];
 extern unsigned int glsl_C4_to_COOP_comp_len;
 extern const unsigned char glsl_C4_to_COOP_FP16_comp[];
@@ -564,6 +580,10 @@ extern const unsigned char glsl_dynamic_w8a8_dequant_correction_comp[];
 extern unsigned int glsl_dynamic_w8a8_dequant_correction_comp_len;
 extern const unsigned char glsl_dynamic_w8a8_dequant_correction_FP16_comp[];
 extern unsigned int glsl_dynamic_w8a8_dequant_correction_FP16_comp_len;
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+extern const unsigned char glsl_hyper_connection_comp[];
+extern unsigned int glsl_hyper_connection_comp_len;
+#endif
 extern const unsigned char glsl_matmulunit_comp[];
 extern unsigned int glsl_matmulunit_comp_len;
 extern const unsigned char glsl_matmulunit_FP16_comp[];
@@ -660,6 +680,10 @@ extern const unsigned char glsl_convolutionint8_RELU_FP16_comp[];
 extern unsigned int glsl_convolutionint8_RELU_FP16_comp_len;
 extern const unsigned char glsl_convolutionint8_RELU6_FP16_comp[];
 extern unsigned int glsl_convolutionint8_RELU6_FP16_comp_len;
+extern const unsigned char glsl_COOP_to_C4_comp[];
+extern unsigned int glsl_COOP_to_C4_comp_len;
+extern const unsigned char glsl_COOP_to_C4_FP16_comp[];
+extern unsigned int glsl_COOP_to_C4_FP16_comp_len;
 extern const unsigned char glsl_attention_prefill_kblock_init_state_comp[];
 extern unsigned int glsl_attention_prefill_kblock_init_state_comp_len;
 extern const unsigned char glsl_attention_prefill_kblock_init_state_FP16_comp[];
@@ -668,6 +692,10 @@ extern const unsigned char glsl_onehot_comp[];
 extern unsigned int glsl_onehot_comp_len;
 extern const unsigned char glsl_onehot_FP16_comp[];
 extern unsigned int glsl_onehot_FP16_comp_len;
+extern const unsigned char glsl_dynamic_w8a8_coop_gemm_fused_comp[];
+extern unsigned int glsl_dynamic_w8a8_coop_gemm_fused_comp_len;
+extern const unsigned char glsl_dynamic_w8a8_coop_gemm_fused_FP16_comp[];
+extern unsigned int glsl_dynamic_w8a8_coop_gemm_fused_FP16_comp_len;
 extern const unsigned char glsl_conv1x1_int8_weight_sumK_comp[];
 extern unsigned int glsl_conv1x1_int8_weight_sumK_comp_len;
 extern const unsigned char glsl_linear_attn_short_conv_comp[];
@@ -682,6 +710,10 @@ extern const unsigned char glsl_linear_attn_gated_delta_rule_decode_nosubgroup_c
 extern unsigned int glsl_linear_attn_gated_delta_rule_decode_nosubgroup_comp_len;
 extern const unsigned char glsl_linear_attn_gated_delta_rule_decode_nosubgroup_FP16_comp[];
 extern unsigned int glsl_linear_attn_gated_delta_rule_decode_nosubgroup_FP16_comp_len;
+extern const unsigned char glsl_matmul_coop_rm_comp[];
+extern unsigned int glsl_matmul_coop_rm_comp_len;
+extern const unsigned char glsl_matmul_coop_rm_FP16_comp[];
+extern unsigned int glsl_matmul_coop_rm_FP16_comp_len;
 extern const unsigned char glsl_binary_blit_comp[];
 extern unsigned int glsl_binary_blit_comp_len;
 extern const unsigned char glsl_binary_blit_ADD_comp[];
@@ -888,19 +920,4 @@ extern const unsigned char glsl_dynamic_quant_reduce_minmax_comp[];
 extern unsigned int glsl_dynamic_quant_reduce_minmax_comp_len;
 extern const unsigned char glsl_dynamic_quant_reduce_minmax_FP16_comp[];
 extern unsigned int glsl_dynamic_quant_reduce_minmax_FP16_comp_len;
-extern const unsigned char glsl_matmul_coop_rm_comp[];
-extern unsigned int glsl_matmul_coop_rm_comp_len;
-extern const unsigned char glsl_matmul_coop_rm_FP16_comp[];
-extern unsigned int glsl_matmul_coop_rm_FP16_comp_len;
-extern const unsigned char glsl_COOP_to_C4_comp[];
-extern unsigned int glsl_COOP_to_C4_comp_len;
-extern const unsigned char glsl_COOP_to_C4_FP16_comp[];
-extern unsigned int glsl_COOP_to_C4_FP16_comp_len;
-
-#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
-extern const unsigned char glsl_indexed_linear_rw_reduce_comp[];
-extern unsigned int glsl_indexed_linear_rw_reduce_comp_len;
-extern const unsigned char glsl_indexed_linear_rw_reduce_FP16_comp[];
-extern unsigned int glsl_indexed_linear_rw_reduce_FP16_comp_len;
-#endif
 #endif

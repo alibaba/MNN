@@ -35,6 +35,22 @@ res->mRelatedFunctions = &(res->functions()->int8MatmulRelatedFunctions);
 
 **所以：改了基表不等于改了 Executor 实际用的表。** 三层里任何一层漏改，行为就分叉。
 
+### 1.1 算子层与底层 kernel 的隔离规范（强制）
+
+新增需要 SIMD / 汇编 / 精度特化的底层计算函数时，**禁止**把带 `#ifdef __aarch64__` / `MNN_USE_NEON` / `MNN_USE_SSE` / `__AVX*` / `__fp16` 的函数直接写在 `source/backend/cpu/CPU*.cpp` 算子文件中，必须按以下四步走函数表分派：
+
+1. **声明函数指针**：在 `CoreFunctions`（`source/backend/cpu/compute/CommonOptFunction.h`）或 `CoreInt8Functions`（`source/backend/cpu/compute/Int8FunctionsOpt.h`）中新增函数指针成员，**必须在声明处初始化 `= nullptr`**；跨精度共享缓冲区参数用 `void*` / `const void*` 传底层存储，避免算子层出现 `__fp16` 等架构类型。若函数仅在特定可选宏（如 `MNN_SUPPORT_TRANSFORMER_FUSE`、`MNN_LOW_MEMORY`）下使用，**声明与实现、赋值均需加同一宏保护，并尽量集中放进同一个 `#ifdef ... #endif` 块**，避免零散写多段重复宏。
+2. **基表实现与赋值**：在 `CommonOptFunction.cpp`（或 `Int8FunctionsOpt.cpp`）提供通用 C++ fallback 及默认架构优化实现（或链接对应 `.S` 汇编符号），并在 `MNNCoreFunctionInit()` / `MNNCoreInt8FunctionInit()` 中赋值（可选特性用对应宏如 `#ifdef MNN_SUPPORT_TRANSFORMER_FUSE` / `#ifdef MNN_LOW_MEMORY` 包裹以控制包大小）。
+3. **二级表同步**：
+   - `source/backend/arm82/Arm82Functions.cpp`（逐字段构造！）：实现 FP16 版本（含 AArch64 NEON / `.S` 与非 AArch64 fallback）并在 `Arm82Functions::init()` 中赋值。
+   - `source/backend/cpu/x86_x64/`（`AVX2Functions.cpp` / `avx/` / `avx512/`）与 `source/backend/cpu/riscv/`：默认继承基表；有 AVX2/AVX512/RVV 优化时在各自 `init()` 中覆写。
+   - `source/backend/cpu/bf16/BF16Functions.cpp`：核对继承后的指针与物理元素宽度是否一致；若不兼容需覆写或显式置 `nullptr`。
+4. **算子层统一调用**：在 `CPUXxx.cpp` 中仅通过 `static_cast<CPUBackend*>(backend())->functions()->MNNXxx(...)` 或 `int8Functions()->MNNXxx(...)` 调用，算子文件本身保持 100% 架构无关。
+
+标准范例：
+- 浮点 / FP16 算子底层函数：`MNNAttenPackAndScaleSingleHead`、`MNNSparseAttnDot` / `MNNSparseAttnDot4`
+- Int8 / 低 bit 量化与多 ISA 汇编函数：`MNNGemmInt8AddBiasScale_w4_Unit_FP16`
+
 ---
 
 ## 二、构建门 vs 运行门：两个独立维度
@@ -83,7 +99,7 @@ gInstance = new CoreFunctions;
 *gInstance = *MNNGetCoreFunctions();
 ```
 
-这个写法的性质：**基表新增字段自动继承**。你往 `CoreFunctions` 加一个新字段并在基表里赋值，AVX2 / BF16 侧无需改动就能拿到，最坏情况是「用了通用实现，慢但对」。
+这个写法会自动继承基表新增的字段。继承前要核对函数指针约定的物理存储格式。接受原始张量缓冲区的 FP32 实现若被 BF16 表继承，会按错误的元素宽度访问数据。二级表需要覆盖该入口，或置空并由 Executor 选用对应精度的实现。
 
 ### 3.2 唯一例外：`Arm82Functions` 是逐字段赋值
 

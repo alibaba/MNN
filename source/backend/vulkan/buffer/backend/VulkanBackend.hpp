@@ -11,13 +11,6 @@
 
 #define MNN_OP_SUPPORT_LOG
 
-#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
-// The buffer variant compiles VulkanFusedProj. VulkanRuntime.cpp is shared
-// with the image variant and keys STATUS_SUPPORT_FUSED_PROJ off this define
-// (the image variant's VulkanBackend.hpp does not define it).
-#define MNN_VULKAN_SUPPORT_FUSED_PROJ 1
-#endif
-
 #include <map>
 #include <vector>
 #include <MNN/ErrorCode.hpp>
@@ -48,6 +41,7 @@ namespace MNN {
 
 namespace MNN {
 class VulkanBasicExecution;
+class VulkanBasicExecutionInDirect;
 typedef std::tuple<VkBuffer, VkDeviceSize, VkDeviceSize> VULKAN_TENSOR;
 class VulkanBackend : public Backend {
 public:
@@ -65,6 +59,7 @@ public:
     virtual void onResizeBegin() override;
     virtual void onReallocResizeBegin() override;
     virtual ErrorCode onResizeEnd() override;
+    ErrorCode onResizeEnd(const std::vector<Command*>& commands) override;
     virtual void onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTensor) const override;
     virtual const Runtime* getRuntime() override {
         return mRuntime;
@@ -80,6 +75,16 @@ public:
     const VulkanCommandPool& getPool() const {
         return (* mRuntime->mCmdPool);
     }
+    // Persistent state buffers hold references to the pool and its device.
+    std::shared_ptr<void> stateOwner() const {
+        struct Owner {
+            std::shared_ptr<VulkanInstance> instance;
+            std::shared_ptr<VulkanDevice> device;
+            std::shared_ptr<VulkanMemoryPool> pool;
+        };
+        return std::shared_ptr<Owner>(new Owner{mRuntime->mInstance, mRuntime->mDevice, mRuntime->mMemoryPool});
+    }
+
     const VulkanMemoryPool& getMemoryPool() const {
         return (* mRuntime->mMemoryPool);
     }
@@ -110,8 +115,7 @@ public:
     static Creator* getCreator(OpType t);
 
     void pushCommand(VkCommandBuffer buffer) const;
-    std::shared_ptr<VulkanCommandPool::Buffer> acquireIndirectSegmentForRecord();
-    void finishIndirectRecordedOp();
+    void deferRecording(VulkanBasicExecutionInDirect* op) { mPendingOps.push_back(op); }
 
     inline VulkanRuntime::GPUType gpuType() const {
         return mRuntime->mGpuType;
@@ -152,16 +156,14 @@ public:
 private:
     void _finish() const;
     void _requireHostBuffer(size_t size) const;
-    void _resetIndirectSegments();
-    void _sealIndirectSegment();
+    ErrorCode _recordSegments(const std::vector<Command*>& commands);
     mutable std::shared_ptr<VulkanBuffer> mHostBuffer;
 
     std::shared_ptr<VulkanCommandPool::Buffer> mCmdBufferForCopy;
     BufferAllocator* mCurrentDynamicBufferPool = nullptr;
     std::vector<std::shared_ptr<BufferAllocator>> mDynamicBufferPool;
-    std::vector<std::shared_ptr<VulkanCommandPool::Buffer>> mIndirectSegments;
-    std::shared_ptr<VulkanCommandPool::Buffer> mCurrentIndirectSegment;
-    int mCurrentIndirectSegmentOpCount = 0;
+    std::vector<VulkanBasicExecutionInDirect*> mPendingOps;
+    std::shared_ptr<BufferAllocator> mWorkspace[2];
 
     mutable std::vector<VkCommandBuffer> mCmdBuffers;
     mutable std::shared_ptr<VulkanFence> mFence;

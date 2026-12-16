@@ -99,6 +99,17 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
     if (!mValid) {
         return NOT_SUPPORT;
     }
+    auto preStatus = this->onBeforeExecute(inputs, outputs);
+    if (preStatus != NO_ERROR) {
+        return preStatus;
+    }
+    auto finish = [&](ErrorCode code) {
+        this->onAfterExecute(inputs, outputs, code);
+        return code;
+    };
+    if (backend->runtime()->runFailed()) {
+        return finish(NO_EXECUTION);
+    }
     mEncodeStatus = NO_ERROR;
 #ifdef MNN_SESSION_CPU_TRACE
     auto t0 = std::chrono::steady_clock::now();
@@ -130,7 +141,7 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
                 }
             } else {
                 if (backend->runtime()->runFailed()) {
-                    return NO_EXECUTION;
+                    return finish(NO_EXECUTION);
                 }
                 // Stale recording (address moved or dynamic hook bailed):
                 // drop it and re-observe; the normal encode below re-arms.
@@ -168,7 +179,7 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
                     mReplayState  = 0;
                     mReplayStable = 0;
                     mReplayEvents.clear();
-                    return NO_EXECUTION;
+                    return finish(NO_EXECUTION);
                 }
                 if (proxy.failed) {
                     mReplayState = -1; // unrecordable encode: stay on normal path
@@ -190,13 +201,13 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
         this->onEncode(inputs, outputs, encoder);
     }
     if (backend->runtime()->runFailed()) {
-        return NO_EXECUTION;
+        return finish(NO_EXECUTION);
     }
     if (mEncodeStatus != NO_ERROR) {
         mReplayEvents.clear();
         mReplayState = 0;
         mReplayStable = 0;
-        return mEncodeStatus;
+        return finish(mEncodeStatus);
     }
 #if MNN_METAL_OP_PROFILE
     // counter mode: per-op encoder boundary (cheap, same command buffer)
@@ -220,7 +231,7 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
 #endif
     }
 
-    return NO_ERROR;
+    return finish(NO_ERROR);
     }
 }
 

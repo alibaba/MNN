@@ -660,6 +660,8 @@ static void _SetTensorBackend(Schedule::PipelineInfo& mInfo, bool ownInputs) {
     }
 
     // Set Tensor's Backend
+    const auto primaryBackend = mInfo.first.cache.first.get();
+    bool hasFallback = false;
     for (auto& info : mInfo.second) {
         if (info.type == Schedule::CONSTANT) {
             continue;
@@ -672,6 +674,7 @@ static void _SetTensorBackend(Schedule::PipelineInfo& mInfo, bool ownInputs) {
                 continue;
             }
             auto curBackend = iter.execution->backend();
+            hasFallback |= curBackend != primaryBackend;
             if (ownInputs) {
                 for (auto t : iter.inputs) {
                     auto des = TensorUtils::getDescribeOrigin(t);
@@ -687,6 +690,9 @@ static void _SetTensorBackend(Schedule::PipelineInfo& mInfo, bool ownInputs) {
                 }
             }
         }
+    }
+    if (hasFallback) {
+        primaryBackend->onFallback();
     }
 }
 static void _makeCopyOp(std::shared_ptr<BufferStorage>& copyOp) {

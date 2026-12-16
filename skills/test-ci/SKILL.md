@@ -23,6 +23,21 @@ The two tracks are independent: Android/host regression testing goes through
 | [`docs/testing.md`](../../docs/testing.md) | 中文测试文档：阶段说明、字段表、新增算子测试流程。 |
 
 
+## iOS podspec
+
+Before submitting changes to iOS SDK files or dependencies, check the **whole diff against the target branch**. Include Core, shape, geometry, CPU, ARM82 assembly, Metal, shader headers, Express, and LLM runtime changes. Test-only files and backends excluded from the iOS target do not belong in the Pod.
+
+1. For each added, moved, renamed, or deleted file, verify the intended iOS CMake target and the corresponding `s.source_files` or ARM82 subspec. Check `s.requires_arc` for Objective-C++ files. Follow registration references to their implementations and check feature guards, headers, and system frameworks. A file missing from both CMake and the Pod will pass a generator comparison.
+2. On macOS with Xcode, run the following from the repository root. Preserve the existing Pod version for source-only changes. For a planned version update, use the intended release version instead. The script recreates `build_podspec_gen/` and temporarily rewrites the spec even in check mode, so preserve any local edits first.
+
+   ```bash
+   version=$(awk -F'"' '/s[.]version[[:space:]]*=/ {print $2; exit}' MNN.podspec)
+   test -n "$version" && ./tools/script/generate_podspec.sh --check --version "$version"
+   ```
+
+3. If the lists differ, inspect the diff and fix target membership or [the generator](../../cmake/generate_podspec.cmake) as needed. Run `./tools/script/generate_podspec.sh --version "$version"`, review the full `MNN.podspec` diff, repeat the check, and include the generated spec in the same change. Avoid hand-editing the generated list.
+4. For changes affecting compilation or linkage, run `pod lib lint MNN.podspec --allow-warnings --verbose` or build and link an iOS target using the Pod's source lists, defines, and frameworks. A host build or syntax check alone cannot detect missing Pod implementations. Report any checks skipped and why.
+
 ## Quick start
 
 ```bash

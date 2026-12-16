@@ -15,6 +15,8 @@ public:
     virtual ~VulkanConv1x1General();
     virtual ErrorCode onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                const VulkanCommandPool::Buffer* cmdBuffer) override;
+    ErrorCode onEncodeSlice(const Tensor* input, const Tensor* output,
+                            const VulkanCommandPool::Buffer* cmdBuffer, int channelOffset);
     virtual bool onClone(Backend* bn, const Op* op, VulkanBasicExecution** dst) override;
 
 private:

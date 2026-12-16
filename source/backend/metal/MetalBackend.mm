@@ -194,6 +194,7 @@ static constexpr int kProfileSampleBufferCapacity = 1024;  // 512 encoders per c
 } // namespace
 #endif
 
+
 namespace MNN {
 
 #if MNN_METAL_OP_PROFILE
@@ -967,6 +968,78 @@ kernel void main0(const device IType *in [[buffer(0)]], device OType *out [[buff
         out[int(gid)] = (OType)in[int(gid)];
     }
 })metal");
+
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+static inline MNN_METAL_SHADER(gSparseCacheUtilities, R"metal(
+#include <metal_stdlib>
+using namespace metal;
+
+struct SparseMaskParams {
+    int total, retained, queryOffset, maskStride, maskGap, maskMode;
+};
+
+kernel void sparse_copy(const device ftype* source [[buffer(0)]], device ftype* destination [[buffer(1)]],
+                     constant int4& offsets [[buffer(2)]], uint element [[thread_position_in_grid]]) {
+    if (element < uint(offsets.z)) {
+        destination[size_t(offsets.y) + element] = source[size_t(offsets.x) + element];
+    }
+}
+
+kernel void sparse_visible(const device masktype* mask [[buffer(0)]], device int* visible [[buffer(1)]],
+                        device int* counts [[buffer(2)]], constant SparseMaskParams& params [[buffer(3)]],
+                        uint query [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const int absoluteQuery = params.queryOffset + query;
+    int count = 0;
+    bool invalid = false;
+    for (int begin = 0; begin < params.total; begin += 32) {
+        const int token = begin + lane;
+        bool keep = false;
+        if (token < params.total) {
+            if (params.maskMode == 1) {
+                keep = token <= params.retained + absoluteQuery;
+            } else if (params.maskMode == 2 || token < params.maskGap) {
+                keep = true;
+            } else {
+                const size_t off = size_t(absoluteQuery) * params.maskStride + (token - params.maskGap);
+#if INTEGER_MASK
+                keep = mask[off] != 0;
+#else
+                keep = mask[off] == masktype(0);
+#endif
+            }
+        }
+        invalid = invalid || simd_any(keep && token > params.retained + absoluteQuery);
+        const int offset = simd_prefix_exclusive_sum(int(keep));
+        if (keep) {
+            visible[size_t(query) * params.total + count + offset] = token;
+        }
+        count += simd_sum(int(keep));
+    }
+    if (lane == 0) {
+        counts[query] = invalid || count == 0 ? 0 : count;
+    }
+}
+
+)metal");
+
+id<MTLComputePipelineState> MetalBackend::sparseCacheUtilityPipeline(const char* name, bool integerMask) const {
+    const char* scalar = useFp16InsteadFp32() ? "half" : "float";
+    const char* maskType = integerMask ? "int" : scalar;
+    const std::vector<std::string> keys = {name, scalar, maskType};
+    auto pipeline = mRuntime->findPipeline(keys);
+    if (pipeline == nil && !mRuntime->pipelineCompileFailed(keys)) {
+        auto options = [[MTLCompileOptions alloc] init];
+        options.preprocessorMacros = @{
+            @"ftype" : @(scalar),
+            @"masktype" : @(maskType),
+            @"INTEGER_MASK" : @(integerMask ? 1 : 0)
+        };
+        pipeline = makeComputePipelineWithSourceOption(gSparseCacheUtilities(), name, options);
+        mRuntime->insertPipeline(keys, pipeline);
+    }
+    return pipeline;
+}
+#endif
 
 void MetalBackend::onResizeBegin() {    
     // Abort last inference task if needed
@@ -2068,6 +2141,7 @@ public:
         delete mem;
     }
 };
+
 Backend* MetalRuntime::onCreate(const BackendConfig* config, Backend* origin) const {
     if (hint().weightMemoryPath.size() > 0 && mStaticAllocatorMMap.get() == nullptr) {
         // Only support set weightmap dir once

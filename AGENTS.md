@@ -53,6 +53,9 @@ MNN supports end-to-end LLM export and inference:
 
 ## Coding Style
 
+- **Branches**: Always enclose the body of every `if`, `else if`, and `else` in braces, even for a single statement such as `return`, `break`, or `continue`. This applies to C-family code and shaders, including embedded shader source.
+- **File headers**: Give new hand-written source files the standard header of the surrounding module with the correct filename, project, creation date, and copyright. Preserve shebangs and use the language's comment syntax. Update generated files through their generators.
+
 - **C++**: Google Style variant, see `.clang-format`. 4-space indent, 120-char line width, attached braces. Class names `PascalCase`, functions `camelCase`, member variables `mCamelCase`. RTTI and exceptions disabled (`-fno-rtti -fno-exceptions`). Default standard: C++11.
 - **Python**: Standard Python conventions
 - **Formatting**: `clang-format -i -style=file <file>`
@@ -61,6 +64,8 @@ MNN supports end-to-end LLM export and inference:
 > ⚠️ **C++ namespace-scope objects must not require dynamic initialization.** This applies to headers as well. Dynamic initialization adds startup overhead and can fail packaging checks. Use `constexpr` or statically initialized POD constants, lazy function-local statics, or construct objects on demand.
 
 ## Build & Test
+
+When adding, removing, renaming, or moving iOS SDK sources or changing target membership, build flags, or framework dependencies, run the [iOS podspec check](skills/test-ci/SKILL.md#ios-podspec) before finishing. Include any required `MNN.podspec` updates in the same change.
 
 > **Build and run test binaries within the current working directory.** Prefer its `build/` subdirectory for build outputs. Run each binary from its build output directory. Never run test binaries from `/tmp`, `/private/tmp`, or other temporary directories, including their subdirectories.
 

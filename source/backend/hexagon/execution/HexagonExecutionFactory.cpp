@@ -27,8 +27,42 @@
 #include "HexagonFusedLinear.hpp"
 #include "HexagonLinearAttention.hpp"
 #include "core/Macro.h"
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+#include "HexagonBackend.hpp"
+#include "HexagonRuntime.hpp"
+#include "core/AttentionCommon.hpp"
+#include "htp_command.h"
+#endif
 
 namespace MNN {
+
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+class HexagonHyperConnection : public HexagonExecution {
+public:
+    HexagonHyperConnection(Backend* backend, const HyperConnectionConfig& config)
+        : HexagonExecution(backend), mConfig(config) {}
+
+    ErrorCode onBuildCmd(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                         std::vector<HexagonCommand>& dst) override {
+        DSPHyperConnectionParam p = {mConfig.phase, inputs[0]->length(0) * inputs[0]->length(1),
+            mConfig.streams, mConfig.hiddenSize, mConfig.rank, mConfig.hasInject, mConfig.epsilon};
+        std::vector<std::pair<int, int>> src(inputs.size()), dest(outputs.size());
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            src[i] = HexagonBackend::getDevicePtr(inputs[i]);
+        }
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            dest[i] = HexagonBackend::getDevicePtr(outputs[i]);
+        }
+        dst.emplace_back();
+        dst.back().build(static_cast<HexagonBackend*>(backend()), DSP_OP_HYPER_CONNECTION,
+                         &p, sizeof(p), src, dest, inputs, outputs);
+        return NO_ERROR;
+    }
+
+private:
+    HyperConnectionConfig mConfig;
+};
+#endif
 
 static void logUnsupportedOp(const Op* op, const std::vector<Tensor*>& inputs,
                              const std::vector<Tensor*>& outputs) {
@@ -124,9 +158,13 @@ Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tenso
             break;
         case OpType_RoPE:
             return HexagonRoPE::create(backend, op);
-        case OpType_Attention:
-            execution = HexagonAttention::create(backend, op, inputs, outputs);
+        case OpType_Attention: {
+            auto param = op->main_as_AttentionParam();
+            if (param && !param->has_token_indices()) {
+                execution = HexagonAttention::create(backend, op, inputs, outputs);
+            }
             break;
+        }
         case OpType_Select:
             execution = HexagonSelect::create(backend, op);
             break;
@@ -140,6 +178,15 @@ Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tenso
             execution = HexagonLSTM::create(backend, op, inputs, outputs);
             break;
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+        case OpType_HyperConnection: {
+            auto runtime = static_cast<const HexagonRuntime*>(backend->getRuntime());
+            HyperConnectionConfig config;
+            if ((runtime->info().capabilities & DSP_CAP_HYPER_CONNECTION) &&
+                validateHyperConnection(op, inputs, outputs, &config)) {
+                execution = new HexagonHyperConnection(backend, config);
+            }
+            break;
+        }
         case OpType_FusedLinear:
             execution = HexagonFusedLinear::create(backend, op, inputs, outputs);
             break;

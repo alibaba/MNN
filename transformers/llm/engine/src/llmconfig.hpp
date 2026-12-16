@@ -97,6 +97,8 @@ public:
         result.path = path;
         return result;
     }
+    // Path of a model file named in the config, like embedding_file() but for names only known at runtime.
+    std::string modelFile(const std::string& name) const { return base_dir_ + name; }
 
     Express::Module* loadModule(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs,
                                 const std::string& path,
@@ -293,6 +295,12 @@ public:
     // Fixed-length generation for benchmarks; normal responses still stop at EOS.
     bool ignore_eos() const {
         return config_.value("ignore_eos", false);
+    }
+
+    int attention_mode() const {
+        const int mode = config_.value("attention_mode", config_.value("quant_qkv", 8));
+        // Reused KV supports quantizing keys only in the legacy int8 flash mode.
+        return reuse_kv() && mode == 10 ? 9 : mode;
     }
 
     bool reuse_kv() const {
@@ -580,14 +588,6 @@ public:
 
     std::string attention_mask() const {
         return config_.value("attention_mask", "int");
-    }
-
-    std::string attention_type() const {
-        return config_.value("attention_type", "full");
-    }
-
-    int sliding_window() const {
-        return config_.value("sliding_window", 0);
     }
 
     bool attention_fused() const {

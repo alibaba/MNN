@@ -228,7 +228,20 @@ ErrorCode HexagonBinary::onBuildCmd(const std::vector<Tensor*>& inputs, const st
     int32_t in0Strides[8] = {0};
     int32_t in1Strides[8] = {0};
     int32_t broadcastDims = 0;
-    if (!((mIn0Size == mOutSize || mIn0Size == 1) && (mIn1Size == mOutSize || mIn1Size == 1))) {
+    if (input0 == output && output->dimensions() == 4 && input1->dimensions() == 4 &&
+        TensorUtils::getDescribe(output)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 &&
+        TensorUtils::getDescribe(input1)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 &&
+        output->batch() > 0 && output->batch() == input1->batch() && input1->channel() == 1 &&
+        output->width() == 1 && output->height() == 1 && input1->width() == 1 && input1->height() == 1) {
+        // FusedLinear scales the packed projection in place, one scalar per row.
+        broadcastDims = 3;
+        outDims[0] = mOutSize / mIn1Size;
+        outDims[1] = output->batch();
+        outDims[2] = mIn1Size / outDims[1];
+        in0Strides[0] = mIn1Size;
+        in0Strides[1] = in1Strides[1] = outDims[2];
+        in0Strides[2] = 1;
+    } else if (!((mIn0Size == mOutSize || mIn0Size == 1) && (mIn1Size == mOutSize || mIn1Size == 1))) {
         if (!_buildBroadcastShape(input0, input1, output, outDims, in0Strides, in1Strides, &broadcastDims)) {
             return NOT_SUPPORT;
         }

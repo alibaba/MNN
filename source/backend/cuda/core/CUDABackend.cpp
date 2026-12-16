@@ -32,11 +32,13 @@
 #include "execution/FuseExecutionV2.hpp"
 // #define MNN_CUDA_COPY_DEBUG
 
+
 namespace MNN {
 namespace CUDA {
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 void registerCUDAIndexedLinear();
+void registerCUDAHyperConnection();
 #endif
 
 std::map<OpType, CUDABackend::Creator*>* gCreator() {
@@ -325,8 +327,6 @@ bool CUDARuntimeWrapper::onSetCache(const void* buffer, size_t size) {//set Cach
 int CUDARuntimeWrapper::onGetRuntimeStatus(RuntimeStatus statusEnum) const {
     switch (statusEnum) {
         case STATUS_SUPPORT_FUSED_PROJ:
-            // FusedProjExecution (composite) is compiled with the transformer
-            // fuse ops; without it the geometry must keep decomposing the op.
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
             return 1;
 #else
@@ -337,6 +337,7 @@ int CUDARuntimeWrapper::onGetRuntimeStatus(RuntimeStatus statusEnum) const {
     }
     return 0;
 }
+
 
 Backend* CUDARuntimeWrapper::onCreate(const BackendConfig* config, Backend* origin) const {
 #ifdef LOG_VERBOSE
@@ -376,6 +377,7 @@ CUDABackend::CUDABackend(const Runtime* runtime,
     : Backend(MNN_FORWARD_CUDA) {
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
     registerCUDAIndexedLinear();
+    registerCUDAHyperConnection();
 #endif
 #ifdef LOG_VERBOSE
         MNN_PRINT("cuda backend create\n");

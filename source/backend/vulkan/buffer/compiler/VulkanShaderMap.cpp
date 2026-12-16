@@ -4,6 +4,10 @@
 namespace MNN {
 void VulkanShaderMap::init() {
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+mMaps.insert(std::make_pair("glsl_hyper_connection_comp", std::make_pair(glsl_hyper_connection_comp,glsl_hyper_connection_comp_len)));
+mMaps.insert(std::make_pair("glsl_hyper_connection_FP16_comp", std::make_pair(glsl_hyper_connection_FP16_comp,glsl_hyper_connection_FP16_comp_len)));
+#endif
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 mMaps.insert(std::make_pair("glsl_indexed_linear_rw_reduce_comp", std::make_pair(glsl_indexed_linear_rw_reduce_comp, glsl_indexed_linear_rw_reduce_comp_len)));
 mMaps.insert(std::make_pair("glsl_indexed_linear_rw_reduce_FP16_comp", std::make_pair(glsl_indexed_linear_rw_reduce_FP16_comp, glsl_indexed_linear_rw_reduce_FP16_comp_len)));
 mMaps.insert(std::make_pair("glsl_indexed_linear_route_comp", std::make_pair(glsl_indexed_linear_route_comp,glsl_indexed_linear_route_comp_len)));
@@ -472,5 +476,9 @@ mMaps.insert(std::make_pair("glsl_matmul_coop_rm_comp", std::make_pair(glsl_matm
 mMaps.insert(std::make_pair("glsl_matmul_coop_rm_FP16_comp", std::make_pair(glsl_matmul_coop_rm_FP16_comp,glsl_matmul_coop_rm_FP16_comp_len)));
 mMaps.insert(std::make_pair("glsl_COOP_to_C4_comp", std::make_pair(glsl_COOP_to_C4_comp,glsl_COOP_to_C4_comp_len)));
 mMaps.insert(std::make_pair("glsl_COOP_to_C4_FP16_comp", std::make_pair(glsl_COOP_to_C4_FP16_comp,glsl_COOP_to_C4_FP16_comp_len)));
+mMaps.insert(std::make_pair("glsl_sparse_attention_indexer_comp", std::make_pair(glsl_sparse_attention_indexer_comp,glsl_sparse_attention_indexer_comp_len)));
+mMaps.insert(std::make_pair("glsl_sparse_attention_indexer_FP16_comp", std::make_pair(glsl_sparse_attention_indexer_FP16_comp,glsl_sparse_attention_indexer_FP16_comp_len)));
+mMaps.insert(std::make_pair("glsl_sparse_attention_comp", std::make_pair(glsl_sparse_attention_comp,glsl_sparse_attention_comp_len)));
+mMaps.insert(std::make_pair("glsl_sparse_attention_FP16_comp", std::make_pair(glsl_sparse_attention_FP16_comp,glsl_sparse_attention_FP16_comp_len)));
 }
 }

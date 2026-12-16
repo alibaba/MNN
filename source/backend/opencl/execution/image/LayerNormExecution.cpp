@@ -154,7 +154,14 @@ ErrorCode LayerNormExecution::onEncode(const std::vector<Tensor *> &inputs, cons
         buildOptions.emplace("-DGAMMA_BETA");
     }
     std::string kernelName;
-    if (inner_size == inputWidth && outter_size == inputBatch * inputHeight * inputChannels) {
+    if (inputs.size() == 2) {
+        kernelName = "projection_rmsnorm";
+        local_size = getLocalSize(UP_DIV(inputChannels, 4), std::min<uint32_t>(MaxLocalSize, 128));
+        buildOptions.emplace("-DLOCAL_SIZE=" + std::to_string(local_size));
+        unit.kernel = runtime->buildKernel("layernorm", kernelName, buildOptions, mOpenCLBackend->getPrecision());
+        OPENCL_CHECK_KERNEL(unit.kernel);
+        mGWS = {static_cast<uint32_t>(local_size), 1, static_cast<uint32_t>(inputBatch)};
+    } else if (inner_size == inputWidth && outter_size == inputBatch * inputHeight * inputChannels) {
         kernelName = "layernorm_w";
         local_size = getLocalSize(inputWidth, MaxLocalSize);
         buildOptions.emplace("-DLOCAL_SIZE=" + std::to_string(local_size));
@@ -191,6 +198,10 @@ ErrorCode LayerNormExecution::onEncode(const std::vector<Tensor *> &inputs, cons
     ret |= unit.kernel->get().setArg(idx++, mGWS[2]);
     ret |= unit.kernel->get().setArg(idx++, openCLImage(input));
     ret |= unit.kernel->get().setArg(idx++, openCLImage(output));
+    if (inputs.size() == 2) {
+        ret |= unit.kernel->get().setArg(idx++, openCLImage(inputs[1]));
+        ret |= unit.kernel->get().setArg(idx++, openCLImage(outputs[1]));
+    }
     ret |= unit.kernel->get().setArg(idx++, static_cast<int32_t>(inputWidth));
     ret |= unit.kernel->get().setArg(idx++, static_cast<int32_t>(inputHeight));
     ret |= unit.kernel->get().setArg(idx++, static_cast<int32_t>(inputChannels));

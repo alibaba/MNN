@@ -2,17 +2,13 @@
 //  FusedProjExecution.cu
 //  MNN
 //
-//  CUDA composite execution for the fused projection op (OpType_FusedLinear).
-//  Both flavours land here: act_silu_mul (gate/up, two convs joined by
-//  MUL_SILU) and QKV (three or four convs writing straight to the group
-//  outputs). The children are created through the regular per-op creators, so
-//  the arithmetic is identical to the geometry decomposition; the single
-//  in-order stream serializes their data dependencies.
+//  FusedLinear projections and epilogues run on a single in-order CUDA stream.
 //
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
 #include "FusedProjExecution.hpp"
+#include "Raster.cuh"
 #include "core/FusedProjCommon.hpp"
 #include "core/TensorUtils.hpp"
 #include <cstdlib>
@@ -238,8 +234,10 @@ ErrorCode FusedProjExecution::_resize(const std::vector<Tensor*>& inputs, const 
         projInput = mNormalized.get();
     }
     if (!mIsGateUp) {
+        mConvInput[0] = projInput;
         for (int i = 0; i < mNumConvs; ++i) {
-            auto err = mConvs[i]->onResize({projInput}, {outputs[i]});
+            mConvOutput[0] = outputs[i];
+            auto err = mConvs[i]->onResize(mConvInput, mConvOutput);
             if (err != NO_ERROR) {
                 return err;
             }
@@ -315,7 +313,7 @@ ErrorCode FusedProjExecution::onExecute(const std::vector<Tensor*>& inputs, cons
     }
     bool projsExecuted = false;
 #ifdef MNN_LOW_MEMORY
-    if (mCanGroup && mNumConvs >= 2 && mNumConvs <= 4 && !std::getenv("MNN_CUDA_DISABLE_FUSED_PROJ")) {
+    if (mCanGroup && mNumConvs >= 2 && mNumConvs <= 5 && !std::getenv("MNN_CUDA_DISABLE_FUSED_PROJ")) {
         if (mUseCachedQkv) {
             const uintptr_t src = projInput->deviceId();
             const size_t rowBytes = size_t(projInput->batch()) * sizeof(half);
@@ -360,7 +358,7 @@ ErrorCode FusedProjExecution::onExecute(const std::vector<Tensor*>& inputs, cons
                 }
             }
         }
-        ConvFpAIntBExecution::Int4Gemv args[4] = {};
+        ConvFpAIntBExecution::Int4Gemv args[5] = {};
         bool canGroup = true;
         auto* cudaBackend = static_cast<CUDABackend*>(backend());
         const bool fp16 = cudaBackend->useFp16();
@@ -408,6 +406,7 @@ ErrorCode FusedProjExecution::onExecute(const std::vector<Tensor*>& inputs, cons
 #endif
     if (!mIsGateUp) {
         if (projsExecuted) return NO_ERROR;
+        mConvInput[0] = projInput;
         for (int i = 0; i < mNumConvs; ++i) {
 #ifdef MNN_LOW_MEMORY
             const int rows = projInput->batch(), depth = projInput->channel();
@@ -431,10 +430,25 @@ ErrorCode FusedProjExecution::onExecute(const std::vector<Tensor*>& inputs, cons
                 }
             }
 #endif
-            auto err = mConvs[i]->onExecute({projInput}, {outputs[i]});
+            mConvOutput[0] = outputs[i];
+            auto err = mConvs[i]->onExecute(mConvInput, mConvOutput);
             if (err != NO_ERROR) {
                 return err;
             }
+        }
+        if (mParam->row_mul()) {
+            auto cuda = static_cast<CUDABackend*>(backend());
+            const int rows = outputs[0]->batch();
+            const int width = CUDABackend::realSize(outputs[0]) / rows;
+            const int size[] = {1, rows, width};
+            const int stride[] = {0, width, 1};
+            const int scaleStride[] = {0, int(CUDABackend::realSize(inputs[1]) / rows), 0};
+            auto output = reinterpret_cast<uint8_t*>(outputs[0]->deviceId());
+            auto scale = reinterpret_cast<const uint8_t*>(inputs[1]->deviceId());
+            auto type = outputs[0]->getType();
+            type.bits = cuda->getBytes(outputs[0]) * 8;
+            BinaryBlit(output, output, scale, size, stride, scaleStride, stride, type, cuda->getCUDARuntime(),
+                       BinaryOpOperation_MUL);
         }
         return NO_ERROR;
     }
@@ -462,9 +476,7 @@ class FusedProjCreator : public CUDABackend::Creator {
 public:
     virtual Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                 const MNN::Op* op, Backend* backend) const override {
-        // Must match GeometryFusedProj::_keepWhole exactly: an op the geometry
-        // keeps whole but this refuses would fail session creation.
-        if (!FusedProjCommon::compositeEnvelopeOk(op, inputs.size(), outputs.size())) {
+        if (!FusedProjCommon::validParams(op, inputs.size(), outputs.size())) {
             return nullptr;
         }
         auto exe = new FusedProjExecution(op, backend);

@@ -104,7 +104,7 @@ std::vector<VARP> EagleGeneration::eagleForward(Express::VARP input_embeds, VARP
 std::vector<VARP> EagleGeneration::eagleForward(const std::vector<int>& input_ids, VARP hidden_states, bool all_logits) {
     CHECK_LLM_RUNNING_RET(mContext, std::vector<VARP>());
     
-    auto input_embeds = mLlm->embedding(input_ids);
+    auto input_embeds = draftEmbedding(input_ids);
     if(input_embeds == nullptr) {
         return {};
     }
@@ -123,7 +123,7 @@ EagleGeneration::DraftInfo EagleGeneration::topkGenerate(const std::vector<int>&
 #endif
     int sampleToken = inputIds.back();
     if(inputEmbeds == nullptr) {
-        inputEmbeds = mLlm->embedding(inputIds);
+        inputEmbeds = draftEmbedding(inputIds);
         if(inputEmbeds == nullptr) {
             // Return empty DraftInfo - will cause generation to stop
             DraftInfo info;
@@ -153,7 +153,7 @@ EagleGeneration::DraftInfo EagleGeneration::topkGenerate(const std::vector<int>&
     inputHidden = MNN::Express::_Tile(lastHidden, _var<int>({1, mTopK, 1}, {3}));
     for (int d = 0; d < mDepth - 1; d++) {
         setPosition(seqLen + d);
-        inputEmbeds   = mLlm->embedding(tokenTree.getIds());
+        inputEmbeds   = draftEmbedding(tokenTree.getIds());
         if(inputEmbeds == nullptr) {
             // Return empty DraftInfo - will cause generation to stop
             DraftInfo info;
@@ -209,6 +209,24 @@ EagleGeneration::DraftInfo EagleGeneration::topkGenerate(const std::vector<int>&
 #endif
     int inputLen = output.draftTokens.size();
     DraftInfo info;
+    if (mLlm->mNgramEmbedding) {
+        // A causal convolution cannot consume siblings as adjacent tokens.
+        auto& paths = output.retrieveIndices;
+        if (!paths.empty()) {
+            auto path = std::max_element(paths.begin(), paths.end(), [](const std::vector<int>& a,
+                                                                       const std::vector<int>& b) {
+                return a.size() < b.size();
+            });
+            for (int index : *path) {
+                info.draftTokens.push_back(output.draftTokens[index]);
+            }
+        } else {
+            info.draftTokens.push_back(sampleToken);
+        }
+        info.retrieveIndices.emplace_back(info.draftTokens.size());
+        std::iota(info.retrieveIndices.front().begin(), info.retrieveIndices.front().end(), 0);
+        return info;
+    }
     info.draftTokens = std::move(output.draftTokens);
     info.retrieveIndices = std::move(output.retrieveIndices);
     // Square tree mask: the accepted draft is re-verified against itself, so there is no
@@ -232,6 +250,9 @@ EagleGeneration::DraftInfo EagleGeneration::topkGenerate(const std::vector<int>&
 }
 
 VARPS EagleGeneration::treeDecoding(const EagleGeneration::DraftInfo& drafInfo) {
+    if (mLlm->mNgramEmbedding) {
+        return forwardDraft(drafInfo.draftTokens);
+    }
     auto inputEmbeds   = mLlm->embedding(drafInfo.draftTokens);
     int inputLen = drafInfo.draftTokens.size();
     mLlm->mMeta->add = inputLen;
@@ -288,8 +309,7 @@ EagleGeneration::AcceptInfo EagleGeneration::evaluatePosterior(const EagleGenera
 
 EagleGeneration::DraftInfo EagleGeneration::updateDraft(const AcceptInfo& acceptInfo, VARP hiddenStates) {
     int acceptLen = static_cast<int>(acceptInfo.acceptTokens.size());
-    // update base model kv cache
-    {
+    if (!mLlm->mNgramEmbedding) {
         mLlm->updateContext(acceptLen, acceptLen);
         mLlm->mMeta->remove = acceptInfo.sampleTokens.size();
         mLlm->mMeta->n_reserve = acceptLen;
@@ -340,7 +360,7 @@ void EagleGeneration::generate(GenerationParams& param) {
     VARP hiddenStates = param.outputs[1];
     // push sampleToken to inputEmbeds
     int seqLen      = inputEmbeds->getInfo()->dim[0];
-    auto cur_embed  = mLlm->embedding({sampleToken});
+    auto cur_embed  = draftEmbedding({sampleToken});
     auto pre_embeds = _Split(inputEmbeds, {1, seqLen - 1}, 0);
     inputEmbeds     = _Concat({pre_embeds[1], cur_embed}, 0);
     // eagle generate
@@ -372,6 +392,11 @@ void EagleGeneration::generate(GenerationParams& param) {
         
         treeDecodingTime += _dt.durationInUs();
         auto acceptInfo = evaluatePosterior(draftInfo, decodingInfo[0]);
+        if (mLlm->mNgramEmbedding) {
+            int accepted = static_cast<int>(acceptInfo.acceptIndices.size());
+            commitDraft(draftInfo.draftTokens.size(), accepted);
+            mLlm->updateContext(accepted, accepted);
+        }
         newTokens += acceptInfo.acceptTokens.size();
         accpetLens.push_back(acceptInfo.acceptTokens.size());
         {

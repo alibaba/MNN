@@ -52,6 +52,7 @@ inline const char* getDSPOpName(int type) {
             return "MATMUL_Q4A16_GEMV_I8_FUSED";
         case DSP_OP_LINEAR_ATTN:
             return "LINEAR_ATTN";
+        case DSP_OP_HYPER_CONNECTION: return "HYPER_CONNECTION";
         case DSP_OP_GATED_RMS_NORM:
             return "GATED_RMS_NORM";
         case DSP_OP_VISION_ATTENTION_FP16: return "VISION_ATTENTION_FP16";

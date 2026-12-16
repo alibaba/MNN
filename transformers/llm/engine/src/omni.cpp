@@ -2685,7 +2685,14 @@ VARP Omni::embedding(const std::vector<int>& input_ids) {
         if (begin == end) {
             return true;
         }
-        auto feature = Llm::embedding(std::vector<int>(input_ids.begin() + begin, input_ids.begin() + end));
+        std::vector<int> textIds(input_ids.begin() + begin, input_ids.begin() + end);
+        VARP feature;
+        if (mNgramEmbedding) {
+            feature = _Input({end - begin, 1, mConfig->hidden_size()}, NCHW);
+            mDiskEmbedding->embedding(textIds, feature->writeMap<float>());
+        } else {
+            feature = Llm::embedding(textIds);
+        }
         if (feature.get() == nullptr) {
             return false;
         }
@@ -2769,6 +2776,10 @@ VARP Omni::embedding(const std::vector<int>& input_ids) {
     if (fullPle.get()) {
         mPleInput = fullPle;
     }
+    if (mNgramEmbedding) {
+        // N-gram history includes every multimodal placeholder, not just the text segments.
+        bindNgramTokens(mergedEmbed, input_ids);
+    }
     // Qwen3-VL
     if (hasDeepStack) {
         mExtraArgs[0] = Express::_Concat(deepstacks, 1);
@@ -2777,7 +2788,9 @@ VARP Omni::embedding(const std::vector<int>& input_ids) {
 }
 
 bool Omni::preparePromptCache(const std::string& prompt) {
-    if (mConfig->prompt_cache_preserve_template() && std::regex_search(prompt, std::regex(kOmniMultimodalRegex))) {
+    // Identical placeholder IDs do not imply identical media embeddings.
+    if ((mConfig->prompt_cache_preserve_template() || hasPendingHistoryErase()) &&
+        std::regex_search(prompt, std::regex(kOmniMultimodalRegex))) {
         return false;
     }
     if (!mLfm3Speech) {
@@ -2816,7 +2829,7 @@ void Omni::syncPromptCache(const ChatMessages& chat_prompts) {
 
 bool Omni::prepareHistoryReplay(const std::vector<int>& input_ids) {
     // Encoder embeddings and MRoPE layouts of past multimodal spans are dropped after their prefill.
-    if (mTalker != nullptr) {
+    if (mTalker != nullptr || !mVisionEmbeddings.empty() || !mAudioEmbeddings.empty() || !mDeepStackEmbeddings.empty()) {
         return false;
     }
     for (int id : input_ids) {
@@ -2825,9 +2838,6 @@ bool Omni::prepareHistoryReplay(const std::vector<int>& input_ids) {
         }
     }
     mPositionIds.clear();
-    mVisionEmbeddings.clear();
-    mAudioEmbeddings.clear();
-    mDeepStackEmbeddings.clear();
     return true;
 }
 

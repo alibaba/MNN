@@ -561,8 +561,14 @@ Execution* CoreMLBackend::onCreate(const std::vector<Tensor*>& inputs, const std
     };
     // Core ML's FP32 score path uses CPU while retaining full-capacity MLState
     // and ANE transfer buffers. The native CPU attention uses only the active KV.
-    if (op->type() == OpType_Attention && mRuntime->lowMemory()) {
-        return unsupported("low-memory policy");
+    if (op->type() == OpType_Attention) {
+        auto param = op->main_as_AttentionParam();
+        if (param && param->has_token_indices()) {
+            return unsupported("indexed sparse attention");
+        }
+        if (mRuntime->lowMemory()) {
+            return unsupported("low-memory policy");
+        }
     }
     if (op->type() == OpType_LayerNorm && (inputs.size() != 1 || outputs.size() != 1)) {
         return unsupported("dynamic LayerNorm parameters");

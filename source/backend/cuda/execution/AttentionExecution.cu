@@ -1,5 +1,8 @@
 #include "AttentionExecution.hpp"
+#include "core/AttentionCommon.hpp"
 #include "backend/cuda/core/runtime/CUDASharedWorkspace.hpp"
+#include <cfloat>
+#include <climits>
 #include <limits>
 #include "AttentionDecode.cuh"
 #include "AttentionDecodeTensor.cuh"
@@ -1936,6 +1939,379 @@ ErrorCode AttentionExecution::onExecute(const std::vector<Tensor *> &inputs, con
 }
 
 
+namespace {
+
+template <typename T>
+__device__ __forceinline__ float sparseAttnToFloat(T v);
+template <>
+__device__ __forceinline__ float sparseAttnToFloat<float>(float v) { return v; }
+template <>
+__device__ __forceinline__ float sparseAttnToFloat<half>(half v) { return __half2float(v); }
+
+template <typename T>
+__device__ __forceinline__ T sparseAttnFromFloat(float v);
+template <>
+__device__ __forceinline__ float sparseAttnFromFloat<float>(float v) { return v; }
+template <>
+__device__ __forceinline__ half sparseAttnFromFloat<half>(float v) { return __float2half(v); }
+
+__device__ __forceinline__ int sparseAttnVisibleCount(int maskMode, int retained, int total, int query) {
+    return maskMode == 1 ? retained + query + 1 : total;
+}
+
+template <typename T>
+__global__ void sparseAttnAppendKernel(const T* key, const T* value, T* cache,
+                                    int length, int retained, int kvDim, int stride) {
+    const int elem = blockIdx.x * blockDim.x + threadIdx.x;
+    if (elem >= length * stride) {
+        return;
+    }
+    const int token = elem / stride;
+    const int ch = elem % stride;
+    cache[size_t(retained) * stride + elem] = ch < kvDim ? key[token * kvDim + ch] : value[token * kvDim + (ch - kvDim)];
+}
+
+template <typename MaskT>
+__global__ void sparseAttnVisibleKernel(const MaskT* mask, int* visible, int* counts,
+                                     int length, int retained, int total,
+                                     int maskMode, int maskStride, int maskGap) {
+    const int query = blockIdx.x * blockDim.x + threadIdx.x;
+    if (query >= length) {
+        return;
+    }
+    int count = 0;
+    bool invalid = false;
+    int* visRow = visible + size_t(query) * total;
+    for (int token = 0; token < total; ++token) {
+        bool keep = false;
+        if (maskMode == 1) {
+            keep = token <= retained + query;
+        } else if (maskMode == 2 || token < maskGap) {
+            keep = true;
+        } else {
+            const size_t off = size_t(query) * maskStride + (token - maskGap);
+            keep = sparseAttnToFloat(mask[off]) == 0.0f;
+        }
+        if (keep && token > retained + query) {
+            invalid = true;
+        }
+        if (keep) {
+            visRow[count++] = token;
+        }
+    }
+    counts[query] = invalid ? 0 : count;
+}
+
+template <>
+__global__ void sparseAttnVisibleKernel<int>(const int* mask, int* visible, int* counts,
+                                          int length, int retained, int total,
+                                          int maskMode, int maskStride, int maskGap) {
+    const int query = blockIdx.x * blockDim.x + threadIdx.x;
+    if (query >= length) {
+        return;
+    }
+    int count = 0;
+    bool invalid = false;
+    int* visRow = visible + size_t(query) * total;
+    for (int token = 0; token < total; ++token) {
+        bool keep = false;
+        if (maskMode == 1) {
+            keep = token <= retained + query;
+        } else if (maskMode == 2 || token < maskGap) {
+            keep = true;
+        } else {
+            const size_t off = size_t(query) * maskStride + (token - maskGap);
+            keep = mask[off] != 0;
+        }
+        if (keep && token > retained + query) {
+            invalid = true;
+        }
+        if (keep) {
+            visRow[count++] = token;
+        }
+    }
+    counts[query] = invalid ? 0 : count;
+}
+
+// One 64-thread block per (head, query): single-pass online softmax over selected tokens.
+template <typename T>
+__global__ void sparseAttnComputeKernel(const T* queryData, const T* cache, const int* visible,
+                                     const int* counts, const int* sparseIndices, T* output,
+                                     int length, int heads, int kvHeads, int headDim,
+                                     int retained, int total, int stride, int maskMode, int rowStride) {
+    const int head = blockIdx.x;
+    const int query = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (head >= heads || query >= length) {
+        return;
+    }
+    const int group = heads / kvHeads;
+    const int kvHead = head / group;
+    const int kvOffset = kvHead * headDim;
+    const int kvDim = kvHeads * headDim;
+    const int* selRow = sparseIndices + size_t(query) * rowStride;
+    const int selCount = selRow[0];
+    const bool useDense = selCount < 0;
+    const int tokens = useDense
+        ? (maskMode != 0 ? sparseAttnVisibleCount(maskMode, retained, total, query) : counts[query])
+        : min(selCount, rowStride - 1);
+    T* outPtr = output + (size_t(query) * heads + head) * headDim;
+    if (tokens <= 0) {
+        for (int c = tid; c < headDim; c += 64) outPtr[c] = sparseAttnFromFloat<T>(0.0f);
+        return;
+    }
+    const T* qPtr = queryData + (size_t(query) * heads + head) * headDim;
+    const float scale = rsqrtf(float(headDim));
+    const int rounds = (headDim + 63) / 64;
+    float qReg[16];
+    float acc[16];
+    for (int r = 0; r < rounds; ++r) {
+        const int c = tid + r * 64;
+        qReg[r] = c < headDim ? sparseAttnToFloat(qPtr[c]) * scale : 0.0f;
+        acc[r] = 0.0f;
+    }
+    __shared__ float sSum[64];
+    float maximum = -FLT_MAX;
+    bool hasMax = false;
+    float denom = 0.0f;
+    for (int slot = 0; slot < tokens; ++slot) {
+        const int token = useDense
+            ? (maskMode != 0 ? slot : visible[size_t(query) * total + slot])
+            : selRow[1 + slot];
+        if (token < 0 || token >= total) {
+            continue;
+        }
+        const T* kPtr = cache + size_t(token) * stride + kvOffset;
+        const T* vPtr = kPtr + kvDim;
+        float partial = 0.0f;
+        for (int r = 0; r < rounds; ++r) {
+            const int c = tid + r * 64;
+            if (c < headDim) {
+                partial += qReg[r] * sparseAttnToFloat(kPtr[c]);
+            }
+        }
+        sSum[tid] = partial;
+        __syncthreads();
+        for (int s = 32; s > 0; s >>= 1) {
+            if (tid < s) {
+                sSum[tid] += sSum[tid + s];
+            }
+            __syncthreads();
+        }
+        const float dotVal = sSum[0];
+        const float nextMax = hasMax ? fmaxf(maximum, dotVal) : dotVal;
+        const float corr = hasMax ? expf(maximum - nextMax) : 0.0f;
+        const float weight = expf(dotVal - nextMax);
+        denom = denom * corr + weight;
+        for (int r = 0; r < rounds; ++r) {
+            const int c = tid + r * 64;
+            if (c < headDim) {
+                acc[r] = acc[r] * corr + weight * sparseAttnToFloat(vPtr[c]);
+            }
+        }
+        maximum = nextMax;
+        hasMax = true;
+        __syncthreads();
+    }
+    const float invDenom = denom > 0.0f ? (1.0f / denom) : 0.0f;
+    for (int r = 0; r < rounds; ++r) {
+        const int c = tid + r * 64;
+        if (c < headDim) {
+            outPtr[c] = sparseAttnFromFloat<T>(acc[r] * invDenom);
+        }
+    }
+}
+
+} // namespace
+
+class SparseAttentionExecution : public Execution {
+    struct Cache {
+        int length = 0;
+        void* tokens = nullptr;
+        int capacity = 0;
+        int kvDim = 0;
+        bool fp16 = false;
+        ~Cache() {
+            if (tokens) {
+                cudaFree(tokens);
+            }
+        }
+    };
+
+public:
+    SparseAttentionExecution(const Op* op, Backend* backend) : Execution(backend), mOp(op) {
+        bindSparseAttentionState(mKVCache, backend, op, backend->getRuntime());
+    }
+
+    ~SparseAttentionExecution() override {
+        if (mVisibleBuf) {
+            cudaFree(mVisibleBuf);
+        }
+        if (mCountsBuf) {
+            cudaFree(mCountsBuf);
+        }
+    }
+
+    bool onClone(Backend* bn, const Op* op, Execution** dst) override {
+        if (!dst) {
+            return true;
+        }
+        auto execution = new SparseAttentionExecution(op, bn);
+        execution->mKVCache.shareFrom(mKVCache);
+        *dst = execution;
+        return true;
+    }
+
+    ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        if (outputs.size() != 1 || !validateIndexedSparseAttention(mOp, inputs)) {
+            return INPUT_DATA_ERROR;
+        }
+        if (inputs[0]->length(3) > 1024) {
+            return NOT_SUPPORT;
+        }
+        return NO_ERROR;
+    }
+
+    ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        auto cudaBn = static_cast<CUDABackend*>(backend());
+        return cudaBn->useFp16() ? runTyped<half>(inputs, outputs) : runTyped<float>(inputs, outputs);
+    }
+
+private:
+    template <typename T>
+    ErrorCode runTyped(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+        const int length = inputs[0]->length(1);
+        const int heads = inputs[0]->length(2);
+        const int headDim = inputs[0]->length(3);
+        const int kvHeads = inputs[1]->length(2);
+        const int kvDim = kvHeads * headDim;
+        const int stride = 2 * kvDim;
+        const int rowStride = inputs[4]->length(2);
+        const bool intMask = inputs[3]->getType().code == halide_type_int;
+        const bool isFp16 = sizeof(T) == 2;
+
+        SparseAttentionStep step;
+        auto code = planSparseAttention(mKVCache.meta(), mKVCache.length(), length, step);
+        if (code != NO_ERROR) {
+            return code;
+        }
+        const int retained = step.keptLen;
+        const int total = step.committedLen;
+        int maskMode = 0, maskStride = total, maskGap = 0;
+        code = parseSparseAttentionMaskDims(inputs[3], length, total, maskMode, maskStride, maskGap);
+        if (code != NO_ERROR) {
+            return code;
+        }
+        if (int64_t(stride) > INT_MAX / total) {
+            return NOT_SUPPORT;
+        }
+        const bool differentShape = mKVCache->kvDim != kvDim || mKVCache->fp16 != isFp16;
+        if (retained > 0 && differentShape) {
+            return INPUT_DATA_ERROR;
+        }
+
+        int capacity = differentShape ? 0 : mKVCache->capacity;
+        if (!mKVCache->tokens || capacity < total || step.hasCompaction() || differentShape) {
+            capacity = step.tokenCapacity(capacity, stride);
+            void* nextTokens = nullptr;
+            if (cudaMalloc(&nextTokens, size_t(capacity) * stride * sizeof(T)) != cudaSuccess) {
+                return OUT_OF_MEMORY;
+            }
+            if (retained > 0 && mKVCache->tokens) {
+                cudaError_t err = cudaSuccess;
+                step.copyRetained([&](int src, int dst, int count) {
+                    if (err != cudaSuccess) {
+                        return;
+                    }
+                    err = cudaMemcpy(static_cast<T*>(nextTokens) + size_t(dst) * stride,
+                                     static_cast<const T*>(mKVCache->tokens) + size_t(src) * stride,
+                                     size_t(count) * stride * sizeof(T), cudaMemcpyDeviceToDevice);
+                });
+                if (err != cudaSuccess) {
+                    cudaFree(nextTokens);
+                    return INVALID_VALUE;
+                }
+            }
+            if (mKVCache->tokens) {
+                cudaFree(mKVCache->tokens);
+            }
+            mKVCache->tokens = nextTokens;
+            mKVCache->capacity = capacity;
+        }
+        mKVCache->kvDim = kvDim;
+        mKVCache->fp16 = isFp16;
+
+        const int appendElems = length * stride;
+        sparseAttnAppendKernel<T><<<(appendElems + 255) / 256, 256>>>(
+            reinterpret_cast<const T*>(inputs[1]->deviceId()),
+            reinterpret_cast<const T*>(inputs[2]->deviceId()),
+            static_cast<T*>(mKVCache->tokens), length, retained, kvDim, stride);
+
+        const size_t visBytes = maskMode == 0 ? size_t(length) * total * sizeof(int) : 16;
+        const size_t cntBytes = std::max<size_t>(size_t(length) * sizeof(int), 16);
+        if (!mVisibleBuf || mVisibleCap < visBytes) {
+            const size_t grown = std::max(visBytes, mVisibleCap + std::max<size_t>(mVisibleCap / 2, 4096));
+            void* next = nullptr;
+            if (cudaMalloc(&next, grown) != cudaSuccess) {
+                return OUT_OF_MEMORY;
+            }
+            if (mVisibleBuf) {
+                cudaFree(mVisibleBuf);
+            }
+            mVisibleBuf = next;
+            mVisibleCap = grown;
+        }
+        if (!mCountsBuf || mCountsCap < cntBytes) {
+            const size_t grown = std::max(cntBytes, mCountsCap + std::max<size_t>(mCountsCap / 2, 4096));
+            void* next = nullptr;
+            if (cudaMalloc(&next, grown) != cudaSuccess) {
+                return OUT_OF_MEMORY;
+            }
+            if (mCountsBuf) {
+                cudaFree(mCountsBuf);
+            }
+            mCountsBuf = next;
+            mCountsCap = grown;
+        }
+
+        if (maskMode == 0) {
+            if (intMask) {
+                sparseAttnVisibleKernel<int><<<(length + 255) / 256, 256>>>(
+                    reinterpret_cast<const int*>(inputs[3]->deviceId()),
+                    static_cast<int*>(mVisibleBuf), static_cast<int*>(mCountsBuf),
+                    length, retained, total, maskMode, maskStride, maskGap);
+            } else {
+                sparseAttnVisibleKernel<T><<<(length + 255) / 256, 256>>>(
+                    reinterpret_cast<const T*>(inputs[3]->deviceId()),
+                    static_cast<int*>(mVisibleBuf), static_cast<int*>(mCountsBuf),
+                    length, retained, total, maskMode, maskStride, maskGap);
+            }
+        }
+
+        dim3 grid(heads, length);
+        sparseAttnComputeKernel<T><<<grid, 64>>>(
+            reinterpret_cast<const T*>(inputs[0]->deviceId()),
+            static_cast<const T*>(mKVCache->tokens),
+            static_cast<const int*>(mVisibleBuf), static_cast<const int*>(mCountsBuf),
+            reinterpret_cast<const int*>(inputs[4]->deviceId()),
+            reinterpret_cast<T*>(outputs[0]->deviceId()),
+            length, heads, kvHeads, headDim, retained, total, stride, maskMode, rowStride);
+
+        if (cudaPeekAtLastError() != cudaSuccess) {
+            return INVALID_VALUE;
+        }
+        mKVCache.stage(total);
+        return NO_ERROR;
+    }
+
+    const Op* mOp;
+    RuntimeStateBinding<Cache> mKVCache;
+    void* mVisibleBuf = nullptr;
+    void* mCountsBuf = nullptr;
+    size_t mVisibleCap = 0;
+    size_t mCountsCap = 0;
+};
+
 // Creator 注册
 class AttentionCreator : public CUDABackend::Creator {
 public:
@@ -1945,6 +2321,15 @@ public:
         if (op->main_type() == OpParameter_AttentionParam) {
              auto att_param = op->main_as_AttentionParam();
              if (att_param) {
+                 if (att_param->has_token_indices()) {
+                     if (inputs.size() == 6) {
+                         return nullptr;
+                     }
+                     if (backend->getRuntime()->hint().attention.quantizedKVCache()) {
+                         MNN_PRINT("Sparse attention: using native KV precision for quantized cache request.\n");
+                     }
+                     return new SparseAttentionExecution(op, backend);
+                 }
                  op_kv_cache_enabled = att_param->kv_cache();
              }
         } else {

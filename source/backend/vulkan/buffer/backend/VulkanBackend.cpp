@@ -8,6 +8,7 @@
 
 #include "VulkanBackend.hpp"
 #include <algorithm>
+#include "core/Command.hpp"
 #include "core/Execution.hpp"
 #include "core/Macro.h"
 #include <MNN/Tensor.hpp>
@@ -30,6 +31,7 @@ namespace MNN {
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 void registerVulkanIndexedLinearCreator();
 void registerVulkanRoPECreator();
+void registerVulkanHyperConnection();
 #endif
 
 static std::map<OpType, VulkanBackend::Creator*>* gCreator = nullptr;
@@ -105,6 +107,7 @@ VulkanBackend::VulkanBackend(const VulkanRuntime* runtime) : Backend(MNN_FORWARD
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
     registerVulkanIndexedLinearCreator();
     registerVulkanRoPECreator();
+    registerVulkanHyperConnection();
 #endif
     mRuntime = runtime;
     mDirect = (mRuntime->mGpuMode & MNNGpuMode::MNN_GPU_RECORD_BATCH) == 0;
@@ -128,34 +131,11 @@ VulkanBackend::VulkanBackend(const VulkanRuntime* runtime) : Backend(MNN_FORWARD
 
 VulkanBackend::~VulkanBackend() {
     /*keep release order*/
-    mCurrentIndirectSegment = nullptr;
-    mIndirectSegments.clear();
     mCmdBuffers.clear();
     mFence = nullptr;
 }
 void VulkanBackend::pushCommand(VkCommandBuffer buffer) const {
     mCmdBuffers.emplace_back(buffer);
-}
-
-std::shared_ptr<VulkanCommandPool::Buffer> VulkanBackend::acquireIndirectSegmentForRecord() {
-    MNN_ASSERT(!mDirect);
-    if (nullptr == mCurrentIndirectSegment.get()) {
-        mCurrentIndirectSegment.reset(mRuntime->mCmdPool->allocBuffer());
-        mCurrentIndirectSegment->begin(0);
-        mCurrentIndirectSegmentOpCount = 0;
-    }
-    return mCurrentIndirectSegment;
-}
-
-void VulkanBackend::finishIndirectRecordedOp() {
-    if (mDirect) {
-        return;
-    }
-    MNN_ASSERT(nullptr != mCurrentIndirectSegment.get());
-    ++mCurrentIndirectSegmentOpCount;
-    if (mCurrentIndirectSegmentOpCount >= kIndirectSegmentOpLimit) {
-        _sealIndirectSegment();
-    }
 }
 
 const VulkanPipeline* VulkanBackend::getPipeline(const std::string& key, const std::vector<VkDescriptorType>& types,
@@ -174,20 +154,85 @@ void VulkanBackend::onResizeBegin() {
         mTimeProfiler->reset();
     }
 #endif
-    if (!mDirect) {
-        _resetIndirectSegments();
-    }
+    mPendingOps.clear();
 }
 void VulkanBackend::onReallocResizeBegin() {
-    // The eager allocator needs no reset, and recorded group-1 segments must survive.
+    mPendingOps.clear();
 }
 ErrorCode VulkanBackend::onResizeEnd() {
-    if (!mDirect) {
-        _sealIndirectSegment();
-    }
+    mPendingOps.clear();
     mHostBuffer.reset();
     return NO_ERROR;
 }
+
+ErrorCode VulkanBackend::onResizeEnd(const std::vector<Command*>& commands) {
+    if (mPendingOps.empty()) {
+        return onResizeEnd();
+    }
+    // Pipeline has recycled graph tensors by now. Encoder scratch must not alias their bindings.
+    auto graphPool = mCurrentDynamicBufferPool;
+    auto& workspace = mWorkspace[graphPool == mDynamicBufferPool[1].get()];
+    if (!workspace) {
+        auto parent = BufferAllocator::Allocator::createRecurse(mRuntime->mBufferPool.get());
+        workspace.reset(new EagerBufferAllocator(parent, device().proty().limits.nonCoherentAtomSize));
+    }
+    mCurrentDynamicBufferPool = workspace.get();
+    auto code = _recordSegments(commands);
+    mCurrentDynamicBufferPool = graphPool;
+    onResizeEnd();
+    return code;
+}
+
+ErrorCode VulkanBackend::_recordSegments(const std::vector<Command*>& commands) {
+    std::shared_ptr<VulkanCommandPool::Buffer> segment;
+    VulkanBasicExecutionInDirect* last = nullptr;
+    int count = 0;
+    auto seal = [&]() {
+        if (segment) {
+            segment->end();
+            last->mSegment = std::move(segment);
+            count = 0;
+        }
+    };
+    size_t next = 0;
+    std::shared_ptr<Execution> previous;
+    for (auto cmd : commands) {
+        // Copy wrappers can have this backend too. Only merge consecutive registered executions.
+        if (next == mPendingOps.size() || cmd->execution.get() != mPendingOps[next]) {
+            seal();
+            previous.reset();
+            continue;
+        }
+        auto op = mPendingOps[next++];
+        // A fixed resize lists one group at a time. Only join neighbors from the full plan.
+        if (!mDynamicBufferPool[1]) {
+            op->mPrevious = previous;
+        } else if (op->mPrevious.lock() != previous) {
+            seal();
+        }
+        const bool separate = op->mEncoder->needsSeparateSegment(cmd->workInputs);
+        if (separate) {
+            seal();
+        }
+        if (!segment) {
+            segment.reset(getPool().allocBuffer());
+            segment->begin(0);
+        }
+        auto code = op->record(cmd->workInputs, cmd->workOutputs, segment.get());
+        if (code != NO_ERROR) {
+            segment->end();
+            return code;
+        }
+        last = op;
+        previous = cmd->execution;
+        if (++count >= kIndirectSegmentOpLimit || separate) {
+            seal();
+        }
+    }
+    seal();
+    return next == mPendingOps.size() ? NO_ERROR : INVALID_VALUE;
+}
+
 class VulkanMemRelease : public Backend::MemObj {
 public:
     VulkanMemRelease(BufferAllocator* allocator, MemChunk points, int size) {
@@ -278,7 +323,10 @@ void VulkanBackend::recycleUniform(std::shared_ptr<VulkanBuffer> buffer) {
 
 bool VulkanBackend::onClearBuffer() {
     mCurrentDynamicBufferPool->release(false);
-    _resetIndirectSegments();
+    mPendingOps.clear();
+    if (mWorkspace[0]) {
+        mWorkspace[0]->release(false);
+    }
     return true;
 }
 Execution* VulkanBackend::onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
@@ -318,12 +366,6 @@ void VulkanBackend::onExecuteBegin() const {
 }
 
 void VulkanBackend::onExecuteEnd() const {
-    if (!mDirect) {
-        mCmdBuffers.reserve(mCmdBuffers.size() + mIndirectSegments.size());
-        for (auto& segment : mIndirectSegments) {
-            mCmdBuffers.push_back(segment->get());
-        }
-    }
 #ifdef ENABLE_VULKAN_TIME_PROFILE
     auto startTime = std::chrono::high_resolution_clock::now();
     _finish();
@@ -385,26 +427,6 @@ void VulkanBackend::_finish() const {
         }
     }
     mCmdBuffers.clear();
-}
-
-void VulkanBackend::_resetIndirectSegments() {
-    mCurrentIndirectSegment = nullptr;
-    mIndirectSegments.clear();
-    mCurrentIndirectSegmentOpCount = 0;
-}
-
-void VulkanBackend::_sealIndirectSegment() {
-    if (nullptr == mCurrentIndirectSegment.get()) {
-        return;
-    }
-    if (mCurrentIndirectSegmentOpCount <= 0) {
-        mCurrentIndirectSegment = nullptr;
-        return;
-    }
-    mCurrentIndirectSegment->end();
-    mIndirectSegments.emplace_back(mCurrentIndirectSegment);
-    mCurrentIndirectSegment = nullptr;
-    mCurrentIndirectSegmentOpCount = 0;
 }
 
 const VulkanDevice& VulkanBackend::device() const {

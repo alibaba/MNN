@@ -212,8 +212,13 @@ class ShaderCache:
         ck_size = '%d' %ck_size
         ck_mtime = os.path.getmtime(f)
         ck_lastmodify = datetime.datetime.fromtimestamp(ck_mtime).strftime('%Y-%m-%d %H:%M:%S %f')
-        ck_md5 = hashlib.md5(f)
-        ck_sha1 = hashlib.sha1(f)
+        key = f
+        if os.path.basename(f).startswith(b"hyper_connection") and f.endswith(b".comp"):
+            include = os.path.join(os.path.dirname(f), b"../../../component/HyperConnection.glsl")
+            with open(include, "rb") as shader_include:
+                key += shader_include.read()
+        ck_md5 = hashlib.md5(key)
+        ck_sha1 = hashlib.sha1(key)
         return ck_size,ck_lastmodify,ck_md5.hexdigest(),ck_sha1.hexdigest()
 
     def __readShaderFileConfigInformation__(self,shader):
@@ -489,7 +494,7 @@ def removeRefCompFiles(objs):
         os.rmdir(gGeneratedShaderDir)
 
 def shader_guard(name):
-    if name.startswith("glsl_indexed_linear_"):
+    if name.startswith(("glsl_indexed_linear_", "glsl_hyper_connection_")):
         return "#ifdef MNN_SUPPORT_TRANSFORMER_FUSE\n"
     if name.startswith(("glsl_conv1x1_int2_", "glsl_conv1x1_int3_", "glsl_gemv_dequant_int2_",
                         "glsl_gemv_dequant_int3_", "glsl_int2_weight_to_pack_", "glsl_int3_weight_to_pack_")):
@@ -574,6 +579,8 @@ def genCppFile(objs, inc, dst):
             allContent = f.read().replace(rep, name)
             guard = shader_guard(name)
             cpp += guard
+            if name.startswith("glsl_hyper_connection_"):
+                cpp += "alignas(4) "
             cpp += 'const ' + allContent + '\n'
             if guard:
                 cpp += '#endif\n'

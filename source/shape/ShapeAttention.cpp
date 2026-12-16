@@ -100,17 +100,24 @@ class FmhcaSizeComputer : public SizeComputer {
 };
 
 class AttentionSizeComputer : public SizeComputer {
+public:
     virtual bool onComputeSize(const MNN::Op* op, const std::vector<Tensor*>& inputs,
                                const std::vector<Tensor*>& outputs) const override {
-        if (inputs.size() < 3 || inputs.size() > 5 || outputs.size() != 1) {
+        auto param = op->main_as_AttentionParam();
+        if (!param || outputs.size() != 1 || !outputs[0]) {
+            return false;
+        }
+        const bool indexed = param->has_token_indices();
+        if (indexed) {
+            if (!validateIndexedSparseAttention(op, inputs)) {
+                MNN_ERROR("Indexed sparse attention: invalid parameters or inputs.\n");
+                return false;
+            }
+        } else if (inputs.size() < 3 || inputs.size() > 5 || !inputs[0] || inputs[0]->dimensions() != 4) {
             return false;
         }
         auto input = inputs[0], output = outputs[0];
-        auto param = op->main_as_AttentionParam();
-        if (param == nullptr || input == nullptr || output == nullptr || input->buffer().dimensions != 4) {
-            return false;
-        }
-        if (inputs.size() == 5 && (inputs[4] == nullptr || inputs[4]->dimensions() != 1 ||
+        if (!indexed && inputs.size() == 5 && (inputs[4] == nullptr || inputs[4]->dimensions() != 1 ||
             inputs[4]->length(0) != input->length(2) || inputs[4]->getType() != halide_type_of<float>() ||
             TensorUtils::getDescribe(inputs[4])->dimensionFormat == MNN_DATA_FORMAT_NC4HW4)) {
             return false;
@@ -129,12 +136,18 @@ class AttentionSizeComputer : public SizeComputer {
             output->buffer().dim[2].extent = input->buffer().dim[2].extent * input->buffer().dim[3].extent;
             output->buffer().dimensions = 3;
             output->buffer().type = input->buffer().type;
-            TensorUtils::getDescribe(output)->dimensionFormat = TensorUtils::getDescribe(input)->dimensionFormat;
+            // Indexed attention returns flattened rows even when RoPE labels Q as NHWC.
+            TensorUtils::getDescribe(output)->dimensionFormat =
+                indexed ? MNN_DATA_FORMAT_NCHW : TensorUtils::getDescribe(input)->dimensionFormat;
         }
         return true;
     }
     virtual float onComputeFlops(const MNN::Op* op, const std::vector<Tensor*>& inputs,
                                  const std::vector<Tensor*>& outputs) const override {
+        auto param = op->main_as_AttentionParam();
+        if (param && param->has_token_indices()) {
+            return SizeComputer::onComputeFlops(op, inputs, outputs);
+        }
         if (inputs.size() < 2 || inputs[0] == nullptr || inputs[1] == nullptr || inputs[0]->dimensions() != 4 ||
             inputs[1]->dimensions() != 4) {
             return 0.f;
@@ -153,6 +166,7 @@ class AttentionSizeComputer : public SizeComputer {
 };
 
 class LinearAttentionSizeComputer : public SizeComputer {
+public:
     virtual bool onComputeSize(const MNN::Op* op, const std::vector<Tensor*>& inputs,
                                const std::vector<Tensor*>& outputs) const override {
         if (op == nullptr || outputs.empty() || outputs[0] == nullptr) {
@@ -239,10 +253,30 @@ class LinearAttentionSizeComputer : public SizeComputer {
     }
 };
 
+class SparseAttentionIndexerSizeComputer : public SizeComputer {
+public:
+    virtual bool onComputeSize(const MNN::Op* op, const std::vector<Tensor*>& inputs,
+                               const std::vector<Tensor*>& outputs) const override {
+        const int rowStride = sparseIndexerRowStride(op, inputs);
+        if (outputs.size() != 1 || !outputs[0] || !rowStride) {
+            return false;
+        }
+        auto output = outputs[0];
+        output->buffer().dimensions = 3;
+        output->buffer().dim[0].extent = 1;
+        output->buffer().dim[1].extent = inputs[0]->length(1);
+        output->buffer().dim[2].extent = rowStride;
+        output->buffer().type = halide_type_of<int>();
+        TensorUtils::getDescribe(output)->dimensionFormat = MNN_DATA_FORMAT_NCHW;
+        return true;
+    }
+};
+
 REGISTER_SHAPE_INPUTS_TRANSFORMER_FUSE(FmhaV2SizeComputer, OpType_FmhaV2);
 REGISTER_SHAPE_INPUTS_TRANSFORMER_FUSE(FmhcaSizeComputer, OpType_Fmhca);
 REGISTER_SHAPE_INPUTS_TRANSFORMER_FUSE(RoPESizeComputer, OpType_RoPE);
 REGISTER_SHAPE_INPUTS_TRANSFORMER_FUSE(AttentionSizeComputer, OpType_Attention);
+REGISTER_SHAPE_INPUTS_TRANSFORMER_FUSE(SparseAttentionIndexerSizeComputer, OpType_SparseAttentionIndexer);
 REGISTER_SHAPE_INPUTS_TRANSFORMER_FUSE(LinearAttentionSizeComputer, OpType_LinearAttention);
 #endif
 

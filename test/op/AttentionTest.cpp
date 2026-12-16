@@ -656,6 +656,31 @@ public:
                 }
             }
         }
+        // The mask determines the sliding window.
+        {
+            const int seqLen = 64;
+            const int window = 16;
+            generateInput(seqLen, precision);
+            mask.assign(seqLen, std::vector<int>(seqLen, 0));
+            for (int q = 0; q < seqLen; ++q) {
+                for (int k = std::max(0, q - window + 1); k <= q; ++k) {
+                    mask[q][k] = 1;
+                }
+            }
+            auto maskPlane = (_Scalar<float>(1.0) - _Cast<float>(vector_to_var(mask))) *
+                             _Scalar<float>(kMaskNegative);
+            NaiveAttention naiveAttention;
+            expected_result = naiveAttention.onExecute(query, key, value, mask, seqLen);
+            auto attn = _makeAttentionModule();
+            gMeta.previous = 0;
+            gMeta.add = seqLen;
+            Output = attn->onForward({Query, Key, Value, maskPlane})[0];
+            gMeta.sync();
+            if (!compareResult(seqLen)) {
+                printf("Error: sliding-window mask unit test failed!\n");
+                return false;
+            }
+        }
         // Chunked prefill: a second prefill on top of a non-empty kv cache, handed a mask plane
         // that spans the whole kv axis. This is what an LLM does when it splits a long prompt,
         // and nothing else here covered it: the non-causal block above runs a single prefill, so its
@@ -1758,10 +1783,14 @@ private:
         gMeta.previous = 0;
         gMeta.remove   = 0;
         gMeta.add      = seqLen;
-        auto Output = attn->onForward({Q, K, V, Mask})[0];
+        auto outputs = attn->onForward({Q, K, V, Mask});
+        if (outputs.empty() || !outputs[0].get()) {
+            MNN_ERROR("attention_cache_bidirectional: forward failed\n");
+            return std::numeric_limits<float>::max();
+        }
         gMeta.sync();
 
-        auto logical = _Convert(Output, NCHW);
+        auto logical = _Convert(outputs[0], NCHW);
         const float* got = logical->readMap<float>();
         if (nullptr == got) {
             MNN_ERROR("attention_cache_bidirectional: failed to map output\n");

@@ -45,3 +45,22 @@ class JinjaDefaultTest : public MNNTestCase {
 };
 
 MNNTestSuiteRegister(JinjaDefaultTest, "llm/jinja_default");
+
+class JinjaTupleTest : public MNNTestCase {
+    bool run(int precision) override {
+        auto context = jinja::json::parse("{\"role\":\"user\",\"content\":\"hello\"}");
+        MNNTEST_ASSERT(jinja::Template("{{ () | length }}").render(context) == "0");
+        MNNTEST_ASSERT(jinja::Template("{{ ('user',) | length }}").render(context) == "1");
+        MNNTEST_ASSERT(jinja::Template("{{ ('system', 'user',) | length }}").render(context) == "2");
+        MNNTEST_ASSERT(jinja::Template("{{ ('user') }}").render(context) == "user");
+        MNNTEST_ASSERT(jinja::Template("{% if role in ('system', 'user') %}{{ content }}{% endif %}")
+                           .render(context) == "hello");
+        MNNTEST_ASSERT(jinja::Template("{% if role not in ('assistant', 'tool') %}{{ content }}{% endif %}")
+                           .render(context) == "hello");
+        MNNTEST_ASSERT(jinja::Template("{% if role in ('system', 'assistant') %}unexpected{% endif %}")
+                           .render(context).empty());
+        return true;
+    }
+};
+
+MNNTestSuiteRegister(JinjaTupleTest, "llm/jinja_tuple");

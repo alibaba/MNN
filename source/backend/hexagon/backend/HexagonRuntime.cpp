@@ -20,6 +20,7 @@
 #include "dsprpc_interface.h"
 #include "dsp_op_name.h"
 #include "schema/current/Command_generated.h"
+
 namespace MNN {
 static const char * HTP_OPS_DL_PATH = "libMNN_htpops.so";
 static constexpr size_t MAX_MSG_SIZE = 65536;
@@ -1694,6 +1695,7 @@ HexagonRuntime::~HexagonRuntime() {
 #endif
     releaseDspSession(getContext());
 }
+
 
 Backend* HexagonRuntime::onCreate(const BackendConfig* config, Backend* origin) const {
     if (!mAvailable) {

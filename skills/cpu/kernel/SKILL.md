@@ -52,9 +52,10 @@ description: MNN CPU 后端 kernel 开发分支（`skills/cpu/` 下，另一分�
    Vec/intrinsic/asm。入口清单见 [`cpu/optimize/SKILL.md`](../optimize/SKILL.md)「CoreFunctions 复用清单」
    （全树唯一一份）。复用前必须**逐项核对语义**（参数含义、layout、转置、归一化方式、
    in-place 安全性、tail 行为、量化后处理），不能只看函数名。
-3. **Executor 只编排，ISA kernel 必须下沉。** `CPUXxx.cpp` 负责参数解析、buffer、线程划分和 fallback，
-   **不直接写 NEON/SSE/AVX intrinsic 或汇编**。SIMD 实现放 `source/backend/cpu/compute/` 或对应架构目录，
-   经 `CoreFunctions` 入口分发。扩签名时同步检查**所有**架构实现和调用点。
+3. **算子层只做编排，严禁在 `CPU*.cpp` 中直接实现后端/ISA 相关函数（硬性红线）。**
+   - **禁止事项**：在 `source/backend/cpu/CPU*.cpp`（如 `CPUAttention.cpp`、`CPUSparseAttentionIndexer.cpp` 等算子文件）中，**不允许**写任何带架构/指令集条件编译（`#ifdef __aarch64__`、`MNN_USE_NEON`、`__ARM_FP16_FORMAT_IEEE`、`MNN_USE_SSE`、`__AVX2__`、`__riscv` 等）的计算函数，**不允许**直接 `#include <arm_neon.h>` / `<immintrin.h>`、写 SIMD intrinsic、内联/外部汇编或架构专属类型（如 `__fp16`）。
+   - **正确做法**：需要在多后端提供 SIMD/汇编加速的底层函数，**必须**在 `CoreFunctions`（`source/backend/cpu/compute/CommonOptFunction.h`）或 `CoreInt8Functions`（`source/backend/cpu/compute/Int8FunctionsOpt.h`）中新增函数指针成员（声明处必须带 `= nullptr`），在通用层（`CommonOptFunction.cpp` / `Int8FunctionsOpt.cpp`）及各架构后端（`source/backend/arm82/Arm82Functions.cpp`、`source/backend/cpu/arm/`、`source/backend/cpu/x86_x64/`、`source/backend/cpu/riscv/`、`source/backend/cpu/bf16/BF16Functions.cpp`）分别提供实现与表项赋值；算子文件只通过 `static_cast<CPUBackend*>(backend())->functions()->MNNXxx(...)` 或 `int8Functions()->MNNXxx(...)` 统一调用。
+   - **标准参考**：浮点/精度分派参考 `MNNAttenPackAndScaleSingleHead`（`CommonOptFunction.h` / `CommonOptFunction.cpp` / `Arm82Functions.cpp` / `CPUAttention.cpp`），低 bit / int8 量化与汇编分派参考 `MNNGemmInt8AddBiasScale_w4_Unit_FP16`（`CommonOptFunction.h` / `Int8FunctionsOpt.cpp` / `Arm82Functions.cpp` / `ConvInt8TiledExecutor.cpp`）。扩签名或新增成员时同步核对**所有**二级表（详见 [`dispatch-and-register.md`](dispatch-and-register.md) §1.1、§三）。
 4. **pack mode、tile 参数与 kernel 指针必须同时改。** packer、cell stride、`MNNGetGemmUnit`、
    weight reorder、mixed/online reorder 选择、kernel 注册是一个原子集合。改一个不改其余，
    形状仍然"合法"，症状是**能跑、不崩、单测过、只是模型质量变差**——本仓库最难发现的一类 bug。

@@ -200,6 +200,8 @@ enum OpType : int {
     // out = RMSNorm(x) * silu(z); parameter is LayerNorm (gamma/beta/epsilon).
     GatedRMSNorm = 308,
     IndexedLinear = 309,
+    SparseAttentionIndexer = 310,
+    HyperConnection = 401,
 
     Extra = 512,
     // quantization
@@ -233,6 +235,20 @@ table StringVec {
     data: [string];
 }
 
+enum SparseAttentionAlgorithm : byte {
+    QSA = 0,
+    SlidingWindow = 1
+}
+
+table SparseAttentionIndexerParam {
+    algorithm: SparseAttentionAlgorithm = QSA;
+    kv_cache: bool = true;
+    compress_ratio: int = 4;
+    token_budget: int = 2048;
+    epsilon: float = 0.000001;
+    window_size: int = 0;
+}
+
 table AttentionParam {
     kv_cache: bool = true;
     kv_shared_layer: string;
@@ -240,6 +256,7 @@ table AttentionParam {
     kv_shared_layer_index: int = -1;
     mhq_quant:[TensorQuantInfo]; // qk_scale_q, qk_scale_k, sv_scale_s, sv_scale_v
     output_c4:bool = false;
+    has_token_indices: bool = false;
 }
 
 table LinearAttentionParam {
@@ -282,16 +299,14 @@ table IndexedLinearParam {
     routeScale: float = 1;
 }
 
-// Export-time fused projection group: N conv1x1 sharing one input, computed
-// as one op (Metal: single fused GEMV dispatch; other backends: geometry
-// decomposition into the member convs). act_silu_mul selects the flavour:
-// set, convs has 2 entries (gate, up); clear, it has 3 or 4 (q, k, v[, w]).
+// Projections sharing one input, executed as a single backend op.
+// row_mul uses one projection, act_silu_mul uses gate and up, otherwise 2-5 outputs.
 table FusedLinearParam {
     convs: [Convolution2D];
     // When set: output = SiLU(gate) * up, computed inline from convs 0/1.
     act_silu_mul: bool = false;
     // Binary RMSNorm prologue (2in/2out): when set, the op also takes
-    // [hidden, residual] as inputs 1/2 and appends residual_out as its last
+    // [residual, hidden] as inputs 1/2 and appends residual_out as its last
     // output; the normalized hidden feeds the projections inline.
     has_ln: bool = false;
     ln: LayerNorm;
@@ -503,7 +518,8 @@ union OpParameter {
     ShapeParam,
     RoPEParam,
     FusedLinearParam,
-    IndexedLinearParam
+    IndexedLinearParam,
+    SparseAttentionIndexerParam
 }
 
 table Op {

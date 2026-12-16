@@ -253,8 +253,6 @@ L2 层典型的 launch/编排问题与对策：
 3. **保留**原 Command、`BufferStorage`、子 `Op` 指针和 Execution——已重排的权重就是靠这个复用的；
 4. 验证：首次 cold prefill、至少两个从未出现过的新 shape、主 tile 两侧的 tail。
 
-树里第一个实现是 `source/geometry/GeometryFusedProj.cpp` 的 `GeometryFusedProj::onRecompute`
-（`MNN_SUPPORT_TRANSFORMER_FUSE`），可照它的校验粒度写。
 
 **闭合证据链**用三样东西，不要靠推断：Execution 构造次数、子 `Op` 地址、weight-reorder 计时。
 
@@ -311,5 +309,4 @@ L2 改动（划分 / tiling / 编排）：
 | 并行门限 | `Concurrency.h`；调用点 `CPUBinary.cpp`、`CPURaster.cpp` |
 | `onRecompute` 默认实现（返回 `false`） | `source/geometry/GeometryComputer.hpp` |
 | `onRecompute` 调用点与双重门禁 | `source/geometry/GeometryComputerUtils.cpp` |
-| 树里第一个 `onRecompute` 实现 | `source/geometry/GeometryFusedProj.cpp` |
 | decode tuning（不预热 prefill） | `transformers/llm/engine/src/llm.cpp Llm::tuning()` |
