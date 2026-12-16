@@ -216,7 +216,9 @@ public:
         // keeps W4/8 in the in-shader dequant path (g4mN / sg-matrix gemm).
         std::vector<CaseShape> shapes = {
             {512, 256, 1, 1, 32, "2sg decode + split K (oc%8==0)", false},
-            {512, 252, 1, 1, 32, "2sg decode no-splitk (oc%8!=0)", false},
+            {512, 252, 1, 1, 32, "2sg decode split K, odd quads (oc%8==4) with a tail quad", false},
+            {10240, 4, 1, 1, 64, "2sg decode split K, single quad (oc=4 hyper-connection inject)", true},
+            {10240, 324, 1, 1, 64, "2sg decode split K, oc=324 (81 quads, tail threadgroup)", true},
             {2048, 64, 1, 1, 32, "2sg decode + Q4 block32", true},
             {2048, 64, 1, 1, 64, "2sg decode + Q4 block64", true},
             {2048, 64, 1, 1, 128, "2sg decode + Q4 block128", true},

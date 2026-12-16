@@ -16,6 +16,8 @@
 #include "core/AttentionCommon.hpp"
 #include "core/TensorUtils.hpp"
 #include <algorithm>
+#include <array>
+#include <climits>
 #include <cmath>
 
 #if MNN_METAL_ENABLED
@@ -857,7 +859,7 @@ ErrorCode AttentionBufExecution::preparePipelines(const std::vector<Tensor*>& in
     const std::vector<int> shape = {mBatch, mSeqLen, mNumHead, mHeadDim, mKvNumHead, mCurrentKvLen,
                                    int(mHasTensorMask), int(mIsAddMask), maskDims, maskElements,
                                    int(mQuantKey), int(mQuantValue), int(inputs.size() > 4),
-                                   mtbn->getRuntime()->hint().attentionOption, int(mKvInDisk)};
+                                   int(mKvInDisk)};
     if (!mPipelinePlans.empty() && mPreparedShape == shape) {
         return NO_ERROR;
     }
@@ -994,13 +996,17 @@ ErrorCode AttentionBufExecution::updateKVCache() {
             mKVCacheManager->onClear();
             code = mKVCacheManager->onAlloc(mMeta, mCurrentKvLen);
             if (NO_ERROR != code) {
-                static_cast<MetalBackend*>(backend())->runtime()->markResourceAllocFailed();
+                if (code == OUT_OF_MEMORY) {
+                    static_cast<MetalBackend*>(backend())->runtime()->markResourceAllocFailed();
+                }
                 return code;
             }
         } else {
             auto code = mKVCacheManager->onRealloc(mMeta);
             if (NO_ERROR != code) {
-                static_cast<MetalBackend*>(backend())->runtime()->markResourceAllocFailed();
+                if (code == OUT_OF_MEMORY) {
+                    static_cast<MetalBackend*>(backend())->runtime()->markResourceAllocFailed();
+                }
                 return code;
             }
         }
@@ -1175,11 +1181,16 @@ ErrorCode AttentionBufExecution::onResize(const std::vector<Tensor*>& inputs, co
 ErrorCode AttentionBufExecution::_resolveKvFormat() {
     const bool inDisk = _predictKvInDisk();
     const bool quantize = mKVCache && !inDisk;
-    const int attentionOption = static_cast<MetalBackend*>(backend())->getRuntime()->hint().attentionOption;
+    const auto& attention = backend()->getRuntime()->hint().attention;
+    const bool quantK = attention.keyCacheQuantMode != AttentionConfig::Quant::None;
+    // Metal maps legacy TurboQuant requests to dynamic int8 for both tensors.
+    const bool quantV = attention.valueCacheQuantMode != AttentionConfig::Quant::None ||
+                        attention.keyCacheQuantMode == AttentionConfig::Quant::TQ3 ||
+                        attention.keyCacheQuantMode == AttentionConfig::Quant::TQ4;
     const bool staticQuantK = quantize && mKVQuantParameter && mKVQuantParameter->kScale != 0.0f;
     const bool staticQuantV = quantize && mKVQuantParameter && mKVQuantParameter->vScale != 0.0f;
-    const bool dynamicQuantK = quantize && !staticQuantK && attentionOption % 8 >= 1;
-    const bool dynamicQuantV = quantize && !staticQuantV && attentionOption % 8 > 1;
+    const bool dynamicQuantK = quantize && !staticQuantK && quantK;
+    const bool dynamicQuantV = quantize && !staticQuantV && quantV;
     const bool hasStaticQuant = staticQuantK || staticQuantV;
     if (hasStaticQuant && (dynamicQuantK || dynamicQuantV)) {
         MNN_ERROR("MNN::Metal Attention: mixing static and dynamic KV cache quantization is not supported.\n");
@@ -1334,12 +1345,9 @@ AttentionSoftmaxParam AttentionBufExecution::_makeSoftmaxParam(int seqLenPiece) 
     sp.v[6] = mNumHead;
     return sp;
 }
-ErrorCode AttentionBufExecution::onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
-    @autoreleasepool {
-        auto code = updateExecutionState(inputs);
-        if (code != NO_ERROR) return code;
-        return MetalExecution::onExecute(inputs, outputs);
-    }
+ErrorCode AttentionBufExecution::onBeforeExecute(const std::vector<Tensor*>& inputs,
+                                                 const std::vector<Tensor*>& outputs) {
+    return updateExecutionState(inputs);
 }
 
 void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
@@ -1743,7 +1751,7 @@ bool AttentionBufExecution::onReplayUpdate(const std::vector<Tensor*>& inputs, c
     if (mMeta && mMeta->n_reserve != 0) {
         return false;
     }
-    // onExecute already advanced KV, even if validation below falls back to a normal encode.
+    // onBeforeExecute already advanced KV, even if validation below falls back to a normal encode.
     if (!mPlan.isDecode() || _pathSignature(true) != mLastEncodeSig) {
         return false;
     }
@@ -1866,11 +1874,354 @@ bool AttentionBufExecution::onReplayUpdate(const std::vector<Tensor*>& inputs, c
     return true;
 }
 
+class MetalSparseAttention : public MetalExecution {
+    struct Cache {
+        int length = 0;
+        id<MTLBuffer> tokens = nil;
+        int capacity = 0;
+        int kvDim = 0;
+        size_t elemBytes = 0;
+    };
+    struct Params {
+        int length, heads, headDim, kvHeads;
+        int retained, total, stride;
+        int queryOffset, queryCount;
+        int maskStride, maskGap, maskMode;
+        int splitCount;
+        int keepStride;
+        int rowStride;
+        int inlineKeep;
+    };
+
+public:
+    MetalSparseAttention(Backend* backend, const Op* op) : MetalExecution(backend), mOp(op) {
+        auto device = static_cast<MetalBackend*>(backend)->queue().device;
+        bindSparseAttentionState(mKVCache, backend, op, (__bridge const void*)device);
+    }
+
+    bool onClone(Backend* target, const Op* op, Execution** destination) override {
+        if (!destination) {
+            return true;
+        }
+        auto execution = new MetalSparseAttention(target, op);
+        execution->mKVCache.shareFrom(mKVCache);
+        *destination = execution;
+        return true;
+    }
+
+    ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        if (outputs.size() != 1 || !validateIndexedSparseAttention(mOp, inputs)) {
+            return INPUT_DATA_ERROR;
+        }
+        auto mtbn = static_cast<MetalBackend*>(backend());
+        const bool useFp16 = mtbn->useFp16InsteadFp32();
+        const bool integerMask = inputs[3]->getType().code == halide_type_int;
+        const int headDim = inputs[0]->length(3);
+        const int group = inputs[0]->length(2) / inputs[1]->length(2);
+        if (mPipelinesReady && mCachedFp16 == useFp16 && mCachedIntMask == integerMask &&
+            mCachedHeadDim == headDim && mCachedGroup == group) {
+            return NO_ERROR;
+        }
+        auto runtime = const_cast<MetalRuntime*>(mtbn->runtime());
+        if (!runtime->supportSimdGroupReduce() || headDim > 1024) {
+            return NOT_SUPPORT;
+        }
+        const std::string scalar = useFp16 ? "half" : "float";
+        const std::string scalar4 = useFp16 ? "half4" : "float4";
+        const std::string maskType = integerMask ? "int" : scalar;
+        const std::string rounds = std::to_string((headDim + 31) / 32);
+        const bool vec4 = (headDim % 4 == 0);
+        const std::string rounds4 = std::to_string(std::max(1, (headDim / 4 + 31) / 32));
+        const std::string qh = std::to_string(group);
+        const char* names[] = {"sparse_copy", "sparse_append", "sparse_visible", "sparse_attention_partial",
+                               "sparse_attention_reduce", "sparse_keep", "sparse_prefill_fa"};
+        mGroup = group;
+        mFaCapable = useFp16 && runtime->supportSimdGroupMatrix() &&
+                     headDim % 32 == 0 && headDim <= 256 && group >= 1 && group <= 8;
+        const std::string headDimStr = std::to_string(headDim);
+        for (int index = 0; index < 7; ++index) {
+            if (index == 0 || index == 2) {
+                auto pipeline = mtbn->sparseCacheUtilityPipeline(names[index], index == 2 && integerMask);
+                if (pipeline == nil || pipeline.threadExecutionWidth != 32 ||
+                    pipeline.maxTotalThreadsPerThreadgroup < 32) {
+                    return NOT_SUPPORT;
+                }
+                mPipelines[index] = pipeline;
+                continue;
+            }
+            const bool fa = index >= 5;
+            if (fa && !mFaCapable) {
+                mPipelines[index] = nil;
+                continue;
+            }
+            std::vector<std::string> keys = {names[index], scalar, maskType, rounds, qh, vec4 ? "v4" : "v1"};
+            if (fa) {
+                keys.emplace_back("fa");
+                keys.emplace_back(headDimStr);
+            }
+            auto pipeline = runtime->findPipeline(keys);
+            if (pipeline == nil) {
+                if (runtime->pipelineCompileFailed(keys)) {
+                    if (fa) { mFaCapable = false; mPipelines[index] = nil; continue; }
+                    return NOT_SUPPORT;
+                }
+                MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
+                NSMutableDictionary* macros = [@{
+                    @"ftype" : @(scalar.c_str()),
+                    @"ftype4" : @(scalar4.c_str()),
+                    @"masktype" : @(maskType.c_str()),
+                    @"INTEGER_MASK" : @(integerMask ? 1 : 0),
+                    @"HEAD_ROUNDS" : @(rounds.c_str()),
+                    @"HEAD_VEC4" : @(vec4 ? 1 : 0),
+                    @"HEAD_ROUNDS4" : @(rounds4.c_str()),
+                    @"QH_PER_TG" : @(qh.c_str()),
+                    @"SPARSE_FA" : @(fa ? 1 : 0)
+                } mutableCopy];
+                if (fa) {
+                    [macros setValue:@(headDimStr.c_str()) forKey:@"HEAD_DIM"];
+                }
+                options.preprocessorMacros = macros;
+                pipeline = mtbn->makeComputePipelineWithSourceOption(gSparseAttention(), names[index], options);
+                runtime->insertPipeline(keys, pipeline);
+            }
+            const int minThreads = fa ? group * 32 : 32;
+            if (pipeline == nil || pipeline.threadExecutionWidth != 32 ||
+                pipeline.maxTotalThreadsPerThreadgroup < minThreads) {
+                if (fa) { mFaCapable = false; mPipelines[index] = nil; continue; }
+                return NOT_SUPPORT;
+            }
+            mPipelines[index] = pipeline;
+        }
+        mFaCapable = mFaCapable && mPipelines[5] != nil && mPipelines[6] != nil;
+        mPipelinesReady = true;
+        mCachedFp16 = useFp16;
+        mCachedIntMask = integerMask;
+        mCachedHeadDim = headDim;
+        mCachedGroup = group;
+        return NO_ERROR;
+    }
+
+    ErrorCode onBeforeExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        mParams.length = inputs[0]->length(1);
+        mParams.heads = inputs[0]->length(2);
+        mParams.headDim = inputs[0]->length(3);
+        mParams.kvHeads = inputs[1]->length(2);
+        mParams.rowStride = inputs[4]->length(2);
+
+        auto mtbn = static_cast<MetalBackend*>(backend());
+        const size_t bytes = mtbn->useFp16InsteadFp32() ? 2 : 4;
+        const int64_t kvDim = int64_t(mParams.kvHeads) * mParams.headDim;
+        if (kvDim > INT_MAX / 2) {
+            return NOT_SUPPORT;
+        }
+        SparseAttentionStep step;
+        auto code = planSparseAttention(mKVCache.meta(), mKVCache.length(), mParams.length, step);
+        if (code != NO_ERROR) {
+            return code;
+        }
+        const int retained = step.keptLen;
+        const int64_t stride = 2 * kvDim;
+        mParams.total = step.committedLen;
+        code = parseSparseAttentionMaskDims(inputs[3], mParams.length, mParams.total,
+                              mParams.maskMode, mParams.maskStride, mParams.maskGap);
+        if (code != NO_ERROR) {
+            return code;
+        }
+        if (stride > INT_MAX / mParams.total) {
+            return NOT_SUPPORT;
+        }
+        const bool differentShape = mKVCache->kvDim != kvDim || mKVCache->elemBytes != bytes;
+        if (retained > 0 && differentShape) {
+            return INPUT_DATA_ERROR;
+        }
+        mParams.stride = int(stride);
+        mParams.retained = retained;
+
+        auto context = (__bridge MNNMetalContext*)mtbn->context();
+        id<MTLBuffer> next = mKVCache->tokens;
+        int capacity = differentShape ? 0 : mKVCache->capacity;
+        if (next == nil || capacity < mParams.total || step.hasCompaction() || differentShape) {
+            capacity = step.tokenCapacity(capacity, stride);
+            next = [context newDeviceBuffer:size_t(capacity) * stride * bytes access:CPUTransparent];
+            if (next == nil) {
+                return OUT_OF_MEMORY;
+            }
+        }
+
+        const int heads = mParams.heads;
+        const int headDim = mParams.headDim;
+        const int kvHeads = mParams.kvHeads;
+        mUseFa = mFaCapable && mParams.length > 1 && mParams.maskMode != 0;
+        // Short prefills can evaluate explicit index rows inside FlashAttention without a separate keep buffer.
+        const bool inlineKeep = mUseFa && mParams.total <= mParams.rowStride - 1;
+        mParams.inlineKeep = inlineKeep ? 1 : 0;
+        mParams.keepStride = (mParams.total + 31) / 32;
+        const int tile = inlineKeep ? mParams.length : std::min(mParams.length, 64);
+        mTile = tile;
+        const int maxTokens = std::min(mParams.total, std::max(mParams.rowStride - 1, 1));
+        const int fullSplit = std::max(1, std::min(256 / kvHeads, (maxTokens + 31) / 32));
+        mParams.splitCount = std::max(1, std::min(fullSplit, 2048 / (kvHeads * tile)));
+
+        const size_t visibleBytes = mParams.maskMode != 0 ? 0 : size_t(tile) * mParams.total * sizeof(int);
+        const size_t countBytes = mParams.maskMode != 0 ? 0 : size_t(tile) * sizeof(int);
+        const size_t keepBytes = (mUseFa && !inlineKeep) ? size_t(tile) * mParams.keepStride * sizeof(uint32_t) : 0;
+        const size_t partialCount = mUseFa ? 0 : size_t(tile) * heads * mParams.splitCount;
+        const size_t partialMaxBytes = partialCount * sizeof(float);
+        const size_t partialDenomBytes = partialCount * sizeof(float);
+        const size_t partialAccBytes = partialCount * headDim * sizeof(float);
+        const size_t scratchBytes = visibleBytes + countBytes + keepBytes +
+                                    partialMaxBytes + partialDenomBytes + partialAccBytes;
+        if (scratchBytes > 0 && (mScratch == nil || mScratch.length < scratchBytes)) {
+            const size_t allocation =
+                std::max(scratchBytes, size_t(mScratch.length) + std::max<size_t>(mScratch.length / 2, 4096));
+            mScratch = [context newDeviceBuffer:allocation access:CPUTransparent];
+            if (mScratch == nil) {
+                return OUT_OF_MEMORY;
+            }
+        }
+        mCountsOffset = visibleBytes;
+        mKeepOffset = visibleBytes + countBytes;
+        mPartialMaxOffset = mKeepOffset + keepBytes;
+        mPartialDenomOffset = mPartialMaxOffset + partialMaxBytes;
+        mPartialAccOffset = mPartialDenomOffset + partialDenomBytes;
+        mCopyFrom = retained > 0 && next != mKVCache->tokens ? mKVCache->tokens : nil;
+        if (mCopyFrom != nil) {
+            mCopyStep = std::move(step);
+        }
+        mKVCache->tokens = next;
+        mKVCache->capacity = capacity;
+        mKVCache->kvDim = int(kvDim);
+        mKVCache->elemBytes = bytes;
+        return NO_ERROR;
+    }
+
+    void onAfterExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                        ErrorCode status) override {
+        mCopyFrom = nil;
+        if (status == NO_ERROR) {
+            mKVCache.stage(mParams.total);
+        }
+    }
+
+    void onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                  id<MTLComputeCommandEncoder> encoder) override {
+        auto dispatch = [&](int pipeline, int groupsX, int groupsY = 1) {
+            [encoder setComputePipelineState:mPipelines[pipeline]];
+            [encoder dispatchThreadgroups:MTLSizeMake(groupsX, groupsY, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        };
+        if (mCopyFrom != nil) {
+            [encoder setBuffer:mCopyFrom offset:0 atIndex:0];
+            [encoder setBuffer:mKVCache->tokens offset:0 atIndex:1];
+            std::array<int, 4> offsets{};
+            auto copy = [&](int source, int destination, int count) {
+                offsets = {source * mParams.stride, destination * mParams.stride, count * mParams.stride, 0};
+                [encoder setBytes:offsets.data() length:sizeof(offsets) atIndex:2];
+                dispatch(0, (offsets[2] - 1) / 32 + 1);
+            };
+            mCopyStep.copyRetained(copy);
+        }
+        MetalBackend::setTensor(inputs[1], encoder, 0);
+        MetalBackend::setTensor(inputs[2], encoder, 1);
+        [encoder setBuffer:mKVCache->tokens offset:0 atIndex:2];
+        [encoder setBytes:&mParams length:sizeof(mParams) atIndex:3];
+        const int appendWidth = ((mParams.kvHeads * mParams.headDim) & 3) == 0 ? 4 : 1;
+        dispatch(1, (mParams.length * mParams.stride - 1) / (32 * appendWidth) + 1);
+
+        int maskParams[] = {mParams.total, mParams.retained, 0, mParams.maskStride, mParams.maskGap, mParams.maskMode};
+        for (int offset = 0; offset < mParams.length; offset += mTile) {
+            mParams.queryOffset = offset;
+            mParams.queryCount = std::min(mTile, mParams.length - offset);
+            if (mParams.maskMode == 0) {
+                MetalBackend::setTensor(inputs[3], encoder, 0);
+                [encoder setBuffer:mScratch offset:0 atIndex:1];
+                [encoder setBuffer:mScratch offset:mCountsOffset atIndex:2];
+                maskParams[2] = offset;
+                [encoder setBytes:maskParams length:sizeof(maskParams) atIndex:3];
+                dispatch(2, mParams.queryCount);
+            }
+            if (mUseFa) {
+                if (!mParams.inlineKeep) {
+                    MetalBackend::setTensor(inputs[4], encoder, 0);
+                    [encoder setBuffer:mScratch offset:mKeepOffset atIndex:1];
+                    [encoder setBytes:&mParams length:sizeof(mParams) atIndex:2];
+                    dispatch(5, mParams.queryCount);
+                }
+                MetalBackend::setTensor(inputs[0], encoder, 0);
+                [encoder setBuffer:mKVCache->tokens offset:0 atIndex:1];
+                [encoder setBuffer:(mParams.inlineKeep ? mKVCache->tokens : mScratch)
+                             offset:(mParams.inlineKeep ? 0 : mKeepOffset)
+                            atIndex:2];
+                MetalBackend::setTensor(inputs[4], encoder, 3);
+                MetalBackend::setTensor(outputs[0], encoder, 4);
+                [encoder setBytes:&mParams length:sizeof(mParams) atIndex:5];
+                [encoder setComputePipelineState:mPipelines[6]];
+                [encoder dispatchThreadgroups:MTLSizeMake((mParams.queryCount + 7) / 8, mParams.kvHeads, 1)
+                        threadsPerThreadgroup:MTLSizeMake(mGroup * 32, 1, 1)];
+                continue;
+            }
+            [encoder setBuffer:mKVCache->tokens offset:0 atIndex:0];
+            MetalBackend::setTensor(inputs[0], encoder, 1);
+            [encoder setBuffer:mScratch offset:0 atIndex:2];
+            [encoder setBuffer:mScratch offset:mCountsOffset atIndex:3];
+            MetalBackend::setTensor(inputs[4], encoder, 4);
+            [encoder setBuffer:mScratch offset:mPartialMaxOffset atIndex:5];
+            [encoder setBuffer:mScratch offset:mPartialDenomOffset atIndex:6];
+            [encoder setBuffer:mScratch offset:mPartialAccOffset atIndex:7];
+            [encoder setBytes:&mParams length:sizeof(mParams) atIndex:8];
+            dispatch(3, mParams.kvHeads * mParams.splitCount, mParams.queryCount);
+
+            [encoder setBuffer:mScratch offset:mPartialMaxOffset atIndex:0];
+            [encoder setBuffer:mScratch offset:mPartialDenomOffset atIndex:1];
+            [encoder setBuffer:mScratch offset:mPartialAccOffset atIndex:2];
+            MetalBackend::setTensor(outputs[0], encoder, 3);
+            [encoder setBytes:&mParams length:sizeof(mParams) atIndex:4];
+            dispatch(4, mParams.heads, mParams.queryCount);
+        }
+    }
+
+protected:
+    bool canRecordEncode() const override { return false; }
+
+private:
+    const Op* mOp;
+    RuntimeStateBinding<Cache> mKVCache;
+    Params mParams = {};
+    std::array<id<MTLComputePipelineState>, 7> mPipelines;
+    id<MTLBuffer> mScratch = nil;
+    id<MTLBuffer> mCopyFrom = nil;
+    size_t mCountsOffset = 0, mKeepOffset = 0;
+    size_t mPartialMaxOffset = 0, mPartialDenomOffset = 0, mPartialAccOffset = 0;
+    SparseAttentionStep mCopyStep;
+    int mTile = 64;
+    int mGroup = 1;
+    bool mFaCapable = false;
+    bool mUseFa = false;
+    bool mPipelinesReady = false;
+    bool mCachedFp16 = false;
+    bool mCachedIntMask = false;
+    int mCachedHeadDim = 0;
+    int mCachedGroup = 0;
+};
+
+
 class AttentionBufCreator : public MetalBackend::Creator {
 public:
     virtual Execution* onCreate(const std::vector<Tensor*>& inputs, const MNN::Op* op, Backend* backend,
                                 const std::vector<Tensor*>& outputs) const override {
         auto param = op->main_as_AttentionParam();
+        if (!param) {
+            return nullptr;
+        }
+        if (param->has_token_indices()) {
+            if (inputs.size() == 6) {
+                return nullptr;
+            }
+            if (backend->getRuntime()->hint().attention.quantizedKVCache()) {
+                MNN_ERROR("Metal sparse attention: quantized KV cache is not supported.\n");
+                return nullptr;
+            }
+            return new MetalSparseAttention(backend, op);
+        }
         std::shared_ptr<KVQuantParameter> quantParam;
         if (nullptr != param->mhq_quant() && param->mhq_quant()->size() > 0) {
             MNN_ASSERT(param->mhq_quant()->size() == 4);

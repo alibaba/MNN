@@ -27,7 +27,6 @@
 | `kThreadPoolSpinBudget` | constexpr | `cpu/ThreadPool.cpp` | `512`（`uint32_t`） | ARM64 barrier 等待中 `isb sy` 的有界退避次数，耗尽后**锁存**（该次等待余下全部 `yield`，不清零）。`yield` 在 Darwin 是 `swtch_pri` 系统调用，逐 spin 调用会主导每-op barrier 开销 | 已定型（`142f294b0c`）；扫参用的临时 env `MNN_SPIN` 已随实验丢弃，今天设它无效 |
 | `kWorkerIdleTimeout` | constexpr | `cpu/ThreadPool.cpp` | `std::chrono::milliseconds(8)` | worker 在池 active 时允许空转的**时间**预算（不是次数），超时后挂 condvar 睡眠（`mSleepMask` + 持锁 notify 防漏唤）。取 8ms 是因为要高于 decode 的亚毫秒 token 间隔，让 decode worker 永不睡 | 已定型（`502dc4511b`）；扫参用的临时 env `MNN_TP_IDLE_MS` 已随实验丢弃，今天设它无效 |
 | `MNN_THREAD_POOL_MAX_TASKS` | 编译宏（文件内 `#define`） | `cpu/ThreadPool.cpp` | `2` | 线程池并发 task slot 数，决定 `mTasks` / `mTaskAvailable` 尺寸 | 在用；纯常量，既无 env 也无 CMake 入口，改它必须改代码 |
-| `MNN_OPENCL_FUSED_PROJ_DISABLE` | env | `source/core/FusedProjCommon.hpp` | unset = OpenCL 接管 fused proj | 置**任意值**（判 `!= nullptr`）→ OpenCL 全面拒绝该 op，回落 geometry 分解。**位于 `source/core/` 但与 CPU 无关** —— 登记在此仅为消除"core 里的 env 一定影响 CPU"这一误判 | 在用（非 CPU 路径） |
 
 ## 二、四种机制不要混为一谈
 
@@ -84,4 +83,3 @@ CPU 侧全库只有 **两处** 运行时 `getenv`（`CommonOptFunction.cpp`、`F
 | x86_64 上 pack 掉回 4、一半算子还在 AVX | `MNN_CPU_USE_DEFAULT_BACKEND` 被置进 `BackendConfig::flags` 了。这**不是** env，查调用方而不是查环境 |
 | `export MNN_ASSEMBLER=...` 后 AVX512 还是没编 | 它是 configure 时读的，必须重新 `cmake`（且仅 MSVC + 64 位有意义） |
 | `MNN_GEMVBW_M=0` 想"用默认" | `atoi(e) > 0` 才赋值，写 0 与不写等价 —— 恰好等价，但**别依赖**这种巧合；不想覆盖就 `unset` |
-| 在 `source/core/` 里搜到 `MNN_OPENCL_FUSED_PROJ_DISABLE`，以为影响 CPU | 名字里的 `OPENCL` 是准确的，只让 OpenCL 拒收该 op。CPU 无关 |

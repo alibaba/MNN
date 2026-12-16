@@ -9,6 +9,7 @@
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
 #include <MNN/expr/Expr.hpp>
+#include <MNN/expr/ExecutorScope.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 #include <MNN/expr/Module.hpp>
 #include <cmath>
@@ -18,6 +19,8 @@
 #include "MNNTestSuite.h"
 #include "TestUtils.h"
 #include "core/MNNFileUtils.h"
+#include "core/Backend.hpp"
+#include "core/TensorUtils.hpp"
 
 using namespace MNN;
 using namespace MNN::Express;
@@ -82,6 +85,91 @@ static bool checkOut(VARP out, const std::vector<float>& expectedPlain, int seq,
     }
     return true;
 }
+
+class ParallelProjectionTest : public MNNTestCase {
+    bool run(int precision) override {
+        auto type = static_cast<MNNForwardType>(MNNTestSuite::get()->pStaus.forwardType);
+        const int seq = 3, ic = 8;
+        auto x = _Input({seq, ic, 1, 1}, NC4HW4);
+        x->setName("x");
+        std::vector<float> data(seq * ic);
+        for (int i = 0; i < seq * ic; ++i) data[i] = (i % 13 - 6) * 0.11f;
+        auto packed = packC4(data, seq, ic);
+        memcpy(x->writeMap<float>(), packed.data(), packed.size() * sizeof(float));
+        std::vector<VARP> vars;
+        std::vector<std::string> names;
+        std::vector<std::vector<float>> reference(5);
+        OpT group;
+        group.type = OpType_FusedLinear;
+        group.main.type = OpParameter_FusedLinearParam;
+        group.main.value = new FusedLinearParamT;
+        group.defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
+        for (int i = 0; i < 5; ++i) {
+            auto conv = makeConv(ic, ic, i + 1);
+            convRef(data, conv->weight, conv->bias, reference[i], seq, ic, ic);
+            group.main.AsFusedLinearParam()->convs.push_back(std::move(conv));
+        }
+        auto projections = Expr::create(&group, {x}, 5);
+        for (int i = 0; i < 5; ++i) {
+            auto out = Variable::create(projections, i);
+            names.emplace_back("projection_" + std::to_string(i));
+            out->setName(names.back());
+            vars.push_back(out);
+        }
+        auto key = _Reshape(_Convert(vars[4], NCHW), {1, seq, ic});
+        OpT indexer;
+        indexer.type = OpType_SparseAttentionIndexer;
+        indexer.main.type = OpParameter_SparseAttentionIndexerParam;
+        indexer.main.value = new SparseAttentionIndexerParamT;
+        indexer.main.AsSparseAttentionIndexerParam()->kv_cache = false;
+        auto indices = Variable::create(Expr::create(&indexer, {
+            _Reshape(key, {1, seq, 1, ic}), key, _Const(1.0f, {ic}), _Const(1.0f, {1, seq, ic}),
+            _Const(0.0f, {1, seq, ic}), _Scalar<float>(0.0f)}));
+        indices->setName("indices");
+        vars.push_back(indices);
+        names.push_back("indices");
+        auto buffer = Variable::save(vars);
+        BackendConfig config;
+        config.precision = static_cast<BackendConfig::PrecisionMode>(precision);
+        const int threads = MNNTestSuite::get()->pStaus.thread;
+        auto executor = Executor::newExecutor(type, config, threads);
+        ExecutorScope scope(executor);
+        int fused = 0, separate = 0;
+        executor->setCallBack([](const std::vector<Tensor*>&, const OperatorInfo*) { return true; },
+            [&](const std::vector<Tensor*>& outputs, const OperatorInfo* op) {
+                if (op->type() == "FusedLinear" && outputs.size() == 5) {
+                    auto backend = TensorUtils::getDescribeOrigin(outputs[0])->getBackend();
+                    if (backend && (backend->type() == type ||
+                                    (type == MNN_FORWARD_CPU && backend->type() == MNN_FORWARD_CPU_EXTENSION))) {
+                        ++fused;
+                    }
+                }
+                if (op->type() == "Convolution") {
+                    ++separate;
+                }
+                return true;
+            });
+        ScheduleConfig schedule;
+        schedule.type = type;
+        schedule.numThread = threads;
+        schedule.backendConfig = &config;
+        std::shared_ptr<Executor::RuntimeManager> rt(Executor::RuntimeManager::createRuntimeManager(schedule));
+        rt->setMode(Interpreter::Session_Debug);
+        Module::Config options;
+        options.rearrange = true;
+        std::shared_ptr<Module> module(Module::load({"x"}, names, (const uint8_t*)buffer.data(), buffer.size(),
+                                                   rt, &options));
+        MNNTEST_ASSERT(module != nullptr);
+        auto outputs = module->onForward({x});
+        MNNTEST_ASSERT(outputs.size() == 6 && outputs.back()->readMap<int>() != nullptr);
+        MNNTEST_ASSERT(fused == 1 && separate == 0);
+        for (int i = 0; i < 5; ++i) {
+            MNNTEST_ASSERT(checkOut(outputs[i], reference[i], seq, ic, "parallel"));
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(ParallelProjectionTest, "op/fused_parallel_projection");
 
 class FusedQKVTest : public MNNTestCase {
 public:
@@ -839,7 +927,6 @@ MNNTestSuiteRegister(FusedQKVP4LNTest, "op/fused_qkv_p4_ln");
 // guard for MetalFusedProj::setupFusion ignoring the projection-fusion result.
 
 #include <MNN/expr/Executor.hpp>
-#include <MNN/expr/ExecutorScope.hpp>
 #include "core/IDSTEncoder.hpp"
 
 // Asymmetric block quant, mirroring _HybridConv: alpha carries (min, scale)
@@ -1234,6 +1321,44 @@ public:
     }
 };
 MNNTestSuiteRegister(FusedQKVP4LNQuantBlock64ShapesTest, "op/fused_qkv_p4_ln_quant_block64_shapes");
+
+class FusedQKVP5LNQuantTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        const std::vector<int> bits(5, 4);
+        return runQuantLNCase(bits, {4096, 512, 512, 4096, 640}, "qkv_p5_qwen4", 1, 2048, 64,
+                              0.25f / 2048, true, 0.08f) &&
+               runQuantLNCase(bits, {64, 16, 16, 64, 40}, "qkv_p5_prefill", 64, 128, 32,
+                              0.25f / 128, false, 0.08f) &&
+               runQuantLNCase({4, 4, 4, 4, 8}, {64, 16, 16, 64, 40}, "qkv_p5_mixed", 1, 128, 32,
+                              0.25f / 128, true, 0.08f);
+    }
+};
+MNNTestSuiteRegister(FusedQKVP5LNQuantTest, "op/fused_qkv_p5_ln_quant");
+
+class FusedQKVP5WQuantMetalTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        if ((MNNForwardType)MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL) {
+            MNNTestSuite::get()->skipped++;
+            return true;
+        }
+        for (int bits : {2, 3, 4, 8}) {
+            const std::vector<int> members(5, bits);
+            const float tolerance = bits <= 3 ? 0.08f : 0.05f;
+            if (!runQuantLNCase(members, {128, 64, 64, 128, 80}, "qkv_p5_splitk", 1, 1024, 64,
+                                0.25f / 1024, true, tolerance) ||
+                !runQuantLNCase(members, {512, 128, 128, 512, 192}, "qkv_p5_wide_prefill", 128, 512, 64,
+                                0.25f / 512, true, tolerance) ||
+                !runQuantLNCase(members, {64, 16, 16, 64, 33}, "qkv_p5_tail", 3, 128, 32,
+                                0.25f / 128, false, tolerance)) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(FusedQKVP5WQuantMetalTest, "op/fused_qkv_p5_wquant_metal");
 
 class FusedWidePrefillMergeTest : public MNNTestCase {
 public:

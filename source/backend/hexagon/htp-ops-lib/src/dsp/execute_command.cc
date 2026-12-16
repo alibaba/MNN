@@ -135,6 +135,8 @@ extern AEEResult htp_ops_select(uint8_t* dst, uint8_t* cond, uint8_t* src1, uint
 extern AEEResult htp_ops_shared_gather(uint8_t *dst, uint8_t *indices, uint8_t *weight, int32 selectSize, int32 ic,
                                        int32 oc, int32 bytes, int32 isInt4, int32 scaleBlockNum, int32 scaleAsymmetric);
 extern AEEResult htp_ops_zero(uint8_t* dst, int32 size);
+extern "C" AEEResult htp_ops_hyper_connection(const DSPHyperConnectionParam *p, uint8_t *const *in,
+                                              uint8_t *const *out);
 extern "C" AEEResult htp_ops_gated_rms_norm(const DSPGatedRMSNormParam *p, const uint8_t *x, const uint8_t *z,
                                             const uint8_t *gamma, const uint8_t *beta, uint8_t *out);
 extern "C" AEEResult htp_ops_linear_attention(const DSPLinearAttnParam *p, const uint8_t *qkv, const uint8_t *in1,
@@ -325,9 +327,10 @@ int htp_execute_command(MmapManager* mmap_manager, const DSPCOMMAND::Command* co
         }
         case DSP_OP_MATMUL_Q4A16_GEMV_I8_FUSED:
           {
-            const int nmem   = params && params->size() >= 12 + DSP_GEMV_I8_MAX_SEGMENTS ? intParams[11] : 0;
+            const int nmem   = params && params->size() >= 12 ? intParams[11] : 0;
             const int gateUp = nmem > 0 ? intParams[10] : 0;
-            if (nmem < 1 || nmem > DSP_GEMV_I8_MAX_SEGMENTS || (int) inputs->size() != 1 + 2 * nmem ||
+            if (nmem < 1 || nmem > DSP_GEMV_I8_MAX_SEGMENTS || params->size() < 12 + nmem ||
+                (int) inputs->size() != 1 + 2 * nmem ||
                 (int) outputs->size() != (gateUp ? 1 : nmem) || mapped_ptrs[0] == nullptr) {
               ret = AEE_EBADPARM;
               break;
@@ -436,6 +439,17 @@ int htp_execute_command(MmapManager* mmap_manager, const DSPCOMMAND::Command* co
                                            out[0], out[1], out[2], out[3]);
             break;
           }
+        case DSP_OP_HYPER_CONNECTION: {
+          const auto *p = (const DSPHyperConnectionParam *) intParams;
+          if (!p || params->size() * sizeof(int32_t) != sizeof(*p) || p->phase < 0 || p->phase > 3 ||
+              p->inject < 0 || p->inject > 1 || inputs->size() != (p->phase == 1 ? 1 : p->phase == 3 ? 3 : 2) ||
+              outputs->size() != (p->phase == 1 && p->inject ? 2 : 1)) {
+            ret = AEE_EBADPARM;
+            break;
+          }
+          ret = htp_ops_hyper_connection(p, mapped_ptrs, mapped_ptrs + inputs->size());
+          break;
+        }
         case DSP_OP_GATED_RMS_NORM:
           {
             if (inputs->size() != 4 || outputs->size() != 1 || params == nullptr ||

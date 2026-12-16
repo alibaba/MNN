@@ -500,6 +500,7 @@ bool OpCommonUtils::opCompabilityForLowp(const Op* op, int bytes) {
         case OpType_MatMul:
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
         case OpType_IndexedLinear:
+        case OpType_HyperConnection:
 #endif
         case OpType_BatchMatMul:
         case OpType_BinaryOp:
@@ -517,6 +518,7 @@ bool OpCommonUtils::opCompabilityForLowp(const Op* op, int bytes) {
         case OpType_RNNSequenceGRU:
         case OpType_DynamicQuant:
         case OpType_Attention:
+        case OpType_SparseAttentionIndexer:
         case OpType_LinearAttention:
         case OpType_FusedLinear:
         case OpType_RoPE:

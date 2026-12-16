@@ -46,6 +46,7 @@
 #define MNN_CPU_MAX_BUFFER_INDEX 2
 #define MNN_CPU_CHECK_NAN 1
 #define MNN_CPU_USE_DEFAULT_BACKEND 4
+
 namespace MNN {
 void registerCPUOps();
 ErrorCode CastWrapExecution::onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
@@ -264,6 +265,7 @@ bool CPURuntime::onCheckInfo(Backend::Info& info) const {
     info.numThread = mThreadNumber;
     return true;
 }
+
 Backend* CPURuntime::onCreate(const BackendConfig* config, Backend* origin) const {
     {
         mCpuIds = hint().cpuIds;

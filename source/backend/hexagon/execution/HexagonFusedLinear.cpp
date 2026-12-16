@@ -3,7 +3,7 @@
 //  MNN
 //
 //  See HexagonFusedLinear.hpp. Both flavours of OpType_FusedLinear land here: act_silu_mul
-//  (gate/up, two convs joined by MUL_SILU) and QKV (three or four convs writing straight to the
+//  (gate/up, two convs joined by MUL_SILU) and QKV (up to five convs writing straight to the
 //  group outputs), each optionally preceded by the binary RMSNorm.
 //
 
@@ -38,9 +38,7 @@ HexagonFusedLinear::HexagonFusedLinear(Backend* backend, std::shared_ptr<Shared>
 HexagonFusedLinear* HexagonFusedLinear::create(Backend* backend, const Op* op, const std::vector<Tensor*>& inputs,
                                                const std::vector<Tensor*>& outputs) {
     auto param = op->main_as_FusedLinearParam();
-    // Same predicate as GeometryFusedProj::_keepWhole: an op kept whole that this refused would fail
-    // session creation. Every member then has a regular Hexagon execution, so creation succeeds.
-    if (param == nullptr || !FusedProjCommon::compositeEnvelopeOk(op, inputs.size(), outputs.size())) {
+    if (!FusedProjCommon::validParams(op, inputs.size(), outputs.size())) {
         return nullptr;
     }
     const auto fmt = op->defaultDimentionFormat();
@@ -85,10 +83,10 @@ HexagonFusedLinear* HexagonFusedLinear::create(Backend* backend, const Op* op, c
     if (!allGemv) {
         shared->convResources.clear();
     }
-    if (shared->gateUp) {
-        shared->mulSiluOp = FusedProjCommon::makeMulSiluOp(fmt);
-        exe->mMulSilu.reset(HexagonBinary::create(backend, FusedProjCommon::opOf(shared->mulSiluOp)));
-        if (exe->mMulSilu == nullptr) {
+    if (shared->gateUp || param->row_mul()) {
+        shared->mulOp = param->row_mul() ? FusedProjCommon::makeMulOp(fmt) : FusedProjCommon::makeMulSiluOp(fmt);
+        exe->mMul.reset(HexagonBinary::create(backend, FusedProjCommon::opOf(shared->mulOp)));
+        if (exe->mMul == nullptr) {
             return nullptr;
         }
     }
@@ -112,7 +110,7 @@ bool HexagonFusedLinear::onClone(Backend* bn, const Op* op, Execution** dst) {
                 return false;
             }
         }
-        if (mMulSilu != nullptr && !mMulSilu->onClone(nullptr, nullptr, nullptr)) {
+        if (mMul != nullptr && !mMul->onClone(nullptr, nullptr, nullptr)) {
             return false;
         }
         if (mLn != nullptr && !mLn->onClone(nullptr, nullptr, nullptr)) {
@@ -126,7 +124,8 @@ bool HexagonFusedLinear::onClone(Backend* bn, const Op* op, Execution** dst) {
     }
     const bool gateUp = param->act_silu_mul();
     const bool hasLn = param->has_ln() && param->ln() != nullptr;
-    if ((gateUp && mShared->mulSiluOp == nullptr) || (hasLn && mShared->layerNormOp == nullptr)) {
+    const bool hasMul = gateUp || param->row_mul();
+    if ((hasMul && mShared->mulOp == nullptr) || (hasLn && mShared->layerNormOp == nullptr)) {
         return false;
     }
     for (int i = 0; i < (int)mConvs.size(); ++i) {
@@ -142,7 +141,7 @@ bool HexagonFusedLinear::onClone(Backend* bn, const Op* op, Execution** dst) {
     shared->inputCount = mShared->inputCount;
     shared->gateUp = gateUp;
     shared->hasLn = hasLn;
-    shared->mulSiluOp = gateUp ? mShared->mulSiluOp : nullptr;
+    shared->mulOp = hasMul ? mShared->mulOp : nullptr;
     shared->layerNormOp = hasLn ? mShared->layerNormOp : nullptr;
     std::unique_ptr<HexagonFusedLinear> exe(new HexagonFusedLinear(bn, shared));
     for (size_t i = 0; i < mConvs.size(); ++i) {
@@ -152,12 +151,12 @@ bool HexagonFusedLinear::onClone(Backend* bn, const Op* op, Execution** dst) {
         }
         exe->mConvs.emplace_back(child);
     }
-    if (gateUp) {
+    if (hasMul) {
         Execution* child = nullptr;
-        if (!mMulSilu->onClone(bn, FusedProjCommon::opOf(shared->mulSiluOp), &child) || child == nullptr) {
+        if (!mMul->onClone(bn, FusedProjCommon::opOf(shared->mulOp), &child) || child == nullptr) {
             return false;
         }
-        exe->mMulSilu.reset(child);
+        exe->mMul.reset(child);
     }
     if (hasLn) {
         Execution* child = nullptr;
@@ -178,7 +177,8 @@ bool HexagonFusedLinear::fusedDecodeOk(int rows) const {
         return false;
     }
     const auto& info = static_cast<const HexagonRuntime*>(backend()->getRuntime())->info();
-    if ((info.capabilities & DSP_CAP_GEMV_I8_FUSED) == 0) {
+    if ((info.capabilities & DSP_CAP_GEMV_I8_FUSED) == 0 ||
+        (res.size() > 4 && (info.capabilities & DSP_CAP_GEMV_I8_FIVE) == 0)) {
         return false;
     }
     const int K = mShared->inputCount;
@@ -260,7 +260,7 @@ ErrorCode HexagonFusedLinear::onResize(const std::vector<Tensor*>& inputs, const
     }
 
     const int rows = mShared->inputCount > 0 ? (int)(hidden->elementSize() / mShared->inputCount) : 0;
-    mUseFused = fusedDecodeOk(rows);
+    mUseFused = numConvs > 1 && fusedDecodeOk(rows);
     ErrorCode code = NO_ERROR;
     if (mUseFused) {
         const auto& res = mShared->convResources;
@@ -274,6 +274,7 @@ ErrorCode HexagonFusedLinear::onResize(const std::vector<Tensor*>& inputs, const
         params[10] = gateUp ? 1 : 0;
         params[11] = nmem;
         std::vector<std::pair<int, int>> inputFds = {HexagonBackend::getDevicePtr(projInput)};
+        inputFds.reserve(1 + 2 * nmem);
         for (int p = 0; p < nmem; ++p) {
             const int oc =
                 UP_DIV(FusedProjCommon::opOf(mShared->convOps[p])->main_as_Convolution2D()->common()->outputCount(),
@@ -287,14 +288,20 @@ ErrorCode HexagonFusedLinear::onResize(const std::vector<Tensor*>& inputs, const
         params[2] = totalOc;
         std::vector<Tensor*> outs(outputs.begin(), outputs.begin() + numProjOut);
         std::vector<std::pair<int, int>> outputFds;
+        outputFds.reserve(outs.size());
         for (auto t : outs) {
             outputFds.emplace_back(HexagonBackend::getDevicePtr(t));
         }
         mFusedCmd.build(static_cast<HexagonBackend*>(bn), DSP_OP_MATMUL_Q4A16_GEMV_I8_FUSED, params, sizeof(params),
                         inputFds, outputFds, {projInput}, outs);
     } else if (!gateUp) {
+        mConvInput[0] = projInput;
         for (int i = 0; i < numConvs && code == NO_ERROR; ++i) {
-            code = mConvs[i]->onResize({projInput}, {outputs[i]});
+            mConvOutput[0] = outputs[i];
+            code = mConvs[i]->onResize(mConvInput, mConvOutput);
+        }
+        if (code == NO_ERROR && mMul) {
+            code = mMul->onResize({outputs[0], inputs[1]}, {outputs[0]});
         }
     } else {
         // act_silu_mul: gate = convs[0](x), up = convs[1](x), out = up * silu(gate).
@@ -318,7 +325,7 @@ ErrorCode HexagonFusedLinear::onResize(const std::vector<Tensor*>& inputs, const
         }
         if (code == NO_ERROR) {
             // MUL_SILU: out = in0 * silu(in1), so in0 = up and in1 = gate.
-            code = mMulSilu->onResize({mUp.get(), mGate.get()}, {outputs[0]});
+            code = mMul->onResize({mUp.get(), mGate.get()}, {outputs[0]});
         }
     }
     releaseTemps();
@@ -341,8 +348,13 @@ ErrorCode HexagonFusedLinear::onExecute(const std::vector<Tensor*>& inputs, cons
         return mFusedCmd.execute() == 0 ? NO_ERROR : OUT_OF_MEMORY;
     }
     if (!gateUp) {
+        mConvInput[0] = projInput;
         for (int i = 0; i < numConvs && code == NO_ERROR; ++i) {
-            code = mConvs[i]->onExecute({projInput}, {outputs[i]});
+            mConvOutput[0] = outputs[i];
+            code = mConvs[i]->onExecute(mConvInput, mConvOutput);
+        }
+        if (code == NO_ERROR && mMul) {
+            code = mMul->onExecute({outputs[0], inputs[1]}, {outputs[0]});
         }
         return code;
     }
@@ -351,7 +363,7 @@ ErrorCode HexagonFusedLinear::onExecute(const std::vector<Tensor*>& inputs, cons
         code = mConvs[1]->onExecute({projInput}, {mUp.get()});
     }
     if (code == NO_ERROR) {
-        code = mMulSilu->onExecute({mUp.get(), mGate.get()}, {outputs[0]});
+        code = mMul->onExecute({mUp.get(), mGate.get()}, {outputs[0]});
     }
     return code;
 }

@@ -213,7 +213,7 @@ void DFlashGeneration::appendDraftKv(VARP newContext, int startPos) {
 
 VARP DFlashGeneration::dflashForward(const std::vector<int>& block_ids) {
     // Embed block tokens
-    auto noise_embedding = mLlm->embedding(block_ids);
+    auto noise_embedding = draftEmbedding(block_ids);
     // noise_embedding shape: [block_size, 1, hidden_size] -> reshape to [1, block_size, hidden_size]
     int block_size = static_cast<int>(block_ids.size());
     int hidden_size = mLlm->mConfig->hidden_size();
@@ -320,9 +320,12 @@ DFlashGeneration::VerifyResult DFlashGeneration::verifyAcceptCommit(
 #endif
     // Defer the recurrent state update: part of this block may be rejected.
     mLlm->mMeta->spec_block = blockSize;
-    auto verify_outputs = mLlm->forwardVec(block_ids);
+    auto verify_outputs = forwardDraft(block_ids);
     mLlm->mMeta->spec_block = 0;
-    if (verify_outputs.empty() || verify_outputs.size() < 2) {
+    if (hiddenStateIndex < 0 || size_t(hiddenStateIndex) >= verify_outputs.size()) {
+        if (!verify_outputs.empty()) {
+            commitDraft(blockSize, 0);
+        }
         vr.stop = true;
         return vr;
     }
@@ -340,7 +343,7 @@ DFlashGeneration::VerifyResult DFlashGeneration::verifyAcceptCommit(
         std::vector<int> targetArgmax;
         if (!rowArgmax(verify_logits, blockSize, targetArgmax)) {
             // The block's rows already entered the target KV cache; drop them all.
-            mLlm->mMeta->remove = blockSize;
+            commitDraft(blockSize, 0);
             vr.stop = true;
             return vr;
         }
@@ -394,7 +397,7 @@ DFlashGeneration::VerifyResult DFlashGeneration::verifyAcceptCommit(
 
     // Phase 7: Update KV cache - remove unaccepted tokens.
     // We fed blockSize tokens but only accepted vr.totalAccepted
-    mLlm->mMeta->remove = blockSize - vr.totalAccepted;
+    commitDraft(blockSize, vr.totalAccepted);
     mLlm->updateContext(vr.totalAccepted, vr.totalAccepted);
 #ifdef DUMP_PROFILE_INFO
     spl_decode += blockSize;

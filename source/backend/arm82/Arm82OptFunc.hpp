@@ -20,6 +20,9 @@ void MNNDequantizeFP16(const int16_t* src, float* dst, size_t size);
 extern "C" {
 void MNNPackC8FP16(int16_t* dest, const int16_t* source, size_t area, size_t depth, int32_t* areaOffset);
 void MNNUnPackC8FP16(int16_t* dest, const int16_t* source, size_t area, size_t depth, int32_t* areaOffset);
+#if defined(__aarch64__) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+void MNNRMSNormWithGammaFP16(void* dst, const void* src, const void* gamma, int size, float epsilon);
+#endif
 }
 // nc4hw4 to nc8hw8(aka fp32 -> fp16), convete dataformat and data type
 void MNNNC4HW4TONC8HW8(FLOAT16* dest, const float* source, size_t plane, size_t channel);

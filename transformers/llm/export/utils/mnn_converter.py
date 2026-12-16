@@ -420,7 +420,12 @@ class MNNConverter:
         if op_type == 'FakeLinear':
             return self.rebuild_linear(op, graph)
         if op_type == 'FusedAttention':
-            return self.rebuild_attnention(op, graph)
+            return self.rebuild_attention(op, graph)
+        if op_type == 'SparseAttentionIndexer':
+            return self.rebuild_sparse_attention_indexer(op, graph)
+        if op_type == 'HyperConnection':
+            return [dict(op, type='HyperConnection', main_type='Extra',
+                         name=self.get_extra_attr(op, 'name', op['name']))]
         if op_type == 'FusedRoPE':
             return self.rebuild_rope(op, graph)
         if op_type == 'FusedLinearAttention':
@@ -610,36 +615,41 @@ class MNNConverter:
         }
         return [layernorm_op]
 
-    def rebuild_attnention(self, op, graph):
-        attrs = op['main']['attr']
-        layer_index = -1
-        kv_shared_layer_index = -1
-        for attr in attrs:
-            if attr['key'] == 'name':
-                name = attr['s']
-            elif attr['key'] == 'kv_cache':
-                kv_cache = attr['i']
-            elif attr['key'] == 'layer_index':
-                layer_index = attr.get('i', -1)
-            elif attr['key'] == 'kv_shared_layer_index':
-                kv_shared_layer_index = attr.get('i', -1)
-        origin_input = op['inputIndexes']
-        origin_output = op['outputIndexes']
-        main_dict = {
-            "kv_cache": bool(kv_cache),
-            "layer_index": layer_index,
-            "kv_shared_layer_index": kv_shared_layer_index,
-        }
-        fused_attention = {
-            "inputIndexes": origin_input,
-            "main_type": "AttentionParam",
-            "main": main_dict,
-            "name": name,
-            "outputIndexes": origin_output,
-            "type": "Attention",
-            "defaultDimentionFormat": "NHWC"
-        }
-        return [fused_attention]
+    def rebuild_attention(self, op, graph):
+        attrs = {attr['key']: attr for attr in op['main']['attr']}
+        indexed = bool(attrs.get('has_token_indices', {}).get('i', 0))
+        main = {'kv_cache': bool(attrs['kv_cache']['i']), 'has_token_indices': indexed}
+        if indexed:
+            if len(op['inputIndexes']) not in (5, 6):
+                raise ValueError('Indexed attention requires Q, K, V, mask, indices and optional sinks')
+        else:
+            main['layer_index'] = attrs.get('layer_index', {}).get('i', -1)
+            main['kv_shared_layer_index'] = attrs.get('kv_shared_layer_index', {}).get('i', -1)
+        return [{
+            'inputIndexes': op['inputIndexes'], 'outputIndexes': op['outputIndexes'],
+            'type': 'Attention', 'main_type': 'AttentionParam', 'main': main,
+            'name': attrs['name']['s'], 'defaultDimentionFormat': 'NHWC',
+        }]
+
+    def rebuild_sparse_attention_indexer(self, op, graph):
+        attrs = {attr['key']: attr for attr in op['main']['attr']}
+        algorithm = attrs.get('algorithm', {}).get('s')
+        main = {'algorithm': algorithm, 'kv_cache': bool(attrs['kv_cache']['i'])}
+        if algorithm == 'SlidingWindow':
+            window = attrs['window_size']['i']
+            if len(op['inputIndexes']) != 1 or window <= 0:
+                raise ValueError('Sliding window requires one query and a positive window size')
+            main['window_size'] = window
+        elif algorithm == 'QSA' and len(op['inputIndexes']) == 6:
+            main.update(compress_ratio=attrs['compress_ratio']['i'], token_budget=attrs['token_budget']['i'],
+                        epsilon=attrs['epsilon']['f'])
+        else:
+            raise ValueError('Invalid SparseAttentionIndexer export')
+        return [{
+            'inputIndexes': op['inputIndexes'], 'outputIndexes': op['outputIndexes'],
+            'type': 'SparseAttentionIndexer', 'main_type': 'SparseAttentionIndexerParam', 'main': main,
+            'name': attrs['name']['s'], 'defaultDimentionFormat': 'NHWC',
+        }]
 
     def rebuild_linear_attnention(self, op, graph):
         attrs = op['main']['attr']

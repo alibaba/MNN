@@ -98,7 +98,7 @@ void Session::ModeGroup::setHint(Interpreter::HintMode hint, int value) {
             runtimeHint.dynamicQuantOption = value;
             break;
         case Interpreter::HintMode::ATTENTION_OPTION:
-            runtimeHint.attentionOption = value;
+            runtimeHint.attention = AttentionConfig::parseAttentionOption(value);
             break;
         case Interpreter::HintMode::KVCACHE_SIZE_LIMIT:
             runtimeHint.kvcacheSizeLimit = value;

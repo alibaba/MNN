@@ -134,15 +134,13 @@ void LookaheadGeneration::generate(GenerationParams& param) {
 
             AUTOTIME;
             // do draft token parallel verify
-            auto outputs = mLlm->forwardVec(drafts);
+            auto outputs = forwardDraft(drafts);
             if(outputs.empty()) {
                 break;
             }
             auto logits = outputs[0];
-            if (nullptr == logits.get()) {
-                break;
-            }
-            if (logits->getInfo()->size == 0) {
+            if (nullptr == logits.get() || logits->getInfo()->size == 0) {
+                commitDraft(drafts.size(), 0);
                 break;
             }
 
@@ -158,8 +156,6 @@ void LookaheadGeneration::generate(GenerationParams& param) {
                 }
             }
 
-            // clear dirty kv-cache
-            mLlm->mMeta->remove = drafts.size() - i_dft;
             len += i_dft;
             
             // update context state

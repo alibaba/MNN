@@ -2,11 +2,7 @@
 //  CPUFusedProj.cpp
 //  MNN
 //
-//  CPU composite execution for the fused projection op (OpType_FusedLinear).
-//  The members are child executions from the regular per-op creators, so the
-//  arithmetic matches the geometry decomposition; keeping the op whole lets
-//  StaticModule's rearrange / base clone share the member weights through
-//  each child's own onClone.
+//  FusedLinear reuses CPU projection kernels and shares their weights through onClone.
 //
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
@@ -168,14 +164,36 @@ public:
     }
 
     virtual ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
-        return _forEachChild(inputs, outputs,
+        auto code = _forEachChild(inputs, outputs,
                              [](Execution* exe, const std::vector<Tensor*>& in, const std::vector<Tensor*>& out) {
                                  return exe->onExecute(in, out);
                              });
+        if (code != NO_ERROR || !mRowMul) {
+            return code;
+        }
+        const auto core = static_cast<CPUBackend*>(backend())->functions();
+        auto mul = core->MNNSelectBinaryFunctionForFloat(BinaryOpOperation_MUL);
+        const int rows = outputs[0]->batch();
+        const int blocks = UP_DIV(outputs[0]->channel(), core->pack);
+        auto dst = outputs[0]->host<uint8_t>();
+        auto scale = inputs[1]->host<uint8_t>();
+        if (rows == 1) {
+            mul(dst, dst, scale, blocks * core->pack, 1);
+            return NO_ERROR;
+        }
+        const int stride = core->pack * core->bytes;
+        for (int block = 0; block < blocks; ++block) {
+            for (int row = 0; row < rows; ++row) {
+                mul(dst, dst, scale + row * stride, core->pack, 1);
+                dst += stride;
+            }
+        }
+        return NO_ERROR;
     }
 
 private:
     void _initParam(const FusedLinearParam* param) {
+        mRowMul = param->row_mul();
         mIsGateUp = param->act_silu_mul();
         mHasLn = param->has_ln() && param->ln() != nullptr;
         mNumConvs = (int)param->convs()->size();
@@ -261,26 +279,18 @@ private:
             }
             return run(mGateUp.get(), {projInput}, {outputs[0], outputs[1]});
         }
-        if (!mIsGateUp) {
-            for (int i = 0; i < mNumConvs; ++i) {
-                auto err = run(mConvs[i].get(), {projInput}, {outputs[i]});
-                if (err != NO_ERROR) {
-                    return err;
-                }
+        mConvInput[0] = projInput;
+        for (int i = 0; i < mNumConvs; ++i) {
+            mConvOutput[0] = mIsGateUp ? (i == 0 ? mGate.get() : mUp.get()) : outputs[i];
+            auto err = run(mConvs[i].get(), mConvInput, mConvOutput);
+            if (err != NO_ERROR) {
+                return err;
             }
-            return NO_ERROR;
         }
-        auto err = run(mConvs[0].get(), {projInput}, {mGate.get()});
-        if (err != NO_ERROR) {
-            return err;
-        }
-        err = run(mConvs[1].get(), {projInput}, {mUp.get()});
-        if (err != NO_ERROR) {
-            return err;
-        }
-        return run(mMulSilu.get(), {mUp.get(), mGate.get()}, {outputs[0]});
+        return mIsGateUp ? run(mMulSilu.get(), {mUp.get(), mGate.get()}, {outputs[0]}) : NO_ERROR;
     }
 
+    bool mRowMul = false;
     bool mIsGateUp = false;
     bool mHasLn = false;
     int mNumConvs = 0;
@@ -288,6 +298,7 @@ private:
     bool mValid = true;
     bool mUseGateUp = false;
     std::shared_ptr<CPUFusedProjSubOps> mSubOps;
+    std::vector<Tensor*> mConvInput{nullptr}, mConvOutput{nullptr};
     std::vector<std::shared_ptr<Execution>> mConvs;
     std::shared_ptr<Execution> mMulSilu;
     std::shared_ptr<Execution> mGateUp;
@@ -301,9 +312,7 @@ class CPUFusedProjCreator : public CPUBackend::Creator {
 public:
     virtual Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                 const MNN::Op* op, Backend* backend) const override {
-        // Must match GeometryFusedProj::_keepWhole: an op kept whole but
-        // refused here falls to the backup backend or fails session creation.
-        if (!FusedProjCommon::nativeEnvelopeOk(op, inputs.size(), outputs.size())) {
+        if (!FusedProjCommon::validParams(op, inputs.size(), outputs.size())) {
             return nullptr;
         }
         auto exe = new CPUFusedProj(op, backend);

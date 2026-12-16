@@ -138,7 +138,17 @@ L1 Runtime 线程 / L2 Executor 调度 / L3 Layout 内存 / L4 Dispatch 函数�
 
 `x86_x64`、`arm64`、`riscv` 是仓库里的既有目录名，**不要"修正"它们**；反过来也不要在正文里写 `x86_x64` 或 `riscv` 当术语。
 
-## 三条共用的前置纪律
+## 共用的前置纪律
+
+涉及算子接口、融合或运行时状态时，先按[算子改动自查](../add-new-op/SKILL.md#算子改动自查)核对职责边界。
+
+**iOS 打包检查。** 增删、移动或重命名 iOS SDK 文件，或改变编译条件、链接依赖时，提交前执行 [podspec 检查](../test-ci/SKILL.md#ios-podspec)。核对 CPU 实现、汇编和 ARM82 子规格，需要更新的 `MNN.podspec` 随代码一并提交。
+
+**分支与文件头。** `if`、`else if`、`else` 分支体必须用 `{}` 包围，禁止省略单条语句的大括号。新增手写源码按同目录惯例补齐文件头。
+
+**新增函数前先查复用。** 在现有调用点、`CoreFunctions` 和各架构派发表中找可直接调用或组合的实现，核对数据类型、累加精度、布局、步长和尾部处理。现有接口能满足要求时直接复用。只有现有实现无法满足正确性、接口契约或性能要求时，才新增最小的必要函数。若因性能保留专用实现，用同配置对比说明原因。
+
+**禁止在循环里反复分配临时缓冲。** 在循环外按所需容量准备好 scratch，再在循环内复用。固定大小的临时数组（如 `float acc[N]`）放在循环外，每轮只清零或覆盖。`std::vector` 在进入循环前完成 `reserve` 或 `resize`，循环内只在已分配的容量内写入。并行循环为每个工作线程准备独立缓冲。
 
 1. **先确认路径，再谈性能。** CPU 后端有多张函数表、多条 ISA 路径、多重构建门，走错路径不报错。
    「编进来了没有」与「运行时选不选」是两个独立维度，任何性能结论必须同时报这两组。
@@ -146,6 +156,9 @@ L1 Runtime 线程 / L2 Executor 调度 / L3 Layout 内存 / L4 Dispatch 函数�
    不能只靠 op 单测（op 单测的形状分布系统性漏掉 decode 路径）。
 3. **数字必须带维度标签。** 收益不随线程数 / shape / 精度 / ISA 外推，甚至会反号。
    没有标签的性能数字不可复现，等于没有。
+4. **算子层严禁出现架构/SIMD 专属实现。** `source/backend/cpu/CPU*.cpp` 中**禁止**直接实现带
+   `__aarch64__` / `MNN_USE_NEON` / `MNN_USE_SSE` / `__AVX*` / `__riscv` 条件编译、intrinsic、汇编或
+   `__fp16` 的底层计算函数；必须抽象为 `CoreFunctions` 或 `CoreInt8Functions` 的函数指针成员，由各架构后端各自实现并赋值，算子层统一通过 `backend()->functions()` / `int8Functions()` 调用（参考 `MNNAttenPackAndScaleSingleHead`、`MNNGemmInt8AddBiasScale_w4_Unit_FP16`，规范见 [`kernel/SKILL.md`](kernel/SKILL.md) 铁律 3 与 [`kernel/dispatch-and-register.md`](kernel/dispatch-and-register.md) §1.1）。
 
 ## 复盘
 

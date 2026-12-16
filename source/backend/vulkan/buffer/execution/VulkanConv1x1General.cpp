@@ -407,13 +407,18 @@ bool VulkanConv1x1General::onClone(Backend* bn, const Op* op, VulkanBasicExecuti
 
 ErrorCode VulkanConv1x1General::onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                          const VulkanCommandPool::Buffer* cmdBuffer) {
-    if (inputs.empty() || outputs.empty() || nullptr == mQuantWeightBuffer.get() || nullptr == mQuantMetaBuffer.get() ||
-        nullptr == mBiasBuffer.get()) {
+    if (inputs.empty() || outputs.empty()) {
+        return INVALID_VALUE;
+    }
+    return onEncodeSlice(inputs[0], outputs[0], cmdBuffer, 0);
+}
+
+ErrorCode VulkanConv1x1General::onEncodeSlice(const Tensor* input, const Tensor* output,
+                                             const VulkanCommandPool::Buffer* cmdBuffer, int channelOffset) {
+    if (!mQuantWeightBuffer || !mQuantMetaBuffer || !mBiasBuffer) {
         return INVALID_VALUE;
     }
 
-    auto input = inputs[0];
-    auto output = outputs[0];
     const int M = output->batch() * output->height() * output->width();
     if (M <= 0 || mCi <= 0 || mCo <= 0) {
         return NO_ERROR;
@@ -422,6 +427,11 @@ ErrorCode VulkanConv1x1General::onEncode(const std::vector<Tensor*>& inputs, con
     auto vkBn = static_cast<VulkanBackend*>(backend());
     auto srcBuffer = vkBn->getTensorBuffer(input);
     auto dstBuffer = vkBn->getTensorBuffer(output);
+    const size_t elementBytes = vkBn->useFP16() ? sizeof(uint16_t) : sizeof(float);
+    // NC4HW4 stores a contiguous plane of M vectors per output channel group.
+    const size_t dstOffset = dstBuffer.second + static_cast<size_t>(channelOffset) * M * elementBytes;
+    const size_t dstSize = (mCo == output->channel()) ? vkBn->getTensorSize(output)
+                                                     : static_cast<size_t>(ROUND_UP(mCo, 4)) * M * elementBytes;
 
     if (M == 1) {
         struct DecodeParams {
@@ -432,7 +442,8 @@ ErrorCode VulkanConv1x1General::onEncode(const std::vector<Tensor*>& inputs, con
             uint32_t weightStride;
         } pc;
         pc.K = static_cast<uint32_t>(mCi);
-        pc.N = static_cast<uint32_t>(mCo);
+        // The packed scale, offset and bias are zero for padded rows. Write all four output lanes.
+        pc.N = ROUND_UP(static_cast<uint32_t>(mCo), 4u);
         pc.blockSize = mBlockSize;
         pc.blockStride = mBlockStride;
         pc.weightStride = mDecodeWeightStrideWords;
@@ -441,11 +452,11 @@ ErrorCode VulkanConv1x1General::onEncode(const std::vector<Tensor*>& inputs, con
         mDecodeSet->writeBuffer(mQuantWeightBuffer->buffer(), 1, mQuantWeightBuffer->size());
         mDecodeSet->writeBuffer(mQuantMetaBuffer->buffer(), 2, mQuantMetaBuffer->size());
         mDecodeSet->writeBuffer(mBiasBuffer->buffer(), 3, mBiasBuffer->size());
-        mDecodeSet->writeBuffer(dstBuffer.first->buffer(), 4, vkBn->getTensorSize(output), dstBuffer.second);
+        mDecodeSet->writeBuffer(dstBuffer.first->buffer(), 4, dstSize, dstOffset);
         mDecodePipeline->bind(cmdBuffer->get(), mDecodeSet->get());
         vkCmdPushConstants(cmdBuffer->get(), mDecodePipeline->layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                            sizeof(DecodeParams), &pc);
-        vkCmdDispatch(cmdBuffer->get(), static_cast<uint32_t>(mCo), 1, 1);
+        vkCmdDispatch(cmdBuffer->get(), pc.N, 1, 1);
         return NO_ERROR;
     }
 
@@ -454,13 +465,9 @@ ErrorCode VulkanConv1x1General::onEncode(const std::vector<Tensor*>& inputs, con
         return INVALID_VALUE;
     }
 
-    if (vkBn->useFP16()) {
-        mTempInputPacked.reset(Tensor::createDevice<int16_t>({static_cast<int>(padM), static_cast<int>(mPadK)}));
-        mTempWeightPacked.reset(Tensor::createDevice<int16_t>({static_cast<int>(mPadK), static_cast<int>(mPadN)}));
-    } else {
-        mTempInputPacked.reset(Tensor::createDevice<float>({static_cast<int>(padM), static_cast<int>(mPadK)}));
-        mTempWeightPacked.reset(Tensor::createDevice<float>({static_cast<int>(mPadK), static_cast<int>(mPadN)}));
-    }
+    // The backend allocates float tensors with FP16 storage in low precision.
+    mTempInputPacked.reset(Tensor::createDevice<float>({static_cast<int>(padM), static_cast<int>(mPadK)}));
+    mTempWeightPacked.reset(Tensor::createDevice<float>({static_cast<int>(mPadK), static_cast<int>(mPadN)}));
 
     bool acquiredTempA = false;
     bool acquiredTempB = false;
@@ -545,7 +552,7 @@ ErrorCode VulkanConv1x1General::onEncode(const std::vector<Tensor*>& inputs, con
         mGemmSet->writeBuffer(packedABuffer.first->buffer(), 0, packedASize, packedABuffer.second);
         mGemmSet->writeBuffer(packedBBuffer.first->buffer(), 1, packedBSize, packedBBuffer.second);
         mGemmSet->writeBuffer(mBiasBuffer->buffer(), 2, mBiasBuffer->size());
-        mGemmSet->writeBuffer(dstBuffer.first->buffer(), 3, vkBn->getTensorSize(output), dstBuffer.second);
+        mGemmSet->writeBuffer(dstBuffer.first->buffer(), 3, dstSize, dstOffset);
         mGemmPipeline->bind(cmdBuffer->get(), mGemmSet->get());
         vkCmdPushConstants(cmdBuffer->get(), mGemmPipeline->layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0,
                            sizeof(GemmParams), &pc);

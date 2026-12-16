@@ -2,12 +2,7 @@
 //  VulkanFusedProj.hpp
 //  MNN
 //
-//  Vulkan (buffer variant) composite execution for the fused projection op
-//  (OpType_FusedLinear). Mirrors the OpenCL FusedProjBufExecution: the member
-//  conv1x1 / binary RMSNorm / MUL_SILU ops are driven as child encoders inside
-//  one execution, which is byte-for-byte the work the geometry decomposition
-//  would have emitted. Keeping the op whole is what lets a later change
-//  collapse those dispatches.
+//  FusedLinear execution for Vulkan images and buffers.
 //
 
 #ifndef VulkanFusedProj_hpp
@@ -15,7 +10,7 @@
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
-#include "VulkanBasicExecution.hpp"
+#include <VulkanBasicExecution.hpp>
 #include "core/AutoStorage.h"
 
 namespace MNN {
@@ -30,13 +25,22 @@ public:
     }
     ErrorCode onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                        const VulkanCommandPool::Buffer* cmdBuffer) override;
+private:
+    bool _createConvs(Backend* backend);
+#ifdef MNN_VULKAN_IMAGE
+    std::shared_ptr<VulkanBuffer> mAffine;
+    std::shared_ptr<VulkanBuffer> mParams[2];
+    std::shared_ptr<VulkanLayout::DescriptorSet> mSets[2];
+#else
     bool onClone(Backend* bn, const Op* op, VulkanBasicExecution** dst) override;
 
-private:
     VulkanFusedProj(const Op* op, Backend* backend, std::vector<std::shared_ptr<BufferStorage>> convOps,
                     std::shared_ptr<BufferStorage> mulSiluOp, std::shared_ptr<BufferStorage> layerNormOp);
-    bool _createConvs(Backend* backend);
     bool _createRest(Backend* backend, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
+
+    std::shared_ptr<VulkanLayout::DescriptorSet> mScaleSet;
+    std::shared_ptr<VulkanBuffer> mScaleParams;
+#endif
 
     const FusedLinearParam* mParam = nullptr;
     bool mValid    = true;

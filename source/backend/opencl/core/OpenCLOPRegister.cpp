@@ -71,9 +71,11 @@ extern void ___OpenCLSplitGeluBufCreator__OpType_SplitGeLU__BUFFER__();
 extern void ___OpenCLGroupNormBufCreator__OpType_GroupNorm__BUFFER__();
 extern void ___OpenCLLinearAttentionBufCreator__OpType_LinearAttention__BUFFER__();
 extern void ___OpenCLAttentionBufCreator__OpType_Attention__BUFFER__();
+extern void ___OpenCLFusedProjBufCreator__OpType_FusedLinear__IMAGE__();
 #ifndef MNN_OPENCL_BUFFER_CLOSED
 extern void ___OpenCLFusedProjBufCreator__OpType_FusedLinear__BUFFER__();
 extern void ___OpenCLIndexedLinearBufCreator__OpType_IndexedLinear__BUFFER__();
+extern void ___OpenCLSparseAttentionIndexerBufCreator__OpType_SparseAttentionIndexer__BUFFER__();
 #ifdef MNN_GATED_RMS_NORM
 extern void ___OpenCLGatedRMSNormBufCreator__OpType_GatedRMSNorm__BUFFER__();
 #endif
@@ -149,9 +151,11 @@ ___OpenCLSplitGeluBufCreator__OpType_SplitGeLU__BUFFER__();
 ___OpenCLGroupNormBufCreator__OpType_GroupNorm__BUFFER__();
 ___OpenCLLinearAttentionBufCreator__OpType_LinearAttention__BUFFER__();
 ___OpenCLAttentionBufCreator__OpType_Attention__BUFFER__();
+___OpenCLFusedProjBufCreator__OpType_FusedLinear__IMAGE__();
 #ifndef MNN_OPENCL_BUFFER_CLOSED
 ___OpenCLFusedProjBufCreator__OpType_FusedLinear__BUFFER__();
 ___OpenCLIndexedLinearBufCreator__OpType_IndexedLinear__BUFFER__();
+___OpenCLSparseAttentionIndexerBufCreator__OpType_SparseAttentionIndexer__BUFFER__();
 #ifdef MNN_GATED_RMS_NORM
 ___OpenCLGatedRMSNormBufCreator__OpType_GatedRMSNorm__BUFFER__();
 #endif

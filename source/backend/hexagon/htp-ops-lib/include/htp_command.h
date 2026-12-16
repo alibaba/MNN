@@ -13,7 +13,12 @@ extern "C" {
 //          [10] gateUp, [11] memberCount, [12 + p] N of member p (DSP_GEMV_I8_MAX_SEGMENTS slots).
 // inputs:  activation, then per member: weight blob, bias (fp16, fd -1 when absent).
 // outputs: gateUp == 0: one per member. gateUp == 1 (members gate, up): one, holding up * silu(gate).
-#define DSP_GEMV_I8_MAX_SEGMENTS 4
+#define DSP_GEMV_I8_MAX_SEGMENTS 5
+
+struct DSPHyperConnectionParam {
+  int32_t phase, rows, streams, hidden, rank, inject;
+  float epsilon;
+};
 
 // DSP_OP_LINEAR_ATTN (OpType_LinearAttention, packed C4 layout, batch 1).
 // inputs:  qkv, in1 (gate or raw a), in2 (beta or raw b), convWeight [Dc,1,K], gateConst ([coef, bias] fp32,
@@ -132,6 +137,7 @@ enum DSPOpType {
   DSP_OP_GATED_RMS_NORM                       = 49,
   DSP_OP_CONCAT_C64                           = 50,
   DSP_OP_TOPKV2_FP16                          = 51,
+  DSP_OP_HYPER_CONNECTION                     = 52,
   DSP_OP_COMMAND_GROUP                        = 99,
   DSP_OP_MAX                                  = 100
 };
@@ -151,6 +157,8 @@ enum DSPCapability {
   DSP_CAP_IM2COL_ABI_V2 = 1u << 12,       // HmxIm2ColConvParam ABI v2 (srcZeroInsert2/denseKSmallIc)
   DSP_CAP_ATTN_VFIX = 1u << 13,           // Vision flash attention fixes (kv>=993, causal, unaligned dim)
   DSP_CAP_SOFTMAX_PADZERO = 1u << 14,     // DSP_OP_SOFTMAX optional padTo tail zeroing
+  DSP_CAP_HYPER_CONNECTION = 1u << 15,
+  DSP_CAP_GEMV_I8_FIVE = 1u << 16,
 };
 
 #ifdef __cplusplus
@@ -162,6 +170,7 @@ static_assert(DSP_OP_MATMUL_W8A16_GEMV_I8 == 45, "DSP_OP_MATMUL_W8A16_GEMV_I8 mu
 static_assert(DSP_OP_MATMUL_Q4A16_GEMV_I8_FUSED == 47, "DSP_OP_MATMUL_Q4A16_GEMV_I8_FUSED must stay 47");
 static_assert(DSP_OP_LINEAR_ATTN == 48, "DSP_OP_LINEAR_ATTN must stay 48");
 static_assert(sizeof(DSPLinearAttnParam) == 40, "DSPLinearAttnParam ABI changed");
+static_assert(sizeof(DSPHyperConnectionParam) == 28, "DSPHyperConnectionParam ABI changed");
 static_assert(DSP_OP_GATED_RMS_NORM == 49, "DSP_OP_GATED_RMS_NORM must stay 49");
 static_assert(sizeof(DSPGatedRMSNormParam) == 16, "DSPGatedRMSNormParam ABI changed");
 static_assert(DSP_OP_INTERP == 46, "DSP_OP_INTERP must stay 46 (reused a reserved slot)");

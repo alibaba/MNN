@@ -5,6 +5,7 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 
+#include <cstring>
 #include <memory>
 #include <unordered_map>
 #include "diskembedding.hpp"
@@ -240,6 +241,158 @@ void DiskEmbedding::embedding(const std::vector<int>& input_ids, float* dst) {
         }
     }
 #undef TRY_CACHE_TOKEN
+}
+
+void NgramEmbedding::Rows::read(uint8_t* dst, size_t bytes, uint64_t offset) {
+    if (data) {
+        if (offset <= size && bytes <= size - offset) {
+            ::memcpy(dst, data + offset, bytes);
+        } else {
+            ::memset(dst, 0, bytes);
+        }
+        return;
+    }
+    file->offset(offset);
+    file->read((char*)dst, bytes);
+}
+
+NgramEmbedding::Rows NgramEmbedding::open(const LlmResources::Resource& resource) {
+    Rows rows;
+    rows.data = resource.data;
+    if (rows.data) {
+        rows.data += resource.offset;
+        rows.size = resource.size >= resource.offset ? resource.size - resource.offset : 0;
+        return rows;
+    }
+    rows.file.reset(new FileLoader(resource.filePath().c_str(), true));
+    rows.size = rows.file->valid() ? rows.file->size() : 0;
+    return rows;
+}
+
+NgramEmbedding::NgramEmbedding(const std::shared_ptr<LlmConfig>& config) : mConfig(config) {
+    auto info = config->config_["ple_ngram"];
+    if (!info.is_object()) {
+        return;
+    }
+    mEosTokenId = info.value("eos_token_id", 0);
+    mNgramSize = info.value("ngram_size", 0);
+    mHeadsPerNgram = info.value("heads_per_ngram", 0);
+    mEmbedDim = info.value("embed_dim", 0);
+    mMultipliers = info.value("multipliers", std::vector<int64_t>{});
+    mVocabSizes = info.value("vocab_sizes", std::vector<int64_t>{});
+    mOffsets = info.value("offsets", std::vector<int64_t>{});
+    mQuantBit = info.value("quant_bit", 0);
+    mQuantBlock = info.value("quant_block", 0);
+    mSymmetric = info.value("symmetric", false);
+    if (mNgramSize <= 0 || mHeadsPerNgram <= 0 || mEmbedDim <= 0 || mQuantBit <= 0 ||
+        mMultipliers.size() != (size_t)mNgramSize || mVocabSizes.empty() || mVocabSizes.size() != mOffsets.size() ||
+        mEmbedDim % (int)mVocabSizes.size() != 0) {
+        MNN_ERROR("[LLM] Invalid ple_ngram config\n");
+        return;
+    }
+    // Alpha rows are quantized per head row (width = embed_dim / heads), matching the
+    // exporter where one quantized table row is one head's slice. Mirror torch_utils'
+    // block-size halving so the runtime block grid matches the on-disk alpha layout.
+    const int width = mEmbedDim / (int)mVocabSizes.size();
+    if (mQuantBlock <= 0) {
+        mQuantBlock = width;
+    }
+    while (width % mQuantBlock != 0) {
+        mQuantBlock /= 2;
+    }
+    mBlocks = width / mQuantBlock;
+    mWeight = open(config->resource(config->modelFile(info.value("weight_file", ""))));
+    if (mQuantBit < 16) {
+        mAlpha = open(config->resource(config->modelFile(info.value("alpha_file", ""))));
+    }
+    if (!valid()) {
+        MNN_ERROR("[LLM] Failed to open PLE n-gram table\n");
+    }
+}
+
+int64_t NgramEmbedding::rowOf(const int64_t* tokens, int head) const {
+    // tokens[] is oldest-first: the current token sits at tokens[mNgramSize - 1] and
+    // tokens[mNgramSize - 1 - k] is the token k steps back. The hash of an order-n
+    // n-gram applies multiplier[0] to the current token and multiplier[k] to the
+    // token k steps back, combining the newest n terms.
+    const int current = mNgramSize - 1;
+    int terms = 2 + head / mHeadsPerNgram;
+    int64_t mixed = tokens[current] * mMultipliers[0];
+    for (int position = 1; position < terms; ++position) {
+        mixed ^= tokens[current - position] * mMultipliers[position];
+    }
+    int64_t row = mixed % mVocabSizes[head];
+    if (row < 0) {
+        row += mVocabSizes[head];
+    }
+    return row + mOffsets[head];
+}
+
+void NgramEmbedding::embedding(const std::vector<int>& history, const std::vector<int>& input_ids, float* dst) {
+    const int context = mNgramSize - 1;
+    const int heads = (int)mVocabSizes.size();
+    const int width = mEmbedDim / heads;
+    const size_t rowBytes = (size_t)width * mQuantBit / 8;
+    const size_t alphaBytes = (mQuantBit < 16) ? mBlocks * (mSymmetric ? 1 : 2) * sizeof(float) : 0;
+    std::vector<int64_t> tokens(context + 1);
+    mRow.resize(rowBytes);
+    if (alphaBytes) {
+        mAlphaRow.resize(alphaBytes);
+    }
+    for (size_t t = 0; t < input_ids.size(); ++t) {
+        // tokens[i] is the token `context - i` positions before the current one, taken from
+        // history + input_ids; one that would reach across an eos belongs to an older segment.
+        for (int i = 0; i <= context; ++i) {
+            long index = (long)history.size() + (long)t - (context - i);
+            int64_t token = mEosTokenId;
+            if (index >= (long)history.size()) {
+                token = input_ids[index - history.size()];
+            } else if (index >= 0) {
+                token = history[index];
+            }
+            tokens[i] = token;
+        }
+        for (int i = 0; i < context; ++i) {
+            for (int k = i; k < context; ++k) {
+                if (tokens[k] == mEosTokenId) {
+                    tokens[i] = mEosTokenId;
+                }
+            }
+        }
+        for (int head = 0; head < heads; ++head) {
+            float* out = dst + t * mEmbedDim + head * width;
+            const int64_t row = rowOf(tokens.data(), head);
+            mWeight.read(mRow.data(), rowBytes, (uint64_t)row * rowBytes);
+            if (mQuantBit == 16) {
+                const auto src = reinterpret_cast<const half_float::half*>(mRow.data());
+                for (int i = 0; i < width; ++i) {
+                    out[i] = float(src[i]);
+                }
+                continue;
+            }
+            mAlpha.read(mAlphaRow.data(), alphaBytes, (uint64_t)row * alphaBytes);
+            const float* alpha = reinterpret_cast<const float*>(mAlphaRow.data());
+            for (int i = 0; i < width; ++i) {
+                const int block = mQuantBlock > 0 ? i / mQuantBlock : 0;
+                float scale, zero;
+                if (mSymmetric) {
+                    scale = alpha[block];
+                    zero = scale * -(1 << (mQuantBit - 1));
+                } else {
+                    // Stored as (min, scale); the exporter's convention matches embeddings_int4.bin.
+                    scale = alpha[2 * block + 1];
+                    zero = alpha[2 * block] + scale * -(1 << (mQuantBit - 1));
+                }
+                int q;
+                if (mQuantBit == 4) {
+                    q = (i % 2 == 0) ? mRow[i / 2] / 16 : mRow[i / 2] % 16;
+                } else {
+                    q = mRow[i];
+                }
+                out[i] = q * scale + zero;
+            }
+        }
+    }
 }
 
 }

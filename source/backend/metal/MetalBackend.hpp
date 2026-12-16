@@ -290,6 +290,9 @@ public:
     void markUploadStagingUse(id<MTLBuffer> staging, id<MTLCommandBuffer> cmd) const;
     id<MTLBuffer> getConstBuffer(size_t size) const;
     void returnConstBuffer(id<MTLBuffer> buffer) const;
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+    id<MTLComputePipelineState> sparseCacheUtilityPipeline(const char* name, bool integerMask) const;
+#endif
     id<MTLComputePipelineState> makeComputePipelineWithSourceOption(const char* csource, const char* cname,
                                                                     MTLCompileOptions* options,
                                                                     bool optional = false) const;

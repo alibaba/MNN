@@ -39,7 +39,7 @@ kernel void reduce_shader(const device T* uInput [[buffer(0)]],
 #endif
 ) {
     int outside_size = uConst.size.x;
-    if(gid.x >= outside_size) {
+    if (gid.x >= uint(outside_size) || gid.y >= uint(uConst.size.z)) {
         return;
     }
     int axis_size = uConst.size.y;

@@ -13,6 +13,7 @@
 #include "VulkanConv1x1CoopAFP16.hpp"
 #include "VulkanConv1x1CoopA8.hpp"
 #include "VulkanConv1x1General.hpp"
+#include <algorithm>
 namespace MNN {
 int VulkanConvolutionCommon::gImage2ColLocal = 256;
 std::string VulkanConvolutionCommon::getPostTreatMacro(const Convolution2DCommon* common) {
@@ -511,6 +512,98 @@ public:
 };
 
 
+class VulkanConv1x1Split : public VulkanBasicExecution {
+public:
+    explicit VulkanConv1x1Split(Backend* backend) : VulkanBasicExecution(backend) {}
+
+    static size_t channelLimit(VulkanBackend* backend, int ci, int co,
+                               const ConvolutionCommon::Int8Common& quant) {
+        if (ci <= 0 || co <= 0) {
+            return 0;
+        }
+        const auto& limits = backend->getDevice().proty().limits;
+        const size_t bytes = backend->useFP16() ? sizeof(uint16_t) : sizeof(float);
+        const size_t rawWeight = UP_DIV(static_cast<size_t>(quant.weight.size()), co);
+        const size_t alpha = UP_DIV(static_cast<size_t>(quant.alpha.size()), co);
+        const size_t metaBytes = alpha * (quant.asymmetric ? 1 : 2) * sizeof(float);
+        const size_t packedWeight = ROUND_UP(static_cast<size_t>(ci), 4u) * bytes;
+        const size_t bytesPerChannel = std::max({rawWeight, metaBytes, packedWeight});
+        const size_t maxChannels = std::min<size_t>(limits.maxComputeWorkGroupCount[0],
+                                                    limits.maxStorageBufferRange / bytesPerChannel);
+        if (ROUND_UP(static_cast<size_t>(co), 32u) <= maxChannels) {
+            return co;
+        }
+        const size_t alignment = std::max<size_t>(32, limits.minStorageBufferOffsetAlignment / bytes);
+        return maxChannels / alignment * alignment;
+    }
+
+    static VulkanBasicExecution* create(VulkanBackend* backend, const Convolution2DCommon* common,
+                                        const float* bias, int ci, int co, size_t channels,
+                                        const std::shared_ptr<ConvolutionCommon::Int8Common>& quant) {
+        if (channels == 0 || quant->weight.size() % co != 0 || quant->alpha.size() % co != 0) {
+            return nullptr;
+        }
+        const int weightPerChannel = quant->weight.size() / co;
+        const int alphaPerChannel = quant->alpha.size() / co;
+        std::unique_ptr<VulkanConv1x1Split> split(new VulkanConv1x1Split(backend));
+        for (int start = 0; start < co;) {
+            const int count = std::min<int>(channels, co - start);
+            using Quant = ConvolutionCommon::Int8Common;
+            std::shared_ptr<Quant> weights(new Quant{}, [quant](Quant* view) { delete view; });
+            weights->asymmetric = quant->asymmetric;
+            weights->canUseInt2 = quant->canUseInt2;
+            weights->canUseInt3 = quant->canUseInt3;
+            weights->canUseInt4 = quant->canUseInt4;
+            auto weightData = quant->weight.get() + static_cast<size_t>(start) * weightPerChannel;
+            weights->weight.set(weightData, count * weightPerChannel);
+            weights->weight.set(weightData, false);
+            if (alphaPerChannel > 0) {
+                auto alphaData = quant->alpha.get() + static_cast<size_t>(start) * alphaPerChannel;
+                weights->alpha.set(alphaData, count * alphaPerChannel);
+                weights->alpha.set(alphaData, false);
+            }
+            split->mSlices.emplace_back(start, std::unique_ptr<VulkanConv1x1General>(
+                new VulkanConv1x1General(backend, common, bias ? bias + start : nullptr, ci, count, weights)));
+            start += count;
+        }
+        return split.release();
+    }
+
+    ErrorCode onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                       const VulkanCommandPool::Buffer* commands) override {
+        if (inputs.empty() || outputs.empty()) {
+            return INVALID_VALUE;
+        }
+        for (auto& slice : mSlices) {
+            auto status = slice.second->onEncodeSlice(inputs[0], outputs[0], commands, slice.first);
+            if (status != NO_ERROR) {
+                return status;
+            }
+        }
+        return NO_ERROR;
+    }
+
+    bool onClone(Backend* backend, const Op* op, VulkanBasicExecution** dst) override {
+        if (!dst) {
+            return true;
+        }
+        std::unique_ptr<VulkanConv1x1Split> clone(new VulkanConv1x1Split(backend));
+        for (const auto& slice : mSlices) {
+            VulkanBasicExecution* execution = nullptr;
+            if (!slice.second->onClone(backend, op, &execution)) {
+                return false;
+            }
+            clone->mSlices.emplace_back(slice.first,
+                std::unique_ptr<VulkanConv1x1General>(static_cast<VulkanConv1x1General*>(execution)));
+        }
+        *dst = clone.release();
+        return true;
+    }
+
+private:
+    std::vector<std::pair<int, std::unique_ptr<VulkanConv1x1General>>> mSlices;
+};
+
 class VulkanConvolutionCreator : public VulkanBackend::Creator {
 public:
     virtual VulkanBasicExecution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs, const MNN::Op* op,
@@ -583,6 +676,14 @@ public:
                     coopMatInfo.supportCoopMat && supportSubgroupArithmetic &&
                     extra->gpuType() == VulkanRuntime::ADRENO;
                 if (useInt8Conv && is1x1 && singleInput) {
+                    const size_t channels = VulkanConv1x1Split::channelLimit(extra, srcCount, outputCount, *quanWeight);
+                    if (channels == 0) {
+                        return nullptr;
+                    }
+                    if (channels < static_cast<size_t>(outputCount)) {
+                        return VulkanConv1x1Split::create(extra, convCommonParam, biasPtr, srcCount, outputCount,
+                                                          channels, quanWeight);
+                    }
                     // CoopMat path only supports int4/int8 weight. For 2/3-bit, go to
                     // VulkanConv1x1General which has the native int2/int3 packed path.
                     const bool isLowBit23 = (quanWeight != nullptr)

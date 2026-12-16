@@ -25,6 +25,30 @@ class Execution;
 
 class Runtime;
 class Backend;
+struct AttentionConfig {
+    enum class Quant : int { None, Int8, TQ3, TQ4 };
+    Quant keyCacheQuantMode = Quant::None;
+    Quant valueCacheQuantMode = Quant::None;
+    bool useFlashAttention = true;
+
+    static AttentionConfig parseAttentionOption(int option) {
+        AttentionConfig config;
+        config.useFlashAttention = option / 8 == 1;
+        const int mode = option % 8;
+        if (mode > 0 && mode <= 6) {
+            config.keyCacheQuantMode = mode <= 2 ? Quant::Int8 : mode <= 4 ? Quant::TQ3 : Quant::TQ4;
+            if (mode % 2 == 0) {
+                config.valueCacheQuantMode = config.keyCacheQuantMode;
+            }
+        }
+        return config;
+    }
+
+    bool quantizedKVCache() const {
+        return keyCacheQuantMode != Quant::None || valueCacheQuantMode != Quant::None;
+    }
+};
+
 struct RuntimeHint {
     // 0: Defer, 1: Eager
     int memoryAllocatorType = 0;
@@ -34,16 +58,7 @@ struct RuntimeHint {
     int cpuDecreaseRate = 50;
     int dynamicQuantOption = 0;
 
-    // attentionOption % 8:
-    // 0: Do not quantize
-    // 1: Q,K: Int8, V: Float
-    // 2: Q,K,V: Int8
-
-    // attentionOption / 8:
-    // 0: don't use flash attention
-    // 1: use flash attention
-
-    int attentionOption = 8;
+    AttentionConfig attention;
 
     // the kvcache size limit of each layer
     // if the size of kvcache in memory exceeds the limit
@@ -161,6 +176,9 @@ public:
      */
     virtual Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                 const MNN::Op* op) = 0;
+
+    // Called before resize when the pipeline contains an execution on the fallback backend.
+    virtual void onFallback() {}
 
     /**
      * @brief callback before resize ops.
@@ -286,7 +304,7 @@ public:
 
 private:
     const MNNForwardType mType;
-    void* mMetaPtr;
+    void* mMetaPtr = nullptr;
 };
 
 /** Each backend belong to a runtime*/

@@ -62,6 +62,7 @@ public:
         virtual VulkanBasicExecution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs, const MNN::Op* op, Backend* backend) const = 0;
     };
     static bool addCreator(OpType t, Creator* c);
+    static Creator* getCreator(OpType t);
 
     void pushCommand(VkCommandBuffer buffer) const;
     std::shared_ptr<VulkanCommandPool::Buffer> getSingleCommand() {

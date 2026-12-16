@@ -1032,7 +1032,7 @@ __global__ void __launch_bounds__(128, 12) GEMV_FpAInt4B_V14(
 }
 
 struct Int4GemvGroup {
-    ConvFpAIntBExecution::Int4Gemv banks[4];
+    ConvFpAIntBExecution::Int4Gemv banks[5];
     int count;
 };
 
@@ -2263,7 +2263,7 @@ ErrorCode ConvFpAIntBExecution::prepareInt4GemvParams(Int4Gemv& args) const {
 }
 
 ErrorCode ConvFpAIntBExecution::runInt4GemvGroup(const Int4Gemv* args, int count, bool fp16) {
-    if (!args || count < 2 || count > 4) {
+    if (!args || count < 2 || count > 5) {
         return NOT_SUPPORT;
     }
     if (count >= 3 && launchInt4GemvTunedGroup(args, count, fp16)) {

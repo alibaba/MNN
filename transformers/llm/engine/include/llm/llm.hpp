@@ -45,6 +45,7 @@ class Tokenizer;
 class Pipeline;
 class LlmConfig;
 class DiskEmbedding;
+class NgramEmbedding;
 class Sampler;
 class Generation;
 class EagleGeneration;
@@ -259,6 +260,9 @@ public:
 
 protected:
     void setChatTemplate();
+    void bindNgramTokens(const Express::VARP& embeds, const std::vector<int>& ids);
+    void prepareNgramInput(const std::vector<int>& ids);
+    Express::VARP tokenEmbedding(const std::vector<int>& input_ids);
     void initRuntime();
     void setRuntimeHint(std::shared_ptr<Express::Executor::RuntimeManager> &rtg, bool mllm = false);
     std::shared_ptr<LlmContext> mContext;
@@ -270,6 +274,12 @@ protected:
     Express::VARP mPleInput; // PLE embeddings for current input
     Express::VARP mDeepstackInput; // deepstack placeholder for visual models
     Express::VARP mTextEmbedsForPle; // Pure text embeddings for PLE projection
+    // Qwen4 PLE: hashed n-gram rows read on demand; the dilated conv state is fed back through the graph.
+    std::shared_ptr<NgramEmbedding> mNgramEmbedding;
+    Express::VARP mPleConvState;
+    std::vector<int> mPleHistory;
+    std::vector<std::pair<Express::WeakEXPRP, std::vector<int>>> mPleInputs;
+    int mPleStateIndex = -1;
     std::shared_ptr<Sampler> mSampler;
     std::shared_ptr<Express::Executor::RuntimeManager> mRuntimeManager, mProcessorRuntimeManager;
     std::shared_ptr<Express::Module> mModule;
@@ -289,6 +299,7 @@ protected:
     std::shared_ptr<MNN::Express::Executor> mExecutor;
 protected:
     friend class LlmDelegate;
+    friend class Generation;
     friend class ArGeneration;
     friend class LookaheadGeneration;
     friend class MtpGeneration;
@@ -297,6 +308,7 @@ protected:
     friend class Omni;
     std::vector<Express::VARP> forwardVec(const std::vector<int>& input_ids);
     std::vector<Express::VARP> forwardVec(MNN::Express::VARP input_embeds);
+    bool hasPendingHistoryErase() const { return mPendingEraseEnd != 0; }
     // Validates the evaluated prefix and drops sampled tokens that have no KV entry.
     virtual bool preparePromptCache(const std::string& prompt);
     // Readies a text-only re-prefill of input_ids; false when they cannot be embedded from token ids alone.
@@ -323,9 +335,15 @@ private:
     bool mIsPrefixFileExist = false;
     int mPrefixCacheNums = 0;
     void completePrefixWrite();
-    // -1 until the model graph is scanned on the first partial erase.
-    int mHasLinearAttention = -1;
-    bool replayKeptHistory(size_t begin, size_t end);
+    bool inspectCacheLayout();
+    bool mCacheInspected = false;
+    bool mHasLinearAttention = false;
+    bool mHasSparseCache = false;
+    std::vector<bool> mPrefixNeedsValue;
+    size_t reusableHistoryPrefix() const;
+    bool replayKeptHistory(size_t begin, size_t end, size_t previous, std::vector<int>* prefill = nullptr);
+    bool replayPendingSuffix(std::vector<int>* prefill = nullptr);
+    size_t mPendingEraseEnd = 0;
     // Prompt cache state
     std::string mCachedPromptText;
     void updateCachedPromptText(const ChatMessages& chat_prompts, size_t history_before);

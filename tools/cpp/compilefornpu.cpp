@@ -88,19 +88,13 @@ static void _computeTensorMask(SubModuleInfo& m, const Net* net) {
     }
 }
 static bool _npuSupportOp(const Op* op) {
-    if (gMaxKVSize > 0) {
-        return true;
-    }
     if (op->type() == OpType_Attention) {
         auto attn = op->main_as_AttentionParam();
-        if (nullptr != attn && attn->kv_cache()) {
+        if (attn && (attn->has_token_indices() || (gMaxKVSize <= 0 && attn->kv_cache()))) {
             return false;
         }
     }
-    if (op->type() == OpType_LinearAttention) {
-        return false;
-    }
-    return true;
+    return gMaxKVSize > 0 || op->type() != OpType_LinearAttention;
 }
 
 static bool isBreakOp(const Op* op) {
@@ -772,10 +766,9 @@ static std::set<std::string> _getAttentionName(const void* buffer, size_t buffer
     for (int i=0; i<net->oplists()->size(); ++i) {
         auto op = net->oplists()->GetAs<Op>(i);
         if (op->type() == OpType_Attention) {
-            if (nullptr != op->main_as_AttentionParam()) {
-                if (op->main_as_AttentionParam()->kv_cache()) {
-                    attentionNames.insert(op->name()->str());
-                }
+            auto attn = op->main_as_AttentionParam();
+            if (attn && !attn->has_token_indices() && attn->kv_cache()) {
+                attentionNames.insert(op->name()->str());
             }
         }
     }

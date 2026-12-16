@@ -138,6 +138,9 @@ constexpr ModelShape kModels[] = {
     {"Qwen3.5-4B", "3.5-4b", 2560, 32, 8, 9216, 248320, {4, {4096, 1024, 1024, 4096}}, {4, {8192, 4096, 32, 32}}, false},
     {"Qwen3.6-35B-A3B", "3.6-35b", 2048, 40, 10, 512, 248320, {4, {4096, 512, 512, 4096}}, {4, {8192, 4096, 32, 32}}, false},
     {"MobileMoE-S", "mmoe", 768, 20, 20, 1536, 128256, {3, {768, 256, 256}}, {0, {0}}, true},
+    // Qwen4-Exp: 8 of 32 layers attend (head_dim 256, q_proj also carries the output
+    // gate), the other 24 are gated deltanet with 16 k heads / 32 v heads of dim 128.
+    {"Qwen4-Exp-4B", "4exp", 2560, 32, 8, 7680, 248320, {4, {4096, 512, 512, 4096}}, {4, {8192, 4096, 32, 32}}, false},
 };
 
 const ModelShape& model() {
@@ -334,6 +337,13 @@ std::vector<LinearShape> prefillShapes() {
     shapes.push_back({"gate_up", S, m.hidden, 2 * m.inter});
     shapes.push_back({"down", S, m.inter, m.hidden});
     shapes.push_back({"lm_head", 1, m.hidden, m.vocab}); // production: last token only
+    if (nullptr != getenv("MNN_DECODE_GEMV_QWEN4")) {
+        // Hyper-connection mixers: 65 down + 65 up + 64 inject per token. Narrow oc
+        // makes these dispatch-bound at decode and skinny-GEMM bound at prefill.
+        shapes.push_back({"hc_down", S, 4 * m.hidden, 320});
+        shapes.push_back({"hc_up", S, 320, 4 * m.hidden});
+        shapes.push_back({"hc_gate", S, 4 * m.hidden, 4});
+    }
     if (nullptr != getenv("MNN_PREFILL_LMHEADS")) {
         // [S, vocab] fp32 is 2.5 GB at S=4096 and will exhaust memory.
         shapes.push_back({"lm_headS", S, m.hidden, m.vocab});
@@ -634,12 +644,12 @@ public:
         const std::vector<int> qkvOcs      = toVec(m.qkv);
         const std::vector<int> linearInOcs = toVec(m.linearIn);
         const std::vector<int> gateUpOcs   = {m.inter, m.inter};
-        // Attribution shapes. Shape inference only accepts 3..4 convs without
-        // act_silu_mul, so the epilogue is isolated by matching gateup's total
-        // width with three members instead of two: nosilu6144 has the same
+        // Match gateup's total width with three members to isolate the
+        // epilogue cost. The nosilu6144 group has the same
         // flops as gateup but no silu-mul. wide9216 probes whether per-output
         // cost keeps scaling once the N grid grows past gateup's.
         const bool diag                   = nullptr != getenv("MNN_FL_DIAG");
+        const std::vector<int> qkvIndexer = {4096, 512, 512, 4096, 640};
         const std::vector<int> nosilu6144 = {2048, 2048, 2048};
         const std::vector<int> wide9216   = {3072, 3072, 3072};
         const std::vector<int> linbig     = {8192, 4096};
@@ -680,6 +690,7 @@ public:
         }
         shapes.push_back({"gateup", &gateUpOcs, true, m.layers});
         if (diag) {
+            shapes.push_back({"qkv_indexer", &qkvIndexer, false, m.attnLayers});
             shapes.push_back({"nosilu6144", &nosilu6144, false, m.layers});
             shapes.push_back({"wide9216", &wide9216, false, m.layers});
             shapes.push_back({"linbig", &linbig, false, m.layers});
@@ -933,6 +944,24 @@ std::vector<DecodeGroup> decodeGroups() {
                       m.layers});
     groups.push_back({"down_proj", kConv, m.inter, {m.hidden}, m.layers});
     groups.push_back({"lm_head", kConv, m.hidden, {m.vocab}, 1});
+    if (getenv("MNN_DECODE_GEMV_QWEN4") != nullptr) {
+        // Qwen4-Exp's real dispatch inventory, read off the exported graph: q/k/v and
+        // the index projection are separate convs (not one fused qkv), and the
+        // hyper-connections add 194 narrow convs per token. Sum these instead of
+        // qkv(FL) to reproduce the model's 355 linear dispatches / 2389.6 MB.
+        groups.push_back({"q_split", kConv, m.hidden, {4096}, 2 * m.attnLayers});
+        groups.push_back({"kv_split", kConv, m.hidden, {512}, 2 * m.attnLayers});
+        groups.push_back({"index_qk", kConv, m.hidden, {640}, m.attnLayers});
+        groups.push_back({"hc_down", kConv, 4 * m.hidden, {320}, 65});
+        groups.push_back({"hc_up", kConv, 320, {4 * m.hidden}, 65});
+        groups.push_back({"hc_gate", kConv, 4 * m.hidden, {4}, 64});
+        // Quad-parity ladder at fixed instance count: odd oc/4 used to lose the
+        // split-K route and run ~2.4x slower than even oc/4 at the same bytes.
+        groups.push_back({"ocpar_8", kConv, 4 * m.hidden, {8}, 64});
+        groups.push_back({"ocpar_12", kConv, 4 * m.hidden, {12}, 64});
+        groups.push_back({"ocpar_16", kConv, 4 * m.hidden, {16}, 64});
+        groups.push_back({"ocpar_24", kConv, 4 * m.hidden, {24}, 64});
+    }
     if (getenv("MNN_DECODE_GEMV_DIAG") != nullptr) {
         const int hidden = m.hidden;
         const int layers = m.layers;

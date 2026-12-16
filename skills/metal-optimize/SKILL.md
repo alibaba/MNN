@@ -12,6 +12,8 @@ description: MNN Metal 后端 op/kernel 开发与优化入口。索引各份 sub
 
 ## 使用方式
 
+**iOS 打包检查。** 增删、移动或重命名 iOS SDK 文件，或改变编译条件、链接依赖时，提交前执行 [podspec 检查](../test-ci/SKILL.md#ios-podspec)。核对 Metal 实现、ARC 清单、着色器头文件和系统框架，需要更新的 `MNN.podspec` 随代码一并提交。
+
 **先按任务类型定位到具体 sub-doc**，本文件只做索引和路由，不承载技术内容。
 
 ## 记录规则（默认不记录）
@@ -47,7 +49,7 @@ description: MNN Metal 后端 op/kernel 开发与优化入口。索引各份 sub
 |---|---|---|
 | **[`op-bench-and-diagnosis.md`](./op-bench-and-diagnosis.md)** | **比对手慢但不知道慢在哪**;或已知某 kernel 慢，想知道"还剩多少空间 / 往哪改 / 何时收工"——**任何优化任务的第一站** | 诊断流程:为什么必须「op 单测(信噪比)+ 对手基准(绝对标尺)」两件一起上;怎么造 op 单测(5 条构造要求、品质因子选 GB/s 还是 TFLOPS)；怎么造对手镜像(6 项可比性核对、**惰性图 donation 陷阱**)；三种诊断的选用(绝对标尺 / **固定-流式分解 `t=a+b·N`** / 消融阶梯)；**标定尺度分工表**(路径开关认 e2e、kernel 内部旋钮认 op 单测)；验证(改归约顺序不能 byte-compare、**env 覆盖当零重建基线**)；收工判据;度量卫生 + 配对脚本模板;现成资产清单;5 个案例总表 |
 | **[`kernel-dev-and-optimize.md`](./kernel-dev-and-optimize.md)** | 写或改任何 Metal kernel **之前**都先读第一部分；做 kernel 层性能优化时读第二部分 | **第一部分 开发规范**：核心原则、dispatcher 结构、shader 组织与 kernel 命名约定、**变量/宏名必须等于真实物理量**、编译期宏与 pipeline 缓存 key 的四处同步、Execution 骨架与注册、9 个通用陷阱（A–I）、packed weight 设计、修改流程、正确性验证、tensor API cooperative tensor 布局、Apple GPU 杠杆。<br>**第二部分 优化知识库（只写机制与原理，不含数字 / 日期 / 反例存档）**：优化总纲与 decode 画像、**kernel 内部消融阶梯（逐类删工作定位内部瓶颈 + 地板值 vs 对手）**、GEMV（deferred dequant / 双 SG / pre-scaling / split-K / `GEMV_SG_OC_QUADS_2` / W2W3 / 短序列缺口）、GEMM（fused Q4 / M64 / in-shader 阈值）、Attention（causal-tri / FA / tensor-API tc / 单 pass SDPA / `SDPA_QH_PER_TG` / QSPLIT / GQA / 路由速查）、其他 kernel（RMSNorm 小 batch / LinearAttention scan 演进 / gated norm）、§2.5 kernel 手段方法论（原理/适用/陷阱/验证，选题与方案评审用） |
-| **[`graph-fusion.md`](./graph-fusion.md)** | 要让多个算子合成一次 dispatch；改 `FusedLinear` / `GatedRMSNorm`；排查"融合没命中 / 融合后输出错" | 融合全链路：Python 导出期声明分组 → converter LN 吸收 → geometry 兜底拆分 → Metal `setupFusion` 装配 leader/follower。含内存别名铁律与 STATIC re-home、链式门控依赖、`GatedRMSNorm` 独立链路、已删除的后端图匹配历史、排查清单、§9 融合方法论（同构投影合并 / 打包 grid / 正确性门槛） |
+| **[`graph-fusion.md`](./graph-fusion.md)** | 要让多个算子合成一次 dispatch；改 `FusedLinear` / `GatedRMSNorm`；排查"融合没命中 / 融合后输出错" | 融合全链路：Python 导出期声明分组 → converter LN 吸收 → 后端执行融合算子 → Metal `setupFusion` 选择内核。含内存别名铁律与 STATIC re-home、链式门控依赖、`GatedRMSNorm` 独立链路、已删除的后端图匹配历史、排查清单、§9 融合方法论（同构投影合并 / 打包 grid / 正确性门槛） |
 | **[`runtime-scheduling.md`](./runtime-scheduling.md)** | 怀疑 decode 有 CPU 阻塞 / GPU 空泡；改 resize 时机、commit 节奏、H2D、Encode Replay | per-backend fence、content-cache、队内 H2D 上传、采样去框架化（host ArgMax/topK）、完成等待自旋、commit cadence、Encode Replay（安全模型 / attention 与 LinearAttention 接入 / KV 悬垂指针坑）、调度类改动的验证套路、§9 调度方法论（同步点治理 / 自动阈值 / 开关收敛纪律） |
 | **[`build-and-test.md`](./build-and-test.md)** | 改完代码要 build / 跑测试 / 对拍 | cmake 编译命令、模型导出命令、性能测试命令、CPU/Metal 对拍 |
 | **[`env-registry.md`](./env-registry.md)** | 查 / 新增 / 删除 Metal 相关环境变量开关 | env 集中登记，**只有名称 / 默认值 / 功能 / 生效条件四列**：attention prefill、attention decode、LayerNorm、decode GEMV、量化 GEMM、融合、调度、profiling。含新增开关规范。⛔ 禁止写入任何性能数字与实验叙事 |
@@ -95,6 +97,12 @@ description: MNN Metal 后端 op/kernel 开发与优化入口。索引各份 sub
 ```
 
 ## 通用原则速览（细节见 `kernel-dev-and-optimize.md`）
+
+涉及算子接口、融合或运行时状态时，先按[算子改动自查](../add-new-op/SKILL.md#算子改动自查)核对职责边界。
+
+**新增函数或 kernel 前先查复用。** 先检查已有 shader、pipeline 和编码辅助函数，核对数据类型、缓冲区布局、线程组和同步约定。契约一致的路径共用实现。只有现有实现无法满足正确性、接口契约或性能要求时，才新增最小的必要函数。若因性能拆出独立 kernel，用同配置对比说明原因。
+
+**禁止在循环里反复分配临时缓冲。** 在循环外按所需容量准备好 scratch，再在循环内复用。固定大小的临时数组（如 `float acc[N]`）放在循环外，每轮只清零或覆盖。`std::vector` 在进入循环前完成 `reserve` 或 `resize`，循环内只在已分配的容量内写入。并行循环为每个工作线程准备独立缓冲。
 
 1. **shader 是嵌入的 C++ 字符串**（`R"metal(...)metal";` 在 `*Shader.hpp` 里），不是独立 `.metal` 文件；公共头靠**字符串拼接**共享。改完直接 make。
 2. **变体用 `preprocessorMacros`**，不用 function constants。加宏必须同步改四处：shader `#ifdef`、pipeline 缓存 key、宏字典、`onResize` 的 grid/threadgroup。

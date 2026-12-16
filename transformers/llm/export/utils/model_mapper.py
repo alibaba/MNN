@@ -1289,6 +1289,81 @@ class ModelMapper:
         }
         self.regist('qwen3_5_text', qwen3_5_text_map)
 
+    def regist_qwen4_exp(self):
+        qwen4_exp_config = {
+            'hidden_size': 'text_config.hidden_size',
+            'head_dim': 'text_config.head_dim',
+            'num_attention_heads': 'text_config.num_attention_heads',
+            'num_hidden_layers': 'text_config.num_hidden_layers',
+            'num_key_value_heads': 'text_config.num_key_value_heads',
+            'vocab_size': 'text_config.vocab_size',
+            'rope_parameters': 'text_config.rope_parameters',
+            'max_position_embeddings': 'text_config.max_position_embeddings',
+            'layer_types': 'text_config.layer_types',
+            'rms_norm_eps': 'text_config.rms_norm_eps',
+            'tie_word_embeddings': 'tie_word_embeddings',
+            'hc_count': 'text_config.hc_count',
+            'hc_lowrank': 'text_config.hc_lowrank',
+            'indexer_n_heads': 'text_config.indexer_n_heads',
+            'indexer_kv_heads': 'text_config.indexer_kv_heads',
+            'indexer_head_dim': 'text_config.indexer_head_dim',
+            'indexer_budget': 'text_config.indexer_budget',
+            'indexer_compress_ratio': 'text_config.indexer_compress_ratio',
+            'linear_conv_kernel_dim': 'text_config.linear_conv_kernel_dim',
+            'linear_key_head_dim': 'text_config.linear_key_head_dim',
+            'linear_num_key_heads': 'text_config.linear_num_key_heads',
+            'linear_num_value_heads': 'text_config.linear_num_value_heads',
+            'linear_value_head_dim': 'text_config.linear_value_head_dim'
+        }
+        qwen4_exp_model = {
+            'lm': 'lm_head',
+            'embed': 'model.language_model.embed_tokens',
+            'blocks': 'model.language_model.layers',
+            # The trailing mixer reduces the hc_count residual streams to one and
+            # takes the place of a final norm.
+            'final_layernorm': 'model.language_model.hyper_connection_mixer',
+            'visual': 'model.visual'
+        }
+        qwen4_exp_decoder = {
+            'self_attn': 'self_attn',
+            'linear_attn': 'linear_attn',
+            'mlp': 'mlp',
+            'attn_hyper_connection': 'attn_hyper_connection',
+            'mlp_hyper_connection': 'mlp_hyper_connection',
+            'ple': 'ple'
+        }
+        qwen4_exp_linear_attention = {
+            'in_proj_qkv': 'in_proj_qkv',
+            'in_proj_z': 'in_proj_z',
+            'in_proj_b': 'in_proj_b',
+            'in_proj_a': 'in_proj_a',
+            'out_proj': 'out_proj',
+            'conv1d': 'conv1d',
+            'norm': 'norm',
+            'dt_bias': 'dt_bias',
+            'A_log': 'A_log'
+        }
+        # Same block as Qwen3.5 MoE: softmax/top-k router, batched experts, sigmoid-gated shared expert.
+        qwen4_mlp = {
+            'num_experts': 'experts.num_experts',
+            'top_k': 'gate.top_k',
+            'gate': 'gate',
+            'experts': 'experts',
+            'shared_expert_gate': 'shared_expert_gate',
+            'shared_expert': 'shared_expert'
+        }
+        qwen4_exp_map = {
+            'config': qwen4_exp_config,
+            'model': qwen4_exp_model,
+            'decoder': qwen4_exp_decoder,
+            'attention': self.default_attention,
+            'linear_attention': qwen4_exp_linear_attention,
+            'mlp': qwen4_mlp
+        }
+        self.regist('qwen4_exp', qwen4_exp_map)
+        # Official release of Qwen4-Exp; same module hierarchy under a new model_type.
+        self.regist('qwen4_moe', copy.deepcopy(qwen4_exp_map))
+
     def init_default_map(self):
         # default map is `LlamaForCausalLM`
         self.config_key = 'config'
