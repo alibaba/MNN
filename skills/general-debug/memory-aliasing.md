@@ -6,7 +6,7 @@
 > [`nondeterminism.md`](nondeterminism.md)；所有后端**一致地**错见 [`export-and-quant.md`](export-and-quant.md)；
 > 越界写把 GPU 打崩见 [`gpu-oob.md`](gpu-oob.md)。
 >
-> **边界**：不读不改 `schema/private/`、`source/internal/`。
+> 遵守[仓库访问限制](../../AGENTS.md#restricted-access)，不得读取、修改或引用受限文件。
 
 **触发**（满足以下之一强烈怀疑本类）：
 - 输出乱码 / 数值明显错乱，但 kernel / op 单跑对；

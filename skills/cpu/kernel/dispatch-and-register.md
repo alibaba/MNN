@@ -47,9 +47,7 @@ res->mRelatedFunctions = &(res->functions()->int8MatmulRelatedFunctions);
    - `source/backend/cpu/bf16/BF16Functions.cpp`：核对继承后的指针与物理元素宽度是否一致；若不兼容需覆写或显式置 `nullptr`。
 4. **算子层统一调用**：在 `CPUXxx.cpp` 中仅通过 `static_cast<CPUBackend*>(backend())->functions()->MNNXxx(...)` 或 `int8Functions()->MNNXxx(...)` 调用，算子文件本身保持 100% 架构无关。
 
-标准范例：
-- 浮点 / FP16 算子底层函数：`MNNAttenPackAndScaleSingleHead`、`MNNSparseAttnDot` / `MNNSparseAttnDot4`
-- Int8 / 低 bit 量化与多 ISA 汇编函数：`MNNGemmInt8AddBiasScale_w4_Unit_FP16`
+新增入口前先查两张函数表，见[内核复用与命名](../optimize/SKILL.md#内核复用与命名)。
 
 ---
 

@@ -6,7 +6,7 @@
 > [`export-and-quant.md`](export-and-quant.md)（导出权重）或 [`kernel-assumptions.md`](kernel-assumptions.md)（kernel 假设）。
 > §5.6 收的是「实时计算 → 预计算查表」这类重构自带的三个陷阱，做该类重构时**必读**。
 >
-> **边界**：不读不改 `schema/private/`、`source/internal/`。
+> 遵守[仓库访问限制](../../AGENTS.md#restricted-access)，不得读取、修改或引用受限文件。
 
 **触发**（满足以下之一强烈怀疑本类）：
 - 长 prompt / 长上下文输出**重复、漂移、退化**，短 prompt 完全正常；

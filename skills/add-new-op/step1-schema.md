@@ -4,8 +4,8 @@
 >
 > **前置条件**：明确算子名称、语义（做什么）、输入输出的含义。
 >
-> **受限检出例外**：生成脚本会访问被禁止的目录时，不运行它，也不修改受限 schema。
-> 仅将公开 schema 的修改前后版本生成到允许的临时目录，把新增部分合并到当前头文件；禁止整份覆盖。
+> 遵守[仓库访问限制](../../AGENTS.md#restricted-access)。如果生成脚本会访问受限目录，跳过该脚本。
+> 仅在工作区的构建目录下分别生成公开 Schema 修改前后的头文件，把新增部分合并到当前头文件；禁止整份覆盖。
 > 检查已有枚举数值、union 索引和字段布局保持不变，并验证新增算子的二进制校验及 JSON 往返。
 > 此路径不代表受限 schema 已同步；后续自动重新生成前须由有权限的维护者完成同步。
 
@@ -97,47 +97,25 @@ union OpParameter {
 
 ## 1.5 生成头文件
 
-修改完 Schema 后，需要重新生成 C++ 头文件：
+先核对 `schema/generate.sh` 中 `DIR` 的选择逻辑。脚本会清理 `schema/current/*.h`，确认输入目录可访问并保留本地改动后，从仓库根目录运行。
 
 ```bash
-cd schema        # 注意：脚本在 schema/ 下，不在 schema/default/
-./generate.sh
+(cd schema && ./generate.sh)
 ```
 
-生成产物统一落在 **`schema/current/*.h`**（不是 `schema/default/`）。
+### 核对公开定义与构建产物
 
-### ⚠️ 双 Schema：`default` 与 `private`
-
-`generate.sh` 会**优先使用 `schema/private/`**（见脚本内 `DIR` 判断）：
+公开发布的算子必须在 `schema/default/MNN.fbs` 中定义。不同构建可能选用不同的 Schema，同名枚举的数值也可能不同。单独生成公开版本，与构建使用的头文件核对新增算子的 `OpType` 值和 `OpParameter` 索引。
 
 ```bash
-DIR="default"
-if [ -d "private" ]; then
-  DIR="private"      # private 存在时，default 完全不参与生成
-fi
+mkdir -p build/schema-check
+3rd_party/flatbuffers/tmp/flatc -c -b --gen-object-api --reflect-names \
+    -o build/schema-check schema/default/*.fbs
+grep -nE 'OpType_MyCustomOp =|OpParameter_MyCustomOpParam =' \
+    build/schema-check/MNN_generated.h schema/current/MNN_generated.h
 ```
 
-内部仓库同时存在两份 `MNN.fbs`：
-
-| 文件 | 角色 | 说明 |
-|---|---|---|
-| `schema/private/MNN.fbs` | 内部版，**本仓库实际生效** | 受访问限制；改动前须获得明确授权 |
-| `schema/default/MNN.fbs` | 开源版 | 本仓库构建时**不参与生成**，但决定开源发布内容 |
-
-**因此：算子若计划随开源版发布，必须同步加到两份 `.fbs`**。只改 private 会导致开源检出（无 `private/` 目录）生成的头文件缺少该 OpType，相关代码编译失败。
-
-两份文件的枚举风格不同（`default` 大量隐式递增，`private` 显式赋值），**同名算子在两边的数值可能不同**（例如 `ConvInt8`：default=513 / private=517）。所以**不能整段照搬**，要按各自风格插入，并验证关键数值一致：
-
-```bash
-# 用 default 单独生成到临时目录，比对 OpType 值与 union 索引
-mkdir -p /tmp/schema_check && cp schema/default/*.fbs /tmp/schema_check/
-cd /tmp/schema_check && <repo>/3rd_party/flatbuffers/tmp/flatc \
-    -c -b --gen-object-api --reflect-names *.fbs
-grep -n "OpType_MyCustomOp = \|OpParameter_MyCustomOpParam = " MNN_generated.h
-# 与 schema/current/MNN_generated.h 中同两行必须完全一致
-```
-
-`OpParameter` union 成员按**位置**编码进模型二进制，所以两边都必须**追加到 union 末尾**且顺序一致，否则同一模型在两个版本间会被解析成不同参数类型。
+`OpParameter` 按成员位置编码。只在末尾追加新成员，保留已有顺序。若新增项的编号不一致，先查明差异再发布。涉及受限输入时，由有权限的维护者同步并复验。
 
 ### 手改生成头文件的坑（不推荐，但需知道）
 
@@ -155,27 +133,22 @@ grep -n "OpType_MyCustomOp = \|OpParameter_MyCustomOpParam = " MNN_generated.h
 ### 测试方法
 
 ```bash
-# 1. Schema 编译无错误
-cd schema
-./generate.sh
-# 应该无报错
-
-# 2. 验证 OpType 已添加
+# 按 1.5 完成生成后，从仓库根目录验证算子及其参数
 grep "MyCustomOp" schema/current/MNN_generated.h
 # 应该找到 OpType_MyCustomOp
 
-# 3. 如有参数，验证参数 table 已生成
+# 如有参数，验证参数 table 已生成
 grep "MyCustomOpParam" schema/current/MNN_generated.h
 # 应该找到对应的结构体
 ```
 
 ### 通过标准
 
-- [ ] `generate.sh` 运行无错误
+- [ ] 允许访问的 Schema 编译通过，已说明未验证的构建版本
 - [ ] `schema/current/MNN_generated.h` 中包含 `OpType_MyCustomOp`
 - [ ] 如有参数，`MNN_generated.h` 中包含参数结构体
 - [ ] Schema 修改只在列表末尾追加，未修改已有定义
-- [ ] **若计划开源发布**：`default` 与 `private` 两份 `.fbs` 均已添加，且 OpType 值与 `OpParameter` union 索引一致
+- [ ] 公开发布前，核对公开定义与目标构建中新增算子的 `OpType` 值和 `OpParameter` 索引一致
 
 ### 常见错误
 
@@ -184,8 +157,8 @@ grep "MyCustomOpParam" schema/current/MNN_generated.h
 | flatc 编译失败 | fbs 语法错误 | 检查 table/enum 定义的语法 |
 | OpType 值冲突 | 插入了中间位置 | 只在末尾追加 |
 | generate.sh 不存在 | 路径不对 | 脚本在 `schema/` 下，不在 `schema/default/` |
-| 改了 `default` 却不生效 | `private/` 存在时优先级更高 | 内部仓库改 `private/`；开源发布则两份都改 |
-| 开源版编译报缺少 OpType | 只加了 `private/` | 同步加到 `schema/default/MNN.fbs` |
+| 改了 `default` 却不生效 | 生成脚本选择了其他输入 | 核对 `DIR` 和实际生成的头文件，遵守访问限制 |
+| 开源版编译报缺少 OpType | 公开定义缺失 | 补全 `schema/default/MNN.fbs` 并重新生成验证 |
 
 ---
 

@@ -12,7 +12,7 @@
 >   本册是 **跨 command buffer**、CPU 与 GPU 之间的竞争。
 > - [`gpu-oob.md`](gpu-oob.md) §6 收 shader 越界与 command buffer 故障；本册的 buffer 地址都合法。
 >
-> **边界**：不读不改 `schema/private/`、`source/internal/`。
+> 遵守[仓库访问限制](../../AGENTS.md#restricted-access)，不得读取、修改或引用受限文件。
 
 ## §11 触发
 
