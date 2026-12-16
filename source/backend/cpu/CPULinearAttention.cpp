@@ -514,12 +514,39 @@ ErrorCode CPULinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
     _linearAttentionDims(inputs[0], batch, convDim, seqLen);
     const bool loadingFromDisk =
         mMeta != nullptr && mMeta->file_flag == KVMeta::PendingRead && mMeta->file_name.size() > 0;
-    // The recurrent state folds every past token, so it can only continue, reset, or be restored from disk.
-    if (mMeta != nullptr && mMeta->remove > 0 && (mMeta->previous != mMeta->remove || mMeta->n_reserve > 0) &&
-        !loadingFromDisk) {
-        MNN_ERROR("CPULinearAttention: cannot erase part of the %zu-token history; reset all of it instead\n",
-                  mMeta->previous);
-        return NOT_SUPPORT;
+    auto& cache = *mStateCache;
+    const size_t convBytes = cache.mConvState->elementSize();
+    const size_t rnnBytes = cache.mRecurrentState ? cache.mRecurrentState->elementSize() : 0;
+    const size_t stride = convBytes + rnnBytes;
+    const bool verify = mMeta && mMeta->spec_block > 0 && rnnBytes > 0;
+    if (verify && (mMeta->spec_block != seqLen || mMeta->add != size_t(seqLen) || mMeta->n_reserve)) {
+        return INPUT_DATA_ERROR;
+    }
+    // Only the last tagged block can be shortened. Ordinary history is still indivisible.
+    if (mMeta && mMeta->remove && (mMeta->previous != mMeta->remove || mMeta->n_reserve) && !loadingFromDisk) {
+        if (mMeta->n_reserve || mMeta->previous != cache.mVerifyEnd || mMeta->remove > size_t(cache.mVerifyLength)) {
+            MNN_ERROR("CPULinearAttention: cannot erase part of the %zu-token history; reset all of it instead\n",
+                      mMeta->previous);
+            return NOT_SUPPORT;
+        }
+        const auto src = cache.mVerifyStates.get() + (cache.mVerifyLength - mMeta->remove) * stride;
+        ::memcpy(cache.mConvState->host<int8_t>(), src, convBytes);
+        ::memcpy(cache.mRecurrentState->host<int8_t>(), src + convBytes, rnnBytes);
+    }
+    cache.mVerifyLength = 0;
+    if (verify) {
+        if (stride > std::numeric_limits<int>::max() / seqLen) {
+            return OUT_OF_MEMORY;
+        }
+        const int required = int(stride * seqLen);
+        if (cache.mVerifyStates.size() < required || !cache.mVerifyStates.get()) {
+            cache.mVerifyStates.reset(required);
+            if (!cache.mVerifyStates.get()) {
+                return OUT_OF_MEMORY;
+            }
+        }
+        cache.mVerifyLength = seqLen;
+        cache.mVerifyEnd = mMeta->previous - mMeta->remove + seqLen;
     }
     // Checked here rather than in onResize, which is skipped when shapes are unchanged.
     const bool resetHistory = mMeta == nullptr ? seqLen > 1 : mMeta->previous == mMeta->remove;
@@ -595,6 +622,12 @@ ErrorCode CPULinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
                 }
             }
         }
+    }
+
+    if (verify) {
+        auto dst = cache.mVerifyStates.get();
+        ::memcpy(dst, cache.mConvState->host<int8_t>(), convBytes);
+        ::memcpy(dst + convBytes, cache.mRecurrentState->host<int8_t>(), rnnBytes);
     }
 
     // Normal execution
@@ -734,6 +767,10 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
     int8_t* convOut = mConvOut->host<int8_t>();
     int8_t* convStatePtr = mStateCache->mConvState->host<int8_t>();
 
+    auto snapshots = mStateCache->mVerifyLength ? mStateCache->mVerifyStates.get() : nullptr;
+    const size_t convBytes = mStateCache->mConvState->elementSize();
+    const size_t stride = convBytes + mStateCache->mRecurrentState->elementSize();
+
     // ─── Step 1: Depthwise Conv1D + SiLU (multi-threaded across B×D channels) ───
     const int totalLen = convStateSize + L;
     const int totalChannels = B * D;
@@ -763,6 +800,13 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
                 }
             }
 
+            // Window t in the padded channel is the state after accepting t rows.
+            if (snapshots) {
+                for (int t = 1; t < L; ++t) {
+                    ::memcpy(snapshots + t * stride + size_t(idx) * convStateSize * bytes,
+                             padded + t * bytes, convStateSize * bytes);
+                }
+            }
             // 1b. Save conv state first (before we overwrite padded)
             const int8_t* newState = padded + (totalLen - convStateSize) * bytes;
             int8_t* dstState = convStatePtr + idx * convStateSize * bytes;
@@ -950,6 +994,10 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
                 int8_t* o_t = computeOutputPtr + ((b * L + t) * H * d_v + h * d_v) * bytes;
                 gcore->MNNFusedGatedDelta((float*)state, (float*)k_local, (float*)q_local, (float*)v_local, (float*)o_t,
                                           decay, beta_t, kq, d_k, d_v);
+                if (snapshots && t + 1 < L) {
+                    const size_t headBytes = size_t(d_k) * d_v * bytes;
+                    ::memcpy(snapshots + (t + 1) * stride + convBytes + idx * headBytes, state, headBytes);
+                }
             } // end timestep
         } // end head
     }
