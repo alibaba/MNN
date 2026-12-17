@@ -271,15 +271,13 @@ CPUIndexedLinear::CPUIndexedLinear(Backend* backend, const Op* op) : Execution(b
             int mainChannels = ROUND_UP(
                 UP_DIV(outputChannels * smeCores * ratio, smeCores * ratio + threads - smeCores), resource.hPack);
             if (mDenseGateUp) {
-                auto split = [&](int r, int workers) {
+                auto split = [&](int r) {
                     const int width = outputChannels / 2;
-                    int unit = UP_DIV(UP_DIV(width, resource.pack), r * smeCores + workers - smeCores);
+                    int unit = UP_DIV(UP_DIV(width, resource.pack), r * smeCores + threads - smeCores);
                     return 2 * std::min(width, ROUND_UP(unit * resource.pack * smeCores * r, GEMM_INT8_UNIT_SME2_128));
                 };
-                resource.denseMainDecode = split(ratio, threads);
-                const int prefillThreads = std::max(4, static_cast<CPUBackend*>(backend)->computeThreadNumber(2));
-                resource.denseMainPrefill = std::max(resource.denseMainDecode,
-                                                    split(prefillRatio ? prefillRatio : 6, prefillThreads));
+                resource.denseMainDecode = split(ratio);
+                resource.denseMainPrefill = std::max(resource.denseMainDecode, split(prefillRatio ? prefillRatio : 6));
                 resource.denseDecodeGemm = resource.bytes == 2 ?
                     (w4 ? resource.quantFunctions.MNNGemmInt8AddBiasScale_w4_Unit_FP16_DecodeMax :
                           resource.quantFunctions.MNNGemmInt8AddBiasScale_Unit_FP16_DecodeMax) :
@@ -730,7 +728,7 @@ ErrorCode CPUIndexedLinear::onResize(const std::vector<Tensor*>& inputs, const s
                                    ? routes
                                    : std::min<int64_t>(routes, UP_DIV((int64_t)routes, resource.ePack) +
                                                                    std::min<int64_t>(routes, resource.experts.size()));
-    mThreads = static_cast<CPUBackend*>(backend())->computeThreadNumber(mTokens);
+    mThreads = static_cast<CPUBackend*>(backend())->threadNumber();
     const int channelTile = mDenseGateUp ? 4096 / resource.bytes : 512;
     mChannelTile = ROUND_UP(channelTile, std::max(resource.pack, resource.hPack));
     mRouteParallel = mTokens == 1 && mThreads > 0 && !resource.branchGemm && mTopK % mThreads == 0;
@@ -992,7 +990,8 @@ ErrorCode CPUIndexedLinear::onExecute(const std::vector<Tensor*>& inputs, const 
                                    &source, info, extent);
     };
     const int prepThreads = std::min(mThreads, inputTiles);
-    const bool denseTileParallel = mDenseGateUp && mTiles.size() >= mThreads && mTokens > 1;
+    // Mixed GEMM uses the channel queues below so only mainWorkers issue SME work.
+    const bool denseTileParallel = mDenseGateUp && !resource.branchGemm && mTiles.size() >= mThreads && mTokens > 1;
     if ((!mRouteParallel || sharedDecodeInput) && !denseTileParallel) {
         if (prepThreads <= 1) {
             for (int tileIndex = 0; tileIndex < inputTiles; ++tileIndex) {
@@ -1195,15 +1194,9 @@ ErrorCode CPUIndexedLinear::onExecute(const std::vector<Tensor*>& inputs, const 
                 if (denseTileParallel || !sharedDecodeInput) {
                     prepareTile(tileIndex, mScratch.host<uint8_t>() + thread * mScratchBytes);
                 }
-                const int endChannel = denseTileParallel ? mainChannels : outputChannels;
-                for (int channel = 0; channel < endChannel; channel += mChannelTile) {
+                for (int channel = 0; channel < outputChannels; channel += mChannelTile) {
                     runTask(thread, tileIndex, channel,
-                            std::min(mChannelTile, endChannel - channel), false);
-                }
-                if (denseTileParallel) {
-                    for (int channel = mainChannels; channel < outputChannels; channel += mChannelTile) {
-                        runTask(thread, tileIndex, channel, std::min(mChannelTile, outputChannels - channel), true);
-                    }
+                            std::min(mChannelTile, outputChannels - channel), false);
                 }
             }
         }

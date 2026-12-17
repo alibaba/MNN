@@ -60,7 +60,7 @@ private:
         const auto input = inputs[0]->host<T>();
         auto output = outputs[0]->host<T>();
         const auto cpuBn = static_cast<CPUBackend*>(backend());
-        const int threads = cpuBn->computeThreadNumber(outputs[0]->elementSize());
+        const int threads = cpuBn->threadNumber();
         const float inverseStreams = 1.0f / streams;
         switch (mConfig.phase) {
             case 0: {

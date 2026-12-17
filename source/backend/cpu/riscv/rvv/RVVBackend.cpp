@@ -187,7 +187,7 @@ public:
     ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
         auto cpu = static_cast<CPUBackend*>(backend());
         const int tokens = inputs[0]->length(0);
-        const int workers = std::min(cpu->computeThreadNumber(tokens), tokens);
+        const int workers = std::min(cpu->threadNumber(), tokens);
         const int dim = mParam->head_dim;
         int cut = mParam->rope_cut_head_dim;
         cut = (cut > 0 && cut <= dim ? cut : dim) / 2 * 2;

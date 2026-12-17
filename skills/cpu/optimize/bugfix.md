@@ -6,7 +6,7 @@
 > **不在本文**：框架级、跨后端通用的正确性 bug 方法论（内存别名、量化导出损坏、fp16 表示能力、
 > 持久化缓存、未初始化内存、多线程非确定）在 [`general-debug`](../../general-debug/SKILL.md)——
 > 那边按症状分册，先在它的入口分流表选册；
-> ISA 侧的具体实例见 [`arch/arm.md`](arch/arm.md) §四（事故台账）/ [`arch/x86_64.md`](arch/x86_64.md) §四（归因陷阱）；
+> ISA 侧的检查项见 [`arch/arm.md`](arch/arm.md) §四（检查索引）/ [`arch/x86_64.md`](arch/x86_64.md) §四（归因陷阱）；
 > 性能归因在 [`diagnose-and-route.md`](diagnose-and-route.md)。
 
 ---
@@ -27,10 +27,6 @@
 | 只有 CPU 错、Metal 对，且改过 `onResize` 的 buffer 分配 | [`general-debug/memory-aliasing.md`](../../general-debug/memory-aliasing.md) §1（内存别名 / 生命周期） |
 | **改过线程数决策 / 分片 / pack / tile / 分块粒度 / 二级函数表**之后开始错 | **本文** |
 | 只在**部分线程档**、**部分长度**、**部分 ISA**、**部分 precision** 上错 | **本文** §一 |
-
-> [`general-debug/nondeterminism.md`](../../general-debug/nondeterminism.md) 的 §9.4 和 §10.4 已经是两个 CPU 案例（`DenseConvInt8TiledExecutor` 拷贝构造漏拷
-> `mMixedKernel`；t≥4 贪心逐 run 分叉）。本文不重复它们——那两类的判别特征是「同二进制多次跑不一样」，
-> 与本文「稳定地错在某个维度上」正好互补。
 
 ---
 
@@ -61,48 +57,16 @@ LLM 贪心输出稳定地跨线程档分叉时，先记录相同提示词下的�
 
 ## 二、六类跨层不一致
 
-每类给三件事：**机制**（为什么两侧单看都自洽）、**证据**（真实提交）、**预检**（改之前查什么）。
-
 ### 2.1 C1：构造期烘焙 vs 运行期变量
 
-- **机制**：一个量在**构造期**按某个参数算好并持久化，该参数在**resize 期**又被改了，
-  但持久化的结果不重算。最典型的参数是线程数——它会被 `computeThreadNumber()`
-  （`CPUBackend.cpp`）cap 掉：
-
-  ```cpp
-  int CPUBackend::computeThreadNumber(int workItems) const {
-      int perfCores = mCoreFunctions->perfCoreNumber;
-      if (workItems > 1 && perfCores > 0 && mThreadNumber > perfCores) {
-          return perfCores;      // ← 返回值 < mThreadNumber
-      }
-      return mThreadNumber;
-  }
-  ```
-
-  于是同一次 forward 里存在**两个不同的"线程数"**：cap 后的实际并发度，和 `mThreadNumber`。
-  `computeDivideSizes(size, dst, avgDiv, threads)`（`CPUBackend.cpp`）如果拿到的是后者，
-  而调用方按前者开数组，就同时得到**越界写**和**尾部无人计算**两个后果。
-- **证据**：`812e1bed34` *[CPU:Bugfix] Fix weight-pack boundary and work division under capped threads*。
-  权重打包边界在构造时按 `threadNumber()` 烘焙（`ConvInt8TiledExecutor.cpp` 的 `reorderWeight()`、
-  `packWeightAndQuantInfo()`），线程数被 cap 后重算却不重打包 → SME 线程读到 NEON 布局。
-- **预检**：列出所有"以线程数为参数、结果被持久化或跨阶段复用"的量，逐个确认它与**实际并发度同源**：
-  打包边界（`mOcMain` / `ocMainThreads`）、`mDivides`、按线程数开的数组与 scratch buffer。
-  同一个判据要在两个地方都用 cap 后的值，不能一处用 cap 后、一处用 `mThreadNumber`。
-- **测哪一档**：cap 只在 `mThreadNumber > perfCores` 时生效，所以**必须测一档超过 P 核数的线程数**。
-  只测 t1/t4 这类 bug 永远不出现。另外注意 `perfCoreNumber` 目前**只在 Apple 平台被赋值**
-  （`CPURuntime.cpp`），Android/Linux 上 cap 根本不发生——**同一份代码在 Mac 上错、
-  在手机上对，不代表手机上是安全的**，只是那台机器没进这条分支。
-- 详见 [`runtime-and-scheduling.md`](runtime-and-scheduling.md) §1.2 / §2.2；ARM 侧实例 [`arch/arm.md`](arch/arm.md) §四。
+- 构造、resize 和执行阶段使用同一个后端线程数。若修改分工，核对 `mOcMain`、`mDivides` 和每线程暂存区。
+- 详见 [`runtime-and-scheduling.md`](runtime-and-scheduling.md) §1.2 / §2.2；ARM 检查项 [`arch/arm.md`](arch/arm.md) §四。
 
 ### 2.2 C2：逻辑粒度 ≠ 物理粒度
 
 - **机制**：分块有两个独立的数——**逻辑块**（一次算多少行）与**物理 chunk**（缓存实际按多少行分段存）。
   地址公式必须跟**物理** chunk 走。只放宽逻辑块、不改地址公式，越过第一个 chunk 边界之后就读错行；
   而这在短输入下根本不会发生。
-- **证据**：`0fd8efff1e` *[CPU:Perf] Widen single-thread decode flash kv block to 256 rows* —— 逻辑块放宽到
-  256、物理布局仍是 64 行 chunk，`kv > 64` 之后读错行，**靠长 prompt 金丝雀才捕获**。
-  反向教训：把物理 chunk 也放大到 256、逻辑块保持 64，在 t4 掉约 4%（物理行距变 4 倍，L2/TLB 压力）。
-  两个数得分开调。
 - **现状参考**：`compute/CommonOptFunction.h` `MNN_FLASH_ATTENTION_BLOCK_SIZE 64`、
   `MNN_FLASH_ATTENTION_BLOCK_DECODE 2048`（后者的声明注释里带实测数字）；
   物理 chunk 的选择在 `CPUKVCacheManager.hpp flashAttentionChunkKv()`——注意它的启用条件
@@ -163,14 +127,11 @@ LLM 贪心输出稳定地跨线程档分叉时，先记录相同提示词下的�
 - **机制**：某段代码依赖"这块内存已被清零"，但这个契约**没有任何地方声明**。
   删掉那句 memset 之后，只在特定组合（多线程 × 某个 chunk 尺寸 × 某条量化路径）下才暴露。
   而"改成写时补零尾行"这种看似更省的修法，又会**跨 tile 溢出写坏下一个 tile**。
-- **证据**：`bb6bdcf827` *[CPU:Perf] Widen quant-KV (-qa 1) decode attention blocks to the float-KV tiers*
-  ——同一个提交里踩了两次：去掉 memset 在多线程 64-chunk 下直接乱码；
-  直接复用宽 V chunk 使 peak RSS +190MB。
 - **预检**：删任何 memset 之前，**先找出谁依赖这块内存已被清零**并写进注释；
   然后在多线程 × 多 chunk 尺寸 × 量化/非量化上交叉验证。找不出依赖方就不要删。
 - **附带的内存问题不是正确性问题但同源**：peak RSS 由**分配器 free-list 的复用形态**决定，
   与 buffer 大小不是单调关系。动扩容路径前用 fresh-alloc 埋点**实测**，
-  不要凭 realloc 的触发条件推断——这一条已经误判过一次。
+  核对分配器的实际复用情况。
  详见 [`layout-and-memory.md`](layout-and-memory.md) §四。
 
 ### 2.6 C6：覆盖率假设（ISA × precision × 线程 × 长度）
@@ -183,7 +144,7 @@ LLM 贪心输出稳定地跨线程档分叉时，先记录相同提示词下的�
 
 | 没扫的轴 | 会漏掉 |
 |------|--------|
-| **线程数**（尤其没测超过 P 核数的档） | §2.1 的 cap 烘焙、§2.5 的清零依赖 |
+| **线程数**（尤其没测超过 P 核数的档） | §2.1 的打包边界、§2.5 的清零依赖 |
 | **长度 / shape**（没跨过 chunk 边界） | §2.2 的物理 chunk 地址公式 |
 | **precision**（只跑了一档） | §2.4 的 arm82 逐字段二级表漏赋值 |
 | **ISA**（只跑了目标档） | §2.3 的 packer/kernel 错配、§2.4 的快照时序 |
@@ -262,7 +223,7 @@ CPU 侧不需要每次都上 debugger。**扫维度比读代码便宜得多**，
 
 | 主题 | 坐标 |
 |---|---|
-| 线程数 cap | `CPUBackend.cpp computeThreadNumber()`；`perfCoreNumber` 赋值 `CPURuntime.cpp`（**Apple only**） |
+| 后端线程数 | `CPUBackend.hpp threadNumber()` |
 | 工作划分 | `CPUBackend.cpp computeDivideSizes()`（写前缀和边界） |
 | 权重打包边界 | `ConvInt8TiledExecutor.cpp` 的 `reorderWeight()`、`packWeightAndQuantInfo()` |
 | prefill/decode 路径分叉 | `ConvInt8TiledExecutor.cpp`（`mUseBatchQuan`） |
@@ -279,7 +240,4 @@ CPU 侧不需要每次都上 debugger。**扫维度比读代码便宜得多**，
 
 ## 七、新增类别
 
-发现新的跨层不一致类别时：在 §一 路由表加一行，在 §二 按 `C<N>` 递增加一小节（机制 / 证据 / 预检 /
-测哪一档），并在 §五 改动面索引里补对应的行。**证据必须是真实提交或可复现的实验**，
-不要写"据说"。如果发现的是**框架级、跨后端**的类别，去
-[`general-debug`](../../general-debug/SKILL.md) 新开一份分册并同步它的分流表，不要放在这里。
+新增类别时，在 §一和 §五 更新索引，在 §二 写明机制、检查项和验证条件。跨后端问题归入 [`general-debug`](../../general-debug/SKILL.md)。

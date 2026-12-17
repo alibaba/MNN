@@ -1031,7 +1031,8 @@ static bool runQuantLNCase(const std::vector<int>& bitsPerConv, const std::vecto
     BackendConfig config;
     config.precision = (BackendConfig::PrecisionMode)status.precision;
     config.memory    = BackendConfig::Memory_Low;
-    auto exe = Executor::newExecutor((MNNForwardType)status.forwardType, config, 1);
+    const int threads = gateUp && status.forwardType == MNN_FORWARD_CPU ? std::max(1, status.thread) : 1;
+    auto exe = Executor::newExecutor((MNNForwardType)status.forwardType, config, threads);
     ExecutorScope scope(exe);
 
     std::vector<float> resData(seq * ic), hidData(seq * ic), gamma(ic);
@@ -1241,7 +1242,10 @@ class FusedGateUpLNQuantPrefillTest : public MNNTestCase {
 public:
     virtual ~FusedGateUpLNQuantPrefillTest() = default;
     virtual bool run(int precision) {
-        return runQuantLNCase({4, 4}, {64, 64}, "gateup_ln_quant_prefill", 256);
+        // Exercise both SME and NEON channel ranges and a partial final token tile.
+        return runQuantLNCase({4, 4}, {64, 64}, "gateup_ln_quant_prefill", 256) &&
+               runQuantLNCase({4, 4}, {1024, 1024}, "gateup_ln_quant_prefill_tail", 65, 128, 64,
+                              0.25f / 128, true, 0.05f);
     }
 };
 MNNTestSuiteRegister(FusedGateUpLNQuantPrefillTest, "op/fused_gateup_ln_quant_prefill");

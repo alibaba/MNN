@@ -55,12 +55,9 @@ ErrorCode CastWrapExecution::onExecute(const std::vector<Tensor*>& inputs, const
     CPUCastCreator::cast(inputs[0], outputs[0], cpuBackend, convertType);
     return NO_ERROR;
 }
-void CPUBackend::computeDivideSizes(int size, int* dst, float avgDiv, int threads) const {
-    if (threads <= 0 || threads > mThreadNumber) {
-        threads = mThreadNumber;
-    }
-    // Group rates are defined over the full thread set; a capped caller needs an even split.
-    if (mGroupWithComputeRate.size() <= 1 || (avgDiv > 0 && avgDiv < mComputeI) || threads != mThreadNumber) {
+void CPUBackend::computeDivideSizes(int size, int* dst, float avgDiv) const {
+    const int threads = threadNumber();
+    if (mGroupWithComputeRate.size() <= 1 || (avgDiv > 0 && avgDiv < mComputeI)) {
         // Avg divide
         int length = UP_DIV(size, threads);
         int cur = length;
@@ -539,13 +536,6 @@ CPUBackend::~CPUBackend() {
     // Do nothing
 }
 
-int CPUBackend::computeThreadNumber(int workItems) const {
-    int perfCores = mCoreFunctions->perfCoreNumber;
-    if (workItems > 1 && perfCores > 0 && mThreadNumber > perfCores) {
-        return perfCores;
-    }
-    return mThreadNumber;
-}
 void CPUBackend::_prepareTensorMemory(const Tensor* srcTensor, const Tensor* dstTensor) const {
     // Only prepare the plans backing these tensors. Applying this backend's
     // unrelated plans can replace another graph's live shared arena.
