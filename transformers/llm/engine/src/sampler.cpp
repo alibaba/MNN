@@ -59,12 +59,19 @@ static std::unordered_map<int, int> buildIndexMap(const SamplerState& state) {
 // that beats it. The previous Express::_TopKV2 form ran the generic CPU TopKV2
 // op at ~350-500us/token (vocab=151936, k=40, M4 Pro) even though the logits
 // are already host-resident by sample time; this scan costs ~20-30us.
-static void topKSubset(const float* x, int n, int k, std::vector<float>& vals, std::vector<int>& idxs) {
+// Tokens with skip[i] set are left out; fewer than k remain only when n is that small.
+static void topKSubset(const float* x, int n, int k, std::vector<float>& vals, std::vector<int>& idxs,
+                       const uint8_t* skip = nullptr) {
     vals.resize(k);
     idxs.resize(k);
-    for (int i = 0; i < k; ++i) {
+    int filled = 0;
+    int i = 0;
+    for (; i < n && filled < k; ++i) {
+        if (skip && skip[i]) {
+            continue;
+        }
         float v = x[i];
-        int j = i;
+        int j = filled++;
         while (j > 0 && vals[j - 1] < v) {
             vals[j] = vals[j - 1];
             idxs[j] = idxs[j - 1];
@@ -73,8 +80,12 @@ static void topKSubset(const float* x, int n, int k, std::vector<float>& vals, s
         vals[j] = v;
         idxs[j] = i;
     }
+    if (filled < k) {
+        vals.resize(filled);
+        idxs.resize(filled);
+        return;
+    }
     float threshold = vals[k - 1];
-    int i = k;
 #if defined(__aarch64__)
     for (; i + 16 <= n; i += 16) {
         float32x4_t m0 = vmaxq_f32(vld1q_f32(x + i), vld1q_f32(x + i + 4));
@@ -84,7 +95,7 @@ static void topKSubset(const float* x, int n, int k, std::vector<float>& vals, s
         }
         for (int u = 0; u < 16; ++u) {
             float v = x[i + u];
-            if (v > threshold) {
+            if (v > threshold && !(skip && skip[i + u])) {
                 int j = k - 1;
                 while (j > 0 && vals[j - 1] < v) {
                     vals[j] = vals[j - 1];
@@ -100,7 +111,7 @@ static void topKSubset(const float* x, int n, int k, std::vector<float>& vals, s
 #endif
     for (; i < n; ++i) {
         float v = x[i];
-        if (v > threshold) {
+        if (v > threshold && !(skip && skip[i])) {
             int j = k - 1;
             while (j > 0 && vals[j - 1] < v) {
                 vals[j] = vals[j - 1];
@@ -112,6 +123,11 @@ static void topKSubset(const float* x, int n, int k, std::vector<float>& vals, s
             threshold = vals[k - 1];
         }
     }
+}
+
+// First history position the penalty applies to; stepPenalty and the penalty prefilter must agree on it.
+static int penaltyWindowStart(int historySize, int window) {
+    return (window > 0 && historySize > window) ? historySize - window : 0;
 }
 
 // SamplerConfig methods
@@ -250,6 +266,7 @@ void Sampler::setConfig(std::shared_ptr<LlmConfig> config) {
     mConfig.configSampler(mConfig.type, config);
     mPipeline.clear();
     mTopKPrefilter = false;
+    mPenaltyPrefilter = false;
     buildPipeline();
 }
 
@@ -282,7 +299,8 @@ bool Sampler::canUseDeviceSampling(Express::VARP logits) const {
     if (mConfig.type == "greedy") {
         return true;
     }
-    return mTopKPrefilter && mConfig.topK > 0 && mConfig.topK <= 64 && mConfig.topK < lastDim;
+    return mTopKPrefilter && !mPenaltyPrefilter && mConfig.topK > 0 && mConfig.topK <= 64 &&
+           mConfig.topK < lastDim;
 }
 
 bool Sampler::runDeviceSampling(Express::VARP logits) {
@@ -435,15 +453,16 @@ void Sampler::buildPipeline() {
 
     // The top-k prefilter is exact only when topK is the first
     // effective filter step: logit_bias / banned_tokens are applied before
-    // topK on CPU, and a leading penalty step must be a no-op.
+    // topK on CPU. A leading penalty step only changes tokens in the penalty
+    // window, so sample() adds all of them to the top k of the rest.
     if (mConfig.type == "mixed" && mConfig.topK > 0 && mConfig.logit_bias.empty() &&
         mConfig.banned_tokens.empty()) {
         const auto& ms = mConfig.mixedSamplers;
         if (!ms.empty() && ms[0] == "topK") {
             mTopKPrefilter = true;
-        } else if (ms.size() > 1 && ms[0] == "penalty" && ms[1] == "topK" &&
-                   !mConfig.isPenaltyActive()) {
+        } else if (ms.size() > 1 && ms[0] == "penalty" && ms[1] == "topK") {
             mTopKPrefilter = true;
+            mPenaltyPrefilter = mConfig.isPenaltyActive();
         }
     }
 }
@@ -520,9 +539,34 @@ int Sampler::sample(Express::VARP logits) {
     if (mTopKPrefilter && mConfig.topK < lastDim) {
         // Top-k prefilter: run the remaining pipeline steps on the k-sized
         // subset. Equivalent to the CPU path because topK is the first
-        // effective filter step.
+        // effective filter step after any penalty.
         auto ptr = logits->readMap<float>();
-        if (nullptr != ptr) {
+        if (nullptr != ptr && mPenaltyPrefilter) {
+            // The top k after stepPenalty lie in the top k of the unpenalized tokens plus the penalized ones,
+            // so stepPenalty and stepTopK run on that set instead of the whole vocabulary.
+            const auto& prev = mContext->history_tokens;
+            if ((int)mPenaltySkip.size() != lastDim) {
+                mPenaltySkip.assign(lastDim, 0);
+            }
+            mPenalized.clear();
+            for (int i = penaltyWindowStart((int)prev.size(), mConfig.penalty_window); i < (int)prev.size(); ++i) {
+                int tok = prev[i];
+                if (tok >= 0 && tok < lastDim && !mPenaltySkip[tok]) {
+                    mPenaltySkip[tok] = 1;
+                    mPenalized.push_back(tok);
+                }
+            }
+            topKSubset(ptr, lastDim, mConfig.topK, state.logits, state.indices, mPenaltySkip.data());
+            state.logits.reserve(state.logits.size() + mPenalized.size());
+            state.indices.reserve(state.indices.size() + mPenalized.size());
+            for (int tok : mPenalized) {
+                state.logits.push_back(ptr[tok]);
+                state.indices.push_back(tok);
+                mPenaltySkip[tok] = 0;
+            }
+            state.is_subset = true;
+            state.vocab_size = lastDim;
+        } else if (nullptr != ptr) {
             topKSubset(ptr, lastDim, mConfig.topK, state.logits, state.indices);
             state.is_subset = true;
             state.vocab_size = lastDim;
@@ -589,11 +633,7 @@ void Sampler::stepPenalty(SamplerState& state) {
     const std::vector<int>& prev = mContext->history_tokens;
     if (prev.empty()) return;
 
-    // determine window
-    int start = 0;
-    if (mConfig.penalty_window > 0 && (int)prev.size() > mConfig.penalty_window) {
-        start = (int)prev.size() - mConfig.penalty_window;
-    }
+    int start = penaltyWindowStart((int)prev.size(), mConfig.penalty_window);
 
     // count occurrences and compute penalty
     std::unordered_map<int, float> penalty_map;
