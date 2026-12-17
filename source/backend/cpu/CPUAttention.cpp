@@ -152,7 +152,7 @@ ErrorCode CPUAttention::onResize(const std::vector<Tensor*>& inputs, const std::
     auto gcore = static_cast<CPUBackend*>(backend())->functions();
     auto core = static_cast<CPUBackend*>(backend())->int8Functions();
     gcore->MNNGetMatMulPackMode(&eP, &lP, &hP);
-    mThreadNum = ((CPUBackend*)backend())->computeThreadNumber(inputs[0]->length(1));
+    mThreadNum = static_cast<CPUBackend*>(backend())->threadNumber();
     mPack = gcore->pack;
     mBytes = gcore->bytes;
     const auto& config = backend()->getRuntime()->hint().attention;
