@@ -1957,6 +1957,20 @@ VARP Llm::gen_attention_mask(int seq_len) {
         return attentionMask;
     }
     if (mConfig->attention_mask() == "float") {
+        // Older exports with full and sliding layers gather plane 0 (causal) or plane 1 (sliding) per layer.
+        if (mConfig->config_.value("attention_type", "") == "mix") {
+            MaskRequest req;
+            req.seqLen   = seq_len;
+            req.kvSeqLen = kv_seq_len;
+            req.rank     = 4;  // -> {2, 1, 1, seq_len, kv_seq_len}
+            MaskPlane full;
+            full.type = AttentionMaskType::Causal;
+            MaskPlane sliding;
+            sliding.type          = AttentionMaskType::SlidingWindow;
+            sliding.slidingWindow = mConfig->config_.value("sliding_window", 0);
+            attentionMask = buildTwoPlaneMask(req, full, sliding);
+            return attentionMask;
+        }
         // Use square mask just for new generation token, save memory of attention mask
         kv_seq_len = seq_len;
 
