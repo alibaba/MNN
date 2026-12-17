@@ -34,6 +34,9 @@ private:
     std::vector<int> mStrides{1, 1};
     std::vector<int> mKernels{1, 1};
     std::vector<int> mPaddings{0, 0};
+    int mPadRight = 0;
+    int mPadBottom = 0;
+    bool mIncludePadding = false;
 };
 
 }; // namespace CUDA
