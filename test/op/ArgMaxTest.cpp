@@ -73,6 +73,22 @@ public:
             MNN_ERROR("ArgMaxTest test axis_1_outVal failed!\n");
             return false;
         }
+        // The two columns peak in different CUDA reduction chunks.
+        {
+            const int rows = 257, cols = 2;
+            auto input = _Input({rows, cols}, NCHW);
+            auto ptr = input->writeMap<float>();
+            memset(ptr, 0, rows * cols * sizeof(float));
+            ptr[(rows - 1) * cols] = 2.0f;
+            ptr[1 * cols + 1] = 3.0f;
+            input->unMap();
+            auto out = _ArgMax(input, 0);
+            const int expected[] = {rows - 1, 1};
+            if (!checkVector<int>(out->readMap<int>(), expected, cols, 0)) {
+                MNN_ERROR("ArgMaxTest strided reduction failed!\n");
+                return false;
+            }
+        }
         // Wide-row fast 2-pass path: non-multiple-of-4 rows with ties + LLM vocab size.
         {
             const int rows = 3, cols = 65537;
