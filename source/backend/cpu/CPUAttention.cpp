@@ -218,6 +218,8 @@ ErrorCode CPUAttention::onResize(const std::vector<Tensor*>& inputs, const std::
         mTQ3DequantBuf.reset(Tensor::createDevice<int8_t>({mThreadNum, qRotatedSize + vAccSize + weightsSize}));
         backend()->onAcquireBuffer(mTQ3DequantBuf.get(), Backend::DYNAMIC);
     }
+    // Flash attention with TurboQuant keys rotates Q directly into mTQ3DequantBuf.
+    const bool flashTQ = mUseFlashAttention && (mKeyQuantMode == KVQuantMode::TQ3 || mKeyQuantMode == KVQuantMode::TQ4);
     if (mKeyQuantMode == KVQuantMode::Int8) {
         int outterSeqLen = UP_DIV(seqLen, eP8);
         int outterHeadDim = UP_DIV(mHeadDim, lP8);
@@ -283,15 +285,16 @@ ErrorCode CPUAttention::onResize(const std::vector<Tensor*>& inputs, const std::
                 return OUT_OF_MEMORY;
             }
         }
-    } else {
+    } else if (!flashTQ) {
         mPackQ.reset(
             Tensor::createDevice<int8_t>({mThreadNum, UP_DIV(qRows, eP), ROUND_UP(mHeadDim, lP), eP * mBytes}));
         backend()->onAcquireBuffer(mPackQ.get(), Backend::DYNAMIC);
-        backend()->onAcquireBuffer(mPackQKV.get(), Backend::DYNAMIC);
     }
 
     // release tensor
-    backend()->onReleaseBuffer(mPackQ.get(), Backend::DYNAMIC);
+    if (!flashTQ) {
+        backend()->onReleaseBuffer(mPackQ.get(), Backend::DYNAMIC);
+    }
     backend()->onReleaseBuffer(mPackQKV.get(), Backend::DYNAMIC);
 
     if (inputs.size() > 4 || mUseFlashAttention) {
