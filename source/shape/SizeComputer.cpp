@@ -42,7 +42,11 @@ void SizeComputerSuite::insert(SizeComputer* t, OpType type) {
 }
 
 SizeComputer* SizeComputerSuite::search(OpType name) {
-    auto iter = mRegistry[name];
+    const int idx = static_cast<int>(name);
+    if (idx < 0 || static_cast<size_t>(idx) >= mRegistry.size()) {
+        return nullptr;
+    }
+    auto iter = mRegistry[idx];
     if (iter == nullptr) {
         return nullptr;
     }
