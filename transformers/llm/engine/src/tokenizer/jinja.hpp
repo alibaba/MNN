@@ -2295,7 +2295,10 @@ inline std::string Template::apply_chat_template(
     json context = extra_context;
     context["messages"] = msgs;
     if (!tools.empty()) context["tools"] = tools;
-    if (add_generation_prompt) context["add_generation_prompt"] = true;
+    // Always define add_generation_prompt (true and false): templates commonly
+    // use "{% if not add_generation_prompt is defined %}" fallbacks, which would
+    // otherwise turn a false request into true and append a generation prompt.
+    context["add_generation_prompt"] = add_generation_prompt;
 
     return render(context);
 }
