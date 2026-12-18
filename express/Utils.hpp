@@ -13,64 +13,9 @@
 #include "MNN_generated.h"
 #include <MNN/expr/Executor.hpp>
 #include "core/AutoStorage.h"
-#include "core/MNNMemoryUtils.h"
-#include <mutex>
 namespace MNN {
 class Session;
 namespace Express {
-struct HostReadbackPool {
-    static constexpr size_t kMinCacheBytes = 64 * 1024;
-    static constexpr size_t kMaxCacheBytes = 16 * 1024 * 1024;
-    static constexpr size_t kMaxEntries = 4;
-    struct Entry {
-        uint8_t* ptr = nullptr;
-        size_t capacity = 0;
-    };
-    std::mutex mutex;
-    std::vector<Entry> entries;
-    ~HostReadbackPool() {
-        for (auto& e : entries) {
-            if (e.ptr != nullptr) {
-                MNNMemoryFreeAlign(e.ptr);
-            }
-        }
-    }
-    uint8_t* acquire(size_t bytes, size_t& outCapacity) {
-        if (bytes == 0) {
-            outCapacity = 0;
-            return nullptr;
-        }
-        if (bytes >= kMinCacheBytes && bytes <= kMaxCacheBytes) {
-            std::lock_guard<std::mutex> lock(mutex);
-            for (auto it = entries.begin(); it != entries.end(); ++it) {
-                if (it->capacity >= bytes && it->capacity <= bytes * 2) {
-                    uint8_t* p = it->ptr;
-                    outCapacity = it->capacity;
-                    entries.erase(it);
-                    return p;
-                }
-            }
-        }
-        outCapacity = bytes;
-        return (uint8_t*)MNNMemoryAllocAlign(bytes, MNN_MEMORY_ALIGN_DEFAULT);
-    }
-    void release(uint8_t* ptr, size_t capacity) {
-        if (ptr == nullptr) {
-            return;
-        }
-        if (capacity >= kMinCacheBytes && capacity <= kMaxCacheBytes) {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (entries.size() < kMaxEntries) {
-                Entry entry;
-                entry.ptr = ptr;
-                entry.capacity = capacity;
-                entries.push_back(entry);
-                return;
-            }
-        }
-        MNNMemoryFreeAlign(ptr);
-    }
-};
 struct Expr::Inside {
     Inside(int outputSize);
     Inside(Tensor* tensor, bool own = false);
@@ -83,9 +28,8 @@ struct Expr::Inside {
     bool mInfoDirty = true;
     bool mContentDirty = true;
     bool mOwnTensor = true;
-    Tensor* mHostTensor = nullptr;
-    size_t mHostTensorCapacity = 0;
-    std::shared_ptr<HostReadbackPool> mHostReadbackPool;
+    bool mHostTensorDirty = false;
+    std::shared_ptr<Tensor> mHostTensor;
     std::shared_ptr<Backend> mHoldBackend;
 };
 struct Executor::DebugTools {

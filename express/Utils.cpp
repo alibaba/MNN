@@ -45,14 +45,6 @@ Expr::Inside::~Inside() {
             delete t;
         }
     }
-    if (nullptr != mHostTensor) {
-        if (mHostReadbackPool != nullptr && mHostTensorCapacity > 0 &&
-            TensorUtils::getDescribe(mHostTensor)->memoryType == Tensor::InsideDescribe::MEMORY_OUTSIDE) {
-            mHostReadbackPool->release(mHostTensor->buffer().host, mHostTensorCapacity);
-            mHostTensor->buffer().host = nullptr;
-        }
-        delete mHostTensor;
-    }
 }
 
 
