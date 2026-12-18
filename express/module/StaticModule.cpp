@@ -405,6 +405,7 @@ void StaticModule::resetInputOutputs() {
         mPrevInputTensor[i].second = MNN_FORWARD_CPU;
     }
     mOutputTensors.resize(mResource->mOutputFromTensor.size());
+    mOutputHostTensors.clear();
     for (int i = 0; i < mResource->mOutputFromTensor.size(); ++i) {
         mOutputTensors[i] = mSession->getTensor(mResource->mOutputs[mResource->mOutputFromTensor[i]]);
         auto des = TensorUtils::getDescribe(mOutputTensors[i]);
@@ -798,6 +799,7 @@ std::vector<Express::VARP> StaticModule::onForward(const std::vector<Express::VA
     bool runResize = (!mShapeInferSeperate) || inputs.size() > 0;
     bool runCompute = (!mShapeInferSeperate) || inputs.size() == 0;
     if (runResize) {
+        mOutputVars.clear();
         outputs.resize(mResource->mOutputNumbers);
         for (auto& iter : mResource->mOutputFromInput) {
             outputs[iter.first] = inputs[iter.second];
@@ -834,32 +836,45 @@ std::vector<Express::VARP> StaticModule::onForward(const std::vector<Express::VA
             // Check if needed recopy
             auto inside = var->expr().first->inside();
             if (nullptr != inside->mHostTensor) {
-                inside->mOutputTensors[0]->copyToHostTensor(inside->mHostTensor);
+                if (nullptr != inside->mHostTensor->buffer().host && !inside->mHostTensorDirty) {
+                    inside->mOutputTensors[0]->copyToHostTensor(inside->mHostTensor.get());
+                } else {
+                    inside->mHostTensorDirty = true;
+                }
             }
         }
         return {};
     }
     auto& pipelineInfo = mSession->getPipelineInfo(0);
-    if (mHostReadbackPool == nullptr) {
-        mHostReadbackPool = std::make_shared<Express::HostReadbackPool>();
+    if (mOutputHostTensors.size() != mOutputTensors.size()) {
+        mOutputHostTensors.resize(mOutputTensors.size());
     }
+    constexpr size_t kMaxHostReadbackCacheBytes = 16 * 1024 * 1024;
     for (int i = 0; i < mOutputTensors.size(); ++i) {
         auto tensor = Tensor::clone(mOutputTensors[i]);
         outputs[mResource->mOutputFromTensor[i]] = Express::Variable::create(Express::Expr::create(tensor, true));
-        outputs[mResource->mOutputFromTensor[i]]->expr().first->inside()->mHostReadbackPool = mHostReadbackPool;
+        auto inside = outputs[mResource->mOutputFromTensor[i]]->expr().first->inside();
+        auto des = TensorUtils::getDescribe(tensor);
+        const size_t outputBytes = tensor->usize();
+        if ((WrapExecution::needWrap(tensor, nullptr) || (des->quantAttr != nullptr && des->applyQuant)) &&
+            outputBytes > 0 && outputBytes <= kMaxHostReadbackCacheBytes) {
+            if (nullptr == mOutputHostTensors[i] || mOutputHostTensors[i].use_count() > 1) {
+                mOutputHostTensors[i] = std::make_shared<Tensor>();
+            }
+            inside->mHostTensor = mOutputHostTensors[i];
+            inside->mHostTensorDirty = true;
+        } else if (nullptr != mOutputHostTensors[i] && mOutputHostTensors[i].use_count() == 1) {
+            mOutputHostTensors[i].reset();
+        }
         auto backend = TensorUtils::getDescribeOrigin(tensor)->getBackend();
         if (backend == pipelineInfo.first.cache.first.get()) {
-            outputs[mResource->mOutputFromTensor[i]]->expr().first->inside()->mHoldBackend =
-                pipelineInfo.first.cache.first;
+            inside->mHoldBackend = pipelineInfo.first.cache.first;
         } else if (backend == pipelineInfo.first.cache.second.get()) {
-            outputs[mResource->mOutputFromTensor[i]]->expr().first->inside()->mHoldBackend =
-                pipelineInfo.first.cache.second;
+            inside->mHoldBackend = pipelineInfo.first.cache.second;
         } else if (backend == mResource->mSharedConst->defaultBackend.get()) {
-            outputs[mResource->mOutputFromTensor[i]]->expr().first->inside()->mHoldBackend =
-                mResource->mSharedConst->defaultBackend;
+            inside->mHoldBackend = mResource->mSharedConst->defaultBackend;
         } else if (backend == mResource->mSharedConst->constReplaceBackend.get()) {
-            outputs[mResource->mOutputFromTensor[i]]->expr().first->inside()->mHoldBackend =
-                mResource->mSharedConst->constReplaceBackend;
+            inside->mHoldBackend = mResource->mSharedConst->constReplaceBackend;
         }
     }
     if (mShapeInferSeperate && runResize) {
