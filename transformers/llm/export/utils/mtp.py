@@ -256,3 +256,71 @@ class PoiQwenMtp(Mtp):
             logits = self.lm_(mtp_hidden_states[i+1])
             mtp_logits = torch.cat([mtp_logits, logits], dim=0)
         return mtp_logits, present_key_value
+
+
+class Qwen35Mtp(nn.Module):
+    """Single Qwen3.5 NextN layer. Transformers drops the mtp.* checkpoint keys."""
+
+    def __init__(self, path, base):
+        super().__init__()
+        from pathlib import Path
+        from safetensors import safe_open
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5RMSNorm
+        from .transformers import Decoder
+
+        config = base.config
+        text = getattr(config.origin_config, 'text_config', config.origin_config)
+        if getattr(text, 'mtp_num_hidden_layers', 0) != 1 or getattr(text, 'mtp_use_dedicated_embeddings', False):
+            raise ValueError('Qwen3.5 MTP requires one layer and shared token embeddings')
+        size = config.hidden_size
+        self.pre_fc_norm_embedding = Qwen3_5RMSNorm(size, text.rms_norm_eps)
+        self.pre_fc_norm_hidden = Qwen3_5RMSNorm(size, text.rms_norm_eps)
+        self.fc = nn.Linear(2 * size, size, bias=False)
+        self.norm = Qwen3_5RMSNorm(size, text.rms_norm_eps)
+        index = text.layer_types.index('full_attention')
+        self.layers = nn.ModuleList([Qwen3_5DecoderLayer(text, index)])
+        state = {}
+        for shard in sorted(Path(path).glob('model*.safetensors')):
+            with safe_open(shard, framework='pt', device='cpu') as f:
+                for key in f.keys():
+                    if key.startswith('mtp.'):
+                        if key[4:] in state:
+                            raise ValueError(f'Duplicate MTP tensor: {key}')
+                        state[key[4:]] = f.get_tensor(key)
+        self.load_state_dict(state, strict=True)
+        self.layers[0] = Decoder(self.layers[0], index, config, base.rotary, config.model_map)
+        self.rotary = base.rotary
+        self.lm = base.lm
+        self.size = size
+        self.unloaded_ops = {}
+        self.eval()
+
+    def forward(self, inputs, hidden, mask, positions, logits_index):
+        embed = self.pre_fc_norm_embedding(inputs.view(1, -1, self.size))
+        features = self.pre_fc_norm_hidden(hidden)
+        x = self.fc(torch.cat((embed, features), dim=-1))
+        x = self.layers[0](x, self.rotary(positions), mask)
+        return self.lm(self.norm(x[:, logits_index.long():, :]))
+
+    def export(self, onnx_path):
+        def fake(layer, name):
+            self.unloaded_ops[name] = layer
+            return FakeLinear(layer.in_features, layer.out_features, layer.bias is not None, name)
+
+        self.fc = fake(self.fc, '/mtp/fc/Linear')
+        self.layers[0].self_attn.export_fused_attn = True
+        for part in ('self_attn', 'mlp'):
+            module = getattr(self.layers[0], part)
+            for name, child in module.named_children():
+                if isinstance(child, nn.Linear):
+                    setattr(module, name, fake(child, f'/mtp_layers.0/{part}/{name}/Linear'))
+        path = f'{onnx_path}/mtp.onnx'
+        axes = self.rotary.mrope_axes if self.rotary.is_mrope else 1
+        args = (torch.ones(3, 1, self.size), torch.ones(1, 3, self.size), torch.zeros(1, 1, 3, 3),
+                torch.arange(3, dtype=torch.int).repeat(axes, 1), torch.tensor([-1], dtype=torch.int))
+        dynamic = {'input_embed': {0: 'seq_len'}, 'hidden_states': {1: 'seq_len'},
+                   'attention_mask': {2: 'seq_len', 3: 'seq_len'}, 'position_ids': {1: 'seq_len'}}
+        with torch.no_grad():
+            onnx_export(self, args, path, input_names=[*dynamic, 'logits_index'],
+                        output_names=['logits'], dynamic_axes=dynamic)
+        return path
