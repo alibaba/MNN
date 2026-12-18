@@ -1,0 +1,9 @@
+# Generated device frameworks and matching C++ headers
+Vendor/
+/Sources/CMNNInference/provisioned-include/
+
+# SwiftPM scratch
+.build/
+.swiftpm/xcode/package.xcworkspace/xcuserdata/
+.swiftpm/xcode/xcuserdata/
+Package.resolved
