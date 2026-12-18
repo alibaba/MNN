@@ -940,7 +940,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                 // 1. query @ key
                 if (mKeyQuantMode == KVQuantMode::TQ3) {
                     // Vec_dot fusion: Q_rotated · TQ3_compressed_K directly (no dequant buffer)
-                    // Q_rotated = WHT_forward(Q * q_scale) computed once per KV block iteration
+                    // TQ3 and TQ4 only apply the fp16 range adjustment here. MaskQK applies mScale.
                     int tq3BytesPerSeq = (mHeadDim / TQ3_BLOCK_SIZE) * TQ3_BYTES_PER_BLOCK;
                     int numBlocks = mHeadDim / TQ3_BLOCK_SIZE;
                     auto tq3Buf = mTQ3DequantBuf->host<int8_t>() + tId * mTQ3DequantBuf->stride(0);
@@ -948,7 +948,6 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
 
                     // Pre-rotate Q vectors (only on first KV block)
                     if (localBlockIdx == 0) {
-                        float qScale = 1.0f / sqrtf((float)mHeadDim);
                         auto queryBase = (float*)(queryPtr + h * mHeadDim * mBytes);
                         int qStride = mHeadDim * mQNumHead; // stride between seq positions
                         for (int q = 0; q < seqLen; q++) {
@@ -958,12 +957,12 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                                     auto src16 =
                                         (FLOAT16_T*)(queryPtr + h * mHeadDim * mBytes) + q * mHeadDim * mQNumHead;
                                     for (int d = 0; d < TQ3_BLOCK_SIZE; d++) {
-                                        scaled[d] = (float)src16[b * TQ3_BLOCK_SIZE + d] * qScale;
+                                        scaled[d] = (float)src16[b * TQ3_BLOCK_SIZE + d] * q_scale;
                                     }
                                 } else {
                                     auto srcF = queryBase + q * qStride;
                                     for (int d = 0; d < TQ3_BLOCK_SIZE; d++) {
-                                        scaled[d] = srcF[b * TQ3_BLOCK_SIZE + d] * qScale;
+                                        scaled[d] = srcF[b * TQ3_BLOCK_SIZE + d] * q_scale;
                                     }
                                 }
                                 tq3_wht_forward_32(qRotated + q * mHeadDim + b * TQ3_BLOCK_SIZE, scaled);
@@ -999,19 +998,20 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                     auto qRotated = (float*)tq4Buf;
 
                     if (localBlockIdx == 0) {
-                        float qScale = 1.0f / sqrtf((float)mHeadDim);
                         for (int q = 0; q < seqLen; q++) {
                             for (int b = 0; b < numBlocks; b++) {
                                 float scaled[TQ4_BLOCK_SIZE];
                                 if (mBytes == 2) {
                                     auto src16 =
                                         (FLOAT16_T*)(queryPtr + h * mHeadDim * mBytes) + q * mHeadDim * mQNumHead;
-                                    for (int d = 0; d < TQ4_BLOCK_SIZE; d++)
-                                        scaled[d] = (float)src16[b * TQ4_BLOCK_SIZE + d] * qScale;
+                                    for (int d = 0; d < TQ4_BLOCK_SIZE; d++) {
+                                        scaled[d] = (float)src16[b * TQ4_BLOCK_SIZE + d] * q_scale;
+                                    }
                                 } else {
                                     auto srcF = (float*)(queryPtr + h * mHeadDim * mBytes) + q * mHeadDim * mQNumHead;
-                                    for (int d = 0; d < TQ4_BLOCK_SIZE; d++)
-                                        scaled[d] = srcF[b * TQ4_BLOCK_SIZE + d] * qScale;
+                                    for (int d = 0; d < TQ4_BLOCK_SIZE; d++) {
+                                        scaled[d] = srcF[b * TQ4_BLOCK_SIZE + d] * q_scale;
+                                    }
                                 }
                                 tq3_wht_forward_32(qRotated + q * mHeadDim + b * TQ4_BLOCK_SIZE, scaled);
                             }
