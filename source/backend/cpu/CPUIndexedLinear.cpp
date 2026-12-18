@@ -728,6 +728,8 @@ ErrorCode CPUIndexedLinear::onResize(const std::vector<Tensor*>& inputs, const s
                                    ? routes
                                    : std::min<int64_t>(routes, UP_DIV((int64_t)routes, resource.ePack) +
                                                                    std::min<int64_t>(routes, resource.experts.size()));
+    // Mode 0 decode keeps a tile per route but packs the input and its quantization data only once.
+    const int64_t maxInputTiles64 = sharesDecodeInput() ? 1 : maxTiles64;
     mThreads = static_cast<CPUBackend*>(backend())->threadNumber();
     const int channelTile = mDenseGateUp ? 4096 / resource.bytes : 512;
     mChannelTile = ROUND_UP(channelTile, std::max(resource.pack, resource.hPack));
@@ -759,15 +761,15 @@ ErrorCode CPUIndexedLinear::onResize(const std::vector<Tensor*>& inputs, const s
     const int64_t routeScratchBytes = foldThreads * (2LL * resource.outputChannels + mTopK) * sizeof(float);
     const int64_t maxSize = std::numeric_limits<int>::max();
     if (mThreads <= 0 || maxTiles64 > maxSize || inputTileBytes > maxSize || scratchBytes > maxSize ||
-        quantInfoBytes > maxSize || outputTileBytes > maxSize || maxTiles64 * inputTileBytes > maxSize ||
+        quantInfoBytes > maxSize || outputTileBytes > maxSize || maxInputTiles64 * inputTileBytes > maxSize ||
         mThreads * scratchBytes > maxSize || mThreads * outputTileBytes > maxSize ||
-        (resource.quantized && (maxTiles64 * quantInfoBytes > maxSize || accumulatorBytes > maxSize)) ||
+        (resource.quantized && (maxInputTiles64 * quantInfoBytes > maxSize || accumulatorBytes > maxSize)) ||
         (mRouteWeight && routeScratchBytes > maxSize) ||
         (int64_t)routes * resource.outputChannels * resource.bytes > maxSize ||
         (int64_t)(mInputMode == 0 ? mTokens : routes) * resource.inputChannels * resource.bytes > maxSize) {
         return OUT_OF_MEMORY;
     }
-    const int maxTiles = static_cast<int>(maxTiles64);
+    const int maxInputTiles = static_cast<int>(maxInputTiles64);
     mInputTileBytes = static_cast<int>(inputTileBytes);
     mScratchBytes = static_cast<int>(scratchBytes);
     mQuantInfoBytes = static_cast<int>(quantInfoBytes);
@@ -779,9 +781,9 @@ ErrorCode CPUIndexedLinear::onResize(const std::vector<Tensor*>& inputs, const s
         TensorUtils::setLinearLayout(&tensor);
         return backend()->onAcquireBuffer(&tensor, Backend::DYNAMIC);
     };
-    if (!allocate(mPackedInput, maxTiles * mInputTileBytes) || !allocate(mScratch, mThreads * mScratchBytes) ||
+    if (!allocate(mPackedInput, maxInputTiles * mInputTileBytes) || !allocate(mScratch, mThreads * mScratchBytes) ||
         !allocate(mPackedOutput, mThreads * mOutputTileBytes) ||
-        (resource.quantized && (!allocate(mQuantInfo, maxTiles * mQuantInfoBytes) ||
+        (resource.quantized && (!allocate(mQuantInfo, maxInputTiles * mQuantInfoBytes) ||
                                 !allocate(mAccumulator, static_cast<int>(accumulatorBytes))))) {
         return OUT_OF_MEMORY;
     }
@@ -802,7 +804,7 @@ ErrorCode CPUIndexedLinear::onResize(const std::vector<Tensor*>& inputs, const s
     }
     mOffsets.resize(resource.experts.size() + 1);
     mRouteOrder.resize(routes);
-    mTiles.reserve(maxTiles);
+    mTiles.reserve(maxTiles64);
     return NO_ERROR;
 }
 
@@ -859,7 +861,7 @@ ErrorCode CPUIndexedLinear::onExecute(const std::vector<Tensor*>& inputs, const 
     auto output = mRouteWeight ? mRouteTmp.host<uint8_t>() : outputs[0]->host<uint8_t>();
     auto outputUp = mDenseRawOutputs ? outputs[1]->host<uint8_t>() : nullptr;
     const bool xC4 = TensorUtils::getDescribe(inputs[0])->dimensionFormat == MNN_DATA_FORMAT_NC4HW4;
-    const bool sharedDecodeInput = mTokens == 1 && mInputMode == 0;
+    const bool sharedDecodeInput = sharesDecodeInput();
     const int inputTiles = sharedDecodeInput ? std::min<size_t>(1, mTiles.size()) : mTiles.size();
     // Like DenseConvInt8TiledExecutor's 1x1 fastway, options 0 and 1 use
     // per-row symmetric prefill and asymmetric single-row decode. Option 1's
