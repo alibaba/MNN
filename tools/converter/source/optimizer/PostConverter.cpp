@@ -55,10 +55,20 @@ bool CompleteSubGraph(const std::unordered_map<std::string, VARP>& inputs, const
     ctx->verbose = false;
     std::vector<std::string> outputNames;
     for (auto o : subgraph->outputs) {
+        if (o < 0 || static_cast<size_t>(o) >= subgraph->tensors.size()) {
+            MNN_ERROR("Optimize failed: invalid output index in subgraph %s\n", subgraph->name.c_str());
+            ctx->verbose = verbose;
+            return false;
+        }
         outputNames.emplace_back(subgraph->tensors[o]);
     }
     std::vector<std::string> inputNames;
     for (auto index : subgraph->inputs) {
+        if (index < 0 || static_cast<size_t>(index) >= subgraph->tensors.size()) {
+            MNN_ERROR("Optimize failed: invalid input index in subgraph %s\n", subgraph->name.c_str());
+            ctx->verbose = verbose;
+            return false;
+        }
         inputNames.emplace_back(subgraph->tensors[index]);
     }
 
@@ -80,6 +90,11 @@ bool CompleteSubGraph(const std::unordered_map<std::string, VARP>& inputs, const
     config->inSubGraph = true;
     std::unique_ptr<MNN::NetT> new_subnet = ctx->RunOptimize(subnet, inputs);
     config->inSubGraph = false;
+    if (!new_subnet) {
+        MNN_ERROR("Optimize failed: cannot optimize subgraph %s\n", subgraph->name.c_str());
+        ctx->verbose = verbose;
+        return false;
+    }
     if (gDebug) {
         flatbuffers::FlatBufferBuilder builder;
         builder.Finish(MNN::Net::Pack(builder, new_subnet.get()));
@@ -700,7 +715,9 @@ std::unique_ptr<MNN::NetT> optimizeNet(std::unique_ptr<MNN::NetT>& originNet, bo
     std::reverse(ctx.subgraphs.begin(), ctx.subgraphs.end());
     for (int idx = 0; idx < ctx.subgraphs.size(); ++idx) {
         // complete it first so OpType_Extra be removed
-        CompleteSubGraph(inputs, ctx.subgraphs[idx]);
+        if (!CompleteSubGraph(inputs, ctx.subgraphs[idx])) {
+            return nullptr;
+        }
         auto new_graph = ctx.completed_subgraphs[idx];
         auto subProgram = Program::create(new_graph, true, true);
         if (nullptr == subProgram) {
@@ -716,7 +733,9 @@ std::unique_ptr<MNN::NetT> optimizeNet(std::unique_ptr<MNN::NetT>& originNet, bo
     // from inner to upper, make some optimize for subgraph is visable to outer graph and root
     std::reverse(ctx.subgraphs.begin(), ctx.subgraphs.end());
     for (auto subgraph : ctx.subgraphs) {
-        CompleteSubGraph(inputs, subgraph);
+        if (!CompleteSubGraph(inputs, subgraph)) {
+            return nullptr;
+        }
     }
     net = ctx.RunOptimize(net, empty);
     if (nullptr == net) {

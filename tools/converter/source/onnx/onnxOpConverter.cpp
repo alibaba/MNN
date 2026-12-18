@@ -542,17 +542,43 @@ void OnnxScope::buildAccumulate(const std::string& name, const std::string& uNam
 }
 
 std::vector<std::string> OnnxScope::buildSubGraph(const onnx::GraphProto* graph, std::string& name, bool forLoop) {
-    for (auto& iter : mNet->subgraphs) {
-        if (iter.get() != nullptr && iter->name == name) {
-            // TODO: Avoid rebuild new subgraph
-            MNN_PRINT("Rebuild subgraph for %s (rename to %s_), may increase model size\n", name.c_str(), name.c_str());
-            name = name + "_";
+    const std::string originalName = name;
+    while (true) {
+        bool duplicated = false;
+        for (auto& iter : mNet->subgraphs) {
+            if (iter.get() != nullptr && iter->name == name) {
+                duplicated = true;
+                break;
+            }
+        }
+        if (!duplicated) {
             break;
         }
+        name = name + "_";
     }
-    std::unique_ptr<MNN::SubGraphProtoT> subgraph(new MNN::SubGraphProtoT);
-    subgraph->name = name;
-    std::unique_ptr<OnnxScope> scope(new OnnxScope(graph, subgraph.get(), mNet, this));
+    if (name != originalName) {
+        // TODO: Avoid rebuild new subgraph
+        MNN_PRINT("Rebuild subgraph for %s (rename to %s), may increase model size\n", originalName.c_str(),
+                  name.c_str());
+    }
+    std::unique_ptr<MNN::SubGraphProtoT> ownedSubgraph(new MNN::SubGraphProtoT);
+    ownedSubgraph->name = name;
+    auto* subgraph = ownedSubgraph.get();
+    // Reserve the name before building nested subgraphs so they cannot reuse it.
+    mNet->subgraphs.emplace_back(std::move(ownedSubgraph));
+    auto moveSubGraphToEnd = [&]() {
+        // Preserve post-order construction: children before their parent.
+        size_t index = 0;
+        while (index < mNet->subgraphs.size() && mNet->subgraphs[index].get() != subgraph) {
+            ++index;
+        }
+        if (index + 1 < mNet->subgraphs.size()) {
+            auto owned = std::move(mNet->subgraphs[index]);
+            mNet->subgraphs.erase(mNet->subgraphs.begin() + index);
+            mNet->subgraphs.emplace_back(std::move(owned));
+        }
+    };
+    std::unique_ptr<OnnxScope> scope(new OnnxScope(graph, subgraph, mNet, this));
     scope->mOpsetVersion = mOpsetVersion;
     const auto& initializers         = scope->mInitializers;
     const auto& inputs               = scope->mInputs;
@@ -695,7 +721,7 @@ std::vector<std::string> OnnxScope::buildSubGraph(const onnx::GraphProto* graph,
                 subgraph->outputs.push_back(idx);
             }
         }
-        mNet->subgraphs.emplace_back(std::move(subgraph));
+        moveSubGraphToEnd();
         return resOutside;
     }
     int N = graph->input_size() - 2, K = graph->output_size() - N - 1;
@@ -720,6 +746,6 @@ std::vector<std::string> OnnxScope::buildSubGraph(const onnx::GraphProto* graph,
             subgraph->outputs.push_back(idx);
         }
     }
-    mNet->subgraphs.emplace_back(std::move(subgraph));
+    moveSubGraphToEnd();
     return resOutside;
 }
