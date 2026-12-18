@@ -90,6 +90,10 @@ private:
     // Fast top-k prefilter: fetch only top-k values/indices instead of the
     // full vocab pipeline when topK is the first effective filter step.
     bool mTopKPrefilter = false;
+    // The prefilter also covers a leading penalty step; mPenaltySkip stays all zero between calls.
+    bool mPenaltyPrefilter = false;
+    std::vector<uint8_t> mPenaltySkip;
+    std::vector<int> mPenalized;
     std::shared_ptr<MNN::Express::Executor::RuntimeManager> mRuntimeManager;
     std::shared_ptr<MNN::Express::Module> mDeviceArgMaxModule;
     std::shared_ptr<MNN::Express::Module> mDeviceTopKModule;

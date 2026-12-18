@@ -13,6 +13,9 @@
 #include "sampler.hpp"
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
+#include <algorithm>
+#include <numeric>
+#include <random>
 #include <set>
 
 using namespace MNN::Transformer;
@@ -257,5 +260,66 @@ class SamplerTfsNoTrimTest : public MNNTestCase {
     }
 };
 MNNTestSuiteRegister(SamplerTfsNoTrimTest, "llm/sampler_tfs_no_trim");
+
+// --------------------------------------------------------------------------
+// With an active penalty the top-k prefilter must pick the same token as the
+// full-vocab path. A zero logit_bias entry turns the prefilter off for the
+// reference sampler without changing any logit.
+// --------------------------------------------------------------------------
+class SamplerPenaltyTopKPrefilterTest : public MNNTestCase {
+    bool run(int /* precision */) override {
+        const int VOCAB = 3000;
+        const char* penalties[] = {
+            R"("repetition_penalty":1.1)",
+            R"("repetition_penalty":5.0)",
+            R"("repetition_penalty":1.3,"presence_penalty":0.5,"frequency_penalty":0.2)",
+            R"("presence_penalty":2.0)",
+            R"("repetition_penalty":2.0,"ngram_factor":3.0,"n_gram":3)",
+            R"("repetition_penalty":1.5,"penalty_window":16)",
+            R"("repetition_penalty":1.5,"presence_penalty":-1.0)",
+        };
+        std::mt19937 rng(7);
+        std::normal_distribution<float> logitDist(0.0f, 4.0f);
+        for (int topK : {1, 3, 40}) {
+            for (const char* penalty : penalties) {
+                char json[512];
+                snprintf(json, sizeof(json),
+                         R"({"sampler_type":"mixed","mixed_samplers":["penalty","topK","greedy"],"top_k":%d,%s})",
+                         topK, penalty);
+                char refJson[512];
+                snprintf(refJson, sizeof(refJson),
+                         R"({"sampler_type":"mixed","mixed_samplers":["penalty","topK","greedy"],"top_k":%d,%s,)"
+                         R"("logit_bias":{"0":0.0}})",
+                         topK, penalty);
+                auto ctx = std::make_shared<LlmContext>();
+                Sampler fast(ctx, makeConfig(json));
+                Sampler ref(ctx, makeConfig(refJson));
+                for (int trial = 0; trial < 50; ++trial) {
+                    std::vector<float> raw(VOCAB);
+                    for (auto& v : raw) {
+                        v = logitDist(rng);
+                    }
+                    // History mostly from the highest logits so the penalty reorders the top of the list.
+                    std::vector<int> order(VOCAB);
+                    std::iota(order.begin(), order.end(), 0);
+                    std::partial_sort(order.begin(), order.begin() + 20, order.end(),
+                                      [&](int a, int b) { return raw[a] > raw[b]; });
+                    ctx->history_tokens.clear();
+                    for (int i = 0; i < 64; ++i) {
+                        ctx->history_tokens.push_back(rng() % 4 ? order[rng() % 20] : (int)(rng() % VOCAB));
+                    }
+                    int a = fast.sample(makeLogits(raw));
+                    int b = ref.sample(makeLogits(raw));
+                    if (a != b) {
+                        MNN_ERROR("top_k %d, %s, trial %d: prefilter %d, full vocab %d\n", topK, penalty, trial, a, b);
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(SamplerPenaltyTopKPrefilterTest, "llm/sampler_penalty_topk_prefilter");
 
 #endif // MNN_BUILD_LLM
