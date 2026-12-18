@@ -123,6 +123,7 @@ ErrorCode GroupNormExecution::onExecute(const std::vector<Tensor*>& inputs, cons
     }
 
     mParams.withSwish = bool(mBSwish);
+    mParams.epsilon = mEpsilon;
     mParams.dst = static_cast<half*>((void *)output->deviceId());
     if(inputs.size() > 1) {
         mParams.src = nullptr;
