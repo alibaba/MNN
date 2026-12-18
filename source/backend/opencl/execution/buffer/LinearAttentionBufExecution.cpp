@@ -217,7 +217,6 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
     std::set<std::string> buildOptions;
     int local_size = 16;
     buildOptions.emplace("-DLOCAL_SIZE=" + std::to_string(local_size));
-    buildOptions.emplace("-DK_SIZE=" + std::to_string(dk));
     addLinearAttentionLayoutOptions(inputs, outputs, buildOptions, mGateFold);
 
     if (mAttentionType == "short_conv") {
@@ -306,6 +305,10 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
         mOpenCLBackend->endRecord(mRecording);
         return NO_ERROR;
     }
+
+    // Only the gated-delta path defines K_SIZE: short_conv sets head_k_dim to the hidden size, and the
+    // K_SIZE-sized __local arrays then exceed the 32 KB local memory of GPUs such as Adreno.
+    buildOptions.emplace("-DK_SIZE=" + std::to_string(dk));
 
     // Kernel 1: Conv1D + SiLU
     mKernelConvSilu = runtime->buildKernel("linear_attention_buf", "linear_attn_conv_silu", buildOptions,

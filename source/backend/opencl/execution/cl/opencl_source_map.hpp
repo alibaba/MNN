@@ -522,7 +522,7 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
   { "interp_buf", "2e5ff1b5184be705580ab6a221864a0c" },
   { "layernorm", "8b6efad46ef79b5fd254efc28563744e" },
   { "layernorm_buf", "a496b8b1b2c74fcb6286ad5be7a13503" },
-  { "linear_attention_buf", "695e7226325d5e83f0333ebea329ddcc" },
+  { "linear_attention_buf", "7f1a0eb04e84b9d2b8df3aa758c2d8cc" },
   { "loop", "a2599600173dade5ae43125104f8e7ed" },
   { "matmul", "a3e51ece4be2eb0f28266718b313c24e" },
   { "matmul_buf", "c16b97f576a6b7d804fed52e0bdc7ad8" },
