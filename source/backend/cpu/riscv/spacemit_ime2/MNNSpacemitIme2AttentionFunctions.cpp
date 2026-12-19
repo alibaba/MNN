@@ -28,6 +28,10 @@ extern "C" int MNNSpacemitIme2FlashAttentionFp32C4Supported();
 
 using MNNRvvAttentionTask = void (*)(size_t taskIndex, void* taskScratch, size_t taskScratchBytes, void* context);
 extern "C" size_t MNNSpacemitIme2RunTcmTasks(size_t taskCount, MNNRvvAttentionTask task, void* context);
+extern "C" size_t MNNSpacemitIme2RunDecodeTasks(size_t taskCount, MNNRvvAttentionTask task, void* context);
+extern void MNNSpacemitIme2GemmInt8AddBiasScaleW8OnWorker(int8_t* dst, const int8_t* src, const int8_t* weight,
+                                                          size_t srcDepthQuad, size_t dstStep, size_t dstDepthQuad,
+                                                          const QuanPostTreatParameters* post, size_t realCount);
 
 namespace MNN {
 
@@ -138,6 +142,22 @@ bool MNNSpacemitIme2Attention::tryExecuteFastPath(const int8_t* query, int8_t* o
     }
     return MNNRvvAttention::tryExecuteFastPath(query, output, seqLen, kvSeqLen, paddingLength, qScale, attentionScale,
                                                lowerTriangular, hasSinks, outputC4, directC4Output);
+}
+
+bool MNNSpacemitIme2Attention::tryRunW8AttentionTasks(const W8AttentionTask& task, bool decode) {
+    // Moving mixed INT8 QK / floating-point PV decode to A100 costs more than the W8 dots save.
+    if (decode && mValueQuantMode != KVQuantMode::Int8) {
+        return false;
+    }
+    // Submit the entire attention phase; W8 GEMMs run directly inside each A100 worker.
+    auto run = [&task](size_t taskIndex) {
+        task(static_cast<int>(taskIndex), MNNSpacemitIme2GemmInt8AddBiasScaleW8OnWorker);
+    };
+    auto callback = [](size_t taskIndex, void*, size_t, void* context) {
+        (*static_cast<decltype(run)*>(context))(taskIndex);
+    };
+    auto dispatch = decode ? MNNSpacemitIme2RunDecodeTasks : MNNSpacemitIme2RunTcmTasks;
+    return dispatch(mThreadNum, callback, &run) != 0;
 }
 
 CPUAttention* MNNSpacemitIme2Attention::createClone(Backend* backend) const {
