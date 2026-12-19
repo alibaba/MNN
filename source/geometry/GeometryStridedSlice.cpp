@@ -259,25 +259,24 @@ public:
             beginShape[shapeNum] = 0;
             shapeNum++;
         }
+        // A region can encode at most three dimensions. Keep a reversed dimension inside a region
+        // when possible so its negative stride is preserved, but never let the region rank exceed 3.
+        int remainDimSize = std::max(shapeNum - 3, 0);
+        if (reverseDim >= 0) {
+            remainDimSize = std::max(reverseDim, remainDimSize);
+        }
         int remainSize = 1;
         int remainDims[MNN_MAX_TENSOR_DIM];
-        int remainDimSize = shapeNum - 3;
-        for (int i = 0; i < (int)shapeNum - 3; ++i) {
+        for (int i = 0; i < remainDimSize; ++i) {
             remainSize *= outputShape[i];
             remainDims[i] = outputShape[i];
         }
-        outputDes->regions.resize(remainSize);
-        int regionSize        = shapeNum < 3 ? shapeNum : 3;
-        if (reverseDim >= 0) {
-            remainDimSize = reverseDim;
-            for (int i = 0; i < reverseDim; ++i) {
-                remainSize *= outputShape[i];
-                remainDims[i] = outputShape[i];
-            }
-            outputDes->regions.resize(remainSize);
-            regionSize = shapeNum - reverseDim;
-            MNN_ASSERT(regionSize <= 3);
+        int regionSize = shapeNum - remainDimSize;
+        if (regionSize > 3) {
+            MNN_ERROR("StridedSlice: region rank %d exceeds 3\n", regionSize);
+            return false;
         }
+        outputDes->regions.resize(remainSize);
         int mod[MNN_MAX_TENSOR_DIM];
         OpCommonUtils::computeStride(mod, remainDims, (int)remainDimSize);
         int outputStrideTotal = 1;
