@@ -48,6 +48,8 @@ namespace MNN
             SanaDiffusion(std::string modelPath, DiffusionModelType modelType, MNNForwardType backendType, int memoryMode);
             virtual ~SanaDiffusion() = default;
 
+            void setCacheDir(const std::string &cacheDir) { mCacheDir = cacheDir; }
+
             // 加载所有模型组件
             virtual bool load() override;
 
@@ -89,7 +91,15 @@ namespace MNN
             // 当宽高比>aspectRatioThreshold时，会padding到正方形以保持内容完整性
             VARP load_and_process_image(const std::string &imagePath, int &orig_width, int &orig_height, int &pad_left, int &pad_top);
 
+            std::string resolveCacheFilePath() const;
+
         private:
+            std::string mCacheDir;
+            bool mOpenCLCacheDirty = true;
+            uint64_t mCachedEmbedsHash = 0;
+            int mCachedEmbedsBatch = 0;
+            bool mCachedEmbedsCfg = false;
+            VARP mCachedPromptEmbeds;
             std::vector<float> mInitNoise;
             int mNumInferenceSteps = 20;
             int mNumTrainTimesteps = 1000;

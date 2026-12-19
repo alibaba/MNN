@@ -7,6 +7,14 @@
 #include <memory>
 #include <iostream>
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <unordered_map>
+#if !defined(_MSC_VER)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #if defined(__APPLE__) && defined(__MACH__)
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE || TARGET_IPHONE_SIMULATOR
@@ -39,27 +47,168 @@ using namespace MNN::Transformer;
 
 class SanaLlm {
 public:
-    SanaLlm(const std::string& config_path) {
-        // Load LLM
-        mLlm.reset(Llm::createLLM(config_path + "/config.json"));
-        mLlm->set_config("{\"hidden_states\":true}");
-        mLlm->load();
-        
-        // Load Meta Queries (Assuming meta_queries.mnn is in the same dir)
-        std::string meta_path = config_path + "/meta_queries.mnn";
-        mMetaQueries = Variable::load(meta_path.c_str());
-        if (!mMetaQueries.empty()) {
-            mMetaQueries[0].fix(VARP::CONSTANT);
-        } else {
-            MNN_ERROR("Failed to load meta_queries.mnn from %s\n", meta_path.c_str());
+    SanaLlm(const std::string& config_path, const std::string& cache_dir = "", bool keep_loaded = false)
+        : mConfigPath(config_path), mCacheDir(cache_dir), mKeepLoaded(keep_loaded) {
+        if (mCacheDir.empty() && isWritableDir(mConfigPath)) {
+            mCacheDir = mConfigPath;
         }
+    }
+
+    void releaseLlm() {
+        mLlm.reset();
+        mMetaQueries.clear();
+    }
+
+    bool hasCached(const std::string& prompt, bool use_cfg = false, const std::string& negative_prompt = "") const {
+        if (!hasSingleCached(prompt)) return false;
+        if (use_cfg && !hasSingleCached(negative_prompt)) return false;
+        return true;
     }
 
     // 处理单个或多个prompts（用于CFG）
     // use_cfg: 如果为true，则生成batch_size=2（用于CFG），negative_prompt可以为空字符串
     VARP process(const std::string& prompt, bool use_cfg = false, const std::string& negative_prompt = "") {
         AUTOTIME;
+        auto posVec = getOrEncodePrompt(prompt);
+        if (posVec.empty()) {
+            return nullptr;
+        }
+        const int hiddenSize = static_cast<int>(posVec.size() / 256);
+        std::vector<float> negVec;
+        if (use_cfg) {
+            negVec = getOrEncodePrompt(negative_prompt);
+            if (negVec.empty()) {
+                return nullptr;
+            }
+        }
+        if (!mKeepLoaded) {
+            releaseLlm();
+        }
+        const int outBatch = use_cfg ? 2 : 1;
+        VARP out = _Input({outBatch, 256, hiddenSize}, NCHW, halide_type_of<float>());
+        float* dst = out->writeMap<float>();
+        std::memcpy(dst, posVec.data(), posVec.size() * sizeof(float));
+        if (use_cfg) {
+            std::memcpy(dst + posVec.size(), negVec.data(), negVec.size() * sizeof(float));
+        }
+        out.fix(VARP::CONSTANT);
+        return out;
+    }
+
+private:
+    static bool isWritableDir(const std::string& dir) {
+        if (dir.empty()) return false;
+#if defined(_MSC_VER)
+        return true;
+#else
+        return ::access(dir.c_str(), W_OK) == 0;
+#endif
+    }
+
+    uint64_t hashPromptKey(const std::string& text) const {
+        uint64_t h = 14695981039346656037ULL;
+        const std::string key = "sana_llm_v1|" + mConfigPath + "|" + text;
+        for (unsigned char c : key) {
+            h ^= static_cast<uint64_t>(c);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
+    bool hasSingleCached(const std::string& rawPrompt) const {
+        const uint64_t key = hashPromptKey(rawPrompt);
+        if (mMemCache.find(key) != mMemCache.end()) return true;
+        const std::string diskPath = cacheFileForKey(key);
+        if (diskPath.empty()) return false;
+        std::ifstream ifs(diskPath, std::ios::binary);
+        return ifs.good();
+    }
+
+    std::string cacheFileForKey(uint64_t key) const {
+        if (!isWritableDir(mCacheDir)) return "";
+        char hex[32];
+        std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(key));
+        return mCacheDir + "/.sana_llm_" + std::string(hex) + ".bin";
+    }
+
+    bool ensureLoaded() {
         if (mMetaQueries.empty()) {
+            std::string meta_path = mConfigPath + "/meta_queries.mnn";
+            mMetaQueries = Variable::load(meta_path.c_str());
+            if (!mMetaQueries.empty()) {
+                mMetaQueries[0].fix(VARP::CONSTANT);
+            } else {
+                MNN_ERROR("Failed to load meta_queries.mnn from %s\n", meta_path.c_str());
+                return false;
+            }
+        }
+        if (!mLlm) {
+            mLlm.reset(Llm::createLLM(mConfigPath + "/config.json"));
+            if (!mLlm) return false;
+            mLlm->set_config("{\"hidden_states\":true,\"enable_logits\":false}");
+            if (!mLlm->load()) {
+                mLlm.reset();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::vector<float> getOrEncodePrompt(const std::string& rawPrompt) {
+        const uint64_t key = hashPromptKey(rawPrompt);
+        auto it = mMemCache.find(key);
+        if (it != mMemCache.end()) return it->second;
+
+        const std::string diskPath = cacheFileForKey(key);
+        if (!diskPath.empty()) {
+            std::ifstream ifs(diskPath, std::ios::binary);
+            if (ifs.good()) {
+                uint32_t magic = 0, seq = 0, hidden = 0;
+                ifs.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+                ifs.read(reinterpret_cast<char*>(&seq), sizeof(seq));
+                ifs.read(reinterpret_cast<char*>(&hidden), sizeof(hidden));
+                if (ifs.good() && magic == 0x534C4C4Du && seq == 256u && hidden > 0u && hidden <= 8192u) {
+                    std::vector<float> buf(static_cast<size_t>(seq) * hidden);
+                    ifs.read(reinterpret_cast<char*>(buf.data()), buf.size() * sizeof(float));
+                    if (ifs.good()) {
+                        mMemCache[key] = buf;
+                        return buf;
+                    }
+                }
+            }
+        }
+
+        VARP single = encodeSinglePrompt(rawPrompt);
+        if (single.get() == nullptr) return {};
+        auto info = single->getInfo();
+        const float* ptr = single->readMap<float>();
+        if (!info || !ptr || info->size <= 0) return {};
+        std::vector<float> vec(ptr, ptr + info->size);
+        mMemCache[key] = vec;
+
+        if (!diskPath.empty() && info->dim.size() >= 3) {
+            const uint32_t magic = 0x534C4C4Du;
+            const uint32_t seq = static_cast<uint32_t>(info->dim[1]);
+            const uint32_t hidden = static_cast<uint32_t>(info->dim[2]);
+            const std::string tmpPath = diskPath + ".tmp";
+            std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+            if (ofs.good()) {
+                ofs.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+                ofs.write(reinterpret_cast<const char*>(&seq), sizeof(seq));
+                ofs.write(reinterpret_cast<const char*>(&hidden), sizeof(hidden));
+                ofs.write(reinterpret_cast<const char*>(vec.data()), vec.size() * sizeof(float));
+                ofs.flush();
+                if (ofs.good()) {
+                    ofs.close();
+                    std::rename(tmpPath.c_str(), diskPath.c_str());
+                }
+            }
+        }
+        return vec;
+    }
+
+    VARP encodeSinglePrompt(const std::string& prompt) {
+        if (!ensureLoaded()) {
             return nullptr;
         }
 
@@ -83,15 +232,7 @@ public:
             return full + img_start_token;
         };
 
-        std::vector<std::string> prompts;
-        // 如果use_cfg=true，则batch_size=2（用于CFG）
-        if (use_cfg) {
-            prompts.push_back(format_prompt(prompt));          // Positive prompt
-            prompts.push_back(format_prompt(negative_prompt)); // Negative prompt（可以为空字符串）
-        } else {
-            prompts.push_back(format_prompt(prompt));
-        }
-
+        std::vector<std::string> prompts = {format_prompt(prompt)};
         // 2. Tokenize & Pad
         std::vector<std::vector<int>> all_ids;
         int max_len = 0;
@@ -286,6 +427,7 @@ public:
         // Llm::forwardRaw typically returns vector<VARP> (logits, user fields...)
         // We enabled "output_hidden_states" in HF.
 
+        mLlm->reset();
         mLlm->setKVCacheInfo(batch*total_len, 0);
         auto outputs = mLlm->forwardRaw(full_embeds, attention_mask, position_ids);
         if(outputs.empty()) {
@@ -305,16 +447,17 @@ public:
         auto splits = _Split(output, {total_len - num_queries, num_queries}, 1); 
         // splits[0] is text part, splits[1] is query part.
         
-#if FREE_LLM_INSTANCE
-        ((MNN::Tensor*)(splits[1]->getTensor()))->wait(Tensor::MAP_TENSOR_READ, true);
-        mLlm.reset();
-#endif
-        return splits[1];
+        auto query_out = _Convert(splits[1], NCHW);
+        ((MNN::Tensor*)(query_out->getTensor()))->wait(Tensor::MAP_TENSOR_READ, true);
+        return query_out;
     }
 
-private:
+    std::string mConfigPath;
+    std::string mCacheDir;
+    bool mKeepLoaded = false;
     std::unique_ptr<Llm> mLlm;
     std::vector<VARP> mMetaQueries; // Store as VARP vector just in case
+    std::unordered_map<uint64_t, std::vector<float>> mMemCache;
 };
 
 } // namespace DIFFUSION
