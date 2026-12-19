@@ -604,17 +604,28 @@ ErrorCode SpacemitIme2ConvInt8Executor::onExecute(const std::vector<Tensor*>& in
     if (tryExecuteFast(inputs, outputs)) {
         return NO_ERROR;
     }
-    if (mUseBatchQuan && mGemmKernel == MNNSpacemitIme2GemmInt8AddBiasScaleW4 &&
-        (mTempSrcSum.invalid() || mTempSrcSum.ptr() == nullptr)) {
-        return INVALID_VALUE;
+    if (mUseBatchQuan && mGemmKernel == MNNSpacemitIme2GemmInt8AddBiasScaleW4) {
+        if (mTempSrcSum.invalid() || mTempSrcSum.ptr() == nullptr) {
+            return INVALID_VALUE;
+        }
+        const auto dynamicOption =
+            static_cast<CPUBackend*>(backend())->getRuntime()->hint().dynamicQuantOption % kWeightOnlineReorder;
+        if (mIm2ColBasedInt8 && dynamicOption == 2) {
+            const auto& weightKernelSum = mResourceInt8->mWeightKernelSum;
+            if (weightKernelSum == nullptr || weightKernelSum->host<float>() == nullptr) {
+                return INVALID_VALUE;
+            }
+        }
     }
     return DenseConvInt8TiledExecutor::onExecute(inputs, outputs);
 }
 
 void SpacemitIme2ConvInt8Executor::runGemmTasks(int threads, int rows, int depthQuads, GemmTask task) {
     const auto dynamicOption = static_cast<CPUBackend*>(backend())->getRuntime()->hint().dynamicQuantOption % 8;
-    if (mGemmKernel == MNNSpacemitIme2GemmInt8AddBiasScaleW4 && rows >= 4 && mUseBatchQuan && dynamicOption != 2 &&
-        depthQuads >= 2 && depthQuads <= 128 && (depthQuads & (depthQuads - 1)) == 0) {
+    // Keep asymmetric quantization in the caller; only dispatch when im2col consumes already quantized input.
+    if (mGemmKernel == MNNSpacemitIme2GemmInt8AddBiasScaleW4 && rows >= 4 && mUseBatchQuan &&
+        (dynamicOption != 2 || mIm2ColBasedInt8) && depthQuads >= 2 && depthQuads <= 128 &&
+        (depthQuads & (depthQuads - 1)) == 0) {
         auto run = [](size_t index, void*, size_t, void* context) {
             (*static_cast<GemmTask*>(context))(static_cast<int>(index), MNNSpacemitIme2GemmInt8AddBiasScaleW4OnWorker);
         };

@@ -19,24 +19,29 @@ using WorkerTask = void (*)(size_t, void*, size_t, void*);
 extern "C" size_t MNNSpacemitIme2RunTcmTasks(size_t, WorkerTask, void*);
 
 namespace {
-bool check(size_t rows, size_t depth, size_t blocks) {
+bool check(size_t rows, size_t depth, size_t blocks, bool asymmetric) {
     constexpr size_t groups = 3;
     const size_t weightBytes = depth * 32;
     const size_t stride = rows * 4 + 5;
     std::vector<int8_t> src(blocks * depth * rows * 16), weight(groups * blocks * (weightBytes + 32));
     std::vector<float> scales(blocks * rows), sums(blocks * rows), bias(groups * 4), scratch(rows * 4);
+    std::vector<float> inputBias(blocks * rows), weightSums(groups * blocks * 4);
     std::vector<float> expected(groups * stride + 2, -9999.0f), ime(expected);
     float clamp[] = {-2400.0f, 2400.0f};
-    const bool wideDot = rows == 1 && depth == 128;
+    const bool wideDot = !asymmetric && rows == 1 && depth == 128;
     for (size_t i = 0; i < src.size(); ++i) {
         src[i] = wideDot ? 127 : int(i * 7 % 256) - 128;
     }
     for (size_t i = 0; i < scales.size(); ++i) {
-        scales[i] = float(i % 3 + 1) / 8;
+        scales[i] = float((i % rows + i / rows) % 3 + 1) / 8;
         sums[i] = float(int(i % 11) - 5);
+        inputBias[i] = float(int(i % 7) - 3) / 4;
     }
     for (size_t i = 0; i < bias.size(); ++i) {
         bias[i] = float(int(i % 5) - 2);
+    }
+    for (size_t i = 0; i < weightSums.size(); ++i) {
+        weightSums[i] = float(int(i % 13) - 6);
     }
     for (size_t i = 0; i < groups * blocks; ++i) {
         auto w = weight.data() + i * (weightBytes + 32);
@@ -49,6 +54,8 @@ bool check(size_t rows, size_t depth, size_t blocks) {
     QuanPostTreatParameters post = {};
     post.blockNum = blocks;
     post.inputScale = scales.data();
+    post.inputBias = asymmetric ? inputBias.data() : nullptr;
+    post.weightKernelSum = asymmetric ? weightSums.data() : nullptr;
     post.srcKernelSum = sums.data();
     post.biasFloat = bias.data();
     post.accumBuffer = scratch.data();
@@ -68,7 +75,10 @@ bool check(size_t rows, size_t depth, size_t blocks) {
                         const uint8_t packed = w[(k / 16 * 2 + c % 2) * 16 + k % 16];
                         dot += a * (c < 2 ? packed >> 4 : packed & 15);
                     }
-                    result += dot * metadata[c] * scales[r] + sums[b * rows + r] * metadata[c + 4];
+                    const size_t input = b * rows + r;
+                    const float value =
+                        dot * metadata[c] * scales[asymmetric ? input : r] + sums[input] * metadata[c + 4];
+                    result += asymmetric ? value + inputBias[input] * weightSums[(g * blocks + b) * 4 + c] : value;
                 }
                 expected[1 + g * stride + r * 4 + c] = std::min(clamp[1], std::max(clamp[0], result + bias[g * 4 + c]));
             }
@@ -83,9 +93,12 @@ bool checkCases() {
     for (size_t rows : {1, 3, 4, 5, 6, 7, 8, 9}) {
         for (size_t depth : {2, 4, 7, 8, 16, 32, 64, 128}) {
             for (size_t blocks : {1, 3}) {
-                if (!check(rows, depth, blocks)) {
-                    MNN_ERROR("W4 batch mismatch: rows=%zu, depth quads=%zu, blocks=%zu\n", rows, depth, blocks);
-                    return false;
+                for (bool asymmetric : {false, true}) {
+                    if (!check(rows, depth, blocks, asymmetric)) {
+                        MNN_ERROR("W4 batch mismatch: rows=%zu, depth quads=%zu, blocks=%zu, asymmetric=%d\n", rows,
+                                  depth, blocks, asymmetric);
+                        return false;
+                    }
                 }
             }
         }
@@ -100,7 +113,8 @@ public:
         bool matched = false;
         auto run = [](size_t, void*, size_t, void* context) { *static_cast<bool*>(context) = checkCases(); };
         // The calling thread can have a different vector length from the A100 worker.
-        return MNNSpacemitIme2RunTcmTasks(1, run, &matched) == 1 && matched && check(8, 4, 3) && check(1, 128, 1);
+        return MNNSpacemitIme2RunTcmTasks(1, run, &matched) == 1 && matched && check(8, 4, 3, false) &&
+               check(1, 128, 1, false) && check(8, 4, 3, true);
     }
 };
 } // namespace
