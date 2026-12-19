@@ -10,6 +10,7 @@
 #include <MNN/expr/ExprCreator.hpp>
 #include "MNNTestSuite.h"
 #include "TestUtils.h"
+#include <algorithm>
 #include <random>
 using namespace MNN::Express;
 class ReduceSumTest : public MNNTestCase {
@@ -140,6 +141,29 @@ public:
             MNN_ERROR("ReduceMeanTest test failed!\n");
             return false;
         }
+#if defined(__riscv)
+        if (MNNTestSuite::get()->pStaus.forwardType == MNN_FORWARD_CPU &&
+            precision <= MNN::BackendConfig::Precision_High) {
+            for (int columns : {32, 33}) {
+                auto rows = _Input({3, columns}, NCHW);
+                auto data = rows->writeMap<float>();
+                std::fill_n(data, columns * 2, 2.0f);
+                std::fill_n(data + columns * 2, columns, 1.0f);
+                rows->unMap();
+                auto means = _ReduceMean(rows, {0});
+                auto values = means->readMap<float>();
+                // The CPU's C4 path multiplies by the rounded reciprocal. The
+                // other path divides directly, which rounds 5/3 one ULP lower.
+                const float expected = columns == 32 ? 5.0f * (1.0f / 3.0f) : 5.0f / 3.0f;
+                for (int j = 0; j < columns; ++j) {
+                    if (!values || values[j] != expected) {
+                        MNN_ERROR("ReduceMeanTest: incorrect FP32 rounding with %d columns at %d\n", columns, j);
+                        return false;
+                    }
+                }
+            }
+        }
+#endif
         return true;
     }
 };
