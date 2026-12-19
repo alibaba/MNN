@@ -22,10 +22,15 @@ static VARP _Float2Int8(VARP x, VARP scale, VARP zero) {
     op->type = OpType_FloatToInt8;
     op->main.type = OpParameter_QuantizedFloatParam;
     op->main.value = new QuantizedFloatParamT;
+    auto scalePtr = scale->readMap<float>();
+    auto zeroPtr  = zero->readMap<float>();
+    if (scalePtr == nullptr || zeroPtr == nullptr) {
+        return nullptr;
+    }
     op->main.AsQuantizedFloatParam()->tensorScale.resize(size);
     op->main.AsQuantizedFloatParam()->floatzeros.resize(size);
-    ::memcpy(op->main.AsQuantizedFloatParam()->tensorScale.data(), scale->readMap<float>(), size * sizeof(float));
-    ::memcpy(op->main.AsQuantizedFloatParam()->floatzeros.data(), zero->readMap<float>(), size * sizeof(float));
+    ::memcpy(op->main.AsQuantizedFloatParam()->tensorScale.data(), scalePtr, size * sizeof(float));
+    ::memcpy(op->main.AsQuantizedFloatParam()->floatzeros.data(), zeroPtr, size * sizeof(float));
     return Variable::create(Expr::create(op.get(), {x}));
 }
 
@@ -54,8 +59,11 @@ public:
         if (dataType == halide_type_uint) {
             offset = _Const(128.f);
         }
-        MNN_ASSERT(scale->readMap<float>() != nullptr);
         auto newvar = _Float2Int8(input, _Reciprocal(scale), zeropoint - offset);
+        if (newvar == nullptr) {
+            MNN_ERROR("QuantizeLinear with non-constant scale or zero_point is not supported\n");
+            return nullptr;
+        }
         newvar->expr().first->setName(expr->name());
         return newvar->expr().first;
     }
