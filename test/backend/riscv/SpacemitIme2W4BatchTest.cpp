@@ -1,0 +1,106 @@
+//
+//  SpacemitIme2W4BatchTest.cpp
+//  MNN
+//
+//  Copyright © 2026, Alibaba Group Holding Limited
+//
+
+#ifdef MNN_TEST_SPACEMIT_IME2_GEMM
+#include "MNNTestSuite.h"
+#include "backend/cpu/compute/Int8FunctionsOpt.h"
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+void MNNSpacemitIme2GemmInt8AddBiasScaleW4OnWorker(int8_t*, const int8_t*, const int8_t*, size_t, size_t, size_t,
+                                                   const QuanPostTreatParameters*, size_t);
+
+using WorkerTask = void (*)(size_t, void*, size_t, void*);
+extern "C" size_t MNNSpacemitIme2RunTcmTasks(size_t, WorkerTask, void*);
+
+namespace {
+bool check(size_t rows, size_t depth, size_t blocks) {
+    constexpr size_t groups = 3;
+    const size_t weightBytes = depth * 32;
+    const size_t stride = rows * 4 + 5;
+    std::vector<int8_t> src(blocks * depth * rows * 16), weight(groups * blocks * (weightBytes + 32));
+    std::vector<float> scales(blocks * rows), sums(blocks * rows), bias(groups * 4), scratch(rows * 4);
+    std::vector<float> expected(groups * stride + 2, -9999.0f), ime(expected);
+    float clamp[] = {-2400.0f, 2400.0f};
+    for (size_t i = 0; i < src.size(); ++i) {
+        src[i] = int(i * 7 % 256) - 128;
+    }
+    for (size_t i = 0; i < scales.size(); ++i) {
+        scales[i] = float(i % 3 + 1) / 8;
+        sums[i] = float(int(i % 11) - 5);
+    }
+    for (size_t i = 0; i < bias.size(); ++i) {
+        bias[i] = float(int(i % 5) - 2);
+    }
+    for (size_t i = 0; i < groups * blocks; ++i) {
+        auto w = weight.data() + i * (weightBytes + 32);
+        for (size_t j = 0; j < weightBytes; ++j) {
+            w[j] = int((i * 3 + j * 17) % 256) - 128;
+        }
+        float metadata[] = {0.125f, -0.25f, 0.5f, -0.125f, 0.5f, 0.25f, -0.5f, -0.25f};
+        std::memcpy(w + weightBytes, metadata, sizeof(metadata));
+    }
+    QuanPostTreatParameters post = {};
+    post.blockNum = blocks;
+    post.inputScale = scales.data();
+    post.srcKernelSum = sums.data();
+    post.biasFloat = bias.data();
+    post.accumBuffer = scratch.data();
+    post.fp32minmax = clamp;
+    post.useInt8 = 0;
+    for (size_t g = 0; g < groups; ++g) {
+        for (size_t r = 0; r < rows; ++r) {
+            for (size_t c = 0; c < 4; ++c) {
+                float result = 0.0f;
+                for (size_t b = 0; b < blocks; ++b) {
+                    const auto w = weight.data() + (g * blocks + b) * (weightBytes + 32);
+                    float metadata[8];
+                    std::memcpy(metadata, w + weightBytes, sizeof(metadata));
+                    int32_t dot = 0;
+                    for (size_t k = 0; k < depth * 16; ++k) {
+                        const int a = src[((b * depth + k / 16) * rows + r) * 16 + k % 16];
+                        const uint8_t packed = w[(k / 16 * 2 + c % 2) * 16 + k % 16];
+                        dot += a * (c < 2 ? packed >> 4 : packed & 15);
+                    }
+                    result += dot * metadata[c] * scales[r] + sums[b * rows + r] * metadata[c + 4];
+                }
+                expected[1 + g * stride + r * 4 + c] = std::min(clamp[1], std::max(clamp[0], result + bias[g * 4 + c]));
+            }
+        }
+    }
+    MNNSpacemitIme2GemmInt8AddBiasScaleW4OnWorker(reinterpret_cast<int8_t*>(ime.data() + 1), src.data(), weight.data(),
+                                                  depth, stride * sizeof(float), groups, &post, rows);
+    return ime == expected;
+}
+
+bool checkCases() {
+    for (size_t rows : {1, 3, 4, 5, 6, 7, 8, 9}) {
+        for (size_t depth : {2, 4, 7, 8, 16, 32, 64, 128}) {
+            for (size_t blocks : {1, 3}) {
+                if (!check(rows, depth, blocks)) {
+                    MNN_ERROR("W4 batch mismatch: rows=%zu, depth quads=%zu, blocks=%zu\n", rows, depth, blocks);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+class SpacemitIme2W4BatchTest : public MNNTestCase {
+public:
+    bool run(int) override {
+        MNNTEST_CPU_ONLY();
+        bool matched = false;
+        auto run = [](size_t, void*, size_t, void* context) { *static_cast<bool*>(context) = checkCases(); };
+        return MNNSpacemitIme2RunTcmTasks(1, run, &matched) == 1 && matched;
+    }
+};
+} // namespace
+MNNTestSuiteRegister(SpacemitIme2W4BatchTest, "backend/riscv/ime2/w4_batch");
+#endif

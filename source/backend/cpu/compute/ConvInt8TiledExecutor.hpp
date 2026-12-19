@@ -75,7 +75,11 @@ protected:
     virtual bool onSetupLinearFastPath(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
     virtual DenseConvInt8TiledExecutor* createClone(Backend* bn, const Op* op) const;
 
-    decltype(CoreInt8Functions::Int8GemmKernel) mGemmKernel;
+    using GemmKernel = decltype(CoreInt8Functions::Int8GemmKernel);
+    using GemmTask = std::function<void(int, GemmKernel)>;
+    // Synchronously execute the packed GEMM tasks with the implementation selected by the backend.
+    virtual void runGemmTasks(int threads, int rows, int depthQuads, GemmTask task);
+    GemmKernel mGemmKernel;
     std::function<void(const float*, int8_t*, size_t, const float*, ssize_t, ssize_t, const float*, ssize_t)> mQuantFunc;
     std::function<void(const float*, int8_t*, size_t, const float*, ssize_t, ssize_t, const float*, size_t, size_t)> mQuantAndReorderFunc = nullptr;
     std::function<void(float* dest, int8_t* source, const float* scale, ssize_t realDstCount, SumByAxisParams sumParams)> mSumByAxisLFunc;

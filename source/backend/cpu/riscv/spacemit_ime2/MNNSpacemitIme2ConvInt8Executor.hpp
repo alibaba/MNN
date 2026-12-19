@@ -31,6 +31,7 @@ protected:
     virtual bool onSetupLinearFastPath(const std::vector<Tensor*>& inputs,
                                        const std::vector<Tensor*>& outputs) override;
     virtual DenseConvInt8TiledExecutor* createClone(Backend* bn, const Op* op) const override;
+    void runGemmTasks(int threads, int rows, int depthQuads, GemmTask task) override;
 
 private:
     class LinearResource;
