@@ -249,6 +249,17 @@ void LlmSession::load(const std::string& configPath, const std::string& runtimeC
         std::lock_guard<std::mutex> configLock(mConfigMutex);
         mConfigDump = mLlm->dump_config();
     }
+    // One-time runtime warmup (op resize, allocator and thread-pool spin-up) so the first
+    // user message does not pay it; mirrors the benchmark's discarded warmup iteration.
+    {
+        auto warmupCancel = std::make_shared<std::atomic<bool>>(false);
+        BenchmarkStreamBuffer warmupBuffer(mLlm.get(), warmupCancel);
+        std::ostream warmupOut(&warmupBuffer);
+        std::vector<int> warmupPrompt(8, 500);
+        mLlm->response(warmupPrompt, &warmupOut, "", 1);
+        mLlm->reset();
+        prepareForResponse();
+    }
     mLoadIdentity = loadIdentity;
     mLoadMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     loadMs = mLoadMs;

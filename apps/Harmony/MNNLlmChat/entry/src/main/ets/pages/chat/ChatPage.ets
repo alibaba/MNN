@@ -38,6 +38,7 @@ import { AudioPlaybackService } from '../../services/AudioPlaybackService';
 import { ReasoningParser } from '../../services/ReasoningParser';
 import { AgentRunner } from '../../services/agent/AgentRunner';
 import { AgentStore } from '../../services/agent/AgentStore';
+import { AuthService } from '../../services/AuthService';
 import { ToolStep } from '../../services/agent/AgentTypes';
 import { SplitFileMerger } from '../../services/SplitFileMerger';
 import { VideoFrameExtractor } from '../../services/VideoFrameExtractor';
@@ -98,6 +99,7 @@ export struct ChatPage {
   @StorageLink('showMetrics') private showMetrics: boolean = true;
   @StorageLink('audioReply') private audioReply: boolean = false;
   @StorageLink('agentMode') private agentMode: boolean = false;
+  @State private accountLoggedIn: boolean = false;
   @StorageLink('liveAudio') private liveAudio: boolean = true;
   @State private voiceChatOn: boolean = false;
   @State private voiceChatState: string = '';
@@ -123,6 +125,26 @@ export struct ChatPage {
 
   aboutToAppear(): void {
     this.initialize();
+    this.refreshAccount();
+  }
+
+  private refreshAccount(): void {
+    AuthService.load().then((acc) => {
+      this.accountLoggedIn = acc !== undefined;
+    }).catch(() => {
+      this.accountLoggedIn = false;
+    });
+  }
+
+  private async doHuaweiLogin(): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await AuthService.login(context);
+      this.accountLoggedIn = true;
+      this.error = '';
+    } catch (e) {
+      this.error = tr('使用 AI 生成内容前需登录华为账号完成实名核验');
+    }
   }
 
   aboutToDisappear(): void {
@@ -246,6 +268,7 @@ export struct ChatPage {
     if (!session) {
       throw new Error(tr('会话不存在'));
     }
+    await GenerationCoordinator.getInstance().resetSession();
     const records = await ChatRepository.getInstance().getMessages(sessionId);
     const restored: ChatMessageView[] = [];
     for (let index = 0; index < records.length; index++) {
@@ -499,6 +522,9 @@ export struct ChatPage {
     );
     this.currentSessionId = session.id;
     this.requestedSessionId = session.id;
+    // The native session is a singleton: without an explicit reset the previous
+    // conversation's KV cache / cached prompt would leak into the new one.
+    await GenerationCoordinator.getInstance().resetSession();
     this.messages = [new ChatMessageView(
       this.nextMessageId++, greeting.id, greeting.role, greeting.displayContent, greeting.state
     )];
@@ -527,6 +553,8 @@ export struct ChatPage {
     this.modelLoading = true;
     this.error = '';
     this.isModelReady = false;
+    // Drop any residual TextArea focus so the IME cannot keep feeding a disabled input.
+    this.getUIContext().getFocusController().clearFocus();
     this.modelCapabilities = new ModelCapabilities();
     this.modelStatus = tr('正在加载模型');
     try {
@@ -720,7 +748,11 @@ export struct ChatPage {
       this.messages.push(assistantMessage);
       this.metrics = `${tr('图片生成完成 · 耗时 ')}${(result.totalMs / 1000).toFixed(1)}s`;
       this.modelStatus = tr('图像生成模型已就绪');
-      setTimeout(() => this.scrollToBottom(), 50);
+      setTimeout(() => {
+        if (this.followsLatest) {
+          this.scrollToBottom();
+        }
+      }, 50);
     } catch (error) {
       this.error = (error as Error).message;
       this.modelStatus = tr('图片生成失败');
@@ -870,10 +902,36 @@ export struct ChatPage {
     }
   }
 
+  // Real-identity gate: require a verified Huawei account before AI generation.
+  private async ensureHuaweiLogin(): Promise<boolean> {
+    await AuthService.load();
+    if (AuthService.isLoggedIn()) {
+      return true;
+    }
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await AuthService.login(context);
+      this.accountLoggedIn = true;
+      return true;
+    } catch (e) {
+      this.error = tr('使用 AI 生成内容前需登录华为账号完成实名核验');
+      return false;
+    }
+  }
+
   private async runInference(onDone?: (answer: string) => void): Promise<void> {
     const input = this.prompt.trim();
     const attachments = this.pendingAttachments.slice();
-    if ((!input && attachments.length === 0) || !this.isModelReady || this.isGenerating || !this.currentSessionId) {
+    if (!this.isModelReady) {
+      promptAction.showToast({ message: tr('模型加载中，请稍候再提交') });
+      return;
+    }
+    if ((!input && attachments.length === 0) || this.isGenerating || !this.currentSessionId) {
+      return;
+    }
+    // AppGallery compliance: real-identity (Huawei account) verification is required
+    // before serving AI-generated content. Covers chat, agent and diffusion paths.
+    if (!(await this.ensureHuaweiLogin())) {
       return;
     }
     if (this.modelCapabilities.diffusion) {
@@ -1433,7 +1491,8 @@ export struct ChatPage {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const record: systemShare.SharedRecord = {
       utd: uniformTypeDescriptor.UniformDataType.PLAIN_TEXT,
-      content: text
+      // Shared AI text keeps its explicit generation label outside the app too.
+      content: `【${tr('AI 生成')}】${text}`
     };
     const controller = new systemShare.ShareController(new systemShare.SharedData(record));
     controller.show(context, {
@@ -1571,6 +1630,24 @@ export struct ChatPage {
       .padding({ left: 6, right: 6, top: 8, bottom: 8 })
       .backgroundColor($r('app.color.background'))
 
+      if (!this.accountLoggedIn) {
+        Row({ space: 8 }) {
+          Text('🔐')
+            .fontSize(14)
+          Text(tr('按监管要求，AI 生成内容前需登录华为账号完成实名核验'))
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .layoutWeight(1)
+          Button(tr('登录'))
+            .fontSize(12)
+            .height(28)
+            .onClick(() => this.doHuaweiLogin())
+        }
+        .width('100%')
+        .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+        .backgroundColor($r('app.color.brand_tint'))
+      }
+
       if (!this.isModelReady) {
         Text(`${this.activeModelName || this.activeModelId} · ${this.modelStatus}`)
           .fontSize(12)
@@ -1606,8 +1683,17 @@ export struct ChatPage {
       .width('100%')
       .padding({ left: 16, right: 16, top: 18, bottom: 12 })
       .backgroundColor($r('app.color.background'))
-      .onScrollIndex((start: number, end: number) => {
-        this.followsLatest = end >= this.messages.length - 1;
+      // Release auto-follow on ANY upward scroll frame: onScrollIndex's visible-end
+      // index stays at the last (tall, streaming) item for small up-scrolls, which
+      // kept yanking the reader back to the bottom during generation.
+      .onScrollFrameBegin((offset: number, state: ScrollState) => {
+        if (offset < 0) {
+          this.followsLatest = false;
+        }
+        return { offsetRemain: offset };
+      })
+      .onReachEnd(() => {
+        this.followsLatest = true;
       })
 
       if (!this.followsLatest && this.messages.length > 0) {
@@ -1707,6 +1793,25 @@ export struct ChatPage {
           .scrollable(ScrollDirection.Horizontal)
           .scrollBar(BarState.Off)
           .width('100%')
+        }
+
+        if (!this.isModelReady) {
+          // Unmissable loading prompt right above the composer (the top status line alone
+          // is easy to miss while the list is scrolled to the bottom).
+          Row({ space: 8 }) {
+            LoadingProgress()
+              .width(16)
+              .height(16)
+              .color($r('app.color.brand'))
+            Text(`${this.activeModelName || this.activeModelId} · ${this.modelStatus}`)
+              .fontSize(12)
+              .fontColor($r('app.color.text_secondary'))
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .width('100%')
+          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
         }
 
         // Android-style composer: rounded surface card holding the input, with the thinking
@@ -1837,11 +1942,13 @@ export struct ChatPage {
             .borderRadius(22)
             .backgroundColor($r('app.color.surface'))
             .border({ width: 2, color: $r('app.color.text_primary') })
-            .enabled(this.isGenerating ||
-              (this.isModelReady && (this.prompt.trim().length > 0 || this.pendingAttachments.length > 0)))
+            .opacity(this.isModelReady || this.isGenerating ? 1 : 0.45)
             .onClick(() => {
               if (this.isGenerating) {
                 this.stopGeneration();
+              } else if (!this.isModelReady) {
+                // Explicit feedback instead of a silently dead button while loading.
+                promptAction.showToast({ message: tr('模型加载中，请稍候再提交') });
               } else {
                 this.runInference().catch((error: Error) => {
                   this.error = error.message;
@@ -1858,7 +1965,7 @@ export struct ChatPage {
         .backgroundColor($r('app.color.surface'))
 
         Text(this.voiceListening ? (this.voicePartial ? `${tr('语音：')}${this.voicePartial}` : tr('正在听…')) :
-          (this.voiceStatus === tr('正在识别…') ? tr('正在识别…') : tr('内容仅在设备本地处理')))
+          (this.voiceStatus === tr('正在识别…') ? tr('正在识别…') : tr('内容由 AI 生成，仅供参考；仅在设备本地处理')))
           .fontSize(11)
           .fontColor(this.voiceListening ? $r('app.color.brand') : $r('app.color.text_tertiary'))
           .width('100%')

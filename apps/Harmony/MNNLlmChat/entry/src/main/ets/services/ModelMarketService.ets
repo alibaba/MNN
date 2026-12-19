@@ -8,6 +8,17 @@ import { MarketCatalogRecord, MarketModelRecord, MarketSources } from '../domain
 const MARKET_ASSET: string = 'model_market.json';
 const MARKET_CACHE: string = 'model_market_cache.json';
 const MARKET_URL: string = 'https://meta.alicdn.com/data/mnn/apis/model_market.json';
+// AppGallery compliance: the shipped catalog (bundled, cached and remote) must only offer
+// domestic models and domestic download sources, regardless of what the remote feed contains.
+const FOREIGN_VENDORS: string[] = [
+  'Gemma', 'LFM', 'Smol', 'Llama', 'TinyLlama', 'Phi', 'MobileLLM', 'FastVLM', 'stability.ai', 'GPT'
+];
+const FOREIGN_CATEGORIES: string[] = [
+  'gemma', 'lfm', 'llama', 'smol', 'phi', 'mobilellm', 'fastvlm', 'sana', 'stable-diffusion'
+];
+// Distills named after overseas models are excluded as well (no global flag: .test only).
+const FOREIGN_NAME_PATTERN: RegExp =
+  /claude|gemini|gpt|llama|gemma|mistral|lfm|smol|phi-|mobilellm|fastvlm|tinyllama|sana|stable-diffusion/i;
 
 interface MarketModelDocument {
   modelName: string;
@@ -102,9 +113,19 @@ export class ModelMarketService {
     const catalog = new MarketCatalogRecord();
     catalog.version = document.version;
     catalog.quickFilterTags = document.quickFilterTags || [];
-    catalog.vendorOrder = document.vendorOrder || [];
+    catalog.vendorOrder = (document.vendorOrder || []).filter((vendor: string) =>
+      FOREIGN_VENDORS.indexOf(vendor) < 0);
     document.models.forEach((item: MarketModelDocument) => {
       if (!item.modelName || !item.vendor || !item.sources) {
+        return;
+      }
+      if (FOREIGN_VENDORS.indexOf(item.vendor) >= 0 || FOREIGN_NAME_PATTERN.test(item.modelName)) {
+        return;
+      }
+      const sources = new MarketSources();
+      sources.ModelScope = item.sources.ModelScope;
+      sources.Modelers = item.sources.Modelers;
+      if (!sources.ModelScope && !sources.Modelers) {
         return;
       }
       const model = new MarketModelRecord();
@@ -114,8 +135,9 @@ export class ModelMarketService {
       model.fileSize = item.file_size || item.fileSize || 0;
       model.description = item.description || '';
       model.tags = item.tags || [];
-      model.categories = item.categories || [];
-      model.sources = item.sources;
+      model.categories = (item.categories || []).filter((category: string) =>
+        FOREIGN_CATEGORIES.indexOf(category) < 0);
+      model.sources = sources;
       catalog.models.push(model);
     });
     return catalog;
