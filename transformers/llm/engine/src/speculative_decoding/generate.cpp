@@ -136,6 +136,110 @@ void ArGeneration::generate(GenerationParams& param) {
 }
 
 #if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
+bool Generation::emitToken(int token) {
+    if (token < 0) {
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return false;
+    }
+    const bool stop = mLlm->is_stop(token);
+    const auto text = stop ? mContext->end_with : mLlm->tokenizer_decode(token);
+    {
+        std::lock_guard<std::mutex> lock(mContext->mutex);
+        mContext->current_token = token;
+        mContext->history_tokens.push_back(token);
+        mContext->output_tokens.push_back(token);
+        ++mContext->gen_seq_len;
+        if (!stop) {
+            mContext->generate_str += text;
+        }
+    }
+    if (mContext->os) {
+        *mContext->os << text << std::flush;
+    }
+    return !stop;
+}
+
+int Generation::commitBlock(const std::vector<int>& draft, const std::vector<int>& predictions, int budget, bool& stop) {
+    // Row zero verifies draft[1]. The first mismatch supplies the next known token.
+    int committed = 0;
+    int matched = 0;
+    while (committed < budget && committed < (int)predictions.size()) {
+        const int token = predictions[committed];
+        if (token < 0 || mContext->status == LlmStatus::USER_CANCEL) {
+            if (token < 0) {
+                mContext->status = LlmStatus::INTERNAL_ERROR;
+            }
+            stop = true;
+            break;
+        }
+        ++committed;
+        stop = !emitToken(token);
+        if (committed >= (int)draft.size() || token != draft[committed]) {
+            break;
+        }
+        ++matched;
+        if (stop) {
+            break;
+        }
+    }
+    if (!predictions.empty()) {
+        traceBlock(draft, predictions.front(), matched, committed);
+    }
+    return committed;
+}
+
+void Generation::traceBlock(const std::vector<int>& draft, int target, int matched, int committed) const {
+    if (mTraceBlocks) {
+        MNN_PRINT("SpecBlock rows=%d offered=%d matched=%d committed=%d remove=%d draft1=%d target1=%d serial=%d\n",
+                  (int)draft.size(), (int)draft.size() - 1, matched, committed,
+                  mSerialVerification ? 0 : (int)draft.size() - committed,
+                  draft.size() > 1 ? draft[1] : -1, target, (int)mSerialVerification);
+    }
+}
+
+// Quantized batch and single-row kernels can choose different maxima. For exact AR replay,
+// verify only confirmed inputs, retaining a copy of each row before the next forward.
+VARP Generation::verifySerial(const std::vector<int>& draft, int budget, int hiddenIndex,
+                              std::vector<int>& tokens, bool& stop) {
+    std::vector<VARP> features;
+    int matched = 0;
+    for (int i = 0; i < (int)draft.size() && i < budget; ++i) {
+        if (mContext->status == LlmStatus::USER_CANCEL) {
+            stop = true;
+            return nullptr;
+        }
+        auto outputs = forwardDraft({draft[i]});
+        if (hiddenIndex < 0 || (int)outputs.size() <= hiddenIndex || !outputs[hiddenIndex].get() || !outputs[0].get()) {
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            stop = true;
+            return nullptr;
+        }
+        mLlm->updateContext(1, 0);
+        const int token = mLlm->sample(outputs[0]);
+        if (token < 0) {
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            stop = true;
+            return nullptr;
+        }
+        tokens.push_back(token);
+        features.push_back(_Clone(outputs[hiddenIndex], true));
+        // Update the rotary position before the next single-token forward.
+        stop = !emitToken(token);
+        if (i + 1 == (int)draft.size() || token != draft[i + 1]) {
+            break;
+        }
+        ++matched;
+        if (stop) {
+            break;
+        }
+    }
+    if (tokens.empty()) {
+        return nullptr;
+    }
+    traceBlock(draft, tokens.front(), matched, (int)tokens.size());
+    return features.size() == 1 ? features.front() : _Concat(features, 1);
+}
+
 VARP Generation::draftEmbedding(const std::vector<int>& ids) {
     if (!mLlm->mNgramEmbedding) {
         return mLlm->embedding(ids);
