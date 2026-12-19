@@ -241,6 +241,55 @@ public:
 
 MNNTestSuiteRegister(MaxPoolExplicitPadsTest, "op/MaxPoolExplicitPads");
 
+class AvgPoolExplicitPadsTest : public MNNTestCase {
+    bool runCase(AvgPoolCountType countType, const std::vector<float>& expected) {
+        auto input = _Input({1, 1, 2, 4}, NCHW, halide_type_of<float>());
+        auto inputData = input->writeMap<float>();
+        std::fill(inputData, inputData + 8, 1.0f);
+        input->unMap();
+
+        std::unique_ptr<OpT> op(new OpT);
+        op->type = OpType_Pooling;
+        op->main.type = OpParameter_Pool;
+        op->main.value = new PoolT;
+        auto pool = op->main.AsPool();
+        pool->type = PoolType_AVEPOOL;
+        pool->kernelX = pool->kernelY = 2;
+        pool->strideX = pool->strideY = 2;
+        pool->padX = 1;
+        pool->padY = 0;
+        pool->pads = {0, 1, 0, 0};
+        pool->padType = PoolPadType_CAFFE;
+        pool->countType = countType;
+        pool->ceilModel = true;
+
+        auto output = _Convert(Variable::create(Expr::create(op.get(), {_Convert(input, NC4HW4)})), NCHW);
+        auto info = output->getInfo();
+        auto actual = output->readMap<float>();
+        if (info == nullptr || actual == nullptr || info->dim != std::vector<int>({1, 1, 1, 3})) {
+            MNN_ERROR("AvgPoolExplicitPads: invalid output shape\n");
+            return false;
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (std::fabs(actual[i] - expected[i]) > 0.0001f) {
+                MNN_ERROR("AvgPoolExplicitPads: countType=%d at %d: %f != %f\n", countType, i, actual[i], expected[i]);
+                return false;
+            }
+        }
+        return true;
+    }
+
+public:
+    bool run(int precision) override {
+        MNNTEST_CPU_ONLY();
+        return runCase(AvgPoolCountType_DEFAULT, {0.5f, 1.0f, 1.0f}) &&
+               runCase(AvgPoolCountType_INCLUDE_PADDING, {0.5f, 1.0f, 1.0f}) &&
+               runCase(AvgPoolCountType_EXCLUDE_PADDING, {1.0f, 1.0f, 1.0f});
+    }
+};
+
+MNNTestSuiteRegister(AvgPoolExplicitPadsTest, "op/AvgPoolExplicitPads");
+
 class AvgPoolAccumulationTest : public MNNTestCase {
     bool runCase(int size, int kernel, int pad, AvgPoolCountType countType) {
         const int batch = 2, channels = 13;
