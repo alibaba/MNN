@@ -340,6 +340,20 @@ void GeometryComputer::Context::getRasterCacheCreateRecursive(Tensor* src, Comma
                 inputDes = TensorUtils::getDescribe(input->origin);
                 continue;
             }
+            int srcOne = -1;
+            int dstOne = -1;
+            bool sameShape = inputDes->regions[0].origin->dimensions() == src->dimensions();
+            for (int i = 0; sameShape && i < src->dimensions(); ++i) {
+                sameShape = inputDes->regions[0].origin->length(i) == src->length(i);
+            }
+            if (TensorUtils::isCopyRegion(*input) && inputDes->regions.size() == 1 &&
+                TensorUtils::getDescribe(input->origin)->dimensionFormat != srcDes->dimensionFormat && sameShape &&
+                OpCommonUtils::isTranspose(inputDes->regions[0], srcOne, dstOne)) {
+                // Keep transpose and layout conversion as separate raster
+                // commands. Fusing them can hide the transpose when the
+                // converted dimensions have the same shape.
+                break;
+            }
             bool merge = mFuseUtils.match(inputDes->regions[0], *input);
             if (merge) {
                 mFuseUtils.apply(inputDes->regions[0], *input);
