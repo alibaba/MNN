@@ -1560,6 +1560,15 @@ public:
                 pass = false;
             }
         }
+        // DFlash queries a short block against the prompt and the block together.
+        if (MNNTestSuite::get()->pStaus.forwardType == MNN_FORWARD_CPU) {
+            for (int kvLen : {17, 54, 129}) {
+                const auto dense = maxRelError(16, 16, 4, 128, 4, kAllVisibleDense, kvLen);
+                const auto bidir = maxRelError(16, 16, 4, 128, 1, kBidirectionalSentinel, kvLen);
+                MNN_PRINT("[attention_nocache_mask] q=16 kv=%d dense=%g sentinel=%g\n", kvLen, dense, bidir);
+                pass = pass && dense < tol && bidir < tol;
+            }
+        }
         const auto biased = maxRelError(64, 8, 2, 256, 4, kBiasedWindow);
         MNN_PRINT("[attention_nocache_mask] GQA biased window max_rel=%g\n", biased);
         return pass && biased < tol;
@@ -1582,9 +1591,13 @@ private:
     //                          has read the sentinel as causal.
     enum MaskKind { kAllVisibleDense, kCausalDense, kWindowBlockDense, kBidirectionalSentinel, kBiasedWindow };
     static float attentionBias(int i, int j) { return float((i + 3 * j) % 7 - 3) * 0.5f; }
-    // maskRank: 3 = [1,seq,seq], 4 = [1,1,seq,seq]. The no-mask form is covered by
+    // maskRank: 3 = [1,q,kv], 4 = [1,1,q,kv]. The no-mask form is covered by
     // AttentionTest unit test 3; CPUAttention does not support it yet.
-    static float maxRelError(int seqLen, int numHead, int kvNumHead, int headDim, int maskRank, MaskKind maskKind) {
+    static float maxRelError(int seqLen, int numHead, int kvNumHead, int headDim, int maskRank, MaskKind maskKind,
+                             int kvLen = 0) {
+        if (kvLen == 0) {
+            kvLen = seqLen;
+        }
         const int group = numHead / kvNumHead;
         const float scale = 1.0f / sqrtf((float)headDim);
         const float kMaskNegative = -1e9f;
@@ -1598,11 +1611,11 @@ private:
         };
 
         auto Q = _Input({1, seqLen, numHead, headDim}, NCHW, halide_type_of<float>());
-        auto K = _Input({1, seqLen, kvNumHead, headDim}, NCHW, halide_type_of<float>());
-        auto V = _Input({1, seqLen, kvNumHead, headDim}, NCHW, halide_type_of<float>());
+        auto K = _Input({1, kvLen, kvNumHead, headDim}, NCHW, halide_type_of<float>());
+        auto V = _Input({1, kvLen, kvNumHead, headDim}, NCHW, halide_type_of<float>());
 
-        std::vector<float> q(seqLen * numHead * headDim), k(seqLen * kvNumHead * headDim),
-            v(seqLen * kvNumHead * headDim);
+        std::vector<float> q(seqLen * numHead * headDim), k(kvLen * kvNumHead * headDim),
+            v(kvLen * kvNumHead * headDim);
         for (auto& x : q)
             x = next();
         for (auto& x : k)
@@ -1628,14 +1641,14 @@ private:
                 Mask = _Input({1}, NCHW, halide_type_of<float>());
                 Mask->writeMap<float>()[0] = MNN::kAttentionMaskBidirectional;
             } else {
-                Mask = (3 == maskRank) ? _Input({1, seqLen, seqLen}, NCHW, halide_type_of<float>())
-                                       : _Input({1, 1, seqLen, seqLen}, NCHW, halide_type_of<float>());
+                Mask = (3 == maskRank) ? _Input({1, seqLen, kvLen}, NCHW, halide_type_of<float>())
+                                       : _Input({1, 1, seqLen, kvLen}, NCHW, halide_type_of<float>());
                 auto maskPtr = Mask->writeMap<float>();
                 for (int i = 0; i < seqLen; ++i) {
-                    for (int j = 0; j < seqLen; ++j) {
+                    for (int j = 0; j < kvLen; ++j) {
                         const bool masked = (kCausalDense == maskKind && j > i) ||
                                             (window && j / blockSize != i / blockSize);
-                        maskPtr[i * seqLen + j] = masked ? kMaskNegative : maskKind == kBiasedWindow ? attentionBias(i, j) : 0.f;
+                        maskPtr[i * kvLen + j] = masked ? kMaskNegative : maskKind == kBiasedWindow ? attentionBias(i, j) : 0.f;
                     }
                 }
             }
@@ -1647,7 +1660,7 @@ private:
             return std::numeric_limits<float>::max();
         }
 
-        std::vector<float> scores(seqLen);
+        std::vector<float> scores(kvLen);
         float maxRel = 0.0f;
         for (int h = 0; h < numHead; ++h) {
             const int kvh = h / group;
@@ -1656,8 +1669,8 @@ private:
                 // position, so a non-zero kBegin needs no renumbering.
                 const int kBegin = window ? (i / blockSize) * blockSize : 0;
                 const int kEnd   = (kCausalDense == maskKind)      ? (i + 1)
-                                 : window ? std::min((i / blockSize + 1) * blockSize, seqLen)
-                                                                   : seqLen;
+                                 : window ? std::min((i / blockSize + 1) * blockSize, kvLen)
+                                                                   : kvLen;
                 float maxScore = -std::numeric_limits<float>::max();
                 for (int j = kBegin; j < kEnd; ++j) {
                     float dot = 0.0f;
