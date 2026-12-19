@@ -68,3 +68,8 @@ if (MNN_METAL AND APPLE)
   # the backend define so they compile. They exercise Metal through the public API.
   target_compile_definitions(run_test.out PRIVATE MNN_METAL_ENABLED=1)
 endif()
+
+if(TARGET MNNSpacemitIme2 AND NOT MNN_BUILD_SHARED_LIBS)
+  set_property(SOURCE ${CMAKE_CURRENT_LIST_DIR}/backend/riscv/SpacemitIme2W4BatchTest.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS MNN_TEST_SPACEMIT_IME2_GEMM)
+endif()
