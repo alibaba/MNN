@@ -1338,8 +1338,11 @@ bool OpenCLRuntime::setCache(std::pair<const void*, size_t> cache) {
                     tuneInfo.globalSize = glo;
                     tuneInfo.localSize = loc;
                     tuneInfo.timeCost = cost;
-                    mTunedLws.insert(std::make_pair(std::make_pair(tun->key()->str(), glo), tuneInfo));
-                    mTuneLws[tun->key()->str()].push_back(tuneInfo);
+                    // A reload after updateCache must not offer this process's exact results for nearby sizes:
+                    // that skips tuning new lengths and leaves fewer exact entries in the saved cache.
+                    if (mTunedLws.insert(std::make_pair(std::make_pair(tun->key()->str(), glo), tuneInfo)).second) {
+                        mTuneLws[tun->key()->str()].push_back(tuneInfo);
+                    }
                 }
             }
 
@@ -1376,7 +1379,9 @@ bool OpenCLRuntime::setCache(std::pair<const void*, size_t> cache) {
                     }
                     {
                         std::lock_guard<std::mutex> gemmLock(mGemmParamsMutex);
-                        mTunedGemmParams.insert(std::make_pair(info, params));
+                        if (!mTunedGemmParams.insert(std::make_pair(info, params)).second) {
+                            continue;
+                        }
                     }
                     TuneInfo tuneInfo;
                     tuneInfo.programName = "matmul_params_buf";
@@ -1417,6 +1422,13 @@ bool OpenCLRuntime::setCache(std::pair<const void*, size_t> cache) {
                     }
                     // Builder Info
                     std::string buildinfo = shaderInfo->buildInfo()->str();
+                    {
+                        // The reload after updateCache would otherwise rebuild every program this process holds.
+                        std::lock_guard<std::mutex> mapLock(mBuildProgramMutex);
+                        if (mBuildProgramMap.find(std::make_tuple(program, buildinfo)) != mBuildProgramMap.end()) {
+                            continue;
+                        }
+                    }
 
                     auto buffer = shaderInfo->buffer()->data();
                     size_t bufferSize = shaderInfo->buffer()->size();

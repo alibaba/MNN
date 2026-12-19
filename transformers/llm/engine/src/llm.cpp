@@ -1504,6 +1504,11 @@ std::vector<int> Llm::generate(MNN::Express::VARP input_embeds, int max_tokens) 
         mGenerateParam->max_new_tokens = max_tokens;
         mGenerationStrategy->generate(*mGenerateParam);
     }
+    // An app killed in the background never reaches ~RuntimeManager, so save the tuning cache after every turn.
+    // Later launches serve new lengths from nearby entries without tuning, so a file saved once stays sparse.
+    if (mConfig->backend_type() == "opencl") {
+        mRuntimeManager->updateCache();
+    }
     return mContext->output_tokens;
 }
 
