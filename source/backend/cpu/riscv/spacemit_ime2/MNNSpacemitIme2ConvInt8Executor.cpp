@@ -609,8 +609,10 @@ ErrorCode SpacemitIme2ConvInt8Executor::onExecute(const std::vector<Tensor*>& in
 
 void SpacemitIme2ConvInt8Executor::runGemmTasks(int threads, int rows, int depthQuads, GemmTask task) {
     const auto dynamicOption = static_cast<CPUBackend*>(backend())->getRuntime()->hint().dynamicQuantOption % 8;
-    if (mGemmKernel == MNNSpacemitIme2GemmInt8AddBiasScaleW4 && rows >= 4 && mUseBatchQuan && dynamicOption != 2 &&
-        depthQuads >= 2 && depthQuads <= 128 && (depthQuads & (depthQuads - 1)) == 0) {
+    // Keep asymmetric quantization in the caller; only dispatch when im2col consumes already quantized input.
+    if (mGemmKernel == MNNSpacemitIme2GemmInt8AddBiasScaleW4 && rows >= 4 && mUseBatchQuan &&
+        (dynamicOption != 2 || mIm2ColBasedInt8) && depthQuads >= 2 && depthQuads <= 128 &&
+        (depthQuads & (depthQuads - 1)) == 0) {
         auto run = [](size_t index, void*, size_t, void* context) {
             (*static_cast<GemmTask*>(context))(static_cast<int>(index), MNNSpacemitIme2GemmInt8AddBiasScaleW4OnWorker);
         };
