@@ -876,6 +876,10 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
     // Prefill uses fused kernel (only first 2*dk+dv touched); the per-thread
     // stride must match the allocation (2*dk+3*dv native + 2*dk fp32 scratch).
     const int perThreadBytes = (2 * d_k + 3 * d_v) * bytes + 2 * d_k * (int)sizeof(float);
+    // Heads are grabbed dynamically, as in decode: a static split leaves the fast cores of a big/little CPU
+    // waiting for the slow ones. Each head owns its state and output, so the order does not change results.
+    std::atomic<int> nextHead(0);
+    auto* pNextHead = &nextHead;
 
     MNN_CONCURRENCY_BEGIN(tId, threadNum) {
         int8_t* tBuf = threadBufBase + (int)tId * perThreadBytes;
@@ -884,7 +888,11 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
         int8_t* k_local = tBuf + d_k * bytes;
         int8_t* v_local = tBuf + 2 * d_k * bytes;
 
-        for (int idx = (int)tId; idx < totalHeads; idx += threadNum) {
+        for (;;) {
+            const int idx = pNextHead->fetch_add(1, std::memory_order_relaxed);
+            if (idx >= totalHeads) {
+                break;
+            }
             int b = idx / H;
             int h = idx % H;
             int k_head = h / gqa_factor;
