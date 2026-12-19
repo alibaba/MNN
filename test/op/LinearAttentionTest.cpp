@@ -1770,8 +1770,8 @@ class LinearAttentionSpecRejectionTest : public MNNTestCase {
             int backends[2] = {-1, -1};
             if (!module || !module->getInfo() || !module->getInfo()->runTimeManager ||
                 !module->getInfo()->runTimeManager->getInfo(MNN::Interpreter::BACKENDS, backends) ||
-                backends[0] != MNN_FORWARD_METAL) {
-                MNN_ERROR("SpecRejection: requires an available Metal runtime\n");
+                backends[0] != MNNTestSuite::get()->pStaus.forwardType) {
+                MNN_ERROR("SpecRejection: requested runtime unavailable\n");
                 module.reset();
             }
             return module;
@@ -1928,8 +1928,9 @@ class LinearAttentionSpecRejectionTest : public MNNTestCase {
 
 public:
     bool run(int precision) override {
-        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL) {
-            MNN_PRINT("LinearAttention SpecRejection SKIP: Metal-only test\n");
+        auto type = MNNTestSuite::get()->pStaus.forwardType;
+        if (type != MNN_FORWARD_METAL && type != MNN_FORWARD_CPU) {
+            MNN_PRINT("LinearAttention SpecRejection SKIP: requires CPU or Metal\n");
             return true;
         }
         for (int accepted : {8, 3, 0}) {
@@ -2776,8 +2777,7 @@ MNNTestSuiteRegister(LinearAttentionShortConvTest, "op/linear_attention_short_co
 // previous pending block (meta.remove holds the rejected count), computes the
 // new block against that state, and saves the new block as pending without
 // persisting its effect. The next non-verify forward flushes the pending
-// block's accepted prefix before running normally. CPU has no spec_block
-// support (its recurrent state cannot roll back), so this test is Metal-only.
+// block's accepted prefix before running normally. CPU restores the equivalent prefix from snapshots.
 struct NaiveSpecVerify {
     NaiveLinearAttention core;
     int B, D, K, numK, H, dk, dv;
@@ -2958,8 +2958,9 @@ public:
     virtual ~LinearAttentionSpecVerifyTest() = default;
 
     virtual bool run(int precision) {
-        if ((MNNForwardType)MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL) {
-            MNN_PRINT("skip: LinearAttention spec-verify is Metal-only (CPU has no spec_block support)\n");
+        auto type = MNNTestSuite::get()->pStaus.forwardType;
+        if (type != MNN_FORWARD_METAL && type != MNN_FORWARD_CPU) {
+            MNN_PRINT("skip: LinearAttention spec-verify requires CPU or Metal\n");
             return true;
         }
         const int B = 1, numK = 4, numV = 8, dk = 64, dv = 64, K_conv = 4, specBlock = 8;
@@ -2999,12 +3000,14 @@ public:
         // specBlock tokens and compare against the naive lazy reference.
         auto verifyBlock = [&](const char* tag, int remove, int expectedCommit) -> bool {
             meta.spec_block = specBlock;
+            meta.add = specBlock;
             meta.remove = remove;
             auto in = makeInputs(specBlock);
             auto expected = naive.lazyForward(std::get<3>(in).data(), std::get<4>(in).data(), std::get<5>(in).data(),
                                              convWVar->readMap<float>(), specBlock, expectedCommit);
             auto outputs = module->onForward({std::get<0>(in), std::get<1>(in), std::get<2>(in), convWVar});
             meta.spec_block = 0;
+            meta.sync();
             if (outputs.empty()) {
                 MNN_PRINT("SpecVerifyTest: %s returned empty output\n", tag);
                 return false;
@@ -3013,7 +3016,7 @@ public:
             const int outSize = B * specBlock * numV * dv;
             for (int i = 0; i < outSize; ++i) {
                 float diff = fabs(result[i] - expected[i]);
-                if (diff > tol + 0.02f * fabs(expected[i])) {
+                if (!std::isfinite(diff) || diff > tol + 0.02f * fabs(expected[i])) {
                     MNN_PRINT("SpecVerifyTest: %s mismatch at index %d: expected=%f actual=%f diff=%f\n", tag, i,
                               expected[i], result[i], diff);
                     return false;
@@ -3025,6 +3028,7 @@ public:
         // must first flush the pending block's accepted prefix.
         auto flushBlock = [&](const char* tag, int remove, int expectedCommit) -> bool {
             meta.spec_block = 0;
+            meta.add = 1;
             meta.remove = remove;
             auto in = makeInputs(1);
             auto expected = naive.flushForward(std::get<3>(in).data(), std::get<4>(in).data(), std::get<5>(in).data(),
@@ -3038,7 +3042,7 @@ public:
             const int outSize = B * numV * dv;
             for (int i = 0; i < outSize; ++i) {
                 float diff = fabs(result[i] - expected[i]);
-                if (diff > tol + 0.02f * fabs(expected[i])) {
+                if (!std::isfinite(diff) || diff > tol + 0.02f * fabs(expected[i])) {
                     MNN_PRINT("SpecVerifyTest: %s mismatch at index %d: expected=%f actual=%f diff=%f\n", tag, i,
                               expected[i], result[i], diff);
                     return false;
@@ -3054,16 +3058,13 @@ public:
         meta.previous = 0;
         meta.remove = 0;
         bool ok = verifyBlock("verify-A (no pending)", 0, 0);
-        meta.previous = 100;
         ok &= verifyBlock("verify-B (commit 3)", specBlock - 3, 3);
         ok &= flushBlock("flush-C (commit 3)", specBlock - 3, 3);
         // Cycle 2: full reject (remove == specBlock -> commit 0).
-        meta.previous = 100;
         ok &= verifyBlock("verify-D (no pending)", 0, 0);
         ok &= verifyBlock("verify-E (full reject)", specBlock, 0);
         ok &= flushBlock("flush-F (commit 0)", specBlock, 0);
         // Cycle 3: full accept (remove == 0 -> commit all specBlock tokens).
-        meta.previous = 100;
         ok &= verifyBlock("verify-G (no pending)", 0, 0);
         ok &= verifyBlock("verify-H (full accept)", 0, specBlock);
         ok &= flushBlock("flush-I (commit all)", 0, specBlock);
@@ -3081,6 +3082,7 @@ public:
             naive1.init(B, D, K_conv, numK, numV, dk, dv);
             auto runStep1 = [&](const char* tag, int sb, int rem, int expCommit, bool lazy) -> bool {
                 meta1.spec_block = sb;
+                meta1.add = 1;
                 meta1.remove = rem;
                 auto in = makeInputs(1);
                 auto expected = lazy
@@ -3097,7 +3099,7 @@ public:
                 const float* result = outputs[0]->readMap<float>();
                 for (int i = 0; i < B * numV * dv; ++i) {
                     float diff = fabs(result[i] - expected[i]);
-                    if (diff > tol + 0.02f * fabs(expected[i])) {
+                    if (!std::isfinite(diff) || diff > tol + 0.02f * fabs(expected[i])) {
                         MNN_PRINT("SpecVerifyTest: %s mismatch at %d: expected=%f actual=%f\n", tag, i, expected[i],
                                   result[i]);
                         return false;
@@ -3177,6 +3179,7 @@ public:
             naiveFold.init(B, D, K_conv, numK, numV, dk, dv);
             auto runFoldStep = [&](const char* tag, int L, int sb, int rem, int expCommit, bool lazy) -> bool {
                 metaFold.spec_block = sb;
+                metaFold.add = L;
                 metaFold.remove = rem;
                 auto qv = _Input({B, D, L}, NCHW, halide_type_of<float>());
                 auto av = _Input({B, L, numV}, NCHW, halide_type_of<float>());
@@ -3201,6 +3204,7 @@ public:
                                              expCommit);
                 auto outputs = modFold->onForward({qv, av, bv, convWVar});
                 metaFold.spec_block = 0;
+                metaFold.sync();
                 if (outputs.empty()) {
                     MNN_PRINT("SpecVerifyTest: %s empty\n", tag);
                     return false;
@@ -3208,7 +3212,7 @@ public:
                 const float* result = outputs[0]->readMap<float>();
                 for (int i = 0; i < B * L * numV * dv; ++i) {
                     float diff = fabs(result[i] - expected[i]);
-                    if (diff > tol + 0.02f * fabs(expected[i])) {
+                    if (!std::isfinite(diff) || diff > tol + 0.02f * fabs(expected[i])) {
                         MNN_PRINT("SpecVerifyTest: %s mismatch at %d: expected=%f actual=%f\n", tag, i, expected[i],
                                   result[i]);
                         return false;
@@ -3218,7 +3222,6 @@ public:
             };
             metaFold.previous = 0;
             ok &= runFoldStep("fold-verify-A", foldBlock, foldBlock, 0, 0, true);
-            metaFold.previous = 10;
             ok &= runFoldStep("fold-verify-B", foldBlock, foldBlock, 2, 2, true);
             ok &= runFoldStep("fold-flush-C", 1, 0, 1, 3, false);
         }
