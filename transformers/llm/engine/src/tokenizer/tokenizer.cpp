@@ -1569,6 +1569,7 @@ static inline int vocab_find(const std::vector<VocabEntry>& v, const char* s, ui
 }
 
 class BPEModel : public TokenizerModel {
+    bool clip_end_of_word_;
 public:
     bool use_byte_level_;
     std::vector<StringRef> id_to_token_;
@@ -1590,7 +1591,11 @@ public:
              bool use_byte_level)
         : id_to_token_(std::move(id_to_token)),
           sorted_vocab_(std::move(sorted_vocab)), sorted_merges_(std::move(merges)),
-          use_byte_level_(use_byte_level) {}
+          use_byte_level_(use_byte_level) {
+        // Existing .mtok files omit end_of_word_suffix. Recognize the OpenAI CLIP vocabulary.
+        clip_end_of_word_ = vocab_size() == 49408 && token_to_id("<|startoftext|>") == 49406 &&
+                            token_to_id("<|endoftext|>") == 49407 && token_to_id("a</w>") == 320;
+    }
 
     int token_to_id(const std::string& token) const {
         return vocab_find(sorted_vocab_, token.c_str(), (uint16_t)token.size());
@@ -1636,6 +1641,13 @@ public:
                     }
                 }
                 off += ret;
+            }
+        }
+        // CLIP merges the final symbol with its word boundary already attached.
+        if (clip_end_of_word_ && !out.empty()) {
+            int final_id = token_to_id(id_to_token(out.back()) + "</w>");
+            if (final_id >= 0) {
+                out.back() = final_id;
             }
         }
         while (out.size() > 1) {
