@@ -67,7 +67,7 @@ void BinaryOpOnnx::run(MNN::OpT* dstOp, const onnx::NodeProto* onnxNode, OnnxSco
     TO_BINARY_OP("Or", MNN::BinaryOpOperation_LOGICALOR);
     TO_BINARY_OP("Xor", MNN::BinaryOpOperation_LOGICALXOR);
 #undef TO_BINARY_OP
-    
+
     if (originalType == "BitShift") {
         for (int i = 0; i < onnxNode->attribute_size(); ++i) {
             const auto& attributeProto = onnxNode->attribute(i);
