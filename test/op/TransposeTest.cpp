@@ -150,3 +150,25 @@ public:
     }
 };
 MNNTestSuiteRegister(TransposeTest, "op/transpose");
+
+class TransposeInt16Test : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        const int w = 33, h = 7;
+        auto input = _Input({w, h}, NCHW, halide_type_of<int16_t>());
+        auto src = input->writeMap<int16_t>();
+        for (int i = 0; i < w * h; ++i) {
+            src[i] = i - 100;
+        }
+        input->unMap();
+        auto output = _Transpose(input, {1, 0});
+        auto dst = output->readMap<int16_t>();
+        for (int i = 0; i < w * h; ++i) {
+            if (dst[i] != (i % w) * h + i / w - 100) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(TransposeInt16Test, "op/transpose_int16");
