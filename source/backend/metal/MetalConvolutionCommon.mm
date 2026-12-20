@@ -358,6 +358,10 @@ void MetalConvolutionCommon::loadWeight(const MNN::Op *op, bool loadWeightInt8) 
     std::shared_ptr<ConvolutionCommon::Int8Common> qnt = NULL;
     if (loadWeightInt8) {
         qnt = ConvolutionCommon::load(op, backend(), false, true, (void *)srcGpuBuffer.contents, true);
+        if (!qnt) {
+            mValid = false;
+            return;
+        }
     } else if (conv->quanParameter()) {
         qnt = ConvolutionCommon::load(op, backend(), true, false, (void *)srcGpuBuffer.contents);
     }

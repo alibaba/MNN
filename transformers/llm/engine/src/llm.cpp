@@ -1069,9 +1069,13 @@ void Llm::updateContext(int seq_len, int gen_len) {
 
 int Llm::sample(VARP logits, int offset, int size) {
     MNN::Express::ExecutorScope s(mExecutor);
-    auto logitsShape = logits->getInfo()->dim;
+    auto info = logits.get() ? logits->getInfo() : nullptr;
+    if (nullptr == info) {
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return -1;
+    }
     if (offset && size) {
-        MNN_ASSERT(logits->getInfo()->size >= offset + size);
+        MNN_ASSERT(info->size >= offset + size);
         auto logitsPtr = logits->readMap<float>();
         if (nullptr == logitsPtr) {
             MNN_ERROR("[LLM] sample: logits read failed, backend execution stopped\n");
