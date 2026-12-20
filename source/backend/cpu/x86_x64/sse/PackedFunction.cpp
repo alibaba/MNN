@@ -58,7 +58,7 @@ void _SSE_MNNReluWithSlopeChannel(float* dst, const float* src, const float* slo
             auto mask0 = _mm_cmplt_ps(src, zero);
             auto mask1 = _mm_cmpge_ps(src, zero);
             auto other = _mm_mul_ps(src, slopeZ);
-            _mm_storeu_ps(dstZ + 4 * i, _mm_add_ps(_mm_and_ps(other, mask0), _mm_and_ps(src, mask1)));
+            _mm_storeu_ps(dstZ + 4 * i, _mm_or_ps(_mm_and_ps(other, mask0), _mm_and_ps(src, mask1)));
         }
     }
 }

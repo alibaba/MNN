@@ -1,4 +1,5 @@
 
+import math
 import torch
 import torch.nn.functional as F
 
@@ -33,10 +34,61 @@ class FakeLinear(torch.nn.Module):
     def forward(self, x):
         return FakeLinearOp.apply(x, self.in_features, self.out_features, self.has_bias, self.name)
 
+class HyperConnectionOp(torch.autograd.Function):
+    @staticmethod
+    def symbolic(g, input, auxiliary, injection, phase, streams, hidden_size, rank, epsilon, has_inject, name):
+        from torch.onnx.symbolic_helper import _get_tensor_sizes
+        kwargs = {
+            'phase_i': phase,
+            'streams_i': streams,
+            'hidden_size_i': hidden_size,
+            'rank_i': rank,
+            'epsilon_f': epsilon,
+            'has_inject_i': int(has_inject),
+            'name_s': name,
+        }
+        inputs = [input]
+        if phase != 1:
+            inputs.append(auxiliary)
+        if phase == 3:
+            inputs.append(injection)
+        if phase == 1:
+            shape = _get_tensor_sizes(input)[:-1]
+            output_type = input.type().with_sizes(shape + [rank])
+            if has_inject:
+                act, inject = g.op('LlmExporter::HyperConnection', *inputs, **kwargs, outputs=2)
+                act.setType(output_type)
+                inject.setType(input.type().with_sizes(shape + [streams]))
+                return act, inject
+        elif phase == 2:
+            output_type = input.type().with_sizes(_get_tensor_sizes(input)[:-1] + [hidden_size])
+        else:
+            output_type = input.type()
+        return g.op('LlmExporter::HyperConnection', *inputs, **kwargs).setType(output_type)
+
+    @staticmethod
+    def forward(ctx, input, auxiliary, injection, phase, streams, hidden_size, rank, epsilon, has_inject, name):
+        if phase == 0:
+            grouped = input.reshape(*input.shape[:-1], streams, hidden_size).float()
+            grouped = grouped * torch.rsqrt(grouped.square().mean(-1, keepdim=True) + epsilon)
+            return (grouped.flatten(-2) * auxiliary).to(input.dtype)
+        if phase == 1:
+            act = F.silu(input[..., :rank] / streams)
+            if has_inject:
+                return act, 2 * torch.sigmoid(input[..., rank:] / streams)
+            return act
+        if phase == 2:
+            shape = (*input.shape[:-1], streams, hidden_size)
+            return (torch.sigmoid(auxiliary).reshape(shape) * input.reshape(shape)).mean(dim=-2)
+        if phase == 3:
+            return input + (auxiliary.unsqueeze(-2) * injection.unsqueeze(-1)).flatten(-2)
+        raise ValueError(f'Invalid HyperConnection phase: {phase}')
+
+
 class FusedAttentionOp(torch.autograd.Function):
     @staticmethod
     def symbolic(g, query, key, value, attention_mask, output_dim, kv_cache, name, layer_index,
-                 kv_shared_layer_index, head_dim):
+                 kv_shared_layer_index, head_dim, sparse_indices, attention_sink):
         # These become the operator attributes.
         kwargs = {
             "output_dim_i": output_dim,
@@ -49,11 +101,18 @@ class FusedAttentionOp(torch.autograd.Function):
         from torch.onnx.symbolic_helper import _get_tensor_sizes
         out_sizes = _get_tensor_sizes(query)[:2] + [output_dim]
         output_type = query.type().with_sizes(out_sizes)
-        return g.op("LlmExporter::FusedAttention", query, key, value, attention_mask, **kwargs).setType(output_type)
+        inputs = [query, key, value, attention_mask]
+        from torch.onnx.symbolic_helper import _is_none
+        kwargs["has_token_indices_i"] = int(not _is_none(sparse_indices))
+        if not _is_none(sparse_indices):
+            inputs.append(sparse_indices)
+        if not _is_none(attention_sink):
+            inputs.append(attention_sink)
+        return g.op("LlmExporter::FusedAttention", *inputs, **kwargs).setType(output_type)
 
     @staticmethod
     def forward(ctx, query, key, value, attention_mask, output_dim, kv_cache, name, layer_index,
-                kv_shared_layer_index, head_dim):
+                kv_shared_layer_index, head_dim, sparse_indices, attention_sink):
         out_shape = list(query.shape)[:2] + [output_dim]
         return query.new_zeros(out_shape)
 
@@ -68,10 +127,49 @@ class FusedAttention(torch.nn.Module):
         self.kv_shared_layer_index = kv_shared_layer_index
         self.head_dim = int(head_dim)
 
-    def forward(self, query, key, value, attention_mask):
+    def forward(self, query, key, value, attention_mask, attention_sink=None, sparse_indices=None):
         return FusedAttentionOp.apply(
             query, key, value, attention_mask, self.hidden_size, self.kv_cache, self.name,
-            self.layer_index, self.kv_shared_layer_index, self.head_dim)
+            self.layer_index, self.kv_shared_layer_index, self.head_dim, sparse_indices, attention_sink)
+
+class FusedSparseAttentionIndexerOp(torch.autograd.Function):
+    @staticmethod
+    def symbolic(g, query, row_stride, kv_cache, name, algorithm, *args):
+        from torch.onnx.symbolic_helper import _get_tensor_sizes
+        shape = _get_tensor_sizes(query)[:2] + [row_stride]
+        out_type = torch._C.TensorType.get().with_dtype(torch.int32).with_sizes(shape)
+        attrs = dict(algorithm_s=algorithm, kv_cache_i=int(kv_cache), name_s=name)
+        if algorithm == 'SlidingWindow':
+            attrs['window_size_i'] = row_stride - 1
+        elif algorithm == 'QSA':
+            *args, ratio, budget, epsilon = args
+            attrs.update(compress_ratio_i=ratio, token_budget_i=budget, epsilon_f=epsilon)
+        else:
+            raise ValueError(f'Unknown sparse attention algorithm {algorithm}')
+        return g.op('LlmExporter::SparseAttentionIndexer', query, *args, **attrs).setType(out_type)
+
+    @staticmethod
+    def forward(ctx, query, row_stride, kv_cache, name, algorithm, *args):
+        return query.new_zeros((*query.shape[:2], row_stride), dtype=torch.int32)
+
+
+class FusedQSAIndexer(torch.nn.Module):
+    def __init__(self, compress_ratio, token_budget, epsilon, kv_cache, name):
+        super().__init__()
+        if compress_ratio <= 0 or token_budget < compress_ratio or not math.isfinite(epsilon) or epsilon <= 0:
+            raise ValueError('Invalid QSA compression, budget or RMSNorm epsilon')
+        self.kv_cache = kv_cache
+        self.name = name
+        self.compress_ratio = compress_ratio
+        self.token_budget = token_budget
+        self.epsilon = epsilon
+
+    def forward(self, index_query, index_key, index_weight, cosine, sine, mask):
+        stride = (self.token_budget // self.compress_ratio + 1) * self.compress_ratio
+        return FusedSparseAttentionIndexerOp.apply(
+            index_query, stride, self.kv_cache, self.name, 'QSA', index_key, index_weight,
+            cosine, sine, mask, self.compress_ratio, self.token_budget, self.epsilon)
+
 
 class FusedRoPEOp(torch.autograd.Function):
     @staticmethod
@@ -146,38 +244,49 @@ class FusedRoPE(torch.nn.Module):
             self.name,
         )
 
-class MoEOp(torch.autograd.Function):
+class IndexedLinearOp(torch.autograd.Function):
     @staticmethod
-    def symbolic(g, hidden_states, routing_weights, selected_experts, num_experts, top_k, layer_id):
+    def symbolic(g, hidden_states, selected_experts, out_features, input_mode, name, fusedActivation, up_name):
         kwargs = {
-            "num_experts_i": num_experts,
-            "top_k_i": top_k,
-            "layer_id_i": layer_id
+            "out_features_i": out_features,
+            "input_mode_i": input_mode,
+            "name_s": name,
+            "fusedActivation_i": int(fusedActivation),
+            "up_name_s": up_name,
         }
         from torch.onnx.symbolic_helper import _get_tensor_sizes
-        out_sizes = _get_tensor_sizes(hidden_states)
+        out_sizes = _get_tensor_sizes(selected_experts) + [out_features]
         output_type = hidden_states.type().with_sizes(out_sizes)
-        return g.op("LlmExporter::MoE", hidden_states, routing_weights, selected_experts, **kwargs).setType(output_type)
+        return g.op("LlmExporter::IndexedLinear", hidden_states, selected_experts, **kwargs).setType(output_type)
 
     @staticmethod
-    def forward(ctx, hidden_states, routing_weights, selected_experts, num_experts, top_k, layer_id):
-        return hidden_states
+    def forward(ctx, hidden_states, selected_experts, out_features, input_mode, name, fusedActivation, up_name):
+        return hidden_states.new_zeros((*selected_experts.shape, out_features))
 
-class MoE(torch.nn.Module):
-    def __init__(self, num_experts, top_k, layer_id):
-        super(MoE, self).__init__()
-        self.num_experts = num_experts
-        self.top_k = top_k
-        self.layer_id = layer_id
 
-    def forward(self, hidden_states, routing_weights, selected_experts):
-        return MoEOp.apply(hidden_states, routing_weights, selected_experts, self.num_experts, self.top_k, self.layer_id)
+class IndexedLinear(torch.nn.Module):
+    """Weight-free export placeholder; the converter writes the expert bank."""
+    SILU = 34  # UnaryOpOperation.SILU in schema/default/TensorflowOp.fbs.
+
+    def __init__(self, in_features, out_features, input_mode, name):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.input_mode = input_mode
+        self.name = name
+        self.fusedActivation = -1
+        self.up_name = ''
+
+    def forward(self, hidden_states, selected_experts):
+        return IndexedLinearOp.apply(hidden_states, selected_experts, self.out_features, self.input_mode, self.name,
+                                     self.fusedActivation, self.up_name)
 
 class FusedLinearAttentionOp(torch.autograd.Function):
     """
     Unified Custom Op for Linear Attention variants.
 
     Inputs (Tensors):
+      short_conv uses only [qkv, conv_weight]; the following layout is for recurrent variants.
       0: qkv          [B, D, L]   - QKV projection output (before conv)
       1: gate         [B, L, H]   - Pre-computed decay factor
       2: beta         [B, L, H]   - Pre-computed learning rate (optional)
@@ -221,7 +330,7 @@ class FusedLinearAttentionOp(torch.autograd.Function):
             kwargs["gate_coef_f"] = list(gate_coef)
         if gate_fold and gate_bias is not None:
             kwargs["gate_bias_f"] = list(gate_bias)
-        inputs = [qkv, gate, beta, conv_weight]
+        inputs = [qkv, conv_weight] if attn_type == "short_conv" else [qkv, gate, beta, conv_weight]
         from torch.onnx.symbolic_helper import _get_tensor_sizes
         qkv_sizes = _get_tensor_sizes(qkv)
         # qkv shape is [Batch, Dim, SeqLen]
@@ -258,7 +367,7 @@ class FusedLinearAttention(torch.nn.Module):
         self.gate_coef = gate_coef
         self.gate_bias = gate_bias
 
-    def forward(self, qkv, gate, beta, conv_weight):
+    def forward(self, qkv, gate=None, beta=None, conv_weight=None):
         return FusedLinearAttentionOp.apply(qkv, gate, beta, conv_weight, self.name,
                                       self.attn_type, self.num_k_heads, self.num_v_heads,
                                       self.head_k_dim, self.head_v_dim, self.use_qk_l2norm,

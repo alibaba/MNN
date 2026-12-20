@@ -12,6 +12,7 @@
 #include "HexagonBinary.hpp"
 #include "HexagonCast.hpp"
 #include "HexagonLayerNorm.hpp"
+#include "HexagonGatedRMSNorm.hpp"
 #include "HexagonRoPE.hpp"
 #include "HexagonAttention.hpp"
 #include "HexagonSelect.hpp"
@@ -19,12 +20,49 @@
 #include "HexagonSoftmax.hpp"
 #include "HexagonReduction.hpp"
 #include "HexagonRelu.hpp"
+#include "HexagonInterp.hpp"
 #include "HexagonRelu6.hpp"
 #include "HexagonPRelu.hpp"
 #include "HexagonLSTM.hpp"
+#include "HexagonFusedLinear.hpp"
+#include "HexagonLinearAttention.hpp"
 #include "core/Macro.h"
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+#include "HexagonBackend.hpp"
+#include "HexagonRuntime.hpp"
+#include "core/AttentionCommon.hpp"
+#include "htp_command.h"
+#endif
 
 namespace MNN {
+
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+class HexagonHyperConnection : public HexagonExecution {
+public:
+    HexagonHyperConnection(Backend* backend, const HyperConnectionConfig& config)
+        : HexagonExecution(backend), mConfig(config) {}
+
+    ErrorCode onBuildCmd(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                         std::vector<HexagonCommand>& dst) override {
+        DSPHyperConnectionParam p = {mConfig.phase, inputs[0]->length(0) * inputs[0]->length(1),
+            mConfig.streams, mConfig.hiddenSize, mConfig.rank, mConfig.hasInject, mConfig.epsilon};
+        std::vector<std::pair<int, int>> src(inputs.size()), dest(outputs.size());
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            src[i] = HexagonBackend::getDevicePtr(inputs[i]);
+        }
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            dest[i] = HexagonBackend::getDevicePtr(outputs[i]);
+        }
+        dst.emplace_back();
+        dst.back().build(static_cast<HexagonBackend*>(backend()), DSP_OP_HYPER_CONNECTION,
+                         &p, sizeof(p), src, dest, inputs, outputs);
+        return NO_ERROR;
+    }
+
+private:
+    HyperConnectionConfig mConfig;
+};
+#endif
 
 static void logUnsupportedOp(const Op* op, const std::vector<Tensor*>& inputs,
                              const std::vector<Tensor*>& outputs) {
@@ -50,8 +88,15 @@ Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tenso
         case OpType_LayerNorm:
             execution = HexagonLayerNorm::create(backend, op);
             break;
-        case OpType_Convolution:
+        case OpType_GatedRMSNorm:
+            execution = HexagonGatedRMSNorm::create(backend, op, inputs, outputs);
+            break;
+        case OpType_Convolution: {
             if (inputs.size() > 1) {
+                break;
+            }
+            auto conv2d = op->main_as_Convolution2D();
+            if (conv2d == nullptr || conv2d->common() == nullptr || conv2d->common()->group() != 1) {
                 break;
             }
             if (auto exe = HexagonTMac::create(backend, op, inputs, outputs)) {
@@ -59,6 +104,7 @@ Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tenso
             }
             execution = HexagonConvolution::create(backend, op);
             break;
+        }
         case OpType_ConvolutionDepthwise:
             execution = HexagonConvolutionDepthwise::create(backend, op);
             break;
@@ -92,20 +138,33 @@ Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tenso
         case OpType_ReLU6:
             execution = HexagonRelu6::create(backend, op);
             break;
+        case OpType_Interp:
+            execution = HexagonInterp::create(backend, op, inputs, outputs);
+            break;
         case OpType_PReLU:
             execution = HexagonPRelu::create(backend, op, inputs, outputs);
             break;
         case OpType_BinaryOp:
             execution = HexagonBinary::create(backend, op);
             break;
+        case OpType_Eltwise:
+            // The DSP path folds exactly two inputs; N-ary Eltwise stays on CPU.
+            if (inputs.size() == 2) {
+                execution = HexagonBinary::create(backend, op);
+            }
+            break;
         case OpType_Cast:
             execution = HexagonCast::create(backend, op, inputs, outputs);
             break;
         case OpType_RoPE:
             return HexagonRoPE::create(backend, op);
-        case OpType_Attention:
-            execution = HexagonAttention::create(backend, op);
+        case OpType_Attention: {
+            auto param = op->main_as_AttentionParam();
+            if (param && !param->has_token_indices()) {
+                execution = HexagonAttention::create(backend, op, inputs, outputs);
+            }
             break;
+        }
         case OpType_Select:
             execution = HexagonSelect::create(backend, op);
             break;
@@ -118,6 +177,23 @@ Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tenso
         case OpType_LSTM:
             execution = HexagonLSTM::create(backend, op, inputs, outputs);
             break;
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+        case OpType_HyperConnection: {
+            auto runtime = static_cast<const HexagonRuntime*>(backend->getRuntime());
+            HyperConnectionConfig config;
+            if ((runtime->info().capabilities & DSP_CAP_HYPER_CONNECTION) &&
+                validateHyperConnection(op, inputs, outputs, &config)) {
+                execution = new HexagonHyperConnection(backend, config);
+            }
+            break;
+        }
+        case OpType_FusedLinear:
+            execution = HexagonFusedLinear::create(backend, op, inputs, outputs);
+            break;
+        case OpType_LinearAttention:
+            execution = HexagonLinearAttention::create(backend, op, inputs, outputs);
+            break;
+#endif
         default:
             break;
     }

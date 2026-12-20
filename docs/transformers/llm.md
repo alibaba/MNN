@@ -4,6 +4,8 @@
 - 模型导出：将torch模型导出为onnx，然后转换为mnn模型；导出tokenizer文件，embedding等文件；
 - 模型推理：支持导出的模型推理，支持LLM模型的文本生成；
 
+可选的长文本压缩见[Token压缩](#token压缩)，检索评测见[NeedleBench工具使用](#needlebench工具使用)。
+
 ## 快速开始
 
 ### **第一步：模型导出 (Export)**
@@ -240,12 +242,26 @@ python llmexport.py \
 - 制定量化bit数使用`--quant_bit`；量化的block大小使用`--quant_block`
 - 使用`--lm_quant_bit`来制定lm_head层权重的量化bit数，不指定则使用`--quant_bit`的量化bit数
 
+### 单文件导出
+
+通过 `--dst_file` 可以将运行所需的配置、计算图、词表、权重及其他资源打包为一个文件：
+
+```bash
+python llmexport.py --path /path/to/model --export mnn --dst_file model.mpack
+```
+
+不指定 `--dst_file` 时，仍按 `--dst_path` 导出模型目录。单文件导出会递归收录运行时资源，保留相对路径，`config.json` 中的文件引用规则不变；ONNX、调试 JSON 和导出日志保存在独立工作目录，不进入模型包。
+
+文本、视觉、音频及多图模型共用资源加载接口，运行引擎仍需启用对应组件的编译选项。当前不支持 `--generate_for_npu`。公开版本的包不压缩、不加密；导出模型和运行引擎需要使用兼容的 MNN 版本。
+
+扩展导出组件时，将运行时文件写入 `args.dst_path` 即可自动收录。外置权重、embedding 等需要直接从文件读取的数据，写出后调用 `register_file_region(args, path)` 标记；其他文件默认内嵌。包内最多包含 1024 个非空资源，目录与内嵌内容合计不超过 64 MiB。新增组件应通过统一资源接口读取文件，避免直接打开包内相对路径。
+
 ### 参数
 执行 `python llmexport.py -h` 可查看参数：
 ```
 usage: llmexport.py [-h] --path PATH [--type TYPE] [--tokenizer_path TOKENIZER_PATH] [--eagle_path EAGLE_PATH]
                     [--dflash_path DFLASH_PATH] [--lora_path LORA_PATH] [--gptq_path GPTQ_PATH]
-                    [--dst_path DST_PATH] [--verbose] [--test TEST] [--export EXPORT] [--onnx_slim]
+                    [--dst_path DST_PATH] [--dst_file FILE] [--verbose] [--test TEST] [--export EXPORT] [--onnx_slim]
                     [--quant_bit QUANT_BIT] [--quant_block QUANT_BLOCK] [--visual_quant_bit VISUAL_QUANT_BIT]
                     [--visual_quant_block VISUAL_QUANT_BLOCK] [--lm_quant_bit LM_QUANT_BIT]
                     [--lm_quant_block LM_QUANT_BLOCK] [--mnnconvert MNNCONVERT] [--ppl] [--awq] [--hqq] [--omni]
@@ -277,6 +293,7 @@ optional arguments:
   --gptq_path GPTQ_PATH
                         gptq path, default is `None` mean not apply gptq.
   --dst_path DST_PATH   export onnx/mnn model to path, default is `./model`.
+  --dst_file FILE       write an uncompressed LLM package with --export mnn.
   --verbose             Whether or not to print verbose.
   --test TEST           test model inference with query `TEST`.
   --export EXPORT       export model to an onnx/mnn model.
@@ -531,15 +548,14 @@ node llm_demo.js ~/qwen2.0_1.5b/config.json ~/qwen2.0_1.5b/prompt.txt
       - 12: FlashAttention + KV-TQ3（3-bit量化，极致压缩，推荐4B+模型）
     - 注意：TQ3/TQ4基于TurboQuant算法（WHT旋转+Lloyd-Max码本），建议在4B及以上参数模型上使用，小模型（<1B）精度损失较大
     - Metal 后端 attention_mode 说明（其他 GPU 后端暂不支持 FlashAttention，`attention_mode` 会被忽略）：
-      - FlashAttention（attention_mode / 8 >= 1）：启用 prefill 阶段的融合 Flash Attention kernel，跳过 `mTempQK` / `mTempSoftMax` 两块 O(seq²·B·H) 中间显存，长上下文场景峰值内存显著下降。当前 kernel 已支持 head_dim ∈ {64, 128, 256}、GQA group ∈ {1,2,4,8}、causal ADD-mask 输入。
+      - FlashAttention（attention_mode / 8）：**Metal 上已无作用**。Metal 按 seq 长度、设备能力与 mask 形态自动选路：prefill 在 tensor API 设备上走 `prefill_flash_attn_tc`、在 simdgroup-matrix 设备上达到 seq 下限时走 `prefill_flash_attn_sg`，两者都是融合 kernel，同样跳过 `mTempQK` / `mTempSoftMax` 两块 O(seq²·B·H) 中间显存；不满足融合条件时走三段路径并按 q 序列分片约束中间显存峰值。原先由该开关启用的 legacy `prefill_flash_attn` kernel 已删除。
       - KV Cache 量化（attention_mode % 8）：Metal 目前仅支持 int8 通道，即 `0/1/2`（TQ3/TQ4 为 CPU 专属）：
         - 0: 不量化
         - 1: 仅 Key int8 量化
         - 2: Key 和 Value 均 int8 量化
       - 常用组合：
-        - 8：FlashAttention，KV 保持 fp16（长上下文默认推荐）
-        - 10：FlashAttention + KV-INT8（进一步降低 KV 显存，短上下文 pp 会略降 5–14%）
-      - 开发者调试：环境变量 `MNN_ENABLE_FLASH_ATTN_PREFILL=1` 可强制开启 FA（无视 config），`=0` 可强制关闭 FA（用于 A/B 基准）。
+        - 8：KV 保持 fp16（长上下文默认推荐）
+        - 10：KV-INT8（进一步降低 KV 显存，短上下文 pp 会略降 5–14%；注意量化 KV 会退出融合 prefill，走三段路径）
     - 其他 GPU 后端（OpenCL / Vulkan / CUDA）目前仅遵循 attention_mode 中的默认行为，不支持 FlashAttention 切换。
   - use_mmap: 是否使用mmap方式，在内存不足时将权重写入磁盘，避免溢出，默认为false，手机上建议设成true
   - chunk: 限制每次最大处理的token数，高于此值将分块运行，以减少内存占用，eg: chunk: 128
@@ -742,6 +758,18 @@ messages.emplace_back("tool", R"({"temperature": 72, "condition": "sunny"})");
 <audio>https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen2-Audio/audio/translate_to_chinese.wav</audio>介绍一下音频里的内容
 ```
 
+#### 加载单文件和自定义资源
+
+单文件可直接传给 `llm_demo`，C++ 中使用 `Llm::createLLM("model.mpack")` 创建实例，再调用 `load()` 加载：
+
+```bash
+./llm_demo /path/to/model.mpack prompt.txt
+```
+
+如果需要从自定义容器加载，可以实现 `llm/llm.hpp` 中的 `LlmResources`，通过 `Llm::createLLM(std::shared_ptr<LlmResources>)` 创建实例。提供器按配置中的相对路径返回资源：配置、计算图和词表可以来自内存、文件或文件区间；权重和独立 embedding 使用文件或文件区间。
+
+文件区间通过 `Resource` 的 `path`、`bounded`、`offset` 和 `size` 指定。引擎在创建实例时绑定资源并持有提供器；提供器需要保证内存地址和文件内容在实例生命周期内有效。当前资源接口支持单图文本生成模型。
+
 #### 单个模型对话性能测评
 建议使用config.json, 可以自行配置运行后端、线程数、输出token数限制等选项。
 ```
@@ -835,6 +863,182 @@ options:
 ./llm_bench -m ./model/config.json -a metal -qa 2 -p 512 -n 128 -rep 5
 ```
 
+#### Token压缩
+
+编译时开启 `MNN_LLM_TOKEN_COMPRESS`（默认关闭），在模型 `config.json` 中设置：
+
+```json
+{"token_compress":64000,"reuse_kv":false,"prompt_cache":false,"kvcache_mmap":false}
+```
+
+`token_compress` 缺省或 `0` 关闭；正整数表示触发阈值和压缩后完整输入的 Token 上限，包含模板特殊 Token，
+不是压缩比例。负数、浮点数及超出整数范围的值为配置错误。未编入此功能时忽略该参数。
+
+文本和 ChatMessages 输入在模板渲染、分词后按 Token 统计特征选取完整句子，不使用问题相关性或答案。
+自动模式只压缩特殊 Token 之间最长的文本段，保留其首尾边界、其他消息和特殊 Token；
+选段保持原顺序，缺口以 `[…]` 标记。其余消息及必留句子超过预算时失败，不截断。
+未超过上限时 Token ID 不变；直接传入 Token ID、embedding 或 forward 的低级接口不受影响。
+
+当前支持纯文本请求，包括多模态模型的纯文本输入；含图像、音频或视频的请求仍走原有路径，不做压缩。
+不用于 talker。须关闭 `reuse_kv`、`prompt_cache` 和 `kvcache_mmap`，
+每次从完整请求重新压缩。这是输入压缩，不是模型原生上下文扩展。
+
+#### NeedleBench工具使用
+
+用于测试长上下文检索，支持读取完整正文或运行时构造长文本。后端、线程数和 prefill chunk 等配置读取模型的 `config.json`。
+
+编译时开启 `MNN_LLM_TOKEN_COMPRESS`（默认关闭），在仓库根目录执行：
+
+```bash
+cmake -S . -B build -DMNN_BUILD_LLM=ON -DMNN_LOW_MEMORY=ON -DMNN_LLM_TOKEN_COMPRESS=ON -DMNN_LLM_BUILD_DEMO=ON
+cmake --build build --target needlebench -j4
+```
+
+##### 快速开始
+
+推荐用测试条目和填充语料两个 JSONL，运行时拼接长文本。例如，只测第一条并压缩到不超过 64K：
+
+```bash
+build/needlebench -m MODEL/config.json -c cases.jsonl -b corpus.jsonl \
+  -o results.jsonl -ac -p 64000 -l 1
+```
+
+- `cases.jsonl`：针句、问题和正文构造参数，不需要保存每条 1M 正文。
+- `corpus.jsonl`：共享的填充语料，通过 `-b` / `--background` 指定，不要求放在 `data` 目录。
+
+这种两文件用法必须传 `--background`。只有输入已包含完整正文（`context` / `context_file`），
+或已经配置了语料路径（`corpus_file` / `data_dir`）时，才可以省略。
+
+##### needlebench参数列表
+
+```text
+./needlebench -m config.json -c cases.jsonl -o results.jsonl [options]
+
+options:
+  -m,  --model FILE       模型 config.json（必填）
+  -c,  --cases FILE       测试条目 JSONL 或数据集配置 JSON（必填）
+  -o,  --output FILE      新的结果 JSONL 路径（必填）
+  -b,  --background FILE  背景语料 JSONL，覆盖 case 中的 corpus_file
+  -p,  --max-input N      完整输入的 Token 上限，含模板（默认 64000）
+  -n,  --max-new N        最大生成 Token 数（默认 1024）
+  -l,  --limit N          只运行前 N 条（默认全部）
+  -ac, --auto-compress    使用 LLM 自动压缩路径；不指定时仅压缩正文
+  -co, --compress-only    只检查压缩，不加载模型权重或推理
+  -nc, --no-compress      不压缩，仍检查输入上限；不能与 --auto-compress 同用
+  -tr, --trace            在结果中保存压缩 Token ID 和选段信息
+  -h,  --help             显示帮助，不加载 tokenizer 或模型
+```
+
+所有参数均通过选项指定，不再接受位置参数；长短参数等价，可以混用，顺序不限。
+例如 `-m config.json -c cases.jsonl -o results.jsonl` 等价于
+`--model config.json --cases cases.jsonl --output results.jsonl`。
+
+##### 输入数据
+
+###### 运行时构造（推荐）
+
+填充语料每行是 `{"text":"一段背景文本"}`。中英文语料放在同一文件时，可加 `"corpus":"English"` 或
+`"corpus":"Chinese"` 分组，组内按文件顺序读取。逐条 case 用 `context_builder.corpus` 选择对应组，例如：
+
+```json
+{"case_id":"example","context_builder":{"corpus":"English","background_tokens":1000000,"insert_at":500000,"insert_text":"\nNeedle sentence.\n"},"suffix":"\nQuestion?","arg2":"answer"}
+```
+
+`--background` 是命令行路径，相对当前工作目录；case 里不用写语料路径。
+`cases.jsonl` 也可直接使用 [NeedleBench Single-Needle 原始针文件](https://huggingface.co/datasets/opencompass/NeedleBench/tree/main) `needles.jsonl`，
+按其 `language` 选择语料组，默认每条构造 1M、针位 50%、seed=42；这不会复现已有冻结 case 的不同针位和提示词。
+
+程序按组内语料顺序用换行拼接、分词，循环扩展到 `background_tokens`，在背景 Token 索引 `insert_at` 处插入 `insert_text`。
+背景预算不含针、问题和模板；`insert_at` 范围为 `[0, background_tokens]`，不是百分比。
+针句需要的前后换行须显式给出。可选 `order` 固定组内非空语料记录的零基索引完整排列；
+`trim_head_chars` / `trim_tail_chars` 默认 0，按 Unicode 字符裁剪背景首尾。
+
+case 也可以直接配置 `context_builder.corpus_file`，此时不用传 `--background`：
+
+```json
+{"case_id":"example","context_builder":{"corpus_file":"corpus.jsonl","background_tokens":1000000,"insert_at":500000,"insert_text":"\n针句。\n"},"suffix":"\n原问题","arg2":"答案关键词"}
+```
+
+###### 已有完整长文本
+
+这种用法不需要填充语料，也不用传 `--background`：
+
+```bash
+build/needlebench -m MODEL/config.json -c prepared.jsonl -o results.jsonl -ac -l 1
+```
+
+`prepared.jsonl` 每行给一个 case，例如：
+
+```json
+{"case_id":"example","context_file":"context.txt","suffix":"\n原问题","arg2":"答案关键词"}
+```
+
+`context_file` 是已构造好的 UTF-8 正文；也可直接用字符串字段 `context`。
+`prefix`、`suffix` 可用同名 `*_file` 读取。`case_id` 必须唯一，`arg2`、`needle` 可选，仅用于评分/保针审计。
+`context`、`context_file`、`context_builder` 必须且只能选一个，同一字段不能同时给内联值和文件。
+
+###### 数据集配置（兼容）
+
+原有数据集配置仍支持。下载后的目录包含 `needles.jsonl`、`PaulGrahamEssays.jsonl` 和 `zh_finance.jsonl`，保存一个 `bench.json`：
+
+```json
+{"data_dir":"NeedleBench","length":1000000,"depths":[10,50,90],"seed":42}
+```
+
+`data_dir` 相对 `bench.json` 所在目录；只测一种语言时可加 `"language":"English"` 或 `"language":"Chinese"`。
+`length` 是原始完整输入的 Token 上限（含针、问题和模板），程序尽量贴近该值，允许少于上限最多 8 Token。
+`depths` 是针在背景中的百分比位置，取值 `[0,100]` 且不重复；每条针在每个位置各生成一条 case。
+省略时默认 `length=1000000`、`depths=[50]`、`seed=42`，测试中英文全部针。
+背景文章按 `seed + 针记录的零基索引` 确定排列，语言筛选不改变索引；`--limit` 按生成后的请求条数计数。
+
+原始针句和问题不改写，使用 `<document>\n正文\n</document>\n\n原问题` 作为 user 消息，不添加系统提醒。
+该入口使用本工具的 `hf-single-v1` 构造协议，不等同于 OpenCompass 的完整长度/深度网格、提示词和评分；
+不同构造协议的成绩不要直接混用。
+
+HF 入口结果中的 `case` 已保存完整构造参数，逐行提取后即可按 JSONL 重放；须使用相同语料和 tokenizer。
+
+###### 路径规则
+
+输入内部的 `context_file`、`prefix_file`、`suffix_file`、`corpus_file` 和 `data_dir` 都相对输入文件所在目录。
+命令行上的路径（包括 `--background`）相对当前工作目录；绝对路径保持不变。不需要切换到输入目录再运行。
+
+##### 运行示例
+
+```bash
+# 查看帮助，不加载 tokenizer 或模型
+build/needlebench --help
+
+# 原始长文本 → 压缩到 64K → 模型回答
+build/needlebench -m MODEL/config.json -c cases.jsonl -b corpus.jsonl -o results.jsonl -ac -p 64000
+
+# 只检查前 3 条的压缩结果，不加载模型权重
+build/needlebench -m MODEL/config.json -c cases.jsonl -b corpus.jsonl -o check.jsonl -ac -co -l 3
+```
+
+`--max-input`、`--max-new`、`--limit` 均须为正整数。测试工具以 `--max-input` 为准，
+无需另设模型 `config.json` 中的 `token_compress`。
+
+结果文件须使用新路径，逐条记录 Token 数、模型输出、构造/压缩/推理耗时及进程累计峰值 RSS。
+终端逐条打印耗时，结束时汇总，例如：
+
+```text
+time(s): total=126.300 load=1.200 construct=0.800 compress=3.100 inference=120.500 prefill=117.000 decode=0.400
+```
+
+单位均为秒。汇总行的 `total` 从进入程序计至汇总输出前，包含初始化和结果写入，
+不含退出时的模型和后端资源释放；在命令前加 `/usr/bin/time -p`，可用 `real` 查看完整进程耗时。
+`load` 为模型加载耗时，
+`construct`、`compress`、`inference` 为各条累计的构造、压缩检查、推理耗时；
+自动模式下 `inference` 也包含运行时分词和压缩。`prefill`、`decode` 是推理内部耗时，不要与 `inference` 重复相加。
+只检查压缩时，`load`、`inference`、`prefill`、`decode` 为 0。
+
+自动模式使用模型实际的模板和分词压缩路径，推理前核对 Token ID 和输入上限，再把已核对的 Token 交给模型；
+不会把超长原文直接送入 prefill。`prompt` 保留原始输入，`rendered_prompt` 是压缩后的完整文本，
+`--trace` 的 `compressed_tokens` 是实际输入 Token ID。其他模式的 `token_spans` 是正文 Token 半开区间。
+
+默认关闭 thinking、使用 greedy 解码。运行错误、Token 数不一致、空输出或生成预算耗尽标为无效并停止，
+不作为普通失分。`keyword_hit` 按 `arg2` 对最终答案做精确子串匹配，不等同于官方 NeedleBench 评分。
+
 #### 多Prompt场景下KVCache选择性复用
 rollback_demo提供了多Prompt场景下自行选择复用部分kvcache的示例代码。
 ```bash
@@ -872,7 +1076,11 @@ python llmexport.py --path /path/to/Qwen2.5-0.5B-Instruct --lora_path /path/to/l
 ```bash
 python llmexport.py --path /path/to/Qwen2.5-0.5B-Instruct --lora_path /path/to/lora --lora_split --export mnn
 ```
-导出后模型文件夹内除了原始模型外，还会增加`lora.mnn`，这个就是lora模型文件。
+导出后模型文件夹内还会增加 `lora.mnn`，保留计算图，LoRA A/B 权重默认以 FP16 存储，`alpha/r` 已乘入 B。基础模型权重和其他参数精度不变。
+
+也可以同时指定 `--dst_file model.mpack`，基础模型会导出为 `model.mpack`，分离的 `lora.mpack` 保存在同一目录。适配器包内是带计算图的 `lora.mnn`，沿用单文件包的格式规则，不重复打包基座的外部权重文件。普通 `lora.mnn` 不经过包格式编码。
+
+`create_lora` 同时支持已有的 `lora.mnn` 和单文件适配器包，包格式按内容识别，不依赖后缀。目录基座的相对适配器路径相对于基座目录；单文件基座使用适配器的实际文件路径。
 
 运行时创建lora模型
   ```cpp
@@ -1177,7 +1385,7 @@ python3 npu/generate_llm_qnn.py \
 
 转换完成后，会在模型目录下生成 `qnn/` 子目录和 `config_qnn.json`（其中 `visual_model` 字段指向转换后的 QNN 视觉模型）。
 
-> **注意**: `--reuse_config_qnn_json` 用于llm/visual均使用npu推理场景,该参数对先转换llm或visual没有限制，只需在第二次转换时带上`--resue_config_qnn_json`即可。
+> **注意**: `--reuse_config_qnn_json` 用于llm/visual均使用npu推理场景,该参数对先转换llm或visual没有限制，只需在第二次转换时带上`--reuse_config_qnn_json`即可。
 
 ##### 用法三：使用自定义 input_json 转换任意模型
 

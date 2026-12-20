@@ -194,6 +194,10 @@ function(generate_mnn_podspec_from_targets)
         if(TARGET ${TGT})
             get_target_property(SRCS ${TGT} SOURCES)
             if(SRCS)
+                # The podspec does not run Metal's CMake shader generator.
+                if(TGT STREQUAL "MNNMetal" AND MNN_METAL_SHADER_DATA_CPP)
+                    list(REMOVE_ITEM SRCS "${MNN_METAL_SHADER_DATA_CPP}")
+                endif()
                 # ARM82 needs special compiler flags, collect separately
                 if("${TGT}" STREQUAL "MNN_Arm82")
                     list(APPEND ARM82_SOURCE_FILES ${SRCS})
@@ -236,6 +240,27 @@ function(generate_mnn_podspec_from_targets)
     # 转换为相对路径
     convert_to_relative_paths("${ALL_SOURCE_FILES}" "${MNN_ROOT}" ALL_SOURCE_FILES_REL)
     convert_to_relative_paths("${ARM82_SOURCE_FILES}" "${MNN_ROOT}" ARM82_SOURCE_FILES_REL)
+
+    # Match the compile definition to the sources included in this podspec.
+    set(LLM_PACKAGE_EXT_DEFINE "")
+    set(MNN_OPTIONAL_DEFINES "")
+    if(MNN_BUILD_LLM_OMNI)
+        string(APPEND MNN_OPTIONAL_DEFINES "      'MNN_BUILD_LLM_OMNI=1',\n")
+    endif()
+    if(NOT MNN_LLM_SUPPORT_SPECULATIVE_DECODING)
+        string(APPEND MNN_OPTIONAL_DEFINES "      'MNN_LLM_SUPPORT_SPECULATIVE_DECODING=0',\n")
+    endif()
+    if(MNN_SUPPORT_SUB4BIT_WEIGHT)
+        string(APPEND MNN_OPTIONAL_DEFINES "      'MNN_SUPPORT_SUB4BIT_WEIGHT=1',\n")
+    endif()
+    if(LLM_PACKAGE_EXT_SOURCE)
+        list(FIND ALL_SOURCE_FILES "${LLM_PACKAGE_EXT_SOURCE}" LLM_PACKAGE_EXT_INDEX)
+        if(NOT LLM_PACKAGE_EXT_INDEX EQUAL -1)
+            # A distributed podspec can outlive the optional source in the destination checkout.
+            file(RELATIVE_PATH LLM_PACKAGE_EXT_INCLUDE "${MNN_ROOT}/transformers/llm/engine/src" "${LLM_PACKAGE_EXT_SOURCE}")
+            set(LLM_PACKAGE_EXT_DEFINE "      'MNN_LLM_PACKAGE_EXT=__has_include(<${LLM_PACKAGE_EXT_INCLUDE}>)',\n")
+        endif()
+    endif()
 
     # 分类文件
     classify_files("${ALL_SOURCE_FILES_REL}"
@@ -359,7 +384,7 @@ ${PUBLIC_HEADERS_FORMATTED}
     ].join(' '),
     'GCC_PREPROCESSOR_DEFINITIONS' => [
       '\$(inherited)',
-      'MNN_METAL_ENABLED=1',
+${MNN_OPTIONAL_DEFINES}${LLM_PACKAGE_EXT_DEFINE}      'MNN_METAL_ENABLED=1',
       'ENABLE_ARMV82=1',
       'MNN_USE_NEON=1',
       'MNN_SUPPORT_TRANSFORMER_FUSE=1',

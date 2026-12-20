@@ -9,9 +9,11 @@
 #if MNN_METAL_ENABLED
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
+#include "MetalShaderSource.hpp"
+
 // Parameter struct shared between CPU and GPU
 // Must match the layout in MetalLinearAttention.mm
-static const char* gLinearAttnConvSilu = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnConvSilu, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -60,11 +62,8 @@ inline int qkv_offset(int b, int d, int l, constant LinearAttnParam& param) {
     return (b * param.conv_dim + d) * param.seq_len + l;
 }
 
-// Kernel 1: Depthwise Conv1D + SiLU
-// Each thread processes one (batch*channel, seq_pos) element
-// Input:  qkv [B, D, L], conv_state [B, D, conv_state_size], conv_weight [D, 1, K]
-// Output: conv_out [B, D, L]
-// Also updates conv_state in-place
+// Depthwise Conv1D + SiLU. One thread per (batch*channel, seq_pos); also
+// updates conv_state in-place.
 kernel void linear_attn_conv_silu(
     const device ftype* qkv         [[buffer(0)]],
     device ftype* conv_state        [[buffer(1)]],
@@ -88,14 +87,8 @@ kernel void linear_attn_conv_silu(
     const int b = bd / D;
     const int d = bd % D;
 
-    // Compute valid convolution for position l
-    // Padded input = [conv_state[b,d,:], qkv[b,d,:]]
-    // conv_state has css elements, qkv has L elements
-    // Total padded length = css + L
-    // Output at position l: sum over k in [0, K) of padded[l+k] * weight[k]
-    //   padded[l+k]: if (l+k) < css -> conv_state[b*D*css + d*css + (l+k)]
-    //                else -> qkv[b*D*L + d*L + (l+k - css)]
-
+    // Convolve padded = [conv_state[b,d,:], qkv[b,d,:]] at position l; the
+    // first css elements come from conv_state, the rest from qkv.
     float sum = 0.0f;
     for (int k = 0; k < K; ++k) {
         int pos = l + k;  // position in padded input
@@ -127,12 +120,8 @@ inline float conv_pad_load(const device ftype* xrow, int stride,
     return q < L ? (float)xrow[q * stride] : 0.0f;
 }
 
-// Row-of-4 form of linear_attn_conv_silu: one thread owns 4 consecutive output
-// positions of a single (batch, channel) row. The K-tap windows of those 4
-// outputs overlap, so a rolling 4-value register window needs K+3 input loads
-// and K weight loads instead of 4K of each. The conv_state left padding only
-// reaches the first css outputs of a row, so it stays out of the interior path.
-// The k-accumulation order matches the scalar kernel bit for bit.
+// Row-of-4 form: one thread owns 4 consecutive outputs of a (batch, channel)
+// row and rolls a 4-value register window across the overlapping K-taps.
 kernel void linear_attn_conv_silu_row4(
     const device ftype* qkv         [[buffer(0)]],
     device ftype* conv_state        [[buffer(1)]],
@@ -208,10 +197,8 @@ kernel void linear_attn_conv_silu_row4(
     if (l0 + 3 < L) out[3] = (ftype)conv_silu_act(s3);
 }
 
-// Decode specialization (L=1): the convolution and state update have the
-// same one-thread-per-channel ownership, so keep the old state live until the
-// convolution completes and update it before returning. This removes one
-// kernel launch plus a second qkv/state traversal per linear-attention layer.
+// Decode (L=1): fuse the convolution and state update, so one dispatch
+// replaces the generic pair without an extra qkv/state traversal.
 kernel void linear_attn_conv_silu_state_decode(
     const device ftype* qkv         [[buffer(0)]],
     device ftype* conv_state        [[buffer(1)]],
@@ -247,12 +234,8 @@ kernel void linear_attn_conv_silu_state_decode(
     conv_out[gid] = (ftype)(sum * sigmoid_val);
 }
 
-// Kernel 2: Update conv state with last (K-1) elements of padded input.
-// One thread owns a complete channel so shifting the state in-place is ordered.
-// padded input = [old_conv_state, qkv], total length = css + L
-// new conv_state = padded[L .. L+css-1] (last css elements)
-// Which maps to: if (L + i) < css -> old_state[L+i], else -> qkv[(L+i) - css]
-// Simplified: new_state[i] = padded[L + i], where padded = cat(old_state, qkv)
+// Update conv_state to the last css elements of padded = [old_state, qkv].
+// One thread per channel so the in-place shift stays ordered.
 kernel void linear_attn_conv_state_update(
     const device ftype* qkv         [[buffer(0)]],
     device ftype* conv_state        [[buffer(1)]],
@@ -327,10 +310,10 @@ kernel void linear_attn_qkvraw_save(
     pending_raw[(b * D + d) * L + t] = qkv[qkv_offset(b, d, t, param)];
 }
 
-)metal";
+)metal");
 
 
-static const char* gLinearAttnQKVPrepSG = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnQKVPrepSG, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -458,10 +441,10 @@ kernel void linear_attn_qkv_prep_sg(
         }
     }
 }
-)metal";
+)metal");
 
 
-static const char* gLinearAttnGatedDeltaRule = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnGatedDeltaRule, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -511,11 +494,8 @@ inline int token_channel_offset(int b, int t, int c, int channel, int packed,
     return (b * param.seq_len + t) * channel + c;
 }
 
-// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replicates the unfused
-// elementwise chain op-for-op — Binary ops compute in ftype (half on fp16
-// builds), Unary ops in fp32 with the MNNEXP +-87 clamp — with an ftype
-// store-rounding after every op, so the folded value is bit-identical to the
-// separate-dispatch chain output.
+// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replays the unfused
+// elementwise chain bit-identically (Binary in ftype, Unary in fp32 + MNNEXP clamp).
 inline float linear_attn_gate_fold(float a, int h, constant LinearAttnParam& p) {
     ftype x = (ftype)a + (ftype)p.gate_bias[h];       // ADD dt_bias  (Binary, half)
     x = (ftype)exp(clamp((float)x, -87.0f, 87.0f));   // EXP          (Unary, fp32)
@@ -672,12 +652,12 @@ kernel void linear_attn_gated_delta_rule(
         attn_out[output_offset(b, t, h, j, param)] = (ftype)o_t_j;
     }
 }
-)metal";
+)metal");
 
 // Non-fused simdgroup-optimized Gated Delta Rule (for prefill, reads pre-arranged Q/K/V)
 // Each simdgroup (32 threads) handles one (batch, head, j) element
 // State layout: [B, H, d_v, d_k] for coalesced simd access
-static const char* gLinearAttnGatedDeltaRuleSG = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnGatedDeltaRuleSG, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -731,11 +711,8 @@ inline int token_channel_offset(int b, int t, int c, int channel, int packed,
     return (b * param.seq_len + t) * channel + c;
 }
 
-// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replicates the unfused
-// elementwise chain op-for-op — Binary ops compute in ftype (half on fp16
-// builds), Unary ops in fp32 with the MNNEXP +-87 clamp — with an ftype
-// store-rounding after every op, so the folded value is bit-identical to the
-// separate-dispatch chain output.
+// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replays the unfused
+// elementwise chain bit-identically (Binary in ftype, Unary in fp32 + MNNEXP clamp).
 inline float linear_attn_gate_fold(float a, int h, constant LinearAttnParam& p) {
     ftype x = (ftype)a + (ftype)p.gate_bias[h];       // ADD dt_bias  (Binary, half)
     x = (ftype)exp(clamp((float)x, -87.0f, 87.0f));   // EXP          (Unary, fp32)
@@ -1183,10 +1160,10 @@ kernel void linear_attn_verify_fused_sg(
     }
 }
 
-)metal";
+)metal");
 
 
-static const char* gLinearAttnFusedSG = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnFusedSG, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -1236,11 +1213,8 @@ inline int token_channel_offset(int b, int t, int c, int channel, int packed,
     return (b * param.seq_len + t) * channel + c;
 }
 
-// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replicates the unfused
-// elementwise chain op-for-op — Binary ops compute in ftype (half on fp16
-// builds), Unary ops in fp32 with the MNNEXP +-87 clamp — with an ftype
-// store-rounding after every op, so the folded value is bit-identical to the
-// separate-dispatch chain output.
+// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replays the unfused
+// elementwise chain bit-identically (Binary in ftype, Unary in fp32 + MNNEXP clamp).
 inline float linear_attn_gate_fold(float a, int h, constant LinearAttnParam& p) {
     ftype x = (ftype)a + (ftype)p.gate_bias[h];       // ADD dt_bias  (Binary, half)
     x = (ftype)exp(clamp((float)x, -87.0f, 87.0f));   // EXP          (Unary, fp32)
@@ -1393,9 +1367,9 @@ kernel void linear_attn_fused_sg(
         if (i < d_k) state[i] = (ftype)st_reg[ii];
     }
 }
-)metal";
+)metal");
 
-static const char* gLinearAttnShortConv = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnShortConv, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -1531,10 +1505,10 @@ kernel void linear_attn_short_conv_output(
     float conv_value = (float)conv_out[(b * H + h) * L + l];
     attn_out[output_offset(b, l, h, param)] = (ftype)(c_value * conv_value);
 }
-)metal";
+)metal");
 
 
-static const char* gLinearAttnFusedSGAlign = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnFusedSGAlign, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -1584,11 +1558,8 @@ inline int token_channel_offset(int b, int t, int c, int channel, int packed,
     return (b * param.seq_len + t) * channel + c;
 }
 
-// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replicates the unfused
-// elementwise chain op-for-op — Binary ops compute in ftype (half on fp16
-// builds), Unary ops in fp32 with the MNNEXP +-87 clamp — with an ftype
-// store-rounding after every op, so the folded value is bit-identical to the
-// separate-dispatch chain output.
+// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replays the unfused
+// elementwise chain bit-identically (Binary in ftype, Unary in fp32 + MNNEXP clamp).
 inline float linear_attn_gate_fold(float a, int h, constant LinearAttnParam& p) {
     ftype x = (ftype)a + (ftype)p.gate_bias[h];       // ADD dt_bias  (Binary, half)
     x = (ftype)exp(clamp((float)x, -87.0f, 87.0f));   // EXP          (Unary, fp32)
@@ -1789,10 +1760,10 @@ kernel void linear_attn_fused_sg_align(
 #endif
     }
 }
-)metal";
+)metal");
 
 
-static const char* gLinearAttnFusedSGTG = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnFusedSGTG, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -1842,11 +1813,8 @@ inline int token_channel_offset(int b, int t, int c, int channel, int packed,
     return (b * param.seq_len + t) * channel + c;
 }
 
-// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replicates the unfused
-// elementwise chain op-for-op — Binary ops compute in ftype (half on fp16
-// builds), Unary ops in fp32 with the MNNEXP +-87 clamp — with an ftype
-// store-rounding after every op, so the folded value is bit-identical to the
-// separate-dispatch chain output.
+// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replays the unfused
+// elementwise chain bit-identically (Binary in ftype, Unary in fp32 + MNNEXP clamp).
 inline float linear_attn_gate_fold(float a, int h, constant LinearAttnParam& p) {
     ftype x = (ftype)a + (ftype)p.gate_bias[h];       // ADD dt_bias  (Binary, half)
     x = (ftype)exp(clamp((float)x, -87.0f, 87.0f));   // EXP          (Unary, fp32)
@@ -1957,9 +1925,8 @@ kernel void linear_attn_fused_sg_tg(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // ─── L2 norm + q_scale done ONCE by SG 0 on shared Q/K. ────────
-        // Other SGs wait on the trailing barrier. This trades some SG
-        // idle for eliminating the per-SG redundant reduction of the
-        // baseline kernel; net win because HEAD_K_DIM reduction is small.
+        // Other SGs wait on the trailing barrier: the HEAD_K_DIM reduction is
+        // small enough that their idle time costs less than running it per SG.
         if (sgitg == 0) {
             if (use_l2norm) {
                 const float eps = 1e-6f;
@@ -2040,8 +2007,8 @@ kernel void linear_attn_fused_sg_tg(
         }
 
         // Keep all SGs in lockstep through the shared-Q/K phase before the
-        // compiler schedules state writeback. Although decode has no next
-        // timestep, removing this barrier regresses the kernel on Apple GPUs.
+        // compiler schedules state writeback. Required even though decode has no
+        // next timestep: dropping it costs more than the barrier does.
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -2055,9 +2022,9 @@ kernel void linear_attn_fused_sg_tg(
 #endif
     }
 }
-)metal";
+)metal");
 
-static const char* gLinearAttnFusedChunkSG = R"metal(
+static inline MNN_METAL_SHADER(gLinearAttnFusedChunkSG, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -2107,11 +2074,8 @@ inline int token_channel_offset(int b, int t, int c, int channel, int packed,
     return (b * param.seq_len + t) * channel + c;
 }
 
-// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replicates the unfused
-// elementwise chain op-for-op — Binary ops compute in ftype (half on fp16
-// builds), Unary ops in fp32 with the MNNEXP +-87 clamp — with an ftype
-// store-rounding after every op, so the folded value is bit-identical to the
-// separate-dispatch chain output.
+// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replays the unfused
+// elementwise chain bit-identically (Binary in ftype, Unary in fp32 + MNNEXP clamp).
 inline float linear_attn_gate_fold(float a, int h, constant LinearAttnParam& p) {
     ftype x = (ftype)a + (ftype)p.gate_bias[h];       // ADD dt_bias  (Binary, half)
     x = (ftype)exp(clamp((float)x, -87.0f, 87.0f));   // EXP          (Unary, fp32)
@@ -2284,11 +2248,8 @@ kernel void linear_attn_fused_chunk_sg(
                 attn_out[output_offset_v2(b, t0 + dt, h, j, param)] = (ftype)o_t_j;
             }
         }
-        // No trailing barrier needed: the next iteration's loads only touch
-        // sh_q/sh_k/sh_v/sh_g/sh_beta which have been fully consumed here,
-        // and the load loop starts with an implicit "any thread may write".
-        // But we must ensure no stray thread proceeds to the next load before
-        // others finish their reads of the current chunk's sh_* data.
+        // Ensure every thread finished reading sh_q/sh_k/... of this chunk
+        // before the next iteration overwrites them (no trailing barrier needed).
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -2298,26 +2259,14 @@ kernel void linear_attn_fused_chunk_sg(
         if (i < d_k) state_gm[i] = (ftype)s_reg[ii];
     }
 }
-)metal";
+)metal");
 
 
-// Chunk-64 Gated Delta Rule prefill without sequence-sized temporary tensors.
-//
-// The first kernel prepares the two state-independent chunk matrices in
-// parallel. The original V values are copied to the not-yet-produced output,
-// then conv_out's V region is reused in place:
-//
-//   V[:, 0:64]   <- T = (I - A)^-1,
-//                     A = -strict_lower((K * beta) K^T * decay)
-//   V[:, 64:128] <- P =  lower_inclusive(Q K^T * decay)
-//
-// The recurrent kernel owns a 32-column state slice, walks chunks in order,
-// computes v_new = T @ (v*beta - (k*beta*exp(gc))@S) in threadgroup
-// memory, then computes output and updates S. Consequently the path retains
-// the chunk-parallel dependency reduction without allocating Q/K/V/U/W/P
-// scratch tensors. The output buffer only contains transient V values until
-// each corresponding final output slice is written.
-static const char* gLinearAttnChunk64Inplace = R"metal(
+// Chunk-64 Gated Delta Rule prefill without sequence-sized scratch. A prep
+// kernel builds the two state-independent chunk matrices (T = (I-A)^-1 and
+// P reused in conv_out's V region). The recurrent kernel owns a 32-column
+// state slice and walks chunks in order.
+static inline MNN_METAL_SHADER(gLinearAttnChunk64Inplace, R"metal(
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -2370,11 +2319,8 @@ inline int ck_token_channel_offset(int b, int t, int c, int channel, int packed,
     return (b * param.seq_len + t) * channel + c;
 }
 
-// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replicates the unfused
-// elementwise chain op-for-op — Binary ops compute in ftype (half on fp16
-// builds), Unary ops in fp32 with the MNNEXP +-87 clamp — with an ftype
-// store-rounding after every op, so the folded value is bit-identical to the
-// separate-dispatch chain output.
+// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replays the unfused
+// elementwise chain bit-identically (Binary in ftype, Unary in fp32 + MNNEXP clamp).
 inline float linear_attn_gate_fold(float a, int h, constant LinearAttnParam& p) {
     ftype x = (ftype)a + (ftype)p.gate_bias[h];       // ADD dt_bias  (Binary, half)
     x = (ftype)exp(clamp((float)x, -87.0f, 87.0f));   // EXP          (Unary, fp32)
@@ -2410,10 +2356,8 @@ inline int ck_output_offset(int b, int t, int h, int d, constant LinearAttnParam
 #error "the blocked inversion requires CK_CHUNK / 16 == CK_NSG"
 #endif
 
-// Per-token scalars shared between the chunk-parallel prep kernel and the
-// chunk-serial scan kernel: [B*H][4][chunks * CK_CHUNK], planes in order
-// {gate cumsum, beta, q inverse norm, k inverse norm}.  The padded lanes of the
-// tail chunk hold live cumsum values, so the plane stride is the padded length.
+// Per-token scalars shared between prep and scan kernels, laid out as
+// [B*H][4][chunks * CK_CHUNK]: gate cumsum, beta, 1/|q|, 1/|k|.
 #define CK_STAT_GC   0
 #define CK_STAT_BETA 1
 #define CK_STAT_QINV 2
@@ -2425,6 +2369,21 @@ inline int ck_output_offset(int b, int t, int h, int d, constant LinearAttnParam
 // B is supplied as K rows of N values.
 #define CK_DESC_TF matmul2d_descriptor(16, CK_W, 16, false, false, true, \
                                        matmul2d_descriptor::mode::multiply_accumulate)
+
+static inline ushort ck_col(ushort j) {
+#ifdef MNN_METAL_COOP_PRE_G17
+    return (j & 1) + (j >> 1) * 8;
+#else
+    return j;
+#endif
+}
+static inline ushort ck_acc_index(ushort i) {
+#ifdef MNN_METAL_COOP_PRE_G17
+    return (i & ~12) | ((i & 4) << 1) | ((i & 8) >> 1);
+#else
+    return i;
+#endif
+}
 
 // Grid: (ceil(L / 64), B * H), 4 simdgroups per threadgroup.
 kernel void linear_attn_chunk64_prep_inplace(
@@ -2496,10 +2455,8 @@ kernel void linear_attn_chunk64_prep_inplace(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Parallel inclusive prefix sum (Hillis-Steele) over gcTg[0..CK_CHUNK-1].
-    // All threads cooperate in log2(CK_CHUNK) steps; each step reads into a
-    // register before the barrier, writes after, so no thread observes a
-    // same-step overwrite. Replaces a single-thread CK_CHUNK-step serial chain.
+    // Hillis-Steele inclusive prefix sum over gcTg[0..CK_CHUNK-1]; a per-step
+    // register-read + barrier + write avoids same-step overwrites.
     for (uint d = 1; d < CK_CHUNK; d <<= 1) {
         float val = 0.0f;
         if (tid < CK_CHUNK && tid >= d) {
@@ -2551,7 +2508,11 @@ kernel void linear_attn_chunk64_prep_inplace(
 
     const ushort qid = tiisg >> 2;
     const ushort fm = (qid & 4) | ((tiisg >> 1) & 3);
+#ifdef MNN_METAL_COOP_PRE_G17
+    const ushort fn = ((tiisg >> 3) & 1) * 4 + (tiisg & 1) * 2;
+#else
     const ushort fn = ((qid & 2) | (tiisg & 1)) * 4;
+#endif
     matmul2d<CK_DESC_TT, metal::execution_simdgroup> mm;
 
     // A = -strict_lower((K * beta) @ K^T * exp(gc_m - gc_n)).
@@ -2561,16 +2522,25 @@ kernel void linear_attn_chunk64_prep_inplace(
         for (int kt = 0; kt < CK_DK_TILES; ++kt) {
             auto ctA = mm.get_left_input_cooperative_tensor<ftype, ftype, float>();
             auto ctB = mm.get_right_input_cooperative_tensor<ftype, ftype, float>();
-            auto ctC = mm.get_destination_cooperative_tensor<decltype(ctA), decltype(ctB), float>();
+            auto ctC = mm.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ctA)>, metal::remove_addrspace_t<decltype(ctB)>, float>();
             for (ushort g = 0; g < 2; ++g) {
                 int m = int(sgitg) * 16 + int(fm) + int(g) * 8;
                 int token = c0 + m;
                 for (ushort j = 0; j < 4; ++j) {
-                    int d = kt * 16 + int(fn) + int(j);
+                    int d = kt * 16 + int(fn) + ck_col(j);
                     float kv = token < L ? float(convBase[(param.key_dim + kHead * CK_DK + d) * L + token]) : 0.0f;
                     ctA[g * 4 + j] = ftype(kv * kInvTg[m] * betaTg[m]);
                 }
             }
+#ifdef MNN_METAL_COOP_PRE_G17
+            for (ushort i = 0; i < 16; ++i) {
+                int n = nt * 32 + fn + (i & 1) + ((i >> 1) & 3) * 8;
+                int token = c0 + n;
+                int d = kt * 16 + fm + (i >> 3) * 8;
+                float kv = token < L ? float(convBase[(param.key_dim + kHead * CK_DK + d) * L + token]) : 0.0f;
+                ctB[i] = ftype(kv * kInvTg[n]);
+            }
+#else
             for (ushort g = 0; g < 4; ++g) {
                 int n = nt * 32 + int(fm) + (int(g) & 1) * 8 + (int(g) >> 1) * 16;
                 int token = c0 + n;
@@ -2580,35 +2550,27 @@ kernel void linear_attn_chunk64_prep_inplace(
                     ctB[g * 4 + j] = ftype(kv * kInvTg[n]);
                 }
             }
-            for (int i = 0; i < 16; ++i) ctC[i] = acc[i];
+#endif
+            for (int i = 0; i < 16; ++i) ctC[ck_acc_index(i)] = acc[i];
             mm.run(ctA, ctB, ctC);
-            for (int i = 0; i < 16; ++i) acc[i] = ctC[i];
+            for (int i = 0; i < 16; ++i) acc[i] = ctC[ck_acc_index(i)];
         }
         for (ushort i = 0; i < 16; ++i) {
             int m = int(sgitg) * 16 + int(fm) + ((int(i) >> 2) & 1) * 8;
-            int n = nt * 32 + int(fn) + (int(i) & 3) + (int(i) >> 3) * 16;
+            int n = nt * 32 + int(fn) + ck_col(i & 3) + (int(i) >> 3) * 16;
             float av = m > n ? -acc[i] * exp(gcTg[m] - gcTg[n]) : 0.0f;
             aTg[m * CK_CHUNK + n] = av;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Forward substitution produces T in place, by inverting M = I - A. A
-    // row-serial substitution would publish one row per barrier pair, so a
-    // 64-token chunk would spend 126 barriers guarding a few MACs each and be
-    // latency-bound rather than throughput-bound. Here the four
-    // unit-lower-triangular diagonal blocks invert independently inside a
-    // single simdgroup, which is lockstep and so needs no threadgroup barrier,
-    // and the off-diagonal blocks follow from
-    //   X_ij = X_ii * sum_{k=j..i-1} A_ik X_kj,
-    // costing two barriers per block row: 7 in total. The result carries an
-    // explicit unit diagonal in aTg.
+    // Blockwise forward substitution for T = (I - A)^-1: diagonal blocks
+    // invert lockstep inside one simdgroup; off-diagonal blocks follow from
+    // X_ij = X_ii * sum_{k=j..i-1} A_ik X_kj at two barriers per block row.
     threadgroup float fsTmp[CK_NSG][CK_FS_BLK][CK_FS_BLK];
     {
-        // Simdgroup `sgitg` owns diagonal block (sgitg, sgitg) and lane `c` owns
-        // column c of it, so the column never leaves registers and the aTg reads
-        // are simdgroup-uniform broadcasts. Lanes >= CK_FS_BLK fall out via the
-        // r == c test and are dropped at the write.
+        // Simdgroup sgitg owns diagonal block (sgitg, sgitg); lane c owns its
+        // column c, so aTg reads become simdgroup-uniform broadcasts.
         const int d0 = int(sgitg) * CK_FS_BLK;
         const int c = int(tiisg);
         float xcol[CK_FS_BLK];
@@ -2685,16 +2647,25 @@ kernel void linear_attn_chunk64_prep_inplace(
         for (int kt = 0; kt < CK_DK_TILES; ++kt) {
             auto ctA = mm.get_left_input_cooperative_tensor<ftype, ftype, float>();
             auto ctB = mm.get_right_input_cooperative_tensor<ftype, ftype, float>();
-            auto ctC = mm.get_destination_cooperative_tensor<decltype(ctA), decltype(ctB), float>();
+            auto ctC = mm.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ctA)>, metal::remove_addrspace_t<decltype(ctB)>, float>();
             for (ushort g = 0; g < 2; ++g) {
                 int m = int(sgitg) * 16 + int(fm) + int(g) * 8;
                 int token = c0 + m;
                 for (ushort j = 0; j < 4; ++j) {
-                    int d = kt * 16 + int(fn) + int(j);
+                    int d = kt * 16 + int(fn) + ck_col(j);
                     float qv = token < L ? float(convBase[(kHead * CK_DK + d) * L + token]) : 0.0f;
                     ctA[g * 4 + j] = ftype(qv * qInvTg[m]);
                 }
             }
+#ifdef MNN_METAL_COOP_PRE_G17
+            for (ushort i = 0; i < 16; ++i) {
+                int n = nt * 32 + fn + (i & 1) + ((i >> 1) & 3) * 8;
+                int token = c0 + n;
+                int d = kt * 16 + fm + (i >> 3) * 8;
+                float kv = token < L ? float(convBase[(param.key_dim + kHead * CK_DK + d) * L + token]) : 0.0f;
+                ctB[i] = ftype(kv * kInvTg[n]);
+            }
+#else
             for (ushort g = 0; g < 4; ++g) {
                 int n = nt * 32 + int(fm) + (int(g) & 1) * 8 + (int(g) >> 1) * 16;
                 int token = c0 + n;
@@ -2704,13 +2675,14 @@ kernel void linear_attn_chunk64_prep_inplace(
                     ctB[g * 4 + j] = ftype(kv * kInvTg[n]);
                 }
             }
-            for (int i = 0; i < 16; ++i) ctC[i] = acc[i];
+#endif
+            for (int i = 0; i < 16; ++i) ctC[ck_acc_index(i)] = acc[i];
             mm.run(ctA, ctB, ctC);
-            for (int i = 0; i < 16; ++i) acc[i] = ctC[i];
+            for (int i = 0; i < 16; ++i) acc[i] = ctC[ck_acc_index(i)];
         }
         for (ushort i = 0; i < 16; ++i) {
             int m = int(sgitg) * 16 + int(fm) + ((int(i) >> 2) & 1) * 8;
-            int n = nt * 32 + int(fn) + (int(i) & 3) + (int(i) >> 3) * 16;
+            int n = nt * 32 + int(fn) + ck_col(i & 3) + (int(i) >> 3) * 16;
             float pv = m >= n ? acc[i] * exp(gcTg[m] - gcTg[n]) : 0.0f;
             if (c0 + m < L) {
                 scratchBase[(CK_P_CHANNEL + n) * L + c0 + m] = ftype(pv);
@@ -2757,12 +2729,16 @@ kernel void linear_attn_chunk64_recurrent_inplace(
 
     const ushort qid = tiisg >> 2;
     const ushort fm = (qid & 4) | ((tiisg >> 1) & 3);
+#ifdef MNN_METAL_COOP_PRE_G17
+    const ushort fn = ((tiisg >> 3) & 1) * 4 + (tiisg & 1) * 2;
+#else
     const ushort fn = ((qid & 2) | (tiisg & 1)) * 4;
+#endif
 
     for (int kt = int(sgitg); kt < CK_DK_TILES; kt += CK_NSG) {
         for (ushort i = 0; i < 16; ++i) {
             int dk = kt * 16 + int(fm) + ((int(i) >> 2) & 1) * 8;
-            int n = int(fn) + (int(i) & 3) + (int(i) >> 3) * 16;
+            int n = int(fn) + ck_col(i & 3) + (int(i) >> 3) * 16;
             stateTg[kt][tiisg][i] = float(recurrent_state[(long)(bh * CK_DV + n0 + n) * CK_DK + dk]);
         }
     }
@@ -2773,11 +2749,9 @@ kernel void linear_attn_chunk64_recurrent_inplace(
     for (int c = 0; c < chunks; ++c) {
         const int c0 = c * CK_CHUNK;
 
-        // Per-token scalars come from the chunk-parallel prep kernel: it already
-        // folds gate/beta, prefix-sums the gate, and computes the l2 inverse
-        // norms.  Recomputing them here cost a 12-barrier prefix sum plus an
-        // uncoalesced stride-L re-read of Q and K, once per chunk in each of the
-        // CK_W-block threadgroups that share this (b, h).
+        // Per-token scalars already come folded and prefix-summed from the
+        // prep kernel; recomputing them would cost extra barriers plus a
+        // stride-L re-read of Q/K per chunk.
         if (tid < CK_CHUNK) {
             const int slot = c0 + int(tid);
             gcTg[tid]   = statBase[CK_STAT_GC   * statStride + slot];
@@ -2794,28 +2768,28 @@ kernel void linear_attn_chunk64_recurrent_inplace(
             for (int kt = 0; kt < CK_DK_TILES; ++kt) {
                 auto ctA = mm.get_left_input_cooperative_tensor<ftype, float, float>();
                 auto ctB = mm.get_right_input_cooperative_tensor<ftype, float, float>();
-                auto ctC = mm.get_destination_cooperative_tensor<decltype(ctA), decltype(ctB), float>();
+                auto ctC = mm.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ctA)>, metal::remove_addrspace_t<decltype(ctB)>, float>();
                 for (ushort g = 0; g < 2; ++g) {
                     int m = int(sgitg) * 16 + int(fm) + int(g) * 8;
                     int token = c0 + m;
                     float scale = betaTg[m] * exp(gcTg[m]) * kInvTg[m];
                     for (ushort j = 0; j < 4; ++j) {
-                        int d = kt * 16 + int(fn) + int(j);
+                        int d = kt * 16 + int(fn) + ck_col(j);
                         float kv = token < L ? float(convBase[(param.key_dim + kHead * CK_DK + d) * L + token]) : 0.0f;
                         ctA[g * 4 + j] = ftype(kv * scale);
                     }
                 }
                 for (ushort i = 0; i < 16; ++i) {
-                    ctB[i] = stateTg[kt][tiisg][i];
-                    ctC[i] = acc[i];
+                    ctB[ck_acc_index(i)] = stateTg[kt][tiisg][i];
+                    ctC[ck_acc_index(i)] = acc[i];
                 }
                 mm.run(ctA, ctB, ctC);
-                for (int i = 0; i < 16; ++i) acc[i] = ctC[i];
+                for (int i = 0; i < 16; ++i) acc[i] = ctC[ck_acc_index(i)];
             }
             for (ushort i = 0; i < 16; ++i) {
                 int m = int(sgitg) * 16 + int(fm) + ((int(i) >> 2) & 1) * 8;
                 int token = c0 + m;
-                int n = int(fn) + (int(i) & 3) + (int(i) >> 3) * 16;
+                int n = int(fn) + ck_col(i & 3) + (int(i) >> 3) * 16;
                 float vv = token < L ? float(attn_out[ck_output_offset(b, token, h, n0 + n, param)]) : 0.0f;
                 vnTg[m][n] = vv * betaTg[m] - acc[i];
             }
@@ -2830,11 +2804,11 @@ kernel void linear_attn_chunk64_recurrent_inplace(
         for (int kt = 0; kt < CK_NT; ++kt) {
             auto ctA = mm.get_left_input_cooperative_tensor<ftype, float, float>();
             auto ctB = mm.get_right_input_cooperative_tensor<ftype, float, float>();
-            auto ctC = mm.get_destination_cooperative_tensor<decltype(ctA), decltype(ctB), float>();
+            auto ctC = mm.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ctA)>, metal::remove_addrspace_t<decltype(ctB)>, float>();
             for (ushort g = 0; g < 2; ++g) {
                 int m = int(sgitg) * 16 + int(fm) + int(g) * 8;
                 for (ushort j = 0; j < 4; ++j) {
-                    int tokenK = kt * 16 + int(fn) + int(j);
+                    int tokenK = kt * 16 + int(fn) + ck_col(j);
                     ctA[g * 4 + j] = c0 + m < L
                         ? scratchBase[(CK_A_CHANNEL + tokenK) * L + c0 + m]
                         : ftype(0);
@@ -2842,17 +2816,17 @@ kernel void linear_attn_chunk64_recurrent_inplace(
             }
             for (ushort i = 0; i < 16; ++i) {
                 int tokenK = kt * 16 + int(fm) + ((int(i) >> 2) & 1) * 8;
-                int n = int(fn) + (int(i) & 3) + (int(i) >> 3) * 16;
-                ctB[i] = vnTg[tokenK][n];
-                ctC[i] = vnewAcc[i];
+                int n = int(fn) + ck_col(i & 3) + (int(i) >> 3) * 16;
+                ctB[ck_acc_index(i)] = vnTg[tokenK][n];
+                ctC[ck_acc_index(i)] = vnewAcc[i];
             }
             mm.run(ctA, ctB, ctC);
-            for (int i = 0; i < 16; ++i) vnewAcc[i] = ctC[i];
+            for (int i = 0; i < 16; ++i) vnewAcc[i] = ctC[ck_acc_index(i)];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (ushort i = 0; i < 16; ++i) {
             int m = int(sgitg) * 16 + int(fm) + ((int(i) >> 2) & 1) * 8;
-            int n = int(fn) + (int(i) & 3) + (int(i) >> 3) * 16;
+            int n = int(fn) + ck_col(i & 3) + (int(i) >> 3) * 16;
             vnTg[m][n] = vnewAcc[i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2863,32 +2837,32 @@ kernel void linear_attn_chunk64_recurrent_inplace(
         for (int kt = 0; kt < CK_DK_TILES; ++kt) {
             auto ctA = mm.get_left_input_cooperative_tensor<ftype, float, float>();
             auto ctB = mm.get_right_input_cooperative_tensor<ftype, float, float>();
-            auto ctC = mm.get_destination_cooperative_tensor<decltype(ctA), decltype(ctB), float>();
+            auto ctC = mm.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ctA)>, metal::remove_addrspace_t<decltype(ctB)>, float>();
             for (ushort g = 0; g < 2; ++g) {
                 int m = int(sgitg) * 16 + int(fm) + int(g) * 8;
                 int token = c0 + m;
                 float scale = exp(gcTg[m]) * qInvTg[m];
                 for (ushort j = 0; j < 4; ++j) {
-                    int d = kt * 16 + int(fn) + int(j);
+                    int d = kt * 16 + int(fn) + ck_col(j);
                     float qv = token < L ? float(convBase[(kHead * CK_DK + d) * L + token]) : 0.0f;
                     ctA[g * 4 + j] = ftype(qv * scale);
                 }
             }
             for (ushort i = 0; i < 16; ++i) {
-                ctB[i] = stateTg[kt][tiisg][i];
-                ctC[i] = outAcc[i];
+                ctB[ck_acc_index(i)] = stateTg[kt][tiisg][i];
+                ctC[ck_acc_index(i)] = outAcc[i];
             }
             mm.run(ctA, ctB, ctC);
-            for (int i = 0; i < 16; ++i) outAcc[i] = ctC[i];
+            for (int i = 0; i < 16; ++i) outAcc[i] = ctC[ck_acc_index(i)];
         }
         for (int kt = 0; kt < CK_NT; ++kt) {
             auto ctA = mm.get_left_input_cooperative_tensor<ftype, float, float>();
             auto ctB = mm.get_right_input_cooperative_tensor<ftype, float, float>();
-            auto ctC = mm.get_destination_cooperative_tensor<decltype(ctA), decltype(ctB), float>();
+            auto ctC = mm.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ctA)>, metal::remove_addrspace_t<decltype(ctB)>, float>();
             for (ushort g = 0; g < 2; ++g) {
                 int m = int(sgitg) * 16 + int(fm) + int(g) * 8;
                 for (ushort j = 0; j < 4; ++j) {
-                    int tokenK = kt * 16 + int(fn) + int(j);
+                    int tokenK = kt * 16 + int(fn) + ck_col(j);
                     ctA[g * 4 + j] = c0 + m < L
                         ? scratchBase[(CK_P_CHANNEL + tokenK) * L + c0 + m]
                         : ftype(0);
@@ -2896,19 +2870,19 @@ kernel void linear_attn_chunk64_recurrent_inplace(
             }
             for (ushort i = 0; i < 16; ++i) {
                 int tokenK = kt * 16 + int(fm) + ((int(i) >> 2) & 1) * 8;
-                int n = int(fn) + (int(i) & 3) + (int(i) >> 3) * 16;
-                ctB[i] = vnTg[tokenK][n];
-                ctC[i] = outAcc[i];
+                int n = int(fn) + ck_col(i & 3) + (int(i) >> 3) * 16;
+                ctB[ck_acc_index(i)] = vnTg[tokenK][n];
+                ctC[ck_acc_index(i)] = outAcc[i];
             }
             mm.run(ctA, ctB, ctC);
-            for (int i = 0; i < 16; ++i) outAcc[i] = ctC[i];
+            for (int i = 0; i < 16; ++i) outAcc[i] = ctC[ck_acc_index(i)];
         }
 
         for (ushort i = 0; i < 16; ++i) {
             int m = int(sgitg) * 16 + int(fm) + ((int(i) >> 2) & 1) * 8;
             int token = c0 + m;
             if (token >= L) continue;
-            int n = int(fn) + (int(i) & 3) + (int(i) >> 3) * 16;
+            int n = int(fn) + ck_col(i & 3) + (int(i) >> 3) * 16;
             attn_out[ck_output_offset(b, token, h, n0 + n, param)] = ftype(outAcc[i]);
         }
 
@@ -2920,9 +2894,9 @@ kernel void linear_attn_chunk64_recurrent_inplace(
             for (int kt = 0; kt < CK_NT; ++kt) {
                 auto ctA = mm.get_left_input_cooperative_tensor<ftype, float, float>();
                 auto ctB = mm.get_right_input_cooperative_tensor<ftype, float, float>();
-                auto ctC = mm.get_destination_cooperative_tensor<decltype(ctA), decltype(ctB), float>();
+                auto ctC = mm.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ctA)>, metal::remove_addrspace_t<decltype(ctB)>, float>();
                 for (ushort i = 0; i < 8; ++i) {
-                    int tokenK = kt * 16 + int(fn) + (int(i) & 3);
+                    int tokenK = kt * 16 + int(fn) + ck_col(i & 3);
                     int token = c0 + tokenK;
                     int dk = mt * 16 + int(fm) + (int(i) >> 2) * 8;
                     float kv = token < L ? float(convBase[(param.key_dim + kHead * CK_DK + dk) * L + token]) : 0.0f;
@@ -2930,12 +2904,12 @@ kernel void linear_attn_chunk64_recurrent_inplace(
                 }
                 for (ushort i = 0; i < 16; ++i) {
                     int tokenK = kt * 16 + int(fm) + ((int(i) >> 2) & 1) * 8;
-                    int n = int(fn) + (int(i) & 3) + (int(i) >> 3) * 16;
-                    ctB[i] = vnTg[tokenK][n];
-                    ctC[i] = acc[i];
+                    int n = int(fn) + ck_col(i & 3) + (int(i) >> 3) * 16;
+                    ctB[ck_acc_index(i)] = vnTg[tokenK][n];
+                    ctC[ck_acc_index(i)] = acc[i];
                 }
                 mm.run(ctA, ctB, ctC);
-                for (int i = 0; i < 16; ++i) acc[i] = ctC[i];
+                for (int i = 0; i < 16; ++i) acc[i] = ctC[ck_acc_index(i)];
             }
             for (ushort i = 0; i < 16; ++i) {
                 stateTg[mt][tiisg][i] = totalDecay * stateTg[mt][tiisg][i] + acc[i];
@@ -2947,22 +2921,16 @@ kernel void linear_attn_chunk64_recurrent_inplace(
     for (int kt = int(sgitg); kt < CK_DK_TILES; kt += CK_NSG) {
         for (ushort i = 0; i < 16; ++i) {
             int dk = kt * 16 + int(fm) + ((int(i) >> 2) & 1) * 8;
-            int n = int(fn) + (int(i) & 3) + (int(i) >> 3) * 16;
+            int n = int(fn) + ck_col(i & 3) + (int(i) >> 3) * 16;
             recurrent_state[(long)(bh * CK_DV + n0 + n) * CK_DK + dk] = ftype(stateTg[kt][tiisg][i]);
         }
     }
 }
-)metal";
+)metal");
 
 // simdgroup_matrix (8x8 fp32 MMA) port of linear_attn_flash_chunk for devices
-// without the Metal tensor API (M4-class Macs, iPhone A-series). Replaces the
-// per-timestep scalar fused_chunk_sg path for long prefill: the chunked
-// gated-delta-rule formulation turns the sequential recurrence into a handful
-// of 16x{16,DV_BLOCK}xHEAD_K_DIM matmuls per chunk, which map directly onto
-// simdgroup_float8x8 tiles. Algorithm, buffers and barriers mirror
-// linear_attn_flash_chunk step-for-step; only the three tensor-API matmul
-// blocks (steps 4, 7, 9, 12) are re-expressed as 8x8 MMA loops.
-static const char* gLinearAttnFlashChunkSGMM = R"metal(
+// without the tensor API. Steps match; matmul blocks become 8x8 MMA loops.
+static inline MNN_METAL_SHADER(gLinearAttnFlashChunkSGMM, R"metal(
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -3013,11 +2981,8 @@ inline int token_channel_offset(int b, int t, int c, int channel, int packed,
     return (b * param.seq_len + t) * channel + c;
 }
 
-// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replicates the unfused
-// elementwise chain op-for-op — Binary ops compute in ftype (half on fp16
-// builds), Unary ops in fp32 with the MNNEXP +-87 clamp — with an ftype
-// store-rounding after every op, so the folded value is bit-identical to the
-// separate-dispatch chain output.
+// gate/beta chain fold (bit 2 of gate_c4/beta_c4): replays the unfused
+// elementwise chain bit-identically (Binary in ftype, Unary in fp32 + MNNEXP clamp).
 inline float linear_attn_gate_fold(float a, int h, constant LinearAttnParam& p) {
     ftype x = (ftype)a + (ftype)p.gate_bias[h];       // ADD dt_bias  (Binary, half)
     x = (ftype)exp(clamp((float)x, -87.0f, 87.0f));   // EXP          (Unary, fp32)
@@ -3346,7 +3311,7 @@ kernel void linear_attn_flash_chunk_sgmm(
         state_gm[(dv_off + dvi) * d_k + dki] = (ftype)sh_state[dki][dvi];
     }
 }
-)metal";
+)metal");
 
 #endif /* MNN_SUPPORT_TRANSFORMER_FUSE */
 #endif /* MNN_METAL_ENABLED */

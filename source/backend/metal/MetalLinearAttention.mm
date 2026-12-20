@@ -11,12 +11,18 @@
 #import "MetalLinearAttentionShader.hpp"
 #import "MetalEnv.hpp"
 #import "core/TensorUtils.hpp"
+#include "core/AttentionCommon.hpp"
+#import "core/MNNFileUtils.h"
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 
 #if MNN_METAL_ENABLED
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
 namespace MNN {
 
+// short_conv uses [qkv, conv_weight]; preserve legacy slots and acceptance of trailing inputs.
 // Must match LinearAttnParam in MetalLinearAttentionShader.hpp
 struct LinearAttnParam {
     int batch;
@@ -70,6 +76,12 @@ static bool reacquireStatic(Backend* bn, std::shared_ptr<Tensor>& tensor, int el
     return bn->onAcquireBuffer(tensor.get(), Backend::STATIC);
 }
 
+// CPU address of a STATIC Metal state tensor (shared storage mode).
+static inline uint8_t* metalStatePtr(const std::shared_ptr<Tensor>& t) {
+    auto device = (id<MTLBuffer>)((MetalRuntimeAllocator::MetalBufferAlloc *)t->deviceId())->getBuffer();
+    return (uint8_t*)device.contents + TensorUtils::getDescribeOrigin(t.get())->offset;
+}
+
 MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
     : MetalExecution(backend) {
     auto param = op->main_as_LinearAttentionParam();
@@ -103,9 +115,14 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
 
     auto mtbn = static_cast<MetalBackend *>(backend);
     mMeta = (KVMeta*)(mtbn->getMetaPtr());
+    mPrefixCacheDir = mtbn->getRuntime()->hint().prefixcacheDirPath;
     auto context = (__bridge MNNMetalContext *)mtbn->context();
     mParamBuffer = [context newDeviceBuffer:sizeof(LinearAttnParam) access:CPUWriteOnly];
     mParamBufferFlush = [context newDeviceBuffer:sizeof(LinearAttnParam) access:CPUWriteOnly];
+    auto pipelineReady = [context](id<MTLComputePipelineState> pipeline, NSUInteger threads) {
+        return pipeline != nil && pipeline.maxTotalThreadsPerThreadgroup >= threads &&
+               pipeline.staticThreadgroupMemoryLength <= context.device.maxThreadgroupMemoryLength;
+    };
 
     // Compile shader pipelines
     MTLCompileOptions *option = [[MTLCompileOptions alloc] init];
@@ -125,7 +142,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             keys.insert(keys.begin(), kernel);
             id<MTLComputePipelineState> pipeline = rt->findPipeline(keys);
             if (nil == pipeline) {
-                pipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnShortConv, kernel, option);
+                pipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnShortConv(), kernel, option);
                 rt->insertPipeline(keys, pipeline);
             }
             return pipeline;
@@ -142,7 +159,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
         mConvSiluPipeline = rt->findPipeline(keys);
         if (nil == mConvSiluPipeline) {
-            mConvSiluPipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu, "linear_attn_conv_silu", option);
+            mConvSiluPipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu(), "linear_attn_conv_silu", option);
             rt->insertPipeline(keys, mConvSiluPipeline);
         }
     }
@@ -152,7 +169,8 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         mConvSiluRow4Pipeline = rt->findPipeline(keys);
         if (nil == mConvSiluRow4Pipeline) {
             mConvSiluRow4Pipeline = mtbn->makeComputePipelineWithSourceOption(
-                gLinearAttnConvSilu, "linear_attn_conv_silu_row4", option);
+                gLinearAttnConvSilu(), "linear_attn_conv_silu_row4", option, true);
+                if (!pipelineReady(mConvSiluRow4Pipeline, 1)) mConvSiluRow4Pipeline = nil;
             if (nil != mConvSiluRow4Pipeline) {
                 rt->insertPipeline(keys, mConvSiluRow4Pipeline);
             }
@@ -164,7 +182,8 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         mConvSiluStateDecodePipeline = rt->findPipeline(keys);
         if (nil == mConvSiluStateDecodePipeline) {
             mConvSiluStateDecodePipeline = mtbn->makeComputePipelineWithSourceOption(
-                gLinearAttnConvSilu, "linear_attn_conv_silu_state_decode", option);
+                gLinearAttnConvSilu(), "linear_attn_conv_silu_state_decode", option, true);
+                if (!pipelineReady(mConvSiluStateDecodePipeline, 1)) mConvSiluStateDecodePipeline = nil;
             if (nil != mConvSiluStateDecodePipeline) {
                 rt->insertPipeline(keys, mConvSiluStateDecodePipeline);
             }
@@ -175,7 +194,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
         mConvStateUpdatePipeline = rt->findPipeline(keys);
         if (nil == mConvStateUpdatePipeline) {
-            mConvStateUpdatePipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu, "linear_attn_conv_state_update", option);
+            mConvStateUpdatePipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu(), "linear_attn_conv_state_update", option);
             rt->insertPipeline(keys, mConvStateUpdatePipeline);
         }
     }
@@ -184,7 +203,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
         mConvCommitPipeline = rt->findPipeline(keys);
         if (nil == mConvCommitPipeline) {
-            mConvCommitPipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu, "linear_attn_conv_state_commit", option);
+            mConvCommitPipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu(), "linear_attn_conv_state_commit", option);
             rt->insertPipeline(keys, mConvCommitPipeline);
         }
     }
@@ -193,7 +212,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
         mQKVRawSavePipeline = rt->findPipeline(keys);
         if (nil == mQKVRawSavePipeline) {
-            mQKVRawSavePipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu, "linear_attn_qkvraw_save", option);
+            mQKVRawSavePipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnConvSilu(), "linear_attn_qkvraw_save", option);
             rt->insertPipeline(keys, mQKVRawSavePipeline);
         }
     }
@@ -203,7 +222,7 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
         mQKVPrepPipeline = rt->findPipeline(keys);
         if (nil == mQKVPrepPipeline) {
-            mQKVPrepPipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedDeltaRule, "linear_attn_qkv_prep", option);
+            mQKVPrepPipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedDeltaRule(), "linear_attn_qkv_prep", option);
             rt->insertPipeline(keys, mQKVPrepPipeline);
         }
     }
@@ -231,7 +250,8 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             mQKVPrepSGPipeline = rt->findPipeline(keys);
             if (nil == mQKVPrepSGPipeline) {
                 mQKVPrepSGPipeline = mtbn->makeComputePipelineWithSourceOption(
-                    gLinearAttnQKVPrepSG, "linear_attn_qkv_prep_sg", qkvOpt);
+                    gLinearAttnQKVPrepSG(), "linear_attn_qkv_prep_sg", qkvOpt, true);
+                if (!pipelineReady(mQKVPrepSGPipeline, 128)) mQKVPrepSGPipeline = nil;
                 if (nil != mQKVPrepSGPipeline) rt->insertPipeline(keys, mQKVPrepSGPipeline);
             }
         }
@@ -255,8 +275,10 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
             mGatedDeltaRuleSGPipeline = rt->findPipeline(keys);
             if (nil == mGatedDeltaRuleSGPipeline) {
-                mGatedDeltaRuleSGPipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedDeltaRuleSG, "linear_attn_gated_delta_rule_sg", sgOption);
-                rt->insertPipeline(keys, mGatedDeltaRuleSGPipeline);
+                mGatedDeltaRuleSGPipeline = mtbn->makeComputePipelineWithSourceOption(
+                    gLinearAttnGatedDeltaRuleSG(), "linear_attn_gated_delta_rule_sg", sgOption, true);
+                if (!pipelineReady(mGatedDeltaRuleSGPipeline, 128)) mGatedDeltaRuleSGPipeline = nil;
+                if (nil != mGatedDeltaRuleSGPipeline) rt->insertPipeline(keys, mGatedDeltaRuleSGPipeline);
             }
         }
         {
@@ -264,8 +286,10 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
             mVerifyFusedSGPipeline = rt->findPipeline(keys);
             if (nil == mVerifyFusedSGPipeline) {
-                mVerifyFusedSGPipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedDeltaRuleSG, "linear_attn_verify_fused_sg", sgOption);
-                rt->insertPipeline(keys, mVerifyFusedSGPipeline);
+                mVerifyFusedSGPipeline = mtbn->makeComputePipelineWithSourceOption(
+                    gLinearAttnGatedDeltaRuleSG(), "linear_attn_verify_fused_sg", sgOption, true);
+                if (!pipelineReady(mVerifyFusedSGPipeline, 128)) mVerifyFusedSGPipeline = nil;
+                if (nil != mVerifyFusedSGPipeline) rt->insertPipeline(keys, mVerifyFusedSGPipeline);
             }
         }
         // dk==128 vectorized variant (ftype4 lanes, register state)
@@ -274,7 +298,9 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
             mGatedDeltaRuleSGV4Pipeline = rt->findPipeline(keys);
             if (nil == mGatedDeltaRuleSGV4Pipeline) {
-                mGatedDeltaRuleSGV4Pipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedDeltaRuleSG, "linear_attn_gated_delta_rule_sg_v4", sgOption);
+                mGatedDeltaRuleSGV4Pipeline = mtbn->makeComputePipelineWithSourceOption(
+                    gLinearAttnGatedDeltaRuleSG(), "linear_attn_gated_delta_rule_sg_v4", sgOption, true);
+                if (!pipelineReady(mGatedDeltaRuleSGV4Pipeline, 128)) mGatedDeltaRuleSGV4Pipeline = nil;
                 if (nil != mGatedDeltaRuleSGV4Pipeline) {
                     rt->insertPipeline(keys, mGatedDeltaRuleSGV4Pipeline);
                 }
@@ -286,7 +312,9 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
             mGatedDeltaRuleSGV2Pipeline = rt->findPipeline(keys);
             if (nil == mGatedDeltaRuleSGV2Pipeline) {
-                mGatedDeltaRuleSGV2Pipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedDeltaRuleSG, "linear_attn_gated_delta_rule_sg_v2", sgOption);
+                mGatedDeltaRuleSGV2Pipeline = mtbn->makeComputePipelineWithSourceOption(
+                    gLinearAttnGatedDeltaRuleSG(), "linear_attn_gated_delta_rule_sg_v2", sgOption, true);
+                if (!pipelineReady(mGatedDeltaRuleSGV2Pipeline, 128)) mGatedDeltaRuleSGV2Pipeline = nil;
                 if (nil != mGatedDeltaRuleSGV2Pipeline) {
                     rt->insertPipeline(keys, mGatedDeltaRuleSGV2Pipeline);
                 }
@@ -298,8 +326,13 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
             mGatedDeltaRuleFusedSGPipeline = rt->findPipeline(keys);
             if (nil == mGatedDeltaRuleFusedSGPipeline) {
-                mGatedDeltaRuleFusedSGPipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnFusedSG, "linear_attn_fused_sg", sgOption);
-                rt->insertPipeline(keys, mGatedDeltaRuleFusedSGPipeline);
+                mGatedDeltaRuleFusedSGPipeline = mtbn->makeComputePipelineWithSourceOption(
+                    gLinearAttnFusedSG(), "linear_attn_fused_sg", sgOption, true);
+                if (!pipelineReady(mGatedDeltaRuleFusedSGPipeline, 128)) mGatedDeltaRuleFusedSGPipeline = nil;
+                if (nil != mGatedDeltaRuleFusedSGPipeline) rt->insertPipeline(keys, mGatedDeltaRuleFusedSGPipeline);
+            }
+            if (nil == mGatedDeltaRuleSGPipeline || nil == mGatedDeltaRuleFusedSGPipeline) {
+                mUseSimdGroupOpt = false;
             }
         }
         // fused_sg_align: register-resident state + D_K_ALIGNED for decode.
@@ -325,7 +358,8 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             mFusedSGAlignPipeline = rt->findPipeline(keys);
             if (nil == mFusedSGAlignPipeline) {
                 mFusedSGAlignPipeline = mtbn->makeComputePipelineWithSourceOption(
-                    gLinearAttnFusedSGAlign, "linear_attn_fused_sg_align", alignOpt);
+                    gLinearAttnFusedSGAlign(), "linear_attn_fused_sg_align", alignOpt, true);
+                if (!pipelineReady(mFusedSGAlignPipeline, mFusedSGAlignSimds * 32)) mFusedSGAlignPipeline = nil;
                 if (nil != mFusedSGAlignPipeline) rt->insertPipeline(keys, mFusedSGAlignPipeline);
             }
         }
@@ -351,18 +385,18 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             mFusedSGTGPipeline = rt->findPipeline(keys);
             if (nil == mFusedSGTGPipeline) {
                 mFusedSGTGPipeline = mtbn->makeComputePipelineWithSourceOption(
-                    gLinearAttnFusedSGTG, "linear_attn_fused_sg_tg", tgOpt);
+                    gLinearAttnFusedSGTG(), "linear_attn_fused_sg_tg", tgOpt, true);
+                if (!pipelineReady(mFusedSGTGPipeline, mFusedSGTGSimds * 32)) mFusedSGTGPipeline = nil;
                 if (nil != mFusedSGTGPipeline) rt->insertPipeline(keys, mFusedSGTGPipeline);
             }
         }
-        // ── Tensor-op chunk-64 prefill, without sequence-sized scratch ──
-        // A/P reuse conv_out's V storage after V is backed up into the output;
-        // the recurrent scan overwrites that backup with final results. Two
-        // 64x64 matrices require at least 128 V channels.
-        mUseFlashChunk = rt->supportTensorOps() && mHeadKDim > 0 && mHeadKDim <= 128 &&
+        // Tensor-op chunk-64 prefill. A/P reuse conv_out's V storage after V
+        // is backed up into the output; needs >= 128 V channels for the pair.
+        mUseFlashChunk = mtbn->isSupportTensorApi() && mHeadKDim > 0 && mHeadKDim <= 128 &&
                          mHeadKDim % 16 == 0 && mHeadVDim >= 128 &&
                          mHeadVDim % mFlashDvBlock == 0;
         if (mUseFlashChunk) {
+            const int requiredThreads = mFlashSimdsPerTG * 32;
             MTLCompileOptions *flashOption = [[MTLCompileOptions alloc] init];
             NSMutableDictionary *flashMacros = [NSMutableDictionary dictionary];
             if (useFp16) flashMacros[@"MNN_METAL_FLOAT16_STORAGE"] = @"1";
@@ -370,18 +404,26 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             flashMacros[@"CK_DV"] = [NSString stringWithFormat:@"%d", mHeadVDim];
             flashMacros[@"CK_CHUNK"] = @"64";
             flashMacros[@"CK_W"] = [NSString stringWithFormat:@"%d", mFlashDvBlock];
+            const bool preGen17CoopLayout = rt->gpuInfo().gen >= 13 && rt->gpuInfo().gen < 17;
+            if (preGen17CoopLayout) {
+                flashMacros[@"MNN_METAL_COOP_PRE_G17"] = @"1";
+            }
             flashOption.preprocessorMacros = flashMacros;
 
             std::string flashKey = "CHUNK64_INPLACE_" + std::to_string(mHeadKDim) + "_" +
                                    std::to_string(mHeadVDim) + "_DVB" +
                                    std::to_string(mFlashDvBlock);
+            if (preGen17CoopLayout) {
+                flashKey += "_MNN_METAL_COOP_PRE_G17";
+            }
             {
                 std::vector<std::string> keys = {"linear_attn_chunk64_prep_inplace", flashKey};
                 if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
                 mFlashChunkPrepPipeline = rt->findPipeline(keys);
                 if (nil == mFlashChunkPrepPipeline) {
                     mFlashChunkPrepPipeline = mtbn->makeComputePipelineWithSourceOption(
-                        gLinearAttnChunk64Inplace, "linear_attn_chunk64_prep_inplace", flashOption);
+                        gLinearAttnChunk64Inplace(), "linear_attn_chunk64_prep_inplace", flashOption, true);
+                    if (!pipelineReady(mFlashChunkPrepPipeline, requiredThreads)) mFlashChunkPrepPipeline = nil;
                     if (nil != mFlashChunkPrepPipeline) {
                         rt->insertPipeline(keys, mFlashChunkPrepPipeline);
                     }
@@ -393,26 +435,26 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
                 mFlashChunkScanPipeline = rt->findPipeline(keys);
                 if (nil == mFlashChunkScanPipeline) {
                     mFlashChunkScanPipeline = mtbn->makeComputePipelineWithSourceOption(
-                        gLinearAttnChunk64Inplace, "linear_attn_chunk64_recurrent_inplace", flashOption);
+                        gLinearAttnChunk64Inplace(), "linear_attn_chunk64_recurrent_inplace", flashOption, true);
+                    if (!pipelineReady(mFlashChunkScanPipeline, requiredThreads)) mFlashChunkScanPipeline = nil;
                     if (nil != mFlashChunkScanPipeline) {
                         rt->insertPipeline(keys, mFlashChunkScanPipeline);
                     }
                 }
             }
-            const int requiredThreads = mFlashSimdsPerTG * 32;
             if (nil == mFlashChunkPrepPipeline || nil == mFlashChunkScanPipeline ||
                 mFlashChunkPrepPipeline.maxTotalThreadsPerThreadgroup < requiredThreads ||
-                mFlashChunkScanPipeline.maxTotalThreadsPerThreadgroup < requiredThreads) {
+                mFlashChunkScanPipeline.maxTotalThreadsPerThreadgroup < requiredThreads ||
+                mFlashChunkPrepPipeline.staticThreadgroupMemoryLength > context.device.maxThreadgroupMemoryLength ||
+                mFlashChunkScanPipeline.staticThreadgroupMemoryLength > context.device.maxThreadgroupMemoryLength) {
+                MNN_PRINT("Metal LinearAttention Tensor pipelines unavailable; selecting non-Tensor path.\n");
                 mFlashChunkPrepPipeline = nil;
                 mFlashChunkScanPipeline = nil;
                 mUseFlashChunk = false;
             }
         }
-        // ── simdgroup_matrix flash chunk prefill (non-tensor-API devices) ──
-        // Same chunked algorithm as flash_chunk but with 8x8 fp32 MMA tiles,
-        // for M4-class Macs / iPhone where MPP tensor ops are unavailable.
-        // Gated to head_k_dim == 128: at dk=64 the scalar fused_chunk_sg
-        // baseline (CHUNK_BT=32) is faster across all L, while dk=128 wins.
+        // simdgroup_matrix port of flash_chunk for non-tensor-API devices
+        // (gated to head_k_dim == 128).
         mUseFlashChunkSGMM = !mUseFlashChunk && rt->supportSimdGroupMatrix() &&
                              mHeadKDim == 128 &&
                              mHeadVDim >= mSgmmDvBlock && mHeadVDim % mSgmmDvBlock == 0;
@@ -436,7 +478,8 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             mFlashChunkSGMMPipeline = rt->findPipeline(keys);
             if (nil == mFlashChunkSGMMPipeline) {
                 mFlashChunkSGMMPipeline = mtbn->makeComputePipelineWithSourceOption(
-                    gLinearAttnFlashChunkSGMM, "linear_attn_flash_chunk_sgmm", sgmmOption);
+                    gLinearAttnFlashChunkSGMM(), "linear_attn_flash_chunk_sgmm", sgmmOption, true);
+                if (!pipelineReady(mFlashChunkSGMMPipeline, mSgmmSimdsPerTG * 32)) mFlashChunkSGMMPipeline = nil;
                 if (nil != mFlashChunkSGMMPipeline) {
                     rt->insertPipeline(keys, mFlashChunkSGMMPipeline);
                 }
@@ -469,7 +512,8 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
             mFusedChunkSGPipeline = rt->findPipeline(keys);
             if (nil == mFusedChunkSGPipeline) {
                 mFusedChunkSGPipeline = mtbn->makeComputePipelineWithSourceOption(
-                    gLinearAttnFusedChunkSG, "linear_attn_fused_chunk_sg", chunkOption);
+                    gLinearAttnFusedChunkSG(), "linear_attn_fused_chunk_sg", chunkOption, true);
+                if (!pipelineReady(mFusedChunkSGPipeline, mChunkTGThreads)) mFusedChunkSGPipeline = nil;
                 if (nil != mFusedChunkSGPipeline) rt->insertPipeline(keys, mFusedChunkSGPipeline);
             }
             if (nil == mFusedChunkSGPipeline) {
@@ -485,29 +529,49 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         if (useFp16) keys.emplace_back("MNN_METAL_FLOAT16_STORAGE");
         mGatedDeltaRulePipeline = rt->findPipeline(keys);
         if (nil == mGatedDeltaRulePipeline) {
-            mGatedDeltaRulePipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedDeltaRule, "linear_attn_gated_delta_rule", option);
+            mGatedDeltaRulePipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedDeltaRule(), "linear_attn_gated_delta_rule", option);
             rt->insertPipeline(keys, mGatedDeltaRulePipeline);
         }
     }
 }
 
 ErrorCode MetalLinearAttention::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
+    if (!mValid) return NOT_SUPPORT;
+    auto mtbn = static_cast<MetalBackend*>(backend());
+    auto context = (__bridge MNNMetalContext*)mtbn->context();
+    auto ready = [context](id<MTLComputePipelineState> pipeline) {
+        return pipeline != nil && pipeline.maxTotalThreadsPerThreadgroup > 0 &&
+               pipeline.staticThreadgroupMemoryLength <= context.device.maxThreadgroupMemoryLength;
+    };
+    const bool shortConvReady = mAttentionType == "short_conv" && mShortConvPipeline != nil &&
+                               ready(mShortConvPipeline) && ready(mShortConvStateUpdatePipeline) &&
+                               ready(mShortConvOutputPipeline);
+    const bool deltaReady = mAttentionType != "short_conv" && mConvSiluPipeline != nil &&
+                            ready(mConvSiluPipeline) && ready(mConvStateUpdatePipeline) &&
+                            ready(mQKVPrepPipeline) && ready(mGatedDeltaRulePipeline) &&
+                            ready(mConvCommitPipeline) && ready(mQKVRawSavePipeline) &&
+                            (!mUseSimdGroupOpt || (mGatedDeltaRuleSGPipeline != nil &&
+                                                  ready(mGatedDeltaRuleSGPipeline) &&
+                                                  ready(mGatedDeltaRuleFusedSGPipeline)));
+    if (!shortConvReady && !deltaReady) {
+        MNN_ERROR("Metal LinearAttention required pipeline unavailable; resize stopped.\n");
+        return NOT_SUPPORT;
+    }
+    const int weightIndex = linearAttentionWeightIndex(mAttentionType == "short_conv", inputs.size());
+    if (weightIndex < 0 || outputs.empty()) {
+        return INVALID_VALUE;
+    }
     auto qkv = inputs[0];
     int batch = 0, convDim = 0, seqLen = 0;
     linearAttentionDims(qkv, batch, convDim, seqLen);
     mLastSeqLen = seqLen;
-    // gate/beta chain fold: (re-)register the request for onResizeEnd
-    // matching. Results persist across the per-token forced re-resize (the
-    // chain executions and tensors are untouched then); a change of the
-    // gate/beta tensors invalidates them.
+    // Re-register the gate/beta chain fold for onResizeEnd matching; fold
+    // results persist across per-token resizes until gate/beta tensors change.
     if (mAttentionType == "gated_delta_rule") {
         if (mGateFold) {
-            // Export-time fold: inputs[1]=raw_a, inputs[2]=raw_b, constants
-            // from LinearAttentionParam. Register for onResizeEnd handling —
-            // the STATIC re-home must NOT happen here in onResize: the
-            // pipeline's resize sweep releases a consumer's input memory when
-            // its useCount exhausts (Pipeline.cpp _releaseTensor), freeing a
-            // STATIC home acquired this early before encode runs.
+            // Export-time fold (inputs[1]=raw_a, inputs[2]=raw_b). Must defer
+            // the STATIC re-home to onResizeEnd: the pipeline sweep would
+            // otherwise release it when the consumer's useCount exhausts.
             if (mFoldReq.rawA != inputs[1] || mFoldReq.rawB != inputs[2]) {
                 mFoldReq = MetalBackend::LinearAttnFoldRequest();
                 mFoldReq.rawA = inputs[1];
@@ -528,7 +592,7 @@ ErrorCode MetalLinearAttention::onResize(const std::vector<Tensor *> &inputs, co
             static_cast<MetalBackend*>(backend())->registerLinearAttnFold(&mFoldReq);
         }
     }
-    int K_conv = inputs[3]->length(2);
+    int K_conv = inputs[weightIndex]->length(2);
     int convStateSize = K_conv - 1;
     int H = mNumVHeads;
     int dk = mHeadKDim;
@@ -537,7 +601,6 @@ ErrorCode MetalLinearAttention::onResize(const std::vector<Tensor *> &inputs, co
     bool needRecurrentState = mAttentionType != "short_conv";
 
     // ─── Persistent state buffers (STATIC): allocate once, shared via onClone ───
-    auto mtbn = static_cast<MetalBackend *>(backend());
     int bytesPerElement = mtbn->useFp16InsteadFp32() ? 2 : 4;
     const bool needConvStateInit = mStateCache->mConvState.get() == nullptr;
     const bool needRecurrentStateInit = needRecurrentState && mStateCache->mRecurrentState.get() == nullptr;
@@ -562,22 +625,18 @@ ErrorCode MetalLinearAttention::onResize(const std::vector<Tensor *> &inputs, co
             ::memset(rnnPtr, 0, batch * H * dk * dv * bytesPerElement);
         }
     } else if (seqLen > 1) {
-        // Prefill: reset state for new sequence, UNLESS:
-        // 1. Loading from prefix cache (PendingRead), or
-        // 2. Reusing KV from previous inference (reuse_kv=true, i.e. previous != remove)
         bool loadingFromDisk = (mMeta != nullptr && mMeta->file_flag == KVMeta::PendingRead && mMeta->file_name.size() > 0);
-        bool reusingKV = (mMeta != nullptr && mMeta->previous != mMeta->remove);
-        if (!loadingFromDisk && !reusingKV) {
+        // Draft rejection removes only pending tokens; the committed prefix must survive resize.
+        bool isHistoryReset = (mMeta == nullptr || mMeta->previous == mMeta->remove);
+        if (!loadingFromDisk && isHistoryReset) {
             mStateCache->mPendingLen = 0;
             if (mStateCache->mConvState.get() != nullptr) {
-                auto convDevice = (id<MTLBuffer>)((MetalRuntimeAllocator::MetalBufferAlloc *)mStateCache->mConvState->deviceId())->getBuffer();
-                auto convPtr = (uint8_t*)convDevice.contents + TensorUtils::getDescribeOrigin(mStateCache->mConvState.get())->offset;
-                ::memset(convPtr, 0, mStateCache->mConvState->elementSize() * bytesPerElement);
+                ::memset(metalStatePtr(mStateCache->mConvState), 0,
+                         (size_t)mStateCache->mConvState->elementSize() * bytesPerElement);
             }
             if (mStateCache->mRecurrentState.get() != nullptr) {
-                auto rnnDevice = (id<MTLBuffer>)((MetalRuntimeAllocator::MetalBufferAlloc *)mStateCache->mRecurrentState->deviceId())->getBuffer();
-                auto rnnPtr = (uint8_t*)rnnDevice.contents + TensorUtils::getDescribeOrigin(mStateCache->mRecurrentState.get())->offset;
-                ::memset(rnnPtr, 0, mStateCache->mRecurrentState->elementSize() * bytesPerElement);
+                ::memset(metalStatePtr(mStateCache->mRecurrentState), 0,
+                         (size_t)mStateCache->mRecurrentState->elementSize() * bytesPerElement);
             }
         }
     }
@@ -618,10 +677,8 @@ ErrorCode MetalLinearAttention::onResize(const std::vector<Tensor *> &inputs, co
         }
     }
 
-    // Pipeline force-resizes LinearAttention every decode token. Keep the
-    // mConvOut Tensor object alive when its shape is unchanged so encode-replay
-    // recordings never hold a dangling Tensor*; buffer/offset drift after an
-    // allocator re-plan is caught by metalReplayValidate.
+    // Pipeline force-resizes every decode token. Keep mConvOut alive when the
+    // shape is unchanged so encode-replay recordings never dangle.
     const bool convOutChanged = mConvOut.get() == nullptr ||
                                 mConvOut->length(0) != batch ||
                                 mConvOut->length(1) != convChannels ||
@@ -631,9 +688,11 @@ ErrorCode MetalLinearAttention::onResize(const std::vector<Tensor *> &inputs, co
         mResizeGeneration++;
     }
     bool success = backend()->onAcquireBuffer(mConvOut.get(), Backend::DYNAMIC);
+    const bool gotConvOut = success;
 
 
-    bool needChunkStats = seqLen >= 64 && mUseFlashChunk;
+    bool needChunkStats = mUseSimdGroupOpt && seqLen >= 64 && mUseFlashChunk;
+    bool gotChunkStats = false;
     if (needChunkStats) {
         // Padded to whole chunks so prep writes, and the scan reads, all 64
         // slots of the tail chunk — the gate cumsum of the padded lanes is a
@@ -646,16 +705,20 @@ ErrorCode MetalLinearAttention::onResize(const std::vector<Tensor *> &inputs, co
             mChunkStats.reset(Tensor::createDevice<int32_t>({batch * H, 4, paddedSeq}));
             mResizeGeneration++;
         }
-        success = success && backend()->onAcquireBuffer(mChunkStats.get(), Backend::DYNAMIC);
+        gotChunkStats = success && backend()->onAcquireBuffer(mChunkStats.get(), Backend::DYNAMIC);
+        success = gotChunkStats;
     }
 
     // Fused decode kernels loop over L internally and read conv_out directly,
     // so short prefill (2 <= L < 16) shares the decode path: skips qkv_prep
     // and the mQ/mK/mV round-trip. Longer prefill takes a chunked kernel.
     bool fusedDecode      = mUseSimdGroupOpt && seqLen < 16;
-    bool fusedLongPrefill = (seqLen >= 64 && mUseFlashChunk) ||
-                            (seqLen >= 16 && mUseFlashChunkSGMM) ||
-                            (seqLen >= 32 && mUseFusedChunkSG);
+    // Must mirror the onEncode branches: they all require mUseSimdGroupOpt, so
+    // a base-SG compile failure must not skip the mQ/mK/mV allocation here.
+    bool fusedLongPrefill = mUseSimdGroupOpt &&
+                            ((seqLen >= 64 && mUseFlashChunk) ||
+                             (seqLen >= 16 && mUseFlashChunkSGMM) ||
+                             (seqLen >= 32 && mUseFusedChunkSG));
     // Register-state scan prefill (qkv_prep + delta_rule_sg_v4/v2) replaces the
     // chunked kernels on non-tensor-API devices. Tensor-API devices keep the
     // chunk64 flash path (untested there).
@@ -667,6 +730,7 @@ ErrorCode MetalLinearAttention::onResize(const std::vector<Tensor *> &inputs, co
     }
     // A verify block uses the fused verify kernel, which also reads conv_out directly.
     bool needQKV = mAttentionType != "short_conv" && !specVerify && !fusedDecode && !fusedLongPrefill;
+    bool gotQ = false, gotK = false, gotV = false;
     if (needQKV) {
         // Same reasoning as mConvOut above: keep the Tensor objects while their
         // shape is unchanged so a recording never holds a freed Tensor*, and
@@ -681,53 +745,208 @@ ErrorCode MetalLinearAttention::onResize(const std::vector<Tensor *> &inputs, co
             mV.reset(Tensor::createDevice<float>({batch, seqLen, H, dv}));
             mResizeGeneration++;
         }
-        success = success && backend()->onAcquireBuffer(mQ.get(), Backend::DYNAMIC);
-        success = success && backend()->onAcquireBuffer(mK.get(), Backend::DYNAMIC);
-        success = success && backend()->onAcquireBuffer(mV.get(), Backend::DYNAMIC);
+        gotQ = success && backend()->onAcquireBuffer(mQ.get(), Backend::DYNAMIC);
+        gotK = gotQ && backend()->onAcquireBuffer(mK.get(), Backend::DYNAMIC);
+        gotV = gotK && backend()->onAcquireBuffer(mV.get(), Backend::DYNAMIC);
+        success = gotV;
+    }
+    if (gotV) {
+        backend()->onReleaseBuffer(mV.get(), Backend::DYNAMIC);
+    }
+    if (gotK) {
+        backend()->onReleaseBuffer(mK.get(), Backend::DYNAMIC);
+    }
+    if (gotQ) {
+        backend()->onReleaseBuffer(mQ.get(), Backend::DYNAMIC);
+    }
+    if (gotChunkStats) {
+        backend()->onReleaseBuffer(mChunkStats.get(), Backend::DYNAMIC);
+    }
+    if (gotConvOut) {
+        backend()->onReleaseBuffer(mConvOut.get(), Backend::DYNAMIC);
     }
     if (!success) return OUT_OF_MEMORY;
 
-    if (needQKV) {
-        backend()->onReleaseBuffer(mV.get(), Backend::DYNAMIC);
-        backend()->onReleaseBuffer(mK.get(), Backend::DYNAMIC);
-        backend()->onReleaseBuffer(mQ.get(), Backend::DYNAMIC);
-    }
-    if (needChunkStats) {
-        backend()->onReleaseBuffer(mChunkStats.get(), Backend::DYNAMIC);
-    }
-    backend()->onReleaseBuffer(mConvOut.get(), Backend::DYNAMIC);
+    return NO_ERROR;
+}
 
+ErrorCode MetalLinearAttention::onBeforeExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+    const bool loadingFromDisk =
+        mMeta != nullptr && mMeta->file_flag == KVMeta::PendingRead && !mMeta->file_name.empty();
+    // Only uncommitted spec tokens can be dropped; a full reset cannot keep a reserved tail either.
+    if (mMeta != nullptr && mMeta->remove > 0 && !loadingFromDisk &&
+        (mMeta->previous == mMeta->remove ? mMeta->n_reserve > 0
+                                          : mMeta->remove > static_cast<size_t>(mStateCache->mPendingLen))) {
+        MNN_ERROR("MetalLinearAttention: cannot roll back committed state; reset the full history instead\n");
+        return NOT_SUPPORT;
+    }
+    // Reset before the base class encodes or replays: replay skips onEncode, and onResize is skipped on equal shapes.
+    if (mMeta != nullptr && mMeta->previous == mMeta->remove && !loadingFromDisk) {
+        auto mtbn = static_cast<MetalBackend*>(backend());
+        const int bytesPerElement = mtbn->useFp16InsteadFp32() ? 2 : 4;
+        mStateCache->mPendingLen = 0;
+        for (const auto& state : {mStateCache->mConvState, mStateCache->mRecurrentState}) {
+            if (state.get() != nullptr) {
+                ::memset(metalStatePtr(state), 0, (size_t)state->elementSize() * bytesPerElement);
+            }
+        }
+    }
+    if (mMeta != nullptr && !mMeta->file_name.empty() &&
+        (mMeta->file_flag == KVMeta::PendingWrite || mMeta->file_flag == KVMeta::PendingRead)) {
+        // Capture once per session; later chunks must retain the same layer's files.
+        if (mMeta->previous == mMeta->remove) {
+            mStateCache->mPrefixLayerIndex = mMeta->layer_index;
+            mMeta->layer_index = (mMeta->layer_index + 1) % mMeta->layer_nums;
+        }
+        if (mMeta->file_flag == KVMeta::PendingRead) {
+            if (mStateCache->mPrefixLayerIndex < 0) {
+                MNN_ERROR("MetalLinearAttention: cannot load prefix cache without a captured layer index\n");
+                return INPUT_DATA_ERROR;
+            }
+            auto mtbn = static_cast<MetalBackend*>(backend());
+            const int bytesPerElement = mtbn->useFp16InsteadFp32() ? 2 : 4;
+            const std::string basePath = MNNFilePathConcat(mPrefixCacheDir, mMeta->file_name) + "_" +
+                                         std::to_string(mStateCache->mPrefixLayerIndex);
+            const std::string paths[] = {basePath + ".k", basePath + ".v"};
+            const std::shared_ptr<Tensor> states[] = {mStateCache->mConvState, mStateCache->mRecurrentState};
+            const int stateCount = states[1] != nullptr ? 2 : 1;
+            size_t stateBytes[2] = {0, 0};
+            void* mappings[2] = {nullptr, nullptr};
+            ErrorCode code = NO_ERROR;
+            for (int i = 0; i < stateCount; ++i) {
+                stateBytes[i] = (size_t)states[i]->elementSize() * bytesPerElement;
+                auto fd = MNNOpenFile(paths[i].c_str(), MNN_FILE_READ);
+                if (fd == INVALID_FILE) {
+                    MNN_ERROR("MetalLinearAttention: failed to open prefix cache file: %s\n", paths[i].c_str());
+                    code = FILE_OPEN_FAILED;
+                    break;
+                }
+                const size_t fileBytes = MNNGetFileSize(fd);
+                if (fileBytes != stateBytes[i]) {
+                    MNN_ERROR("MetalLinearAttention: prefix cache size mismatch: %s, actual=%zu expected=%zu\n",
+                              paths[i].c_str(), fileBytes, stateBytes[i]);
+                    MNNCloseFile(fd);
+                    code = INPUT_DATA_ERROR;
+                    break;
+                }
+                mappings[i] = MNNMmapFile(fd, stateBytes[i], true);
+                MNNCloseFile(fd);
+                if (mappings[i] == nullptr) {
+                    MNN_ERROR("MetalLinearAttention: failed to map prefix cache file: %s\n", paths[i].c_str());
+                    code = OUT_OF_MEMORY;
+                    break;
+                }
+            }
+            // Do not replace either live state unless the complete layer can be restored.
+            for (int i = 0; i < stateCount; ++i) {
+                if (mappings[i] != nullptr) {
+                    if (code == NO_ERROR) {
+                        ::memcpy(metalStatePtr(states[i]), mappings[i], stateBytes[i]);
+                    }
+                    MNNUnmapFile(mappings[i], stateBytes[i]);
+                }
+            }
+            if (code != NO_ERROR) {
+                return code;
+            }
+        } else if (mStateCache->mPrefixLayerIndex >= 0) {
+            const std::string basePath = MNNFilePathConcat(mPrefixCacheDir, mMeta->file_name) + "_" +
+                                         std::to_string(mStateCache->mPrefixLayerIndex);
+            // A failed later chunk must not leave the earlier chunk eligible for publication.
+            for (const char* suffix : {"_sync.k", "_sync.v", ".k", ".v"}) {
+                const auto path = basePath + suffix;
+                auto code = MNNRemoveFile(path.c_str());
+                if (code != NO_ERROR && code != FILE_NOT_EXIST) {
+                    MNN_ERROR("MetalLinearAttention: failed to invalidate prefix cache file: %s\n", path.c_str());
+                    return code;
+                }
+            }
+        }
+    }
     return NO_ERROR;
 }
 
 void MetalLinearAttention::onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, id<MTLComputeCommandEncoder> encoder) {
     mRecordedGeneration = mResizeGeneration;
-    // onResize() may be skipped when shapes are unchanged. Ensure state is reset here too.
-    int resetBatch = 0, resetConvDim = 0, resetSeqLen = 0;
-    linearAttentionDims(inputs[0], resetBatch, resetConvDim, resetSeqLen);
-    if (resetSeqLen > 1 && mMeta != nullptr && mMeta->previous == mMeta->remove) {
-        bool loadingFromDisk = (mMeta->file_flag == KVMeta::PendingRead && mMeta->file_name.size() > 0);
-        if (!loadingFromDisk) {
-            mStateCache->mPendingLen = 0;
+    auto qkv = inputs[0];
+    int batch = 0, convDim = 0, seqLen = 0;
+    linearAttentionDims(qkv, batch, convDim, seqLen);
+
+    if (mMeta != nullptr && !mMeta->file_name.empty() && mMeta->file_flag == KVMeta::PendingWrite) {
+        if (mStateCache->mPrefixLayerIndex < 0) {
+            MNN_ERROR("MetalLinearAttention: prefix write skipped, no layer index captured (previous=%zu remove=%zu)\n",
+                      mMeta->previous, mMeta->remove);
+        } else {
             auto mtbn = static_cast<MetalBackend *>(backend());
-            int bytesPerElement = mtbn->useFp16InsteadFp32() ? 2 : 4;
-            if (mStateCache->mConvState.get() != nullptr) {
-                auto convDevice = (id<MTLBuffer>)((MetalRuntimeAllocator::MetalBufferAlloc *)mStateCache->mConvState->deviceId())->getBuffer();
-                auto convPtr = (uint8_t*)convDevice.contents + TensorUtils::getDescribeOrigin(mStateCache->mConvState.get())->offset;
-                ::memset(convPtr, 0, mStateCache->mConvState->elementSize() * bytesPerElement);
-            }
-            if (mStateCache->mRecurrentState.get() != nullptr) {
-                auto rnnDevice = (id<MTLBuffer>)((MetalRuntimeAllocator::MetalBufferAlloc *)mStateCache->mRecurrentState->deviceId())->getBuffer();
-                auto rnnPtr = (uint8_t*)rnnDevice.contents + TensorUtils::getDescribeOrigin(mStateCache->mRecurrentState.get())->offset;
-                ::memset(rnnPtr, 0, mStateCache->mRecurrentState->elementSize() * bytesPerElement);
+            const int bytesPerElement = mtbn->useFp16InsteadFp32() ? 2 : 4;
+            const std::string basePath = MNNFilePathConcat(mPrefixCacheDir, mMeta->file_name) + "_" +
+                                         std::to_string(mStateCache->mPrefixLayerIndex);
+            if (!MNNCreateDir(mPrefixCacheDir.c_str())) {
+                MNN_ERROR("MetalLinearAttention: failed to create prefix cache directory: %s\n", mPrefixCacheDir.c_str());
+            } else {
+                auto cache = mStateCache;
+                mtbn->addCompletedHandler(^(id<MTLCommandBuffer> buffer) {
+                    if (buffer.status != MTLCommandBufferStatusCompleted) {
+                        MNN_ERROR("MetalLinearAttention: prefix save skipped, command buffer status=%ld\n",
+                                  (long)buffer.status);
+                        return;
+                    }
+                    const std::string paths[] = {basePath + ".k", basePath + ".v"};
+                    const std::shared_ptr<Tensor> states[] = {cache->mConvState, cache->mRecurrentState};
+                    const int stateCount = states[1] != nullptr ? 2 : 1;
+                    std::string tempPaths[2];
+                    bool saved = true;
+                    for (int i = 0; i < stateCount; ++i) {
+                        const auto pattern = paths[i] + ".XXXXXX";
+                        std::vector<char> name(pattern.begin(), pattern.end());
+                        name.push_back('\0');
+                        auto fd = mkstemp(name.data());
+                        if (fd == INVALID_FILE) {
+                            MNN_ERROR("MetalLinearAttention: failed to create prefix temp file for: %s\n", paths[i].c_str());
+                            saved = false;
+                            break;
+                        }
+                        tempPaths[i] = name.data();
+                        const size_t bytes = (size_t)states[i]->elementSize() * bytesPerElement;
+                        auto code = MNNSetFileSize(fd, bytes);
+                        void* mapping = code == NO_ERROR ? MNNMmapFile(fd, bytes) : nullptr;
+                        if (mapping != nullptr) {
+                            ::memcpy(mapping, metalStatePtr(states[i]), bytes);
+                            code = MNNMmapSync(mapping, bytes);
+                            auto unmapCode = MNNUnmapFile(mapping, bytes);
+                            saved = code == NO_ERROR && unmapCode == NO_ERROR;
+                        } else {
+                            saved = false;
+                        }
+                        auto closeCode = MNNCloseFile(fd);
+                        saved = saved && closeCode == NO_ERROR;
+                        if (!saved) {
+                            MNN_ERROR("MetalLinearAttention: failed to write/sync/close prefix temp file: %s\n",
+                                      tempPaths[i].c_str());
+                            break;
+                        }
+                    }
+                    if (saved) {
+                        // Publish .k last: every valid layer requires it, including short_conv.
+                        for (int i = stateCount - 1; i >= 0; --i) {
+                            if (std::rename(tempPaths[i].c_str(), paths[i].c_str()) != 0) {
+                                MNN_ERROR("MetalLinearAttention: failed to publish prefix cache file: %s\n", paths[i].c_str());
+                                break;
+                            }
+                        }
+                    }
+                    for (const auto& path : tempPaths) {
+                        if (!path.empty()) {
+                            MNNRemoveFile(path.c_str());
+                        }
+                    }
+                });
             }
         }
     }
 
-    auto qkv = inputs[0];
-    int batch = 0, convDim = 0, seqLen = 0;
-    linearAttentionDims(qkv, batch, convDim, seqLen);
-    int K_conv = inputs[3]->length(2);
+    auto convWeight = inputs[linearAttentionWeightIndex(mAttentionType == "short_conv", inputs.size())];
+    int K_conv = convWeight->length(2);
     int convStateSize = K_conv - 1;
     int H = mNumVHeads;
     int dk = mHeadKDim;
@@ -755,13 +974,14 @@ void MetalLinearAttention::onEncode(const std::vector<Tensor *> &inputs, const s
     paramPtr->qkv_c4 = TensorUtils::getDescribe(inputs[0])->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 ? 1 : 0;
     // gate/beta chain fold: bind the raw projections and let the kernels do
     // the chain math (bit 2 of gate_c4/beta_c4); constants travel in cst.
-    const Tensor* gateSrc = mFoldReq.gateFolded ? mFoldReq.rawA : inputs[1];
-    const Tensor* betaSrc = mFoldReq.betaFolded ? mFoldReq.rawB : inputs[2];
+    const bool shortConv = mAttentionType == "short_conv";
+    const Tensor* gateSrc = shortConv ? nullptr : (mFoldReq.gateFolded ? mFoldReq.rawA : inputs[1]);
+    const Tensor* betaSrc = shortConv ? nullptr : (mFoldReq.betaFolded ? mFoldReq.rawB : inputs[2]);
     paramPtr->gate_c4 =
-        (TensorUtils::getDescribe(gateSrc)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 ? 1 : 0) |
+        (gateSrc && TensorUtils::getDescribe(gateSrc)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 ? 1 : 0) |
         (mFoldReq.gateFolded ? 2 : 0);
     paramPtr->beta_c4 =
-        (TensorUtils::getDescribe(betaSrc)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 ? 1 : 0) |
+        (betaSrc && TensorUtils::getDescribe(betaSrc)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 ? 1 : 0) |
         (mFoldReq.betaFolded ? 2 : 0);
     ::memset(paramPtr->gate_coef, 0, sizeof(paramPtr->gate_coef));
     ::memset(paramPtr->gate_bias, 0, sizeof(paramPtr->gate_bias));
@@ -794,7 +1014,7 @@ void MetalLinearAttention::onEncode(const std::vector<Tensor *> &inputs, const s
         [encoder setComputePipelineState:mShortConvPipeline];
         MetalBackend::setTensor(inputs[0], encoder, 0);
         MetalBackend::setTensor(mStateCache->mConvState.get(), encoder, 1);
-        MetalBackend::setTensor(inputs[3], encoder, 2);
+        MetalBackend::setTensor(convWeight, encoder, 2);
         MetalBackend::setTensor(mConvOut.get(), encoder, 3);
         [encoder setBuffer:mParamBuffer offset:0 atIndex:4];
         [encoder dispatchThreadgroups:MTLSizeMake((total + threadGroupSize - 1) / threadGroupSize, 1, 1)
@@ -845,8 +1065,8 @@ void MetalLinearAttention::onEncode(const std::vector<Tensor *> &inputs, const s
         const int readIdx = sc->mPendingIdx;
         [encoder setComputePipelineState:mVerifyFusedSGPipeline];
         MetalBackend::setTensor(mConvOut.get(), encoder, 0);
-        MetalBackend::setTensor(inputs[1], encoder, 1);
-        MetalBackend::setTensor(inputs[2], encoder, 2);
+        MetalBackend::setTensor(gateSrc, encoder, 1);
+        MetalBackend::setTensor(betaSrc, encoder, 2);
         MetalBackend::setTensor(sc->mRecurrentState.get(), encoder, 3);
         MetalBackend::setTensor(attentionOutput, encoder, 4);
         [encoder setBuffer:param offset:0 atIndex:5];
@@ -884,8 +1104,7 @@ void MetalLinearAttention::onEncode(const std::vector<Tensor *> &inputs, const s
     }
 
     const bool fuseDecodeConvState =
-        seqLen == 1 && convStateSize > 0 && !lazyMode && mConvSiluStateDecodePipeline != nil &&
-        getenv("MNN_METAL_DISABLE_LINEAR_ATTN_CONV_STATE_FUSION") == nullptr;
+        seqLen == 1 && convStateSize > 0 && !lazyMode && mConvSiluStateDecodePipeline != nil;
 
     // ── Fixed head: Conv1D + SiLU (always run) ────────────────────────
     {

@@ -1488,6 +1488,108 @@ static void MNNAttenPackAndScaleSingleHead(float* dst, const float* srcHeadBase,
     }
 }
 
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+static float MNNSparseAttnDotFp32(const float* q, const void* k, int dim) {
+    const MatMulParam param{1, dim, 1, 1, false, true};
+    float score = 0.0f;
+    MNN::MNNGetCoreFunctions()->MNNComputeMatMulForE_1(q, static_cast<const float*>(k), &score, nullptr, &param, 0);
+    return score;
+}
+
+static void MNNSparseAttnDot4Fp32(const float* q, const void* k, int dim, float out[4]) {
+    const MatMulParam param{4, dim, 1, 1, false, false};
+    MNN::MNNGetCoreFunctions()->MNNComputeMatMulForH_1(q, static_cast<const float*>(k), out, nullptr, &param, 0);
+}
+
+static void MNNSparseAttnAxpyFp32(float* dst, const void* v, float alpha, int dim) {
+    MNN::MNNGetCoreFunctions()->MNNRankOneUpdate(dst, &alpha, static_cast<const float*>(v), 1, dim);
+}
+
+static void MNNSparseAttnAxpy4Fp32(float* dst, const void* v, float w0, float w1, float w2, float w3, int dim) {
+    const float weights[] = {w0, w1, w2, w3};
+    MNN::MNNGetCoreFunctions()->MNNRankOneUpdate(dst, weights, static_cast<const float*>(v), 4, dim);
+}
+
+static void MNNQSAIndexerScoreTileFp32(const float* packedQuery, const void* blockPtr,
+                                              int heads, int dim, float* scores) {
+    constexpr int kTile = 8;
+    const float* block = static_cast<const float*>(blockPtr);
+#if defined(__aarch64__) && defined(MNN_USE_NEON)
+    float32x4_t score0 = vdupq_n_f32(0.0f);
+    float32x4_t score1 = vdupq_n_f32(0.0f);
+    for (int head = 0; head < heads; ++head) {
+        const float* q = packedQuery + static_cast<size_t>(head) * dim * kTile;
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, b0 = a0, b1 = a0;
+        int c = 0;
+        for (; c + 4 <= dim; c += 4, q += 4 * kTile) {
+            const float32x4_t k = vld1q_f32(block + c);
+            a0 = vfmaq_laneq_f32(a0, vld1q_f32(q), k, 0);
+            a1 = vfmaq_laneq_f32(a1, vld1q_f32(q + 4), k, 0);
+            b0 = vfmaq_laneq_f32(b0, vld1q_f32(q + 8), k, 1);
+            b1 = vfmaq_laneq_f32(b1, vld1q_f32(q + 12), k, 1);
+            a0 = vfmaq_laneq_f32(a0, vld1q_f32(q + 16), k, 2);
+            a1 = vfmaq_laneq_f32(a1, vld1q_f32(q + 20), k, 2);
+            b0 = vfmaq_laneq_f32(b0, vld1q_f32(q + 24), k, 3);
+            b1 = vfmaq_laneq_f32(b1, vld1q_f32(q + 28), k, 3);
+        }
+        a0 = vaddq_f32(a0, b0);
+        a1 = vaddq_f32(a1, b1);
+        for (; c < dim; ++c, q += kTile) {
+            a0 = vfmaq_n_f32(a0, vld1q_f32(q), block[c]);
+            a1 = vfmaq_n_f32(a1, vld1q_f32(q + 4), block[c]);
+        }
+        score0 = vaddq_f32(score0, vmaxq_f32(a0, vdupq_n_f32(0.0f)));
+        score1 = vaddq_f32(score1, vmaxq_f32(a1, vdupq_n_f32(0.0f)));
+    }
+    vst1q_f32(scores, score0);
+    vst1q_f32(scores + 4, score1);
+#else
+    float acc[kTile];
+    std::fill_n(scores, kTile, 0.0f);
+    for (int head = 0; head < heads; ++head) {
+        const float* q = packedQuery + static_cast<size_t>(head) * dim * kTile;
+        std::fill_n(acc, kTile, 0.0f);
+        for (int c = 0; c < dim; ++c, q += kTile) {
+            const float kv = block[c];
+            for (int t = 0; t < kTile; ++t) {
+                acc[t] += q[t] * kv;
+            }
+        }
+        for (int t = 0; t < kTile; ++t) {
+            scores[t] += acc[t] > 0.0f ? acc[t] : 0.0f;
+        }
+    }
+#endif
+}
+
+#if !(defined(__aarch64__) && defined(MNN_USE_NEON))
+static void MNNRMSNormWithGammaFP32(void* destination, const void* source, const void* scale, int size, float epsilon) {
+    const auto src = static_cast<const float*>(source);
+    const auto gamma = static_cast<const float*>(scale);
+    auto dst = static_cast<float*>(destination);
+    Vec sum(0.0f);
+    int i = 0;
+    for (; i <= size - 4; i += 4) {
+        const auto value = Vec::load(src + i);
+        sum = sum + value * value;
+    }
+    float lanes[4];
+    Vec::save(lanes, sum);
+    float squares = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+    for (; i < size; ++i) {
+        squares += src[i] * src[i];
+    }
+    const float inverse = 1.0f / std::sqrt(squares / size + epsilon);
+    for (i = 0; i <= size - 4; i += 4) {
+        Vec::save(dst + i, Vec::load(src + i) * inverse * Vec::load(gamma + i));
+    }
+    for (; i < size; ++i) {
+        dst[i] = src[i] * inverse * gamma[i];
+    }
+}
+#endif
+#endif // MNN_SUPPORT_TRANSFORMER_FUSE
+
 #if defined(MNN_SME2) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
 // This is Attention-only: CPUAttention uses no bias or post-processing on QK/PV matmuls.
 // B keeps the [H/64, L/2, 64, 2] SME2 KV-cache layout, allowing NEON and SME workers to share one cache.
@@ -3559,6 +3661,77 @@ void MNNNorm(float* dst, const float* src, const float* gamma, const float* beta
 }
 #endif // MNN_USE_SSE
 
+static void MNNPoolingAvg(const void* channelInput, int inputWidth, int inputHeight, void* channelOutput,
+                          int outputWidth, int outputHeight, int kernelWidth, int kernelHeight, int strideWidth,
+                          int strideHeight, int padWidth, int padHeight, int padType, int countType) {
+    auto input = static_cast<const float*>(channelInput);
+    auto output = static_cast<float*>(channelOutput);
+    if (countType == MNN::AvgPoolCountType_DEFAULT) {
+        countType = padType == MNN::PoolPadType_CAFFE ? MNN::AvgPoolCountType_INCLUDE_PADDING
+                                                      : MNN::AvgPoolCountType_EXCLUDE_PADDING;
+    }
+    auto pool = [=](const float* src, float* dst, int width, int height, float scale) {
+        Vec4 sum(0.0f), sum1(0.0f);
+        for (int y = 0; y < height; ++y) {
+            const auto* cursor = src + y * inputWidth * 4;
+            int x = 0;
+            for (; x + 1 < width; x += 2, cursor += 8) {
+                sum = sum + Vec4::load(cursor);
+                sum1 = sum1 + Vec4::load(cursor + 4);
+            }
+            for (; x < width; ++x, cursor += 4) {
+                sum = sum + Vec4::load(cursor);
+            }
+        }
+        Vec4::save(dst, (sum + sum1) * Vec4(scale));
+    };
+    auto poolPad = [=](int oh, int ow) {
+        const int ih = oh * strideHeight - padHeight;
+        const int iw = ow * strideWidth - padWidth;
+        const int hStart = ALIMAX(ih, 0), hEnd = ALIMIN(ih + kernelHeight, inputHeight);
+        const int wStart = ALIMAX(iw, 0), wEnd = ALIMIN(iw + kernelWidth, inputWidth);
+        auto dst = output + (oh * outputWidth + ow) * 4;
+        if (hStart >= hEnd || wStart >= wEnd) {
+            pool(input, dst, 0, 0, 0.0f);
+            return;
+        }
+        int count = (hEnd - hStart) * (wEnd - wStart);
+        if (countType == MNN::AvgPoolCountType_INCLUDE_PADDING) {
+            count = (ALIMIN(ih + kernelHeight, inputHeight + padHeight) - ih) *
+                    (ALIMIN(iw + kernelWidth, inputWidth + padWidth) - iw);
+        }
+        pool(input + (hStart * inputWidth + wStart) * 4, dst, wEnd - wStart, hEnd - hStart,
+             count > 0 ? 1.0f / count : 0.0f);
+    };
+    int left = 0, right = outputWidth;
+    for (; left < outputWidth && left * strideWidth < padWidth; ++left) {
+    }
+    for (; right > left && (right - 1) * strideWidth - padWidth + kernelWidth > inputWidth; --right) {
+    }
+    const float scale = 1.0f / (kernelWidth * kernelHeight);
+    for (int oh = 0; oh < outputHeight; ++oh) {
+        const int ih = oh * strideHeight - padHeight;
+        int middleBegin = left, middleEnd = right;
+        if (ih < 0 || ih + kernelHeight > inputHeight) {
+            middleBegin = middleEnd = outputWidth;
+        }
+        int ow = 0;
+        for (; ow < middleBegin; ++ow) {
+            poolPad(oh, ow);
+        }
+        if (ow < middleEnd) {
+            const auto* src = input + (ih * inputWidth + ow * strideWidth - padWidth) * 4;
+            auto dst = output + (oh * outputWidth + ow) * 4;
+            for (; ow < middleEnd; ++ow, src += strideWidth * 4, dst += 4) {
+                pool(src, dst, kernelWidth, kernelHeight, scale);
+            }
+        }
+        for (; ow < outputWidth; ++ow) {
+            poolPad(oh, ow);
+        }
+    }
+}
+
 void MNNRoiPoolingMax(float* dst, const float* src, int hLen, int wLen, int iw) {
     Vec4 max = Vec4(-FLT_MAX);
     for (int h = 0; h < hLen; h++, src += iw * UNIT) {
@@ -4564,11 +4737,49 @@ void MNNComputeMatMulForH_1(const float* A, const float* B, float* C, const floa
     if (nullptr != biasPtr) {
         biasValue = *biasPtr;
     }
+    int firstRow = 0;
+#if defined(__aarch64__) && defined(MNN_USE_NEON)
+    // Share B across four rows when each worker has at least one full tile.
+    if (e >= 4 * numberThread && l >= 8) {
+        firstRow = e / (4 * numberThread) * (4 * numberThread);
+        for (int y = 4 * tId; y < firstRow; y += 4 * numberThread) {
+            const float* row = A + static_cast<size_t>(y) * l;
+            float32x4_t lo[4] = {}, hi[4] = {};
+            int x = 0;
+            for (; x <= l - 8; x += 8) {
+                auto b0 = vld1q_f32(B + x);
+                auto b1 = vld1q_f32(B + x + 4);
+                for (int r = 0; r < 4; ++r) {
+                    auto a = row + r * l + x;
+                    lo[r] = vfmaq_f32(lo[r], vld1q_f32(a), b0);
+                    hi[r] = vfmaq_f32(hi[r], vld1q_f32(a + 4), b1);
+                }
+            }
+            for (int r = 0; r < 4; ++r) {
+                lo[r] = vaddq_f32(lo[r], hi[r]);
+            }
+            if (x <= l - 4) {
+                auto b = vld1q_f32(B + x);
+                for (int r = 0; r < 4; ++r) {
+                    lo[r] = vfmaq_f32(lo[r], vld1q_f32(row + r * l + x), b);
+                }
+                x += 4;
+            }
+            auto sums = vpaddq_f32(vpaddq_f32(lo[0], lo[1]), vpaddq_f32(lo[2], lo[3]));
+            vst1q_f32(C + y, vaddq_f32(sums, vdupq_n_f32(biasValue)));
+            for (; x < l; ++x) {
+                for (int r = 0; r < 4; ++r) {
+                    C[y + r] += row[r * l + x] * B[x];
+                }
+            }
+        }
+    }
+#endif
     auto lC4 = l / 16;
     auto lRO = lC4 * 16;
-    for (int y = tId; y < e; y += numberThread) {
+    for (int y = firstRow + tId; y < e; y += numberThread) {
         auto lR = lRO;
-        Vec4 sumValue = Vec4(biasValue);
+        Vec4 sumValue = Vec4(0.0f);
         Vec4 sum1(0.0f);
         Vec4 sum2(0.0f);
         Vec4 sum3(0.0f);
@@ -4595,7 +4806,7 @@ void MNNComputeMatMulForH_1(const float* A, const float* B, float* C, const floa
         for (int x = lR; x < l; ++x) {
             sumSingle += srcY[x] * B[x];
         }
-        C[y] = sumSingle;
+        C[y] = sumSingle + biasValue;
     }
 }
 
@@ -4916,12 +5127,58 @@ static void Sme2MNNPackC4ForMatMul_A(float* destOrigin, float const** sourceGrou
 }
 #endif
 
-namespace MNN {
+#ifndef __aarch64__
+static inline Vec4 ropeSwapPairs(Vec4 v) {
+#if defined(MNN_USE_NEON)
+    return Vec4(vrev64q_f32(v.value));
+#elif defined(MNN_USE_SSE)
+    return Vec4(_mm_shuffle_ps(v.value, v.value, _MM_SHUFFLE(2, 3, 0, 1)));
+#else
+    std::array<float, 4> out = {v.value[1], v.value[0], v.value[3], v.value[2]};
+    return Vec4(std::move(out));
+#endif
+}
 
-static CoreFunctions* gCoreFunction = nullptr;
+static void MNNRoPEInterleavedCompute(void* dst, const void* src, const void* cosRow, const void* sinRow, int numHead,
+                                      int headDim, int ropeCutHeadDim) {
+    int ropeDim = ropeCutHeadDim;
+    if (ropeDim <= 0 || ropeDim > headDim) {
+        ropeDim = headDim;
+    }
+    ropeDim = (ropeDim / 2) * 2;
 
-static void MNNRoPEComputeBasic(void* dst, const void* src, const void* cosEven, const void* cosOdd,
-                                const void* sinEven, const void* sinOdd, int numHead, int headDim, int ropeCutHeadDim) {
+    auto srcFloat = static_cast<const float*>(src);
+    auto dstFloat = static_cast<float*>(dst);
+    auto cosFloat = static_cast<const float*>(cosRow);
+    auto sinFloat = static_cast<const float*>(sinRow);
+    const float signData[4] = {-1.0f, 1.0f, -1.0f, 1.0f};
+    const auto sign = Vec4::load(signData);
+    for (int h = 0; h < numHead; ++h) {
+        auto srcH = srcFloat + h * headDim;
+        auto dstH = dstFloat + h * headDim;
+        int i = 0;
+        for (; i + 3 < ropeDim; i += 4) {
+            auto v = Vec4::load(srcH + i);
+            auto c = Vec4::load(cosFloat + i);
+            auto s = Vec4::load(sinFloat + i) * sign;
+            Vec4::save(dstH + i, Vec4::fma(v * c, ropeSwapPairs(v), s));
+        }
+        for (; i < ropeDim; i += 2) {
+            float evenVal = srcH[i];
+            float oddVal = srcH[i + 1];
+            float c = cosFloat[i];
+            float s = sinFloat[i];
+            dstH[i] = evenVal * c - oddVal * s;
+            dstH[i + 1] = evenVal * s + oddVal * c;
+        }
+        if (ropeDim < headDim && dstH != srcH) {
+            ::memcpy(dstH + ropeDim, srcH + ropeDim, (headDim - ropeDim) * sizeof(float));
+        }
+    }
+}
+
+static void MNNRoPECompute(void* dst, const void* src, const void* cosEven, const void* cosOdd, const void* sinEven,
+                           const void* sinOdd, int numHead, int headDim, int ropeCutHeadDim) {
     int ropeDim = ropeCutHeadDim;
     if (ropeDim <= 0 || ropeDim > headDim) {
         ropeDim = headDim;
@@ -4957,12 +5214,17 @@ static void MNNRoPEComputeBasic(void* dst, const void* src, const void* cosEven,
             dst0[k] = q0 * cosEvenFloat[k] - q1 * sinEvenFloat[k];
             dst1[k] = q1 * cosOddFloat[k] + q0 * sinOddFloat[k];
         }
-        if (ropeDim < headDim) {
+        if (ropeDim < headDim && dstFloat != srcFloat) {
             ::memcpy(dstFloat + j * headDim + ropeDim, srcFloat + j * headDim + ropeDim,
                      (headDim - ropeDim) * sizeof(float));
         }
     }
 }
+#endif
+
+namespace MNN {
+
+static CoreFunctions* gCoreFunction = nullptr;
 
 template <int Pack>
 static void MNNNormPackedFloat(float* normOut, float* sumOut, const float* source, const float* residual,
@@ -5168,19 +5430,26 @@ void MNNCoreFunctionInit() {
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
     gCoreFunction->MNNAttenPackAndScaleSingleHead = MNNAttenPackAndScaleSingleHead;
-#if defined(MNN_SME2) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+#ifdef MNN_SME2
     gCoreFunction->MNNPackedMatMulWithSme2PackedB = MNNPackedMatMulWithSme2PackedB;
     gCoreFunction->MNNPackedMatMulRemainWithSme2PackedB = MNNPackedMatMulRemainWithSme2PackedB;
 #endif
     gCoreFunction->MNNFlashAttentionUpdateBlockOutput = MNNFlashAttentionUpdateBlockOutput;
     gCoreFunction->MNNQuantAttentionKey = MNNQuantAttentionKey;
     gCoreFunction->MNNQuantAttentionValue = MNNQuantAttentionValue;
+    gCoreFunction->MNNRMSNormWithGamma = MNNRMSNormWithGammaFP32;
+    gCoreFunction->MNNSparseAttnDot = MNNSparseAttnDotFp32;
+    gCoreFunction->MNNSparseAttnDot4 = MNNSparseAttnDot4Fp32;
+    gCoreFunction->MNNSparseAttnAxpy = MNNSparseAttnAxpyFp32;
+    gCoreFunction->MNNSparseAttnAxpy4 = MNNSparseAttnAxpy4Fp32;
+    gCoreFunction->MNNQSAIndexerScoreTile = MNNQSAIndexerScoreTileFp32;
 #endif // MNN_SUPPORT_TRANSFORMER_FUSE
-    gCoreFunction->MNNRoPECompute = MNNRoPEComputeBasic;
+    gCoreFunction->MNNRoPECompute = MNNRoPECompute;
+    gCoreFunction->MNNRoPEInterleavedCompute = MNNRoPEInterleavedCompute;
 
     gCoreFunction->MNNReluWithSlopeChannel = MNNReluWithSlopeChannel;
     gCoreFunction->MNNReluInt8 = MNNReluInt8;
-    gCoreFunction->MNNPoolingAvg = (decltype(gCoreFunction->MNNPoolingAvg))(poolingAvg<float, Vec4, 4>);
+    gCoreFunction->MNNPoolingAvg = MNNPoolingAvg;
     // Set min value as 1 << 24
     gCoreFunction->MNNPoolingMax = (decltype(gCoreFunction->MNNPoolingMax))(poolingMax<float, Vec4, 4, -16777216>);
 

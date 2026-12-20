@@ -182,7 +182,8 @@ void hmx_queue_setup() {
   }
 
   qurt_mutex_init(&queue->mutex);
-  qurt_sem_init_val(&queue->free_slots, MNN_HMX_QUEUE_CAPACITY);
+  // Keep one slot unused so read_index == write_index uniquely identifies an empty ring.
+  qurt_sem_init_val(&queue->free_slots, MNN_HMX_QUEUE_CAPACITY - 1);
 
   qurt_thread_attr_t attr;
   qurt_thread_attr_init(&attr);
@@ -224,6 +225,56 @@ void hmx_queue_begin() {
 
 void hmx_queue_end() {
   hmx_queue_submit(MNN_HMX_QUEUE_JOB_END, NULL, NULL, 0);
+}
+
+static_assert(sizeof(MNNHmxQueueJob) <= sizeof(hmx_queue_task_t), "hmx_queue_task_t storage too small");
+static_assert(alignof(hmx_queue_task_t) >= alignof(MNNHmxQueueJob), "hmx_queue_task_t storage under-aligned");
+
+int hmx_queue_available(void) {
+  return g_hmx_queue != NULL;
+}
+
+void hmx_queue_execute_async(hmx_queue_callback_t callback, void* data, hmx_queue_task_t* task) {
+  MNNHmxQueueJob* job = (MNNHmxQueueJob*)task->storage;
+  MNNHmxQueue* queue = g_hmx_queue;
+  if (queue == NULL) {
+    // No queue thread: run inline with per-job resource handling, same as hmx_queue_submit.
+    if (callback != NULL) {
+      hmx_manager_enable_execution();
+      hmx_unit_acquire();
+      callback(data);
+      hmx_unit_release();
+      hmx_manager_disable_execution();
+    }
+    __atomic_store_n(&job->done, 1u, __ATOMIC_RELEASE);
+    return;
+  }
+  job->type = MNN_HMX_QUEUE_JOB_CALLBACK;
+  job->callback = callback;
+  job->data = data;
+  __atomic_store_n(&job->done, 0u, __ATOMIC_RELAXED);
+
+  (void)qurt_sem_down(&queue->free_slots);
+  qurt_mutex_lock(&queue->mutex);
+  unsigned int write_index = __atomic_load_n(&queue->write_index, __ATOMIC_RELAXED);
+  queue->jobs[write_index] = job;
+  __atomic_store_n(&queue->write_index, (write_index + 1) % MNN_HMX_QUEUE_CAPACITY, __ATOMIC_RELEASE);
+  qurt_mutex_unlock(&queue->mutex);
+  (void)__atomic_add_fetch(&queue->sequence, 1u, __ATOMIC_RELEASE);
+  (void)qurt_futex_wake(&queue->sequence, 1);
+}
+
+void hmx_queue_task_wait(hmx_queue_task_t* task) {
+  MNNHmxQueueJob* job = (MNNHmxQueueJob*)task->storage;
+  for (unsigned int i = 0; i < MNN_HMX_QUEUE_POLL_COUNT; ++i) {
+    if (__atomic_load_n(&job->done, __ATOMIC_ACQUIRE) != 0u) {
+      return;
+    }
+    asm volatile("pause(#8)" ::: "memory");
+  }
+  while (__atomic_load_n(&job->done, __ATOMIC_ACQUIRE) == 0u) {
+    (void)qurt_futex_wait(&job->done, 0u);
+  }
 }
 
 void hmx_queue_execute(hmx_queue_callback_t callback, void* data) {

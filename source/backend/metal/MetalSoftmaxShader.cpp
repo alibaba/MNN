@@ -1,10 +1,11 @@
 // Copyright @ MNN
 #include "MetalSoftmaxShader.hpp"
+#include "MetalShaderSource.hpp"
 
 namespace MNN {
 
 // Plane Softmax (scalar)
-const char* gSoftmaxPlaneSrc = R"metal(
+MNN_METAL_SHADER(gSoftmaxPlaneSrc, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 struct softmax_shape {
@@ -35,10 +36,10 @@ kernel void softmax_plane(const device T* in [[buffer(0)]],
     axis_out[i * s.inside_size] = (T)(exp(float(axis_in[i * s.inside_size]) - maxv) / sumv);
   }
 }
-)metal";
+)metal");
 
 // Plane Softmax with simd group reduce (scalar)
-const char* gSoftmaxPlaneSgSrc = R"metal(
+MNN_METAL_SHADER(gSoftmaxPlaneSgSrc, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -72,10 +73,10 @@ kernel void softmax_plane_sg(const device T* in [[buffer(0)]],
     axis_out[i * s.inside_size] = (T)(exp(float(axis_in[i * s.inside_size]) - maxv) / sumv);
   }
 }
-)metal";
+)metal");
 
 // Plane Softmax with multi-simdgroup threadgroup reduction
-const char* gSoftmaxPlaneSgTG = R"metal(
+MNN_METAL_SHADER(gSoftmaxPlaneSgTG, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -146,10 +147,10 @@ kernel void softmax_plane_sg_tg(const device T* in [[buffer(0)]],
     axis_out[i * s.inside_size] = (T)(exp(float(axis_in[i * s.inside_size]) - maxv) / sumv);
   }
 }
-)metal";
+)metal");
 
 // Attention variant (uses ftype and axis_align_length)
-const char* gSoftmaxSgReduce = R"metal(
+MNN_METAL_SHADER(gSoftmaxSgReduce, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 struct softmax_shape {
@@ -163,12 +164,16 @@ struct softmax_shape {
     // since one shared buffer serves every piece in a command buffer.
     int q_piece_len;
     int causal_base;
+    int head_count;
 };
 #define SIMD_GROUP_WIDTH 32
 
 kernel void softmax_plane(const device ftype *in [[buffer(0)]],
                           device ftype *out [[buffer(1)]],
                           constant softmax_shape& s [[buffer(2)]],
+#ifdef ATTENTION_SINKS
+                          const device ftype *sinks [[buffer(4)]],
+#endif
 #ifdef CAUSAL_BOUND
                           constant int& seq_idx [[buffer(3)]],
 #endif
@@ -181,19 +186,12 @@ kernel void softmax_plane(const device ftype *in [[buffer(0)]],
     auto axis_in  = in + in_offset;
     auto axis_out = out + out_offset;
 #ifdef CAUSAL_BOUND
-    // Causal prefill: rows only attend to the valid prefix; the upper-triangle
-    // region of the QK output is neither read nor written here. Zero-pad past
-    // the valid prefix so that AV in prefill_qkv can read the tile boundary
-    // safely without touching stale memory beyond the softmax write.
-    //
-    // The pad end is rounded up to a 32-scalar boundary so both tile shapes
-    // are safe:
-    //   * non-tensor prefill_qkv: tile M=16, K=8; needs pad >= 16 rows worth
-    //     of zeros past the last row's valid_len.
-    //   * tensor prefill_qkv: tile M=32, K=32; the 32-row tile has
-    //     max_valid - min_valid = 31 in a single tile and reads a K=32 tile
-    //     at a time — the pad must be >= 32 and 32-aligned so av_k_upper can
-    //     be picked to satisfy X <= min_pad_end for every row in the tile.
+    // Causal prefill: rows only attend to the valid prefix, so the QK upper triangle is
+    // neither read nor written. Zero-pad past the prefix so AV in prefill_qkv can read
+    // the tile boundary without touching stale memory. The pad end rounds up to 32
+    // scalars to cover both tile shapes: non-tensor (M=16, K=8) needs 16 rows of zeros
+    // past the last valid_len, tensor (M=32, K=32) needs >= 32 and 32-aligned so
+    // av_k_upper holds for every row in the tile.
     int q_local = (int)gid.y % s.q_piece_len;
     int valid_len = min(s.axis_length, s.causal_base + seq_idx * s.q_piece_len + q_local);
     int pad_end = min(s.axis_align_length, ((valid_len + 32 + 31) / 32) * 32);
@@ -202,10 +200,17 @@ kernel void softmax_plane(const device ftype *in [[buffer(0)]],
     int pad_end = s.axis_align_length;
 #endif
     float max1 = -FLT_MAX;
+#ifdef ATTENTION_SINKS
+    const float sink = float(sinks[(int(gid.y) / s.q_piece_len) % s.head_count]);
+    max1 = sink;
+#endif
     for (int i = 0; i < valid_len; i++) {
         max1 = max(max1, float(axis_in[i * s.inside_size]));
     }
     float sum1 = 0;
+#ifdef ATTENTION_SINKS
+    sum1 = exp(sink - max1);
+#endif
     for (int i = 0; i < valid_len; i++) {
         sum1 += exp(float(axis_in[i * s.inside_size]) - float(max1));
     }
@@ -217,6 +222,9 @@ kernel void softmax_plane(const device ftype *in [[buffer(0)]],
 kernel void softmax_plane_sg(const device ftype *in     [[buffer(0)]],
                         device ftype *out          [[buffer(1)]],
                         constant softmax_shape& s   [[buffer(2)]],
+#ifdef ATTENTION_SINKS
+                        const device ftype *sinks [[buffer(4)]],
+#endif
 #ifdef CAUSAL_BOUND
                         constant int& seq_idx       [[buffer(3)]],
 #endif
@@ -241,6 +249,10 @@ kernel void softmax_plane_sg(const device ftype *in     [[buffer(0)]],
     int pad_end = s.axis_align_length;
 #endif
     float max1 = -FLT_MAX;
+#ifdef ATTENTION_SINKS
+    const float sink = float(sinks[(int(gid.y) / s.q_piece_len) % s.head_count]);
+    max1 = sink;
+#endif
     for (int i = tiisg; i < valid_len; i+=SIMD_GROUP_WIDTH) {
         max1 = max(max1, float(axis_in[i * s.inside_size]));
     }
@@ -250,11 +262,14 @@ kernel void softmax_plane_sg(const device ftype *in     [[buffer(0)]],
         sum1 += exp(float(axis_in[i * s.inside_size]) - float(max1));
     }
     sum1 = simd_sum(sum1);
+#ifdef ATTENTION_SINKS
+    sum1 += exp(sink - max1);
+#endif
     for (int i = tiisg; i < pad_end; i+=SIMD_GROUP_WIDTH) {
         axis_out[i * s.inside_size] = i >= valid_len ? ftype(0.0) : ftype(exp(float(axis_in[i * s.inside_size]) - float(max1)) / sum1);
     }
 }
 
-)metal";
+)metal");
 
 }

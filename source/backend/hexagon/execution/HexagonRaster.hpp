@@ -33,6 +33,10 @@ private:
     ErrorCode onBuildCmd(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                          std::vector<HexagonCommand>& dst) override;
     void releaseDynamicTemps();
+    // Direct pack64 channel-concat command (skips the NCHW staging round trip) when every region is
+    // a full-spatial channel block and the blocks tile the output channel range exactly.
+    bool tryBuildConcatC64(const Tensor::InsideDescribe::NativeInsideDescribe* des, const Tensor* output, class HexagonBackend* hexBackend,
+                           std::vector<HexagonCommand>& dst);
 
     int mRegionCount = 0;
     int mBytes = 2;

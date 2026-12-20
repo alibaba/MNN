@@ -13,11 +13,12 @@
 #import "backend/metal/MetalConvolutionWinograd.hpp"
 #import "core/TensorUtils.hpp"
 #include "core/OpCommonUtils.hpp"
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 namespace MNN {
-    
-static const char* gWeightTrans = R"metal(
+
+static inline MNN_METAL_SHADER(gWeightTrans, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -77,7 +78,7 @@ kernel void weight_transform_common(const device IType* src [[buffer(0)]],
         dst[dx] = (OType)src[sx];
     }
 }
-)metal";
+)metal");
     
 static std::shared_ptr<MNN::Tensor> biasForConv(Backend *bn, const Op* op, const Convolution2D *conv, bool fp16) {
     auto bias   = conv->bias();
@@ -197,7 +198,7 @@ template <typename FType, typename TType>
     ::memcpy(constBuffer.contents, constants, sizeof(constants));
     
     auto encoder = [backend->getCommandBufferForBufferCopy() computeCommandEncoder];
-    auto pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans, "weight_transform_common", option);
+    auto pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans(), "weight_transform_common", option);
     [encoder setComputePipelineState:pipeline];
     [encoder setBuffer:srcGpuBuffer offset:0 atIndex:0];
     MetalBackend::setTensor(dstTensor, encoder, 1);
@@ -270,8 +271,14 @@ static std::pair<std::shared_ptr<MNN::Tensor>, float> getDequantScale(const STyp
                 }
             }
         }
-        // too big scale may cause half precision loss
-        coef = 1000.0 / max_data;
+        // too big scale may cause half precision loss.
+        // Guard on max_data rather than isfinite(coef): -ffast-math constant-folds
+        // std::isfinite to true, so an all-zero alpha block would reach (DType)(0 * inf)
+        // and bake NaN halfs into the dequant table. 1e-35 keeps coef within float while
+        // leaving a degenerate block at coef = 1.
+        if (max_data > 1e-35f) {
+            coef = 1000.0 / max_data;
+        }
     }
     if (asymmetric) {
         for (int z=0; z<oc; ++z) {
@@ -365,8 +372,12 @@ void MetalConvolutionCommon::loadWeight(const MNN::Op *op, bool loadWeightInt8) 
     // convert
     if (loadWeightInt8) {
         auto backend = static_cast<MetalBackend *>(this->backend());
-        bool useInt2 = qnt->canUseInt2;
-        bool useInt3 = qnt->canUseInt3;
+        bool useInt2 = false;
+        bool useInt3 = false;
+#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
+        useInt2 = qnt->canUseInt2;
+        useInt3 = qnt->canUseInt3;
+#endif
         bool int4Path = qnt->canUseInt4 && !useInt2 && !useInt3;
         bool int8Path = !int4Path && !useInt2 && !useInt3;
         int subBits = useInt2 ? 2 : (useInt3 ? 3 : 0);
@@ -415,7 +426,8 @@ void MetalConvolutionCommon::loadWeight(const MNN::Op *op, bool loadWeightInt8) 
 }
 
 std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, int oc, int ic, int kh, int kw, const float *src, bool int8Weight, bool int4Weight, id<MTLBuffer> srcGpuBuffer, int subBits) {
-    if(srcGpuBuffer != nil) {
+    // W2/W3 decode returns a temp buffer and packing reads src, so the identity only holds elsewhere.
+    if(srcGpuBuffer != nil && subBits != 2 && subBits != 3) {
         MNN_ASSERT((void*)src == (void*)srcGpuBuffer.contents);
     }
     auto backend = static_cast<MetalBackend *>(this->backend());
@@ -428,6 +440,7 @@ std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, 
     auto ori_len = group * goc * gic * kh * kw;
     bool needMemset = (goc % 4 != 0 || gic % 4 != 0);
 #ifdef MNN_LOW_MEMORY
+#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
     if (subBits == 3) {
         // 3-bit packed: 6 bytes / (4 OC, 4 IC) tile.
         size_t weight_bytes = (size_t)group * goc_4 * gic_4 * kh * kw * 6;
@@ -497,6 +510,7 @@ std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, 
         }
         return weightLow;
     }
+#endif
     if (int4Weight) {
         weight_len = UP_DIV(weight_len, 2);
         std::shared_ptr<MNN::Tensor> weightLow(MNN::Tensor::createDevice<int8_t>({weight_len}));
@@ -546,9 +560,9 @@ std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, 
             id<MTLComputePipelineState> pipeline;
             bool c4_fast = ic % 4 == 0;
             if(c4_fast) {
-                pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans, "int4_weight_transform_c4_fast", option);
+                pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans(), "int4_weight_transform_c4_fast", option);
             } else {
-                pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans, "int4_weight_transform_fast", option);
+                pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans(), "int4_weight_transform_fast", option);
             }
             [encoder setComputePipelineState:pipeline];
             [encoder setBuffer:srcGpuBuffer offset:0 atIndex:0];
@@ -627,6 +641,36 @@ std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, 
     }
 
     return t;
+}
+
+NSMutableDictionary* conv1x1Macros(bool fp16) {
+    const std::string type = fp16 ? "half" : "float";
+    auto macros = [NSMutableDictionary dictionaryWithCapacity:0];
+    [macros setValue:@(type.c_str()) forKey:@"ftype"];
+    [macros setValue:@((type + "2").c_str()) forKey:@"ftype2"];
+    [macros setValue:@((type + "4").c_str()) forKey:@"ftype4"];
+    [macros setValue:@((type + "2x4").c_str()) forKey:@"ftype2x4"];
+    [macros setValue:@((type + "4x4").c_str()) forKey:@"ftype4x4"];
+    [macros setValue:@"1" forKey:@"MNN_METAL_FLOAT32_COMPUTER"];
+    if (fp16) {
+        [macros setValue:@"1" forKey:@"MNN_METAL_FLOAT16_STORAGE"];
+    }
+    return macros;
+}
+
+id<MTLComputePipelineState> loadConv1x1Pipeline(MetalBackend* backend,
+    const std::vector<std::string>& keys, const std::string& source, const char* name, NSDictionary* macros) {
+    auto rt = backend->runtime();
+    auto pipeline = rt->findPipeline(keys);
+    if (pipeline == nil) {
+        MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
+        options.preprocessorMacros = macros;
+        pipeline = backend->makeComputePipelineWithSourceOption(source.c_str(), name, options);
+        if (pipeline != nil) {
+            rt->insertPipeline(keys, pipeline);
+        }
+    }
+    return pipeline;
 }
 
 } // namespace MNN

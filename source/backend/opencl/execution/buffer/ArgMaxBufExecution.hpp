@@ -23,15 +23,15 @@ public:
     virtual ErrorCode onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     int getLocalSize(int size, int maxGroupSize);
 private:
-    uint32_t mMaxWorkGroupSize;
+    uint32_t mMaxWorkGroupSize = 0;
     std::vector<uint32_t> mGlobalWorkSize = {1, 1, 1};
     std::vector<uint32_t> mLocalSize      = {1, 1, 1};
     std::set<std::string> mBuildOptions;
-    int mAxis;
+    const int mAxis;
     OpenCLBackend *mOpenCLBackend;
     std::shared_ptr<Tensor> mTempInputTensor;
     std::shared_ptr<Tensor> mTempOutputTensor;
-    bool mNeedUnpackC4;
+    bool mNeedUnpackC4 = false;
 };
 
 } // namespace OpenCL

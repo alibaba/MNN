@@ -83,14 +83,13 @@ __kernel void argmax_v4_buf(GLOBAL_SIZE_3_DIMS
                         __private const int outside,
                         __private const int dim){
     const int x = get_global_id(0);
-    const int groupY = get_global_id(1);
+    const int y = get_global_id(1);
     const int z = get_global_id(2); // outside
 
-    DEAL_NON_UNIFORM_DIM3(x, groupY, z);
-    const int y = groupY << 2; // inside
+    DEAL_NON_UNIFORM_DIM3(x, y, z);
     int4 index = (int4)INT_MAX;
     FLOAT4 maxValue = (FLOAT4)EXTREMA_IDENTITY;
-    const int offset = z * dim * inside + y;
+    const int offset = z * dim * inside + y * 4;
 #if ARGMAX_LOCAL_SIZE >= 4
     int lid = get_local_id(0);
     FLOAT4 local reduce[ARGMAX_LOCAL_SIZE];
@@ -111,13 +110,13 @@ __kernel void argmax_v4_buf(GLOBAL_SIZE_3_DIMS
     }
     if(lid == 0){
         index = index_reduce[0];
-        vstore4(select(index, (int4)0, index == INT_MAX), 0, output + z * inside + y);
+        vstore4(select(index, (int4)0, index == INT_MAX), 0, output + z * inside + y * 4);
     }
 #else
     for(int i = 0; i < dim; ++i){
         FLOAT4 value = vload4(0, input + offset + i * inside);
         EXTREMA_SELECT4(value, (int4)i, maxValue, index);
     }
-    vstore4(select(index, (int4)0, index == INT_MAX), 0, output + z * inside + y);
+    vstore4(select(index, (int4)0, index == INT_MAX), 0, output + z * inside + y * 4);
 #endif
 }

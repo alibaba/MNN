@@ -167,7 +167,7 @@ tensor 地址随之变化又会使 encode replay 失效。
 攒得太久又可能推迟 GPU 开始执行，减少 CPU/GPU 重叠。
 目标不是最少的 command buffer，而是关键路径上的供给连续、依赖正确。
 
-**方法**：由调用方 `tuning()` 或 `MNN_METAL_COMMIT_NUM` 调整批次，
+**方法**：由调用方 `tuning()` 或 `setHint(OP_ENCODER_NUMBER_FOR_COMMIT, N)` 调整批次，
 在同一工作负载上交替测量生产 wall，并用时间线解释差异。
 同时观察 command buffer 数量与它们之间的 GPU 间隙；不能仅凭数量判断切换是瓶颈，
 也不能照搬其他引擎的批次或宣称某个固定值对所有模型最优。
@@ -204,16 +204,26 @@ tensor 地址随之变化又会使 encode replay 失效。
 
 `source/backend/metal/MetalAttention.mm` 将稳定的 encode 决策与每 token 参数更新分离：
 
-- `_computePathFlags()` 计算路径；`_writeCopyParam` / `_writeQKVParam` / `_writeSoftmaxParam`
+- `_resolveRoute()`（= `_collectFacts()` + `_resolvePlan()`）计算路径，产出 `AttnRoute` 枚举
+  与该路由的旋钮；`_makeCopyParam` / `_makeQKVParam` / `_makeSoftmaxParam`
   写参数，`onEncode` 与 `onReplayUpdate` 共用，避免两套更新逻辑漂移。
-- `_pathSignature()` 编码影响 kernel 变体与事件布局的结构 flag，
-  包括短 KV 变体和 `mQkvSimdReduce` 等路径；指纹变化就退回正常 encode 并重录。
+- `_pathSignature()` 编码影响 kernel 变体与事件布局的结构字段（route + 各特化 flag），
+  包括短 KV 变体和 `qkvSimdReduce` 等；指纹变化就退回正常 encode 并重录。
 - `onReplayUpdate` 更新参数 buffer 和录制事件中随 KV 长度变化的 grid / bytes，
   保证 `pastLength` 恰好前进一次。
 
 **KV-cache 悬垂指针陷阱**：扩容可能销毁旧 cache tensor。
 `onReplayUpdate` 必须在 `metalReplayValidate` 解引用之前，先比较 K/V tensor 的指针身份；
 不能通过读取旧对象来验证它是否存活。scale buffer 的替换也必须触发相应失效处理。
+
+**闲置录制的强引用**：请求重置或 KV 替换时，应通知共享该 cache 的全部 execution 失效录制；
+只等下一次 decode 自行校验，会让闲置 module 在整段 prefill 期间继续持有上一请求的 buffer。
+
+**容量与工作集分离**：`source/core/KVMeta.hpp` 的 `KVMeta::CapacityScope` 在已有历史 KV 之外，
+预留 `promptLength + min(maxTokens, promptLength)`：解码余量不超过本次 prompt 长度，避免短请求按大生成上限过度预留，
+同时在生成上限不超过 prompt 长度时覆盖整次生成，减少长上下文扩容时的新旧 KV 共存峰值；超过余量仍需扩容。
+预留是可回退目标，分配失败要退到本次前向的实际所需长度。scratch 大小和 Q 切分按实际有效长度及
+kernel 对齐推导，不要把尚未使用的物理容量带入工作量估算。保留容量仍须用于真实的 batch/scale 存储跨度。
 
 ### 7.4 LinearAttention 接入
 
@@ -231,6 +241,8 @@ shape 不变时应保留 Tensor 对象，并在 `onReplayUpdate` 中检查 resiz
 用 `MNN_METAL_REPLAY_DEBUG` 观察 record / ban / invalidate 的触发原因。
 验证应覆盖稳定 shape、KV 扩容、路径阈值跨越、参数变化和重复 resize：
 稳定路径能重放，变化路径能安全失效并重录，输出与正常 encode 一致。
+涉及内存回收或容量规划时，还要覆盖完整请求后的长短切换、共享 prefill/decode module、追加历史和
+嵌套 chunk 入口；同时检查输出、旧录制引用、池内完整空闲根块和进程峰值，不能仅以逻辑 Tensor 缩小判定成功。
 
 ---
 
@@ -242,8 +254,7 @@ shape 不变时应保留 Tensor 对象，并在 `onReplayUpdate` 中检查 resiz
    同时检查顺序偏差和热漂移，不把均值变化直接当成优化收益。
 3. **输出对拍**：调度改动不应改变计算语义。固定输入与采样条件，检查数值与 token 输出；
    若基线本身不确定，先建立重复运行的误差范围，再判断是否由改动引入差异。
-4. **验证回退路径**：用对应 env 对照正常路径，覆盖设备差异、KV 长度变化与资源扩容。
-   现场诊断需要的开关及其生效条件以 env 注册表为准。
+4. 用设备能力差异、KV 长度变化与资源扩容触发**实际回退路径**，核对选路和输出。
 5. **隔离 profile 扰动**：counter sample buffer attachment 与额外同步会改变编码开销、
    GPU 间隙及相对占比。profile 用于定位，再用生产构建验证，不能用其绝对值预测 wall。
 
@@ -281,16 +292,12 @@ shape 不变时应保留 Tensor 对象，并在 `onReplayUpdate` 中检查 resiz
   attention 路由见 `kernel-dev-and-optimize.md` §2.3.8。
 - **方法**：布局、读写方式或任一侧 kernel 改变后重新校准，不能沿用旧交叉点。
   阈值以下、磁盘 KV 与特殊 mask 等回退路径也要覆盖，不只验证主路径。
-- **边界**：设备能力分档显式表达，不假设跨设备阈值一致；env 覆盖保留为对拍与调试通道。
+- 按**设备能力**分档，分别标定阈值。
 - **验证**：阈值两侧分别对拍与 A/B，确认边界正确切换；实测值不写进本文件。
 
-### 9.5 实验开关的收敛纪律
+### 9.5 提交前验证
 
-- **原理**：新优化先以默认关闭的开关隔离新旧路径，完成正确性验证和充分交替 A/B 后，
-  再决定是否默认启用并收敛开关，避免未验证路径生效或无效组合长期累积。
-- **方法**：必要的诊断与安全回退开关保留明确语义；没有保留价值的实验实现与开关一起移除。
-  失败经验只提炼为适用边界，不保留实验档案。
-- **登记**：名称、默认值、功能和生效条件统一放在 `env-registry.md`，不附实验数据。
+按[提交要求](SKILL.md#验证与记录)清除实验开关后，重新构建并验证默认选路和必要的回退路径。
 
 ### 9.6 decode wall 残差的定位套路（包围圈排除法）
 
@@ -306,7 +313,7 @@ shape 不变时应保留 Tensor 对象，并在 `onReplayUpdate` 中检查 resiz
    不可消除的数据依赖，应转向降低等待和唤醒成本（§5）。
 4. **量化自洽再动手**：以“每 token 等待次数 × 可消除的单次唤醒成本”估算上限，
    与同轮完整周期残差对账，扣除已重叠工作，避免重复计费；对不上就继续切分相位。
-5. **验证**：同一二进制 env 对照、交替 A/B、输出对拍，同时覆盖资源扩容与路径切换。
+5. 交替运行基线与优化构建，对拍输出，覆盖资源扩容与路径切换。
 
 对每 token 的小操作，先分开测框架会话成本与实际计算成本，再决定是否去框架化；
 采样的 executor、等价性与计时边界见 §4。

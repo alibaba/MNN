@@ -17,6 +17,8 @@
 #include "compute/TurboQuant.hpp"
 #include "core/Macro.h"
 #include "core/Concurrency.h"
+#include <array>
+#include <cstring>
 #include "core/BufferAllocator.hpp"
 #include "core/TensorUtils.hpp"
 #include "core/OpCommonUtils.hpp"
@@ -31,10 +33,12 @@
 
 namespace MNN {
 
+// noElementMask: one-element mask (causal or bidirectional), only scale QK; the causal triangle is
+// applied in MNNSoftmax.
 template <typename T>
 static void _maskQK(float* qkPacked, const float* scale, size_t seqLen, size_t processedKvSeq, int pack, int kvSeqLen,
                     int kvoffset, int padKvSeqLen, const float* sinksPtr, const Tensor* mask, bool scaleApplied,
-                    bool isLowerTriangular) {
+                    bool noElementMask) {
     /*
      * FIGURE 1: mask->elementSize() == seqLen * maskStride
      * Context: Cross Attention or Prefill stage (Full Context).
@@ -88,7 +92,7 @@ static void _maskQK(float* qkPacked, const float* scale, size_t seqLen, size_t p
      *   'X'         : Masked by Mask Tensor (-inf).
      */
 
-    if (isLowerTriangular && scaleApplied) {
+    if (noElementMask && scaleApplied) {
         return;
     }
     constexpr float NEG_INF = -std::numeric_limits<float>::infinity();
@@ -98,7 +102,7 @@ static void _maskQK(float* qkPacked, const float* scale, size_t seqLen, size_t p
     auto processedKvSeqDivPack = UP_DIV(processedKvSeq, pack);
     auto qkSize = ROUND_UP(processedKvSeq, pack) * seqLen;
 
-    if (isLowerTriangular) {
+    if (noElementMask) {
         for (int i = 0; i < qkSize; ++i) {
             source[i] *= scaleVal;
         }
@@ -148,43 +152,16 @@ ErrorCode CPUAttention::onResize(const std::vector<Tensor*>& inputs, const std::
     auto gcore = static_cast<CPUBackend*>(backend())->functions();
     auto core = static_cast<CPUBackend*>(backend())->int8Functions();
     gcore->MNNGetMatMulPackMode(&eP, &lP, &hP);
-    mThreadNum = ((CPUBackend*)backend())->computeThreadNumber(inputs[0]->length(1));
+    mThreadNum = static_cast<CPUBackend*>(backend())->threadNumber();
     mPack = gcore->pack;
     mBytes = gcore->bytes;
-    int attentionOption = static_cast<CPUBackend*>(backend())->getRuntime()->hint().attentionOption;
-    mUseFlashAttention = (attentionOption / 8 == 1);
-
-    // attentionOption % 8:
-    // 0: no quant, 1: K int8, 2: K+V int8, 3: K TQ3, 4: K+V TQ3, 5: K TQ4, 6: K+V TQ4
-    int quantMode = attentionOption % 8;
+    const auto& config = backend()->getRuntime()->hint().attention;
+    mUseFlashAttention = config.useFlashAttention;
     mKeyQuantMode = KVQuantMode::None;
     mValueQuantMode = KVQuantMode::None;
     if (inputs.size() < 5) {
-        switch (quantMode) {
-            case 1:
-                mKeyQuantMode = KVQuantMode::Int8;
-                break;
-            case 2:
-                mKeyQuantMode = KVQuantMode::Int8;
-                mValueQuantMode = KVQuantMode::Int8;
-                break;
-            case 3:
-                mKeyQuantMode = KVQuantMode::TQ3;
-                break;
-            case 4:
-                mKeyQuantMode = KVQuantMode::TQ3;
-                mValueQuantMode = KVQuantMode::TQ3;
-                break;
-            case 5:
-                mKeyQuantMode = KVQuantMode::TQ4;
-                break;
-            case 6:
-                mKeyQuantMode = KVQuantMode::TQ4;
-                mValueQuantMode = KVQuantMode::TQ4;
-                break;
-            default:
-                break;
-        }
+        mKeyQuantMode = config.keyCacheQuantMode;
+        mValueQuantMode = config.valueCacheQuantMode;
         if (mValueQuantMode == KVQuantMode::Int8 && !mUseFlashAttention) {
             mValueQuantMode = KVQuantMode::None;
         }
@@ -370,13 +347,15 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
     int seqLen = query->length(1);
     mQNumHead = query->length(2);
 #ifdef MNN_SME2
-    // fp16 only: for fp32 the NEON compat threads (deinterleaving SME-packed KV per tile)
-    // cost more than the extra SME core earns; all-SME2 + GQA batching + wide blocks wins
-    // at every kv length (0.6B t4 kv512/1024/2048: 0.060/0.103/0.259 vs 0.084/0.145/0.296 ms).
+    // fp16 only: NEON compat threads (deinterleaving SME-packed KV per tile) cost more than the
+    // extra SME core earns on fp32, and on single-SMCU SoCs they only pay off for narrow GQA
+    // groups; 0.6B t4 kv512 goes 0.030 -> 0.018 ms with no-mix, and group>=4 regresses 1.4-2.3x.
+    const int gqaGroup = (mKvNumHead > 0 && mQNumHead % mKvNumHead == 0) ? mQNumHead / mKvNumHead : 1;
     mUseMixedSmeNeonMatMul = seqLen == 1 && mUseFlashAttention && mKeyQuantMode == KVQuantMode::None &&
                               mValueQuantMode == KVQuantMode::None && gcore->bytes == 2 &&
                               gcore->supportSME2 &&
-                              gcore->smeCoreNumber > 0 && mThreadNum > gcore->smeCoreNumber;
+                              gcore->smeCoreNumber > 0 && mThreadNum > gcore->smeCoreNumber &&
+                              (gcore->smeCoreNumber > 1 || gqaGroup <= 2);
     mSmeThreadCount = 0;
     // Decode-side per-core work ratio of one SME core vs one NEON core, from the light
     // proportion of divisionRatio (same encoding as ConvInt8's _getProportions). It only
@@ -430,18 +409,22 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
     int insertLen = seqLen;
 
     if (!mIsKVShared) {
+        ErrorCode kvCode = NO_ERROR;
         if (mKVCache && mMeta != nullptr) {
             if (mMeta->previous == mMeta->remove) {
                 mKVCacheManager->onClear();
-                mKVCacheManager->onAlloc(mMeta, seqLen);
+                kvCode = mKVCacheManager->onAlloc(mMeta, seqLen);
             } else {
                 MNN_ASSERT(mMeta->previous == mKVCacheManager->kvLength());
-                mKVCacheManager->onRealloc(mMeta);
+                kvCode = mKVCacheManager->onRealloc(mMeta);
             }
             insertLen = (int)mMeta->add;
         } else {
             mKVCacheManager->onClear();
-            mKVCacheManager->onAlloc(mMeta, seqLen);
+            kvCode = mKVCacheManager->onAlloc(mMeta, seqLen);
+        }
+        if (NO_ERROR != kvCode) {
+            return kvCode;
         }
         // Add the new kv to the kvcache
         mKVCacheManager->onUpdateKV(key, value, (int)insertLen);
@@ -492,20 +475,15 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
     const float* sinksPtr = sinks ? sinks->host<float>() : nullptr;
     int kvValidOffset = kvSeqLen - seqLen; // reuse_kv=true or decode, kvValidOffset>0
 
-    bool isLowerTriangular = (mask == nullptr);
-    if (mask != nullptr && mask->shape().empty()) {
-        if (mBytes == 2) {
-            auto maskPtr = mask->host<FLOAT16_T>();
-            if (maskPtr[0] < 1e-6) {
-                isLowerTriangular = true;
-            }
-        } else {
-            auto maskPtr = mask->host<float>();
-            if (maskPtr[0] < 1e-6f) {
-                isLowerTriangular = true;
-            }
-        }
-    }
+    // Classify the mask by shape only, see core/AttentionCommon.hpp.
+    const bool hasMask = (mask != nullptr);
+    const int maskDims = hasMask ? mask->dimensions() : 0;
+    const int maskElems = hasMask ? mask->elementSize() : 0;
+    const bool scalarCausalSentinel = IsAttentionMaskCausalSentinel(hasMask, maskDims);
+    const bool isBidirectional = IsAttentionMaskBidirectionalSentinel(hasMask, maskDims, maskElems);
+    // A one-element mask is causal only when kv_cache=true.
+    const bool isLowerTriangular = IsAttentionMaskCausal(hasMask, maskDims, mKVCache);
+    const bool noElementMask = scalarCausalSentinel || isBidirectional;
     bool useMaskInSoftmax = (isLowerTriangular && sinksPtr == nullptr);
     const bool directC4Output = outputC4 && mHeadDim % mPack == 0;
     // Decode GQA batch: QK/QKV tile rows become the group's query heads (seqLen == 1, causal),
@@ -1119,21 +1097,21 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                 {
                     bool scaleApplied =
                         (mKeyQuantMode == KVQuantMode::Int8 || mKeyQuantMode == KVQuantMode::None);
-                    if (!scaleApplied || isLowerTriangular == false || sinksPtr != nullptr) {
+                    if (!scaleApplied || noElementMask == false || sinksPtr != nullptr) {
                         if (mBytes == 4 && gcore->MNNAttentionMaskQK != nullptr) {
                             const float* maskPtr = mask == nullptr ? nullptr : mask->host<float>();
                             const size_t maskSize = mask == nullptr ? 0 : mask->elementSize();
                             gcore->MNNAttentionMaskQK((float*)qkPacked, &mScale, qRows, curKvBlockSize, mPack,
                                                      kvSeqLen, i * mKvBlockSize, padSeqLength, sinksPtr, maskPtr,
-                                                     maskSize, scaleApplied, isLowerTriangular);
+                                                     maskSize, scaleApplied, noElementMask);
                         } else if (mBytes == 2) {
                             _maskQK<FLOAT16_T>((float*)qkPacked, &mScale, qRows, curKvBlockSize, mPack, kvSeqLen,
                                                i * mKvBlockSize, padSeqLength, sinksPtr, mask, scaleApplied,
-                                               isLowerTriangular);
+                                               noElementMask);
                         } else {
                             _maskQK<float>((float*)qkPacked, &mScale, qRows, curKvBlockSize, mPack, kvSeqLen,
                                            i * mKvBlockSize, padSeqLength, sinksPtr, mask, scaleApplied,
-                                           isLowerTriangular);
+                                           noElementMask);
                         }
                     }
                     gcore->MNNSoftmax(qkSoftmax, (float*)qkPacked, runningMax, runningSum, diffScale, qRows,
@@ -1384,7 +1362,8 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                 if (runningMax != nullptr && runningSum != nullptr && diffScale != nullptr) {
                     gcore->MNNFlashAttentionUpdateBlockOutput((float*)outputPacked, (float*)qkvPacked, diffScale,
                                                               runningSum, UP_DIV(mHeadDim, mPack), qRows, mPack, localBlockIdx,
-                                                              localBlocks, mPackQKV->stride(0) / mBytes, mBytes, rowStart);
+                                                              localBlocks, UP_DIV(mHeadDim, mPack) * qRows * mPack, mBytes,
+                                                              rowStart);
                 }
             }
         };
@@ -1568,15 +1547,17 @@ bool CPUAttention::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (nullptr == dst) {
         return true;
     }
+    auto param = op->main_as_AttentionParam();
+    const bool kvShared = param && param->kv_shared_layer_index() >= 0;
+    if (kvShared && nullptr == mMeta) {
+        // The shared layer reads its length from KVMeta.
+        return false;
+    }
     auto tmp = createClone(bn);
     // Share KV cache when cloning within the same session (same meta pointer)
     if (bn->getMetaPtr() == mMeta) {
         tmp->mKVCacheManager = mKVCacheManager;
-        // Mark as KV-shared if the target op requests KV reuse
-        auto param = op->main_as_AttentionParam();
-        if (param && param->kv_shared_layer_index() >= 0) {
-            tmp->mIsKVShared = true;
-        }
+        tmp->mIsKVShared = kvShared;
     }
     *dst = tmp;
     return true;
@@ -1588,18 +1569,6 @@ CPUAttention::CPUAttention(Backend* backend, bool kvCache) : Execution(backend),
     mPackQKV.reset(Tensor::createDevice<float>({1, 1, 1, 1}));
     MNN::KVCacheManager::KVCacheConfig kvconfig;
 
-    // attentionOption % 8:
-    // 0: Do not quantize
-    // 1: Q,K: Int8, V: Float32
-    // 2: Q,K,V: Int8
-    // 3: K: TQ3, V: Float32
-    // 4: K,V: TQ3
-    // 5: K: TQ4, V: Float32
-    // 6: K,V: TQ4
-
-    // attentionOption / 8:
-    // 0: do not use flash attention
-    // 1: use flash attention
     kvconfig.mKVCacheDir = static_cast<CPUBackend*>(backend)->getRuntime()->hint().kvcacheDirPath;
     kvconfig.mPrefixCacheDir = static_cast<CPUBackend*>(backend)->getRuntime()->hint().prefixcacheDirPath;
     kvconfig.mExpandChunk = 64;
@@ -1617,11 +1586,350 @@ CPUAttention* CPUAttention::createClone(Backend* backend) const {
     return new CPUAttention(backend, mKVCache);
 }
 
+class CPUSparseAttention : public Execution {
+    struct Cache {
+        int length = 0;
+        int kvDim = 0;
+        size_t elemBytes = 0;
+        std::vector<uint8_t> tokens;
+    };
+
+public:
+    CPUSparseAttention(Backend* backend, const Op* op) : Execution(backend), mOp(op) {
+        bindSparseAttentionState(mKVCache, backend, op);
+    }
+
+    bool onClone(Backend* target, const Op* op, Execution** destination) override {
+        if (!destination) {
+            return true;
+        }
+        auto execution = new CPUSparseAttention(target, op);
+        execution->mKVCache.shareFrom(mKVCache);
+        *destination = execution;
+        return true;
+    }
+
+    ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        return outputs.size() == 1 && validateIndexedSparseAttention(mOp, inputs) ? NO_ERROR : INPUT_DATA_ERROR;
+    }
+
+    ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        const int length = inputs[0]->length(1);
+        const int heads = inputs[0]->length(2);
+        const int headDim = inputs[0]->length(3);
+        const int kvHeads = inputs[1]->length(2);
+        const int kvDim = kvHeads * headDim;
+        const int stride = 2 * kvDim;
+        const int rowStride = inputs[4]->length(2);
+        const int group = heads / kvHeads;
+
+        auto cpuBn = static_cast<CPUBackend*>(backend());
+        auto core = cpuBn->functions();
+        const bool useFp16Cache = core->bytes == 2;
+        const size_t elemBytes = core->bytes;
+        SparseAttentionStep step;
+        auto code = planSparseAttention(mKVCache.meta(), mKVCache.length(), length, step);
+        if (code != NO_ERROR) {
+            return code;
+        }
+        const int retained = step.keptLen;
+        if (retained > 0 && (mKVCache->kvDim != kvDim || mKVCache->elemBytes != elemBytes)) {
+            return INPUT_DATA_ERROR;
+        }
+        const int total = step.committedLen;
+
+        std::array<const float*, 4> data = {nullptr, nullptr, nullptr, nullptr};
+        for (int input = 0; input < 4; ++input) {
+            if (inputs[input]->getType().code != halide_type_float) {
+                continue;
+            }
+            if (useFp16Cache && (input == 1 || input == 2)) {
+                continue;
+            }
+            data[input] = inputs[input]->host<float>();
+            if (core->bytes == 2) {
+                const size_t elemSize = inputs[input]->elementSize();
+                if (mConverted[input].size() < elemSize) {
+                    mConverted[input].resize(elemSize);
+                }
+                core->MNNLowpToFp32(inputs[input]->host<int16_t>(), mConverted[input].data(), elemSize);
+                data[input] = mConverted[input].data();
+            }
+        }
+
+        CPUSparseMask mask;
+        code = parseSparseMask(inputs[3], data[3], length, step, mask);
+        if (code != NO_ERROR) {
+            return code;
+        }
+
+        const int* sparseIndices = inputs[4]->host<int>();
+        bool needsVisibleTokens = false;
+        for (int query = 0; query < length; ++query) {
+            const int* row = sparseIndices + static_cast<size_t>(query) * rowStride;
+            if (row[0] < -1 || row[0] >= rowStride || row[0] > total) {
+                return INPUT_DATA_ERROR;
+            }
+            needsVisibleTokens |= row[0] == -1;
+            for (int i = 1; i <= row[0]; ++i) {
+                if (row[i] < 0 || row[i] >= total) {
+                    return INPUT_DATA_ERROR;
+                }
+            }
+        }
+
+        needsVisibleTokens = needsVisibleTokens && !mask.causalSentinel && !mask.bidirectional;
+        mKVCache->kvDim = kvDim;
+        mKVCache->elemBytes = elemBytes;
+        const size_t rowBytes = static_cast<size_t>(stride) * elemBytes;
+        const size_t kvBytes = static_cast<size_t>(kvDim) * elemBytes;
+        resizeSparseTokens(mKVCache->tokens, rowBytes, step);
+        const uint8_t* kIn = useFp16Cache ? inputs[1]->host<uint8_t>() : reinterpret_cast<const uint8_t*>(data[1]);
+        const uint8_t* vIn = useFp16Cache ? inputs[2]->host<uint8_t>() : reinterpret_cast<const uint8_t*>(data[2]);
+        for (int token = 0; token < length; ++token) {
+            uint8_t* destination = mKVCache->tokens.data() + static_cast<size_t>(retained + token) * rowBytes;
+            ::memcpy(destination, kIn + static_cast<size_t>(token) * kvBytes, kvBytes);
+            ::memcpy(destination + kvBytes, vIn + static_cast<size_t>(token) * kvBytes, kvBytes);
+        }
+
+        float* output = outputs[0]->host<float>();
+        if (core->bytes == 2) {
+            const size_t outElems = outputs[0]->elementSize();
+            if (mLowpOutput.size() < outElems) {
+                mLowpOutput.resize(outElems);
+            }
+            output = mLowpOutput.data();
+        }
+
+        const float* sinks = nullptr;
+        if (inputs.size() == 6) {
+            sinks = inputs[5]->host<float>();
+            if (core->bytes == 2) {
+                mConverted[4].resize(heads);
+                core->MNNLowpToFp32(inputs[5]->host<int16_t>(), mConverted[4].data(), heads);
+                sinks = mConverted[4].data();
+            }
+        }
+        const float scale = 1.0f / std::sqrt(static_cast<float>(headDim));
+        const int threads = cpuBn->threadNumber();
+        const int maxTokens = total;
+
+        auto computeHeads = [&](int query, int kvHead, int headBegin, int headEnd,
+                                const int* selectedData, int selectedCount, bool identityRange,
+                                float* scores4) {
+            const size_t kvOffsetBytes = static_cast<size_t>(kvHead) * headDim * elemBytes;
+            const uint8_t* kBase = mKVCache->tokens.data() + kvOffsetBytes;
+            const uint8_t* vBase = kBase + kvBytes;
+            float dots[4];
+            float expParams[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+            auto normalizeScores = [&](float* scores, float maximum, int h) {
+                if (sinks) {
+                    maximum = std::max(maximum, sinks[h]);
+                }
+                expParams[2] = -maximum;
+                expParams[3] = 0.0f;
+                MNNExp(scores, scores, expParams, selectedCount);
+                if (sinks) {
+                    expParams[3] += std::exp(sinks[h] - maximum);
+                }
+                return 1.0f / expParams[3];
+            };
+            int head = headBegin;
+            for (; head + 4 <= headEnd; head += 4) {
+                const float* q0 = data[0] + (static_cast<size_t>(query) * heads + head) * headDim;
+                float* s0 = scores4;
+                float* s1 = s0 + maxTokens;
+                float* s2 = s1 + maxTokens;
+                float* s3 = s2 + maxTokens;
+                float max0 = -std::numeric_limits<float>::infinity();
+                float max1 = max0, max2 = max0, max3 = max0;
+                for (int slot = 0; slot < selectedCount; ++slot) {
+                    const int token = identityRange ? slot : selectedData[slot];
+                    core->MNNSparseAttnDot4(q0, kBase + static_cast<size_t>(token) * rowBytes, headDim, dots);
+                    s0[slot] = dots[0] * scale; max0 = std::max(max0, s0[slot]);
+                    s1[slot] = dots[1] * scale; max1 = std::max(max1, s1[slot]);
+                    s2[slot] = dots[2] * scale; max2 = std::max(max2, s2[slot]);
+                    s3[slot] = dots[3] * scale; max3 = std::max(max3, s3[slot]);
+                }
+                const float inv0 = normalizeScores(s0, max0, head);
+                const float inv1 = normalizeScores(s1, max1, head + 1);
+                const float inv2 = normalizeScores(s2, max2, head + 2);
+                const float inv3 = normalizeScores(s3, max3, head + 3);
+                float* d0 = output + (static_cast<size_t>(query) * heads + head) * headDim;
+                std::fill(d0, d0 + 4 * headDim, 0.0f);
+                for (int slot = 0; slot < selectedCount; ++slot) {
+                    const int token = identityRange ? slot : selectedData[slot];
+                    core->MNNSparseAttnAxpy4(d0, vBase + static_cast<size_t>(token) * rowBytes,
+                                            s0[slot] * inv0, s1[slot] * inv1, s2[slot] * inv2,
+                                            s3[slot] * inv3, headDim);
+                }
+            }
+            for (; head < headEnd; ++head) {
+                const float* qPtr = data[0] + (static_cast<size_t>(query) * heads + head) * headDim;
+                float* scores = scores4;
+                float maximum = -std::numeric_limits<float>::infinity();
+                for (int slot = 0; slot < selectedCount; ++slot) {
+                    const int token = identityRange ? slot : selectedData[slot];
+                    scores[slot] = core->MNNSparseAttnDot(
+                        qPtr, kBase + static_cast<size_t>(token) * rowBytes, headDim) * scale;
+                    maximum = std::max(maximum, scores[slot]);
+                }
+                const float invDenominator = normalizeScores(scores, maximum, head);
+                float* dst = output + (static_cast<size_t>(query) * heads + head) * headDim;
+                std::fill(dst, dst + headDim, 0.0f);
+                for (int slot = 0; slot < selectedCount; ++slot) {
+                    const int token = identityRange ? slot : selectedData[slot];
+                    core->MNNSparseAttnAxpy(dst, vBase + static_cast<size_t>(token) * rowBytes,
+                                                 scores[slot] * invDenominator, headDim);
+                }
+            }
+        };
+
+        const size_t scoreBufSize = static_cast<size_t>(threads) * 4 * maxTokens;
+        if (mScoreBuffer.size() < scoreBufSize) {
+            mScoreBuffer.resize(scoreBufSize);
+        }
+
+        if (length == 1) {
+            const int* row = sparseIndices;
+            const int selCount = row[0];
+            const int* selectedData = nullptr;
+            int selectedCount = 0;
+            bool identityRange = false;
+            if (selCount == 0) {
+                std::fill(output, output + heads * headDim, 0.0f);
+            } else {
+                if (selCount > 0) {
+                    selectedData = row + 1;
+                    selectedCount = selCount;
+                } else if (mask.causalSentinel) {
+                    identityRange = true;
+                    selectedCount = retained + 1;
+                } else if (mask.bidirectional) {
+                    identityRange = true;
+                    selectedCount = total;
+                } else {
+                    mDenseSelected.clear();
+                    mDenseSelected.reserve(total);
+                    for (int token = 0; token <= retained; ++token) {
+                        if (mask.visible(0, token, retained)) {
+                            mDenseSelected.push_back(token);
+                        }
+                    }
+                    selectedData = mDenseSelected.data();
+                    selectedCount = static_cast<int>(mDenseSelected.size());
+                }
+                if (selectedCount == 0) {
+                    std::fill(output, output + heads * headDim, 0.0f);
+                } else {
+                    const int chunksPerKv = (group + 3) / 4;
+                    const int totalTasks = kvHeads * chunksPerKv;
+                    float* scoreBase = mScoreBuffer.data();
+                    auto computeChunks = [&](int thread) {
+                        float* scores4 = scoreBase + static_cast<size_t>(thread) * 4 * maxTokens;
+                        for (int task = thread; task < totalTasks; task += threads) {
+                            const int kvHead = task / chunksPerKv;
+                            const int chunk = task % chunksPerKv;
+                            const int hBegin = kvHead * group + chunk * 4;
+                            const int hEnd = std::min(hBegin + 4, (kvHead + 1) * group);
+                            computeHeads(0, kvHead, hBegin, hEnd, selectedData, selectedCount, identityRange, scores4);
+                        }
+                    };
+                    MNN_CONCURRENCY_BEGIN(thread, threads) {
+                        computeChunks(thread);
+                    }
+                    MNN_CONCURRENCY_END();
+                }
+            }
+        } else {
+            const int totalTasks = length * kvHeads;
+            float* scoreBase = mScoreBuffer.data();
+            MNN_CONCURRENCY_BEGIN(thread, threads) {
+                float* scores4 = scoreBase + static_cast<size_t>(thread) * 4 * maxTokens;
+                std::vector<int> localDense;
+                if (needsVisibleTokens) {
+                    localDense.reserve(total);
+                }
+                for (int task = static_cast<int>(thread); task < totalTasks; task += threads) {
+                    const int query = task / kvHeads;
+                    const int kvHead = task % kvHeads;
+                    const int* row = sparseIndices + static_cast<size_t>(query) * rowStride;
+                    const int selCount = row[0];
+                    const int hBegin = kvHead * group;
+                    const int hEnd = hBegin + group;
+                    if (selCount == 0) {
+                        float* dst = output + (static_cast<size_t>(query) * heads + hBegin) * headDim;
+                        std::fill(dst, dst + static_cast<size_t>(group) * headDim, 0.0f);
+                        continue;
+                    }
+                    const int* selectedData = nullptr;
+                    int selectedCount = 0;
+                    bool identityRange = false;
+                    if (selCount > 0) {
+                        selectedData = row + 1;
+                        selectedCount = selCount;
+                    } else if (mask.causalSentinel) {
+                        identityRange = true;
+                        selectedCount = retained + query + 1;
+                    } else if (mask.bidirectional) {
+                        identityRange = true;
+                        selectedCount = total;
+                    } else {
+                        localDense.clear();
+                        for (int token = 0; token <= retained + query; ++token) {
+                            if (mask.visible(query, token, retained)) {
+                                localDense.push_back(token);
+                            }
+                        }
+                        selectedData = localDense.data();
+                        selectedCount = static_cast<int>(localDense.size());
+                    }
+                    if (selectedCount == 0) {
+                        float* dst = output + (static_cast<size_t>(query) * heads + hBegin) * headDim;
+                        std::fill(dst, dst + static_cast<size_t>(group) * headDim, 0.0f);
+                        continue;
+                    }
+                    computeHeads(query, kvHead, hBegin, hEnd, selectedData, selectedCount, identityRange, scores4);
+                }
+            }
+            MNN_CONCURRENCY_END();
+        }
+
+        if (core->bytes == 2) {
+            core->MNNFp32ToLowp(output, outputs[0]->host<int16_t>(), outputs[0]->elementSize());
+        }
+        mKVCache.stage(total);
+        if (!mKVCache.enabled()) {
+            mKVCache->tokens.clear();
+        }
+        return NO_ERROR;
+    }
+
+private:
+    const Op* mOp;
+    RuntimeStateBinding<Cache> mKVCache;
+    std::array<std::vector<float>, 5> mConverted;
+    std::vector<float> mLowpOutput;
+    std::vector<float> mScoreBuffer;
+    std::vector<int> mDenseSelected;
+};
+
+
 class CPUAttentionCreator : public CPUBackend::Creator {
 public:
     virtual Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                 const MNN::Op* op, Backend* backend) const override {
         auto param = op->main_as_AttentionParam();
+        if (!param) {
+            return nullptr;
+        }
+        if (param->has_token_indices()) {
+            if (backend->getRuntime()->hint().attention.quantizedKVCache()) {
+                MNN_ERROR("Sparse attention: quantized KV cache is not supported.\n");
+                return nullptr;
+            }
+            return new CPUSparseAttention(backend, op);
+        }
         auto extension = static_cast<CPUBackend*>(backend)->functions()->extension;
         if (extension != nullptr && extension->createAttentionExecution != nullptr) {
             auto execution = extension->createAttentionExecution(backend, param->kv_cache());

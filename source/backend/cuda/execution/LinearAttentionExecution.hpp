@@ -42,9 +42,13 @@ private:
     std::shared_ptr<CUDAStateCache> mStateCache;
     KVMeta* mMeta = nullptr;
 
+    bool mUseSharedWorkspace = false;
+    size_t mConvWorkspaceBytes = 0;
+
     // Temporary GPU buffers (DYNAMIC)
     std::shared_ptr<Tensor> mConvOut;           // [B, D, L] conv output after SiLU
     std::shared_ptr<Tensor> mConvOutTransposed; // [B, L, D] transposed for coalesced prefill access
+    std::shared_ptr<Tensor> mChunkWorkspace;    // chunked GDN prefill intermediates (fp16)
 };
 
 #endif // MNN_SUPPORT_TRANSFORMER_FUSE

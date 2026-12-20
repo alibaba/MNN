@@ -1,5 +1,7 @@
 #if defined(__ANDROID__) || defined(__aarch64__)
+#include <algorithm>
 #include <math.h>
+#include <cmath>
 #include <float.h>
 #include "Arm82Functions.hpp"
 #include "Arm82OptFunc.hpp"
@@ -18,9 +20,88 @@ using Vec = MNN::Math::Vec<FLOAT16, 8>;
 
 #include "backend/cpu/GridSampler.hpp"
 
-#if defined(MNN_USE_NEON)
 #include <arm_neon.h>
-#endif
+
+static void MNNPoolingAvgFP16(const void* channelInput, int inputWidth, int inputHeight, void* channelOutput,
+                              int outputWidth, int outputHeight, int kernelWidth, int kernelHeight, int strideWidth,
+                              int strideHeight, int padWidth, int padHeight, int padType, int countType) {
+    auto input = static_cast<const float16_t*>(channelInput);
+    auto output = static_cast<float16_t*>(channelOutput);
+    if (countType == MNN::AvgPoolCountType_DEFAULT) {
+        countType = padType == MNN::PoolPadType_CAFFE ? MNN::AvgPoolCountType_INCLUDE_PADDING
+                                                      : MNN::AvgPoolCountType_EXCLUDE_PADDING;
+    }
+    auto pool = [=](const float16_t* src, float16_t* dst, int width, int height, float scale) {
+        // Widen before reduction to avoid fp16 precision loss and overflow.
+        float32x4_t sumLow = vdupq_n_f32(0.0f), sumHigh = vdupq_n_f32(0.0f);
+        float32x4_t sumLow1 = vdupq_n_f32(0.0f), sumHigh1 = vdupq_n_f32(0.0f);
+        for (int y = 0; y < height; ++y) {
+            const auto* cursor = src + y * inputWidth * 8;
+            int x = 0;
+            for (; x + 1 < width; x += 2, cursor += 16) {
+                auto value = vld1q_f16(cursor);
+                auto value1 = vld1q_f16(cursor + 8);
+                sumLow = vaddq_f32(sumLow, vcvt_f32_f16(vget_low_f16(value)));
+                sumHigh = vaddq_f32(sumHigh, vcvt_f32_f16(vget_high_f16(value)));
+                sumLow1 = vaddq_f32(sumLow1, vcvt_f32_f16(vget_low_f16(value1)));
+                sumHigh1 = vaddq_f32(sumHigh1, vcvt_f32_f16(vget_high_f16(value1)));
+            }
+            for (; x < width; ++x, cursor += 8) {
+                auto value = vld1q_f16(cursor);
+                sumLow = vaddq_f32(sumLow, vcvt_f32_f16(vget_low_f16(value)));
+                sumHigh = vaddq_f32(sumHigh, vcvt_f32_f16(vget_high_f16(value)));
+            }
+        }
+        sumLow = vmulq_n_f32(vaddq_f32(sumLow, sumLow1), scale);
+        sumHigh = vmulq_n_f32(vaddq_f32(sumHigh, sumHigh1), scale);
+        vst1q_f16(dst, vcombine_f16(vcvt_f16_f32(sumLow), vcvt_f16_f32(sumHigh)));
+    };
+    auto poolPad = [=](int oh, int ow) {
+        const int ih = oh * strideHeight - padHeight;
+        const int iw = ow * strideWidth - padWidth;
+        const int hStart = ALIMAX(ih, 0), hEnd = ALIMIN(ih + kernelHeight, inputHeight);
+        const int wStart = ALIMAX(iw, 0), wEnd = ALIMIN(iw + kernelWidth, inputWidth);
+        auto dst = output + (oh * outputWidth + ow) * 8;
+        if (hStart >= hEnd || wStart >= wEnd) {
+            pool(input, dst, 0, 0, 0.0f);
+            return;
+        }
+        int count = (hEnd - hStart) * (wEnd - wStart);
+        if (countType == MNN::AvgPoolCountType_INCLUDE_PADDING) {
+            count = (ALIMIN(ih + kernelHeight, inputHeight + padHeight) - ih) *
+                    (ALIMIN(iw + kernelWidth, inputWidth + padWidth) - iw);
+        }
+        pool(input + (hStart * inputWidth + wStart) * 8, dst, wEnd - wStart, hEnd - hStart,
+             count > 0 ? 1.0f / count : 0.0f);
+    };
+    int left = 0, right = outputWidth;
+    for (; left < outputWidth && left * strideWidth < padWidth; ++left) {
+    }
+    for (; right > left && (right - 1) * strideWidth - padWidth + kernelWidth > inputWidth; --right) {
+    }
+    const float scale = 1.0f / (kernelWidth * kernelHeight);
+    for (int oh = 0; oh < outputHeight; ++oh) {
+        const int ih = oh * strideHeight - padHeight;
+        int middleBegin = left, middleEnd = right;
+        if (ih < 0 || ih + kernelHeight > inputHeight) {
+            middleBegin = middleEnd = outputWidth;
+        }
+        int ow = 0;
+        for (; ow < middleBegin; ++ow) {
+            poolPad(oh, ow);
+        }
+        if (ow < middleEnd) {
+            const auto* src = input + (ih * inputWidth + ow * strideWidth - padWidth) * 8;
+            auto dst = output + (oh * outputWidth + ow) * 8;
+            for (; ow < middleEnd; ++ow, src += strideWidth * 8, dst += 8) {
+                pool(src, dst, kernelWidth, kernelHeight, scale);
+            }
+        }
+        for (; ow < outputWidth; ++ow) {
+            poolPad(oh, ow);
+        }
+    }
+}
 
 extern "C" {
 // (UP_DIV(l,8), e, 8) -> (UP_DIV(e,eP), l, eP)
@@ -63,7 +144,16 @@ void MNNPackedMatMulRemainFP16_SME2(float* C, const float* A, const float* B, si
 void MNNDepthwiseConvFastKernelFP16(float* dst, const float* src, const float* weight, size_t width, size_t src_w_setup,
                                     size_t fw, size_t fh, size_t dilateX_step, size_t dilateY_step, size_t height,
                                     size_t srcHStep, size_t dstHStep, const float* bias, const float* parameters);
+void MNNRoPEInterleavedComputeFP16(void* dst, const void* src, const void* cosRow, const void* sinRow, int numHead,
+                                   int headDim, int ropeCutHeadDim);
+void MNNRoPEComputeFP16(void* dst, const void* src, const void* cosEven, const void* cosOdd, const void* sinEven,
+                        const void* sinOdd, int numHead, int headDim, int ropeCutHeadDim);
 #endif
+void MNNRouteSigmoidFP16(const FLOAT16* src, const FLOAT16* bias, FLOAT16* probs, float* scores, int rowSize,
+                         int numRows);
+void MNNVectorTop1FP16(const FLOAT16* input, FLOAT16* maxValue, int32_t* maxIndex, size_t count);
+void findTopKFP16(int32_t rowSize, int32_t numRows, const FLOAT16* data, int32_t k, int32_t* outputIndexes,
+                  FLOAT16* outputValues, bool largest);
 
 void MNNConvRunForLineDepthwiseFP16(float* dst, const float* src, const float* weight, size_t width, size_t src_w_setup,
                                 size_t fw, size_t fh, size_t dilateX_step, size_t dilateY_step, size_t height, size_t srcHStep, size_t dstHStep);
@@ -258,6 +348,114 @@ static void MNNDecayRankOneUpdateFp16_Fp32Accum(float* S_, const float* k_, cons
     }
 }
 
+// Keep the four-way FP32 reduction and division order of flat MNNNorm.
+// Traverse each C8 block across the token tile before moving to the next block.
+// Residual output is write-only; normalization uses the unrounded FP32 sum.
+template <size_t kTokenTile>
+static void MNNNormPackedFp16Rms16Impl(float* normOut_, float* sumOut_, const float* source_, const float* residual_,
+                                 const float* gamma, const float* beta, float epsilon, size_t batch, size_t channels,
+                                 bool RMSNorm, int tId, int threadNumber) {
+    MNN_ASSERT(RMSNorm && channels > 0 && channels % 16 == 0);
+    MNN_ASSERT((residual_ == nullptr) == (sumOut_ == nullptr));
+    constexpr size_t kPack = 8;
+    auto normOut = reinterpret_cast<__fp16*>(normOut_);
+    auto sumOut = reinterpret_cast<__fp16*>(sumOut_);
+    auto source = reinterpret_cast<const __fp16*>(source_);
+    auto residual = reinterpret_cast<const __fp16*>(residual_);
+    const size_t tileCount = UP_DIV(batch, kTokenTile);
+    const size_t blockStride = batch * kPack;
+    const bool affine = gamma != nullptr && beta != nullptr;
+    const auto channelCount = vdup_n_f32(static_cast<float>(channels));
+    const auto epsilonVec = vdup_n_f32(epsilon);
+    const auto one = vdup_n_f32(1.0f);
+    const auto minFp16 = vdupq_n_f32(-65504.0f);
+    const auto maxFp16 = vdupq_n_f32(65504.0f);
+    const auto minOutput = vdupq_n_f16(-65504.0f);
+    const auto maxOutput = vdupq_n_f16(65504.0f);
+    auto loadExact = [&](size_t offset) {
+        auto input = vld1q_f16(source + offset);
+        float32x4x2_t value = {vcvt_f32_f16(vget_low_f16(input)), vcvt_f32_f16(vget_high_f16(input))};
+        if (residual != nullptr) {
+            auto addend = vld1q_f16(residual + offset);
+            value.val[0] = vaddq_f32(value.val[0], vcvt_f32_f16(vget_low_f16(addend)));
+            value.val[1] = vaddq_f32(value.val[1], vcvt_f32_f16(vget_high_f16(addend)));
+        }
+        return value;
+    };
+    for (size_t tile = tId; tile < tileCount; tile += threadNumber) {
+        const size_t tokenBase = tile * kTokenTile;
+        const size_t tokenCount = ALIMIN(kTokenTile, batch - tokenBase);
+        // Fixed-size initialization, with no runtime token/lane clearing loops.
+        float32x4_t accum0[kTokenTile] = {};
+        float32x4_t accum1[kTokenTile] = {};
+        float32x4_t accum2[kTokenTile] = {};
+        float32x4_t accum3[kTokenTile] = {};
+        auto accumulateBlock = [&](size_t offset, float32x4_t* accLo, float32x4_t* accHi) {
+            for (size_t token = 0; token < tokenCount; ++token, offset += kPack) {
+                auto value = loadExact(offset);
+                auto lo = value.val[0];
+                auto hi = value.val[1];
+                if (residual != nullptr) {
+                    // Saturate only the residual output, not the FP32 statistics.
+                    vst1_f16(sumOut + offset, vcvt_f16_f32(vminq_f32(vmaxq_f32(lo, minFp16), maxFp16)));
+                    vst1_f16(sumOut + offset + 4, vcvt_f16_f32(vminq_f32(vmaxq_f32(hi, minFp16), maxFp16)));
+                }
+                accLo[token] = vmlaq_f32(accLo[token], lo, lo);
+                accHi[token] = vmlaq_f32(accHi[token], hi, hi);
+            }
+        };
+        size_t offset = tokenBase * kPack;
+        for (size_t channel = 0; channel < channels; channel += 16, offset += 2 * blockStride) {
+            accumulateBlock(offset, accum0, accum1);
+            accumulateBlock(offset + blockStride, accum2, accum3);
+        }
+        float invStds[kTokenTile];
+        for (size_t token = 0; token < tokenCount; ++token) {
+            auto sum = vaddq_f32(vaddq_f32(accum0[token], accum1[token]), vaddq_f32(accum2[token], accum3[token]));
+            float squareSum = vaddvq_f32(sum);
+            // Do not replace division with reciprocal multiplication: FP16 rounding depends on it.
+            auto variance = vadd_f32(vdiv_f32(vdup_n_f32(squareSum), channelCount), epsilonVec);
+            invStds[token] = vget_lane_f32(vdiv_f32(one, vsqrt_f32(variance)), 0);
+        }
+        offset = tokenBase * kPack;
+        for (size_t channel = 0; channel < channels; channel += kPack, offset += blockStride) {
+            float32x4_t gLo, gHi, bLo, bHi;
+            if (affine) {
+                gLo = vld1q_f32(gamma + channel);
+                gHi = vld1q_f32(gamma + channel + 4);
+                bLo = vld1q_f32(beta + channel);
+                bHi = vld1q_f32(beta + channel + 4);
+            }
+            size_t tokenOffset = offset;
+            for (size_t token = 0; token < tokenCount; ++token, tokenOffset += kPack) {
+                auto value = loadExact(tokenOffset);
+                auto lo = vmulq_n_f32(value.val[0], invStds[token]);
+                auto hi = vmulq_n_f32(value.val[1], invStds[token]);
+                if (affine) {
+                    lo = vmlaq_f32(bLo, lo, gLo);
+                    hi = vmlaq_f32(bHi, hi, gHi);
+                }
+                // Match the flat path's MNNFp32ToLowp saturation after affine as well.
+                auto output = vcombine_f16(vcvt_f16_f32(lo), vcvt_f16_f32(hi));
+                vst1q_f16(normOut + tokenOffset, vminq_f16(vmaxq_f16(output, minOutput), maxOutput));
+            }
+        }
+    }
+}
+
+static void MNNNormPackedFp16Rms16(float* normOut, float* sumOut, const float* source, const float* residual,
+                                 const float* gamma, const float* beta, float epsilon, size_t batch, size_t channels,
+                                 bool RMSNorm, int tId, int threadNumber) {
+    // Keep small batches distributed across threads; larger tiles improve C8 locality.
+    if (batch < 32) {
+        MNNNormPackedFp16Rms16Impl<4>(normOut, sumOut, source, residual, gamma, beta, epsilon, batch, channels,
+                                    RMSNorm, tId, threadNumber);
+    } else {
+        MNNNormPackedFp16Rms16Impl<8>(normOut, sumOut, source, residual, gamma, beta, epsilon, batch, channels,
+                                    RMSNorm, tId, threadNumber);
+    }
+}
+
 // fp16 counterpart of MNNNormPackedFloat<Pack>, pack = 8.  Pointers are typed
 // `float*` for ABI uniformity with the fp32 slot; the memory is fp16 except for
 // gamma/beta, which CPULayerNorm keeps fp32 in every precision mode.
@@ -275,6 +473,11 @@ static void MNNNormPackedFp16(float* normOut_, float* sumOut_, const float* sour
                               bool RMSNorm, int tId, int threadNumber) {
     MNN_ASSERT((residual_ == nullptr) == (sumOut_ == nullptr));
     MNN_ASSERT(threadNumber > 0);
+    if (RMSNorm && channels > 0 && channels % 16 == 0) {
+        MNNNormPackedFp16Rms16(normOut_, sumOut_, source_, residual_, gamma, beta, epsilon, batch, channels, RMSNorm,
+                               tId, threadNumber);
+        return;
+    }
     constexpr size_t kPack = 8;
     constexpr size_t kTokenTile = 4;
     auto normOut = reinterpret_cast<__fp16*>(normOut_);
@@ -291,6 +494,10 @@ static void MNNNormPackedFp16(float* normOut_, float* sumOut_, const float* sour
     // drops out; the fp32 recompute in pass 3 then costs no more loads than a
     // read-back of sumOut would have.
     const bool squaresFromPass1 = RMSNorm && residual != nullptr;
+    // Match MNNQuantizeFP16 when storing the residual output. Keep the original
+    // FP32 values for all statistics and normalization.
+    const auto minFp16 = vdupq_n_f32(-65504.0f);
+    const auto maxFp16 = vdupq_n_f32(65504.0f);
 
     auto loadExactPair = [&](size_t offset) {
         float32x4_t value = vcvt_f32_f16(vld1_f16(source + offset));
@@ -327,8 +534,8 @@ static void MNNNormPackedFp16(float* normOut_, float* sumOut_, const float* sour
                     float32x4_t lo = loadExactPair(offset);
                     float32x4_t hi = loadExactPair(offset + 4);
                     if (residual != nullptr) {
-                        vst1_f16(sumOut + offset, vcvt_f16_f32(lo));
-                        vst1_f16(sumOut + offset + 4, vcvt_f16_f32(hi));
+                        vst1_f16(sumOut + offset, vcvt_f16_f32(vminq_f32(vmaxq_f32(lo, minFp16), maxFp16)));
+                        vst1_f16(sumOut + offset + 4, vcvt_f16_f32(vminq_f32(vmaxq_f32(hi, minFp16), maxFp16)));
                     }
                     if (squaresFromPass1) {
                         squareAcc[token] = vfmaq_f32(squareAcc[token], lo, lo);
@@ -347,7 +554,9 @@ static void MNNNormPackedFp16(float* normOut_, float* sumOut_, const float* sour
                     for (size_t lane = 0; lane < remain; ++lane) {
                         const float value = loadExactLane(offset + lane);
                         if (residual != nullptr) {
-                            sumOut[offset + lane] = static_cast<__fp16>(value);
+                            const float saturated =
+                                value > 65504.0f ? 65504.0f : (value < -65504.0f ? -65504.0f : value);
+                            sumOut[offset + lane] = static_cast<__fp16>(saturated);
                         }
                         if (squaresFromPass1) {
                             squareSums[token] += value * value;
@@ -608,10 +817,11 @@ static void MNNPackedMatMulRemainFP16WithSme2PackedB_E(float* C, const float* A,
                         const auto a = aPtr + (e0 + i) * 2 + (z / 2) * aStride;
                         const float a0 = static_cast<float>(a[0]);
                         const float a1 = static_cast<float>(a[1]);
-                        sumLo[i] = vfmaq_n_f32(sumLo[i], v0lo, a0);
-                        sumHi[i] = vfmaq_n_f32(sumHi[i], v0hi, a0);
-                        sumLo[i] = vfmaq_n_f32(sumLo[i], v1lo, a1);
-                        sumHi[i] = vfmaq_n_f32(sumHi[i], v1hi, a1);
+                        // FMOPA rounds the pair's dot product before adding it to the tile.
+                        const auto pairLo = vfmaq_n_f32(vmulq_n_f32(v0lo, a0), v1lo, a1);
+                        const auto pairHi = vfmaq_n_f32(vmulq_n_f32(v0hi, a0), v1hi, a1);
+                        sumLo[i] = vaddq_f32(sumLo[i], pairLo);
+                        sumHi[i] = vaddq_f32(sumHi[i], pairHi);
                     }
                 }
             }
@@ -634,8 +844,9 @@ static void MNNPackedMatMulRemainFP16WithSme2PackedB_E(float* C, const float* A,
                 for (size_t z = 0; z < l; z += 2) {
                     const auto weight = bBase + z * 64;
                     const auto a = aBase + (z / 2) * aStride;
-                    sum += static_cast<float>(weight[0]) * static_cast<float>(a[0]);
-                    sum += static_cast<float>(weight[1]) * static_cast<float>(a[1]);
+                    const float pair = static_cast<float>(weight[0]) * static_cast<float>(a[0]) +
+                                       static_cast<float>(weight[1]) * static_cast<float>(a[1]);
+                    sum += pair;
                 }
                 cPtr[(yy / 8) * cStride + e * 8 + yy % 8] = static_cast<FLOAT16>(sum);
             }
@@ -661,11 +872,19 @@ static void MNNPackedMatMulFP16WithSme2PackedB(float* C, const float* A, const f
     MNNPackedMatMulRemainFP16WithSme2PackedB(C, A, B, 16, parameter, postParameters, bias, k, b);
 }
 
+// Older Clang headers expose FML intrinsics only when enabled for the whole translation unit.
+#if defined(__ARM_FEATURE_FP16_FML) || defined(vfmlalq_lane_low_f16)
+#define MNN_ARM82_HAS_FP16_FML
 template <int ET, int HT = 8>
+#ifdef __clang__
+__attribute__((target("fp16fml")))
+#else
 __attribute__((target("arch=armv8.2-a+fp16fml")))
-static void MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal_E(float* C, const float* A, const float* B, size_t eSize,
-                                                         const size_t* parameter, const float* postParameters,
-                                                         const float* bias, const float* k, const float* b) {
+#endif
+static void
+MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal_E(float* C, const float* A, const float* B, size_t eSize,
+                                                 const size_t* parameter, const float* postParameters,
+                                                 const float* bias, const float* k, const float* b) {
     MNN_ASSERT(postParameters == nullptr && bias == nullptr && k == nullptr && b == nullptr);
     const size_t aStride = parameter[0] / sizeof(FLOAT16);
     const size_t l = parameter[1];
@@ -696,28 +915,15 @@ static void MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal_E(float* C, const flo
                     const auto raw1 = vld1q_u16(raw + 8);
                     const auto values0 = vreinterpretq_f16_u16(vuzp1q_u16(raw0, raw1));
                     const auto values1 = vreinterpretq_f16_u16(vuzp2q_u16(raw0, raw1));
-                    if (ET == 2 && eN == 2) {
-                        const auto av = vld1_f16(aPtr + e0 * 2 + (z / 2) * aStride);
-                        sumLo[j][0] = vfmlalq_lane_low_f16(sumLo[j][0], values0, av, 0);
-                        sumHi[j][0] = vfmlalq_lane_high_f16(sumHi[j][0], values0, av, 0);
-                        sumLo[j][0] = vfmlalq_lane_low_f16(sumLo[j][0], values1, av, 1);
-                        sumHi[j][0] = vfmlalq_lane_high_f16(sumHi[j][0], values1, av, 1);
-                        sumLo[j][1] = vfmlalq_lane_low_f16(sumLo[j][1], values0, av, 2);
-                        sumHi[j][1] = vfmlalq_lane_high_f16(sumHi[j][1], values0, av, 2);
-                        sumLo[j][1] = vfmlalq_lane_low_f16(sumLo[j][1], values1, av, 3);
-                        sumHi[j][1] = vfmlalq_lane_high_f16(sumHi[j][1], values1, av, 3);
-                    } else {
-                        for (int i = 0; i < ET; ++i) {
-                            if (i < eN) {
-                                const auto a = aPtr + (e0 + i) * 2 + (z / 2) * aStride;
-                                const auto a0 = vdupq_n_f16(a[0]);
-                                const auto a1 = vdupq_n_f16(a[1]);
-                                sumLo[j][i] = vfmlalq_low_f16(sumLo[j][i], values0, a0);
-                                sumHi[j][i] = vfmlalq_high_f16(sumHi[j][i], values0, a0);
-                                sumLo[j][i] = vfmlalq_low_f16(sumLo[j][i], values1, a1);
-                                sumHi[j][i] = vfmlalq_high_f16(sumHi[j][i], values1, a1);
-                            }
-                        }
+                    for (int i = 0; i < eN; ++i) {
+                        const auto a = aPtr + (e0 + i) * 2 + (z / 2) * aStride;
+                        const auto a0 = vdupq_n_f16(a[0]);
+                        const auto a1 = vdupq_n_f16(a[1]);
+                        const auto zero = vdupq_n_f32(0.0f);
+                        const auto pairLo = vfmlalq_low_f16(vfmlalq_low_f16(zero, values0, a0), values1, a1);
+                        const auto pairHi = vfmlalq_high_f16(vfmlalq_high_f16(zero, values0, a0), values1, a1);
+                        sumLo[j][i] = vaddq_f32(sumLo[j][i], pairLo);
+                        sumHi[j][i] = vaddq_f32(sumHi[j][i], pairHi);
                     }
                 }
             }
@@ -742,8 +948,9 @@ static void MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal_E(float* C, const flo
                 for (size_t z = 0; z < l; z += 2) {
                     const auto weight = bBase + z * 64;
                     const auto a = aBase + (z / 2) * aStride;
-                    sum += static_cast<float>(weight[0]) * static_cast<float>(a[0]);
-                    sum += static_cast<float>(weight[1]) * static_cast<float>(a[1]);
+                    const float pair = static_cast<float>(weight[0]) * static_cast<float>(a[0]) +
+                                       static_cast<float>(weight[1]) * static_cast<float>(a[1]);
+                    sum += pair;
                 }
                 cPtr[(yy / 8) * cStride + e * 8 + yy % 8] = static_cast<FLOAT16>(sum);
             }
@@ -759,7 +966,11 @@ static void MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal(float* C, const float
         MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal_E<2, 16>(C, A, B, eSize, parameter, postParameters, bias, k, b);
         return;
     }
-    if (eSize <= 2) {
+    if (eSize == 1) {
+        MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal_E<1>(C, A, B, eSize, parameter, postParameters, bias, k, b);
+        return;
+    }
+    if (eSize == 2) {
         MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal_E<2>(C, A, B, eSize, parameter, postParameters, bias, k, b);
         return;
     }
@@ -781,6 +992,7 @@ static void MNNPackedMatMulFP16WithSme2PackedB_Fmlal(float* C, const float* A, c
                                                       const float* bias, const float* k, const float* b) {
     MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal_E<8>(C, A, B, 16, parameter, postParameters, bias, k, b);
 }
+#endif
 #endif
 #else
 static void ARM82CountMinMaxValue(float* source, float* minVal, float* maxVal, size_t size) {
@@ -881,6 +1093,114 @@ static void MNNScaleAndAddBiasFP16(FLOAT16* dst, const FLOAT16* src, const FLOAT
         }
     }
 }
+
+extern "C" void findTopKFP16(int32_t rowSize, int32_t numRows, const FLOAT16* data, int32_t k, int32_t* outputIndexes,
+                             FLOAT16* outputValues, bool largest) {
+    struct DataType {
+        float value;
+        int index;
+    };
+    std::vector<DataType> cacheData(rowSize);
+    auto compareL = [](const DataType& A, const DataType& B) { return A.value > B.value; };
+    auto compareM = [](const DataType& A, const DataType& B) { return A.value < B.value; };
+    for (int row = 0; row < numRows; row++) {
+        const FLOAT16* valuesRow = data + row * rowSize;
+        int32_t* indexesRow = outputIndexes + row * k;
+        FLOAT16* outputRow = outputValues + row * k;
+        for (int i = 0; i < rowSize; ++i) {
+            cacheData[i].value = valuesRow[i];
+            cacheData[i].index = i;
+        }
+        if (largest) {
+            std::partial_sort(cacheData.begin(), cacheData.begin() + k, cacheData.end(), compareL);
+        } else {
+            std::partial_sort(cacheData.begin(), cacheData.begin() + k, cacheData.end(), compareM);
+        }
+        for (int i = 0; i < k; ++i) {
+            outputRow[i] = (FLOAT16)cacheData[i].value;
+            indexesRow[i] = cacheData[i].index;
+        }
+    }
+}
+
+#ifndef __aarch64__
+// fp16 port of MNNRoPEComputeBasic (CommonOptFunction.cpp); one call handles a
+// token's [numHead, headDim] elements, cos/sin tables are already fp16.
+static void MNNRoPEComputeFP16(void* dst, const void* src, const void* cosEven, const void* cosOdd,
+                               const void* sinEven, const void* sinOdd, int numHead, int headDim,
+                               int ropeCutHeadDim) {
+    int ropeDim = ropeCutHeadDim;
+    if (ropeDim <= 0 || ropeDim > headDim) {
+        ropeDim = headDim;
+    }
+    ropeDim = (ropeDim / 2) * 2;
+    const int ropeHalfHeadDim = ropeDim / 2;
+
+    auto srcHalf = static_cast<const FLOAT16*>(src);
+    auto dstHalf = static_cast<FLOAT16*>(dst);
+    auto cosEvenHalf = static_cast<const FLOAT16*>(cosEven);
+    auto cosOddHalf = static_cast<const FLOAT16*>(cosOdd);
+    auto sinEvenHalf = static_cast<const FLOAT16*>(sinEven);
+    auto sinOddHalf = static_cast<const FLOAT16*>(sinOdd);
+    for (int j = 0; j < numHead; ++j) {
+        auto src0 = srcHalf + j * headDim;
+        auto src1 = src0 + ropeHalfHeadDim;
+        auto dst0 = dstHalf + j * headDim;
+        auto dst1 = dst0 + ropeHalfHeadDim;
+        int k = 0;
+        for (; k <= ropeHalfHeadDim - 8; k += 8) {
+            auto q0 = Vec::load(src0 + k);
+            auto q1 = Vec::load(src1 + k);
+            auto c0 = Vec::load(cosEvenHalf + k);
+            auto c1 = Vec::load(cosOddHalf + k);
+            auto s0 = Vec::load(sinEvenHalf + k);
+            auto s1 = Vec::load(sinOddHalf + k);
+            Vec::save(dst0 + k, Vec::fms(q0 * c0, q1, s0));
+            Vec::save(dst1 + k, Vec::fma(q1 * c1, q0, s1));
+        }
+        for (; k < ropeHalfHeadDim; ++k) {
+            float q0 = src0[k];
+            float q1 = src1[k];
+            dst0[k] = static_cast<FLOAT16>(q0 * cosEvenHalf[k] - q1 * sinEvenHalf[k]);
+            dst1[k] = static_cast<FLOAT16>(q1 * cosOddHalf[k] + q0 * sinOddHalf[k]);
+        }
+        if (ropeDim < headDim) {
+            ::memcpy(dstHalf + j * headDim + ropeDim, srcHalf + j * headDim + ropeDim,
+                     (headDim - ropeDim) * sizeof(FLOAT16));
+        }
+    }
+}
+
+static void MNNRoPEInterleavedComputeFP16(void* dst, const void* src, const void* cosRow, const void* sinRow,
+                                          int numHead, int headDim, int ropeCutHeadDim) {
+    int ropeDim = ropeCutHeadDim;
+    if (ropeDim <= 0 || ropeDim > headDim) {
+        ropeDim = headDim;
+    }
+    ropeDim = (ropeDim / 2) * 2;
+    const int ropeHalfDim = ropeDim / 2;
+
+    auto srcHalf = static_cast<const FLOAT16*>(src);
+    auto dstHalf = static_cast<FLOAT16*>(dst);
+    auto cosHalf = static_cast<const FLOAT16*>(cosRow);
+    auto sinHalf = static_cast<const FLOAT16*>(sinRow);
+    for (int h = 0; h < numHead; ++h) {
+        auto srcH = srcHalf + h * headDim;
+        auto dstH = dstHalf + h * headDim;
+        for (int i = 0; i < ropeHalfDim; ++i) {
+            float evenVal = srcH[2 * i];
+            float oddVal = srcH[2 * i + 1];
+            float c = cosHalf[2 * i];
+            float s = sinHalf[2 * i];
+            dstH[2 * i] = static_cast<FLOAT16>(evenVal * c - oddVal * s);
+            dstH[2 * i + 1] = static_cast<FLOAT16>(evenVal * s + oddVal * c);
+        }
+        if (ropeDim < headDim) {
+            ::memcpy(dstH + ropeDim, srcH + ropeDim, (headDim - ropeDim) * sizeof(FLOAT16));
+        }
+    }
+}
+#endif
 
 static void MNNGridSampleComputeCordFP16(FLOAT16* dst, const FLOAT16* src, size_t inH, size_t inW, size_t outH, size_t outW, size_t stride, bool alignCorners) {
     float16x8_t zero = vdupq_n_f16(0);
@@ -1705,6 +2025,220 @@ static void Sme2MNNPackC4ForMatMul_A_FP16(float* destOrigin, float const** sourc
 }
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+static float MNNSparseAttnDotFp16(const float* q, const void* kPtr, int n) {
+    const FLOAT16* k = static_cast<const FLOAT16*>(kPtr);
+#if defined(__aarch64__) && defined(MNN_USE_NEON)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    int c = 0;
+    for (; c + 8 <= n; c += 8) {
+        float16x8_t kh = vld1q_f16(k + c);
+        acc0 = vfmaq_f32(acc0, vld1q_f32(q + c), vcvt_f32_f16(vget_low_f16(kh)));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(q + c + 4), vcvt_f32_f16(vget_high_f16(kh)));
+    }
+    acc0 = vaddq_f32(acc0, acc1);
+    for (; c + 4 <= n; c += 4) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(q + c), vcvt_f32_f16(vld1_f16(k + c)));
+    }
+    float sum = vaddvq_f32(acc0);
+    for (; c < n; ++c) {
+        sum += q[c] * static_cast<float>(k[c]);
+    }
+    return sum;
+#else
+    float sum = 0.0f;
+    for (int c = 0; c < n; ++c) {
+        sum += q[c] * static_cast<float>(k[c]);
+    }
+    return sum;
+#endif
+}
+
+static void MNNSparseAttnDot4Fp16(const float* q0, const void* kPtr, int n, float out[4]) {
+    const float* q1 = q0 + n;
+    const float* q2 = q1 + n;
+    const float* q3 = q2 + n;
+    const FLOAT16* k = static_cast<const FLOAT16*>(kPtr);
+#if defined(__aarch64__) && defined(MNN_USE_NEON)
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+    float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f);
+    float32x4_t b2 = vdupq_n_f32(0.0f), b3 = vdupq_n_f32(0.0f);
+    int c = 0;
+    for (; c + 8 <= n; c += 8) {
+        float16x8_t kh = vld1q_f16(k + c);
+        float32x4_t kv0 = vcvt_f32_f16(vget_low_f16(kh));
+        float32x4_t kv1 = vcvt_f32_f16(vget_high_f16(kh));
+        a0 = vfmaq_f32(a0, vld1q_f32(q0 + c), kv0);
+        b0 = vfmaq_f32(b0, vld1q_f32(q0 + c + 4), kv1);
+        a1 = vfmaq_f32(a1, vld1q_f32(q1 + c), kv0);
+        b1 = vfmaq_f32(b1, vld1q_f32(q1 + c + 4), kv1);
+        a2 = vfmaq_f32(a2, vld1q_f32(q2 + c), kv0);
+        b2 = vfmaq_f32(b2, vld1q_f32(q2 + c + 4), kv1);
+        a3 = vfmaq_f32(a3, vld1q_f32(q3 + c), kv0);
+        b3 = vfmaq_f32(b3, vld1q_f32(q3 + c + 4), kv1);
+    }
+    a0 = vaddq_f32(a0, b0);
+    a1 = vaddq_f32(a1, b1);
+    a2 = vaddq_f32(a2, b2);
+    a3 = vaddq_f32(a3, b3);
+    for (; c + 4 <= n; c += 4) {
+        float32x4_t kv = vcvt_f32_f16(vld1_f16(k + c));
+        a0 = vfmaq_f32(a0, vld1q_f32(q0 + c), kv);
+        a1 = vfmaq_f32(a1, vld1q_f32(q1 + c), kv);
+        a2 = vfmaq_f32(a2, vld1q_f32(q2 + c), kv);
+        a3 = vfmaq_f32(a3, vld1q_f32(q3 + c), kv);
+    }
+    out[0] = vaddvq_f32(a0);
+    out[1] = vaddvq_f32(a1);
+    out[2] = vaddvq_f32(a2);
+    out[3] = vaddvq_f32(a3);
+    for (; c < n; ++c) {
+        const float kv = static_cast<float>(k[c]);
+        out[0] += q0[c] * kv;
+        out[1] += q1[c] * kv;
+        out[2] += q2[c] * kv;
+        out[3] += q3[c] * kv;
+    }
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int c = 0; c < n; ++c) {
+        const float kv = static_cast<float>(k[c]);
+        s0 += q0[c] * kv;
+        s1 += q1[c] * kv;
+        s2 += q2[c] * kv;
+        s3 += q3[c] * kv;
+    }
+    out[0] = s0;
+    out[1] = s1;
+    out[2] = s2;
+    out[3] = s3;
+#endif
+}
+
+static void MNNSparseAttnAxpyFp16(float* dst, const void* vPtr, float alpha, int n) {
+    const FLOAT16* src = static_cast<const FLOAT16*>(vPtr);
+#if defined(__aarch64__) && defined(MNN_USE_NEON)
+    const float32x4_t a = vdupq_n_f32(alpha);
+    int c = 0;
+    for (; c + 8 <= n; c += 8) {
+        float16x8_t vh = vld1q_f16(src + c);
+        vst1q_f32(dst + c, vfmaq_f32(vld1q_f32(dst + c), vcvt_f32_f16(vget_low_f16(vh)), a));
+        vst1q_f32(dst + c + 4, vfmaq_f32(vld1q_f32(dst + c + 4), vcvt_f32_f16(vget_high_f16(vh)), a));
+    }
+    for (; c + 4 <= n; c += 4) {
+        vst1q_f32(dst + c, vfmaq_f32(vld1q_f32(dst + c), vcvt_f32_f16(vld1_f16(src + c)), a));
+    }
+    for (; c < n; ++c) {
+        dst[c] += alpha * static_cast<float>(src[c]);
+    }
+#else
+    for (int c = 0; c < n; ++c) {
+        dst[c] += alpha * static_cast<float>(src[c]);
+    }
+#endif
+}
+
+static void MNNSparseAttnAxpy4Fp16(float* d0, const void* vPtr, float w0, float w1, float w2, float w3, int n) {
+    float* d1 = d0 + n;
+    float* d2 = d1 + n;
+    float* d3 = d2 + n;
+    const FLOAT16* v = static_cast<const FLOAT16*>(vPtr);
+#if defined(__aarch64__) && defined(MNN_USE_NEON)
+    const float32x4_t vw0 = vdupq_n_f32(w0), vw1 = vdupq_n_f32(w1);
+    const float32x4_t vw2 = vdupq_n_f32(w2), vw3 = vdupq_n_f32(w3);
+    int c = 0;
+    for (; c + 8 <= n; c += 8) {
+        float16x8_t vh = vld1q_f16(v + c);
+        float32x4_t vv0 = vcvt_f32_f16(vget_low_f16(vh));
+        float32x4_t vv1 = vcvt_f32_f16(vget_high_f16(vh));
+        vst1q_f32(d0 + c, vfmaq_f32(vld1q_f32(d0 + c), vv0, vw0));
+        vst1q_f32(d0 + c + 4, vfmaq_f32(vld1q_f32(d0 + c + 4), vv1, vw0));
+        vst1q_f32(d1 + c, vfmaq_f32(vld1q_f32(d1 + c), vv0, vw1));
+        vst1q_f32(d1 + c + 4, vfmaq_f32(vld1q_f32(d1 + c + 4), vv1, vw1));
+        vst1q_f32(d2 + c, vfmaq_f32(vld1q_f32(d2 + c), vv0, vw2));
+        vst1q_f32(d2 + c + 4, vfmaq_f32(vld1q_f32(d2 + c + 4), vv1, vw2));
+        vst1q_f32(d3 + c, vfmaq_f32(vld1q_f32(d3 + c), vv0, vw3));
+        vst1q_f32(d3 + c + 4, vfmaq_f32(vld1q_f32(d3 + c + 4), vv1, vw3));
+    }
+    for (; c + 4 <= n; c += 4) {
+        float32x4_t vv = vcvt_f32_f16(vld1_f16(v + c));
+        vst1q_f32(d0 + c, vfmaq_f32(vld1q_f32(d0 + c), vv, vw0));
+        vst1q_f32(d1 + c, vfmaq_f32(vld1q_f32(d1 + c), vv, vw1));
+        vst1q_f32(d2 + c, vfmaq_f32(vld1q_f32(d2 + c), vv, vw2));
+        vst1q_f32(d3 + c, vfmaq_f32(vld1q_f32(d3 + c), vv, vw3));
+    }
+    for (; c < n; ++c) {
+        const float vv = static_cast<float>(v[c]);
+        d0[c] += w0 * vv;
+        d1[c] += w1 * vv;
+        d2[c] += w2 * vv;
+        d3[c] += w3 * vv;
+    }
+#else
+    for (int c = 0; c < n; ++c) {
+        const float vv = static_cast<float>(v[c]);
+        d0[c] += w0 * vv;
+        d1[c] += w1 * vv;
+        d2[c] += w2 * vv;
+        d3[c] += w3 * vv;
+    }
+#endif
+}
+
+static void MNNQSAIndexerScoreTileFp16(const float* packedQuery, const void* blockPtr,
+                                              int heads, int dim, float* scores) {
+    constexpr int kTile = 8;
+    const FLOAT16* block = static_cast<const FLOAT16*>(blockPtr);
+#if defined(__aarch64__) && defined(MNN_USE_NEON)
+    float32x4_t score0 = vdupq_n_f32(0.0f);
+    float32x4_t score1 = vdupq_n_f32(0.0f);
+    for (int head = 0; head < heads; ++head) {
+        const float* q = packedQuery + static_cast<size_t>(head) * dim * kTile;
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, b0 = a0, b1 = a0;
+        int c = 0;
+        for (; c + 4 <= dim; c += 4, q += 4 * kTile) {
+            const float32x4_t k = vcvt_f32_f16(vld1_f16(block + c));
+            a0 = vfmaq_laneq_f32(a0, vld1q_f32(q), k, 0);
+            a1 = vfmaq_laneq_f32(a1, vld1q_f32(q + 4), k, 0);
+            b0 = vfmaq_laneq_f32(b0, vld1q_f32(q + 8), k, 1);
+            b1 = vfmaq_laneq_f32(b1, vld1q_f32(q + 12), k, 1);
+            a0 = vfmaq_laneq_f32(a0, vld1q_f32(q + 16), k, 2);
+            a1 = vfmaq_laneq_f32(a1, vld1q_f32(q + 20), k, 2);
+            b0 = vfmaq_laneq_f32(b0, vld1q_f32(q + 24), k, 3);
+            b1 = vfmaq_laneq_f32(b1, vld1q_f32(q + 28), k, 3);
+        }
+        a0 = vaddq_f32(a0, b0);
+        a1 = vaddq_f32(a1, b1);
+        for (; c < dim; ++c, q += kTile) {
+            const float kv = static_cast<float>(block[c]);
+            a0 = vfmaq_n_f32(a0, vld1q_f32(q), kv);
+            a1 = vfmaq_n_f32(a1, vld1q_f32(q + 4), kv);
+        }
+        score0 = vaddq_f32(score0, vmaxq_f32(a0, vdupq_n_f32(0.0f)));
+        score1 = vaddq_f32(score1, vmaxq_f32(a1, vdupq_n_f32(0.0f)));
+    }
+    vst1q_f32(scores, score0);
+    vst1q_f32(scores + 4, score1);
+#else
+    float acc[kTile];
+    std::fill_n(scores, kTile, 0.0f);
+    for (int head = 0; head < heads; ++head) {
+        const float* q = packedQuery + static_cast<size_t>(head) * dim * kTile;
+        std::fill_n(acc, kTile, 0.0f);
+        for (int c = 0; c < dim; ++c, q += kTile) {
+            const float kv = static_cast<float>(block[c]);
+            for (int t = 0; t < kTile; ++t) {
+                acc[t] += q[t] * kv;
+            }
+        }
+        for (int t = 0; t < kTile; ++t) {
+            scores[t] += acc[t] > 0.0f ? acc[t] : 0.0f;
+        }
+    }
+#endif
+}
+
 static void MNNAttenPackAndScaleSingleHead(float* dst, const float* srcHeadBase, size_t srcRowStride, const float* scale, const int32_t* units, size_t seqLen, size_t headDim) {
     const int32_t eP = units[0];
     const int32_t lP = units[1];
@@ -3353,15 +3887,22 @@ bool Arm82Functions::init() {
     FUNC_PTR_ASSIGN(gInstance->MNNFlashAttentionUpdateBlockOutput, MNNFlashAttentionUpdateBlockOutput);
     gInstance->MNNQuantAttentionKey = MNNQuantAttentionKeyFP16;
     gInstance->MNNQuantAttentionValue = MNNQuantAttentionValueFP16;
+    gInstance->MNNSparseAttnDot = MNNSparseAttnDotFp16;
+    gInstance->MNNSparseAttnDot4 = MNNSparseAttnDot4Fp16;
+    gInstance->MNNSparseAttnAxpy = MNNSparseAttnAxpyFp16;
+    gInstance->MNNSparseAttnAxpy4 = MNNSparseAttnAxpy4Fp16;
+    gInstance->MNNQSAIndexerScoreTile = MNNQSAIndexerScoreTileFp16;
 #if defined(MNN_SME2) && defined(__aarch64__) && defined(MNN_USE_NEON)
+    FUNC_PTR_ASSIGN(gInstance->MNNPackedMatMulWithSme2PackedB, MNNPackedMatMulFP16WithSme2PackedB);
+    FUNC_PTR_ASSIGN(gInstance->MNNPackedMatMulRemainWithSme2PackedB, MNNPackedMatMulRemainFP16WithSme2PackedB);
+#ifdef MNN_ARM82_HAS_FP16_FML
     if (origin->supportFp16FML) {
         FUNC_PTR_ASSIGN(gInstance->MNNPackedMatMulWithSme2PackedB, MNNPackedMatMulFP16WithSme2PackedB_Fmlal);
         FUNC_PTR_ASSIGN(gInstance->MNNPackedMatMulRemainWithSme2PackedB, MNNPackedMatMulRemainFP16WithSme2PackedB_Fmlal);
-        FUNC_PTR_ASSIGN(gInstance->MNNPackedMatMulRemainWithSme2PackedBWide, MNNPackedMatMulRemainFP16WithSme2PackedB_FmlalWide);
-    } else {
-        FUNC_PTR_ASSIGN(gInstance->MNNPackedMatMulWithSme2PackedB, MNNPackedMatMulFP16WithSme2PackedB);
-        FUNC_PTR_ASSIGN(gInstance->MNNPackedMatMulRemainWithSme2PackedB, MNNPackedMatMulRemainFP16WithSme2PackedB);
+        FUNC_PTR_ASSIGN(gInstance->MNNPackedMatMulRemainWithSme2PackedBWide,
+                        MNNPackedMatMulRemainFP16WithSme2PackedB_FmlalWide);
     }
+#endif
 #endif
 
     // LinearAttention fp16 kernels
@@ -3378,6 +3919,11 @@ bool Arm82Functions::init() {
     FUNC_PTR_ASSIGN(gInstance->MNNFusedGatedDelta, MNNFusedGatedDeltaFp16);
     FUNC_PTR_ASSIGN(gInstance->MNNDecodeConv1DSiluK4Fp16, MNNDecodeConv1DSiluK4Fp16);
 #endif
+#ifdef __aarch64__
+    gInstance->MNNRMSNormWithGamma = MNNRMSNormWithGammaFP16;
+#else
+    gInstance->MNNRMSNormWithGamma = nullptr;
+#endif
 #endif // MNN_SUPPORT_TRANSFORMER_FUSE
 
 #if defined(__aarch64__) && defined(MNN_USE_NEON)
@@ -3386,6 +3932,8 @@ bool Arm82Functions::init() {
     // path reports NOT_SUPPORT rather than reading a stale fp32 entry.
     FUNC_PTR_ASSIGN(gInstance->MNNNormPacked, MNNNormPackedFp16);
 #endif
+    FUNC_PTR_ASSIGN(gInstance->MNNRoPECompute, MNNRoPEComputeFP16);
+    FUNC_PTR_ASSIGN(gInstance->MNNRoPEInterleavedCompute, MNNRoPEInterleavedComputeFP16);
 
     gInstance->MNNComputeMatMulForH_1 = _MNNComputeMatMulForH_1_FP16;
     gInstance->MNNComputeMatMulForE_1 = _MNNComputeMatMulForE_1_FP16;
@@ -3405,7 +3953,7 @@ bool Arm82Functions::init() {
     gInstance->MNNReluWithSlopeChannel = Arm82Relu::reluWithSlopeChannel;
 
     gInstance->MNNPoolingMax = (decltype(gInstance->MNNPoolingMax))(poolingMax<float16_t, Vec, 8, -65535>);
-    gInstance->MNNPoolingAvg = (decltype(gInstance->MNNPoolingAvg))(poolingAvg<float16_t, Vec, 8>);
+    gInstance->MNNPoolingAvg = MNNPoolingAvgFP16;
 
     {
         gInstance->int8MatmulRelatedFunctions.MNNPackC4Int8ForMatMul_A = gArm82CoreInt8Functions->MNNPackC4Int8ForMatMul_A;

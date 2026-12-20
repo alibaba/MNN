@@ -9,10 +9,13 @@
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
 #include "backend/opencl/execution/buffer/AttentionBufExecution.hpp"
+#include "core/AttentionCommon.hpp"
 #include "core/MNNFileUtils.h"
 #include <fstream>
 namespace MNN {
 namespace OpenCL {
+
+constexpr int AttentionBufExecution::kFdChunk;
 
 // Which prefill implementation onResize picks. Persisted in the tune cache, so the
 // values are part of the on-disk format: only append. 0 was short prefill, deleted --
@@ -412,6 +415,14 @@ bool KVCacheCLManager::reallocKVCache(const KVMeta* meta, int seqlen, bool isExe
     return true;
 }
 
+float AttentionBufExecution::attentionScale(int headDim) const {
+    // Model-level override, set from llm_config.json. Mirrors CPUAttention.
+    if (nullptr != mMeta && mMeta->attn_scale > 0.0f) {
+        return mMeta->attn_scale;
+    }
+    return 1.0f / sqrt((float)headDim);
+}
+
 void AttentionBufExecution::handleKVCache(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
     auto query = inputs[0];
     auto key = inputs[1];
@@ -429,6 +440,15 @@ void AttentionBufExecution::handleKVCache(const std::vector<Tensor*>& inputs, co
         mKvSeqlen = kvInputLen;
         mKeyValueMaxlen = ROUND_UP(kvInputLen, 4);
         mDecodeTmpMaxlen = ROUND_UP(kvInputLen, 4);
+        return;
+    }
+    if (mIsKVShared) {
+        // The owning layer resized the cache earlier in this pass and has not committed the new
+        // rows yet (UpdateArgs does that), so its length is still the past one.
+        mKeyValueMaxlen = ROUND_UP(mKVCacheCLManager->maxLength(), 4);
+        mDecodeTmpMaxlen = mKeyValueMaxlen;
+        mPastKvSeqlen = mKVCacheCLManager->pastKvLength();
+        mKvSeqlen = mPastKvSeqlen + kvInputLen;
         return;
     }
     mKVCacheCLManager->setArgs(numHead, kvNumHead, headDim);
@@ -465,6 +485,12 @@ ErrorCode AttentionBufExecution::init() {
 }
 
 ErrorCode AttentionBufExecution::UpdateArgs(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+    if (mHasSinks) {
+        mSinkBuffer = openCLBuffer(inputs[4])();
+        auto kernel = mIsDecode ? mKernel_fdPartial : mKernel_fa;
+        auto error = kernel->get().setArg(mSinkArgIndex, openCLBuffer(inputs[4]));
+        MNN_CHECK_CL_SUCCESS(error, "update attention sinks");
+    }
     if (nullptr == mMeta) {
         return NO_ERROR;
     }
@@ -476,9 +502,16 @@ ErrorCode AttentionBufExecution::UpdateArgs(const std::vector<Tensor*>& inputs, 
     int kvInputLen = key->shape()[1];
     int numHead = shape[2];
     int headDim = shape[3];
-    mPastKvSeqlen = mKVCacheCLManager->pastKvLength();
-    mKvSeqlen = mKVCacheCLManager->pastKvLength() + kvInputLen;
-    mKVCacheCLManager->addKvLength(kvInputLen);
+    if (mIsKVShared) {
+        // The owning layer ran first and already committed this step's rows; advancing again
+        // would count the step once per sharing layer.
+        mKvSeqlen = mKVCacheCLManager->pastKvLength();
+        mPastKvSeqlen = mKvSeqlen - kvInputLen;
+    } else {
+        mPastKvSeqlen = mKVCacheCLManager->pastKvLength();
+        mKvSeqlen = mKVCacheCLManager->pastKvLength() + kvInputLen;
+        mKVCacheCLManager->addKvLength(kvInputLen);
+    }
     // Re-read the cache stride: onExecute can reallocate (growth) or replace (prefix load)
     // the buffers without a resize, and every kernel below is fed mKeyValueMaxlen.
     mKeyValueMaxlen = ROUND_UP(mKVCacheCLManager->maxLength(), 4);
@@ -491,8 +524,10 @@ ErrorCode AttentionBufExecution::UpdateArgs(const std::vector<Tensor*>& inputs, 
 #ifndef ENABLE_OPENCL_TIME_PROFILER
         if (mOpenCLBackend->isUseRecordQueue()) {
             if (mFlashPrefill) {
-                mRgUpdateInfo.update_kernel_args[0].arg_value = &(*(mKVCacheCLManager->key()))();
-                mRgVUpdateInfo.update_kernel_args[0].arg_value = &(*(mKVCacheCLManager->value()))();
+                if (!mIsKVShared) {
+                    mRgUpdateInfo.update_kernel_args[0].arg_value = &(*(mKVCacheCLManager->key()))();
+                    mRgVUpdateInfo.update_kernel_args[0].arg_value = &(*(mKVCacheCLManager->value()))();
+                }
                 mFaUpdateInfo.update_kernel_args[0].arg_value = &(*(mKVCacheCLManager->key()))();
                 mFaUpdateInfo.update_kernel_args[1].arg_value = &(*(mKVCacheCLManager->value()))();
             } else {
@@ -504,12 +539,14 @@ ErrorCode AttentionBufExecution::UpdateArgs(const std::vector<Tensor*>& inputs, 
 #endif
             if (mFlashPrefill) {
                 cl_int ret = CL_SUCCESS;
-                ret |= mKernel_rearrange->get().setArg(4, *mKVCacheCLManager->key());
-                ret |= mKernel_rearrange->get().setArg(5, mPastKvSeqlen);
-                ret |= mKernel_rearrange->get().setArg(6, mKeyValueMaxlen);
-                ret |= mKernel_rearrangeV->get().setArg(4, *mKVCacheCLManager->value());
-                ret |= mKernel_rearrangeV->get().setArg(5, mPastKvSeqlen);
-                ret |= mKernel_rearrangeV->get().setArg(6, mKeyValueMaxlen);
+                if (!mIsKVShared) {
+                    ret |= mKernel_rearrange->get().setArg(4, *mKVCacheCLManager->key());
+                    ret |= mKernel_rearrange->get().setArg(5, mPastKvSeqlen);
+                    ret |= mKernel_rearrange->get().setArg(6, mKeyValueMaxlen);
+                    ret |= mKernel_rearrangeV->get().setArg(4, *mKVCacheCLManager->value());
+                    ret |= mKernel_rearrangeV->get().setArg(5, mPastKvSeqlen);
+                    ret |= mKernel_rearrangeV->get().setArg(6, mKeyValueMaxlen);
+                }
                 ret |= mKernel_fa->get().setArg(1, *mKVCacheCLManager->key());
                 ret |= mKernel_fa->get().setArg(2, *mKVCacheCLManager->value());
                 ret |= mKernel_fa->get().setArg(7, mKvSeqlen);
@@ -599,7 +636,7 @@ ErrorCode AttentionBufExecution::longPrefillResize(const std::vector<Tensor*>& i
     int kvNumHead = key->shape()[2];
     int headDim = shape[3];
     int group_size = numHead / kvNumHead;
-    float scale = (mAttnScale == 0.0f) ? (1.0f / sqrt(headDim)) : mAttnScale;
+    float scale = attentionScale(headDim);
     int maskQlen = seqlen;
     int maskKvlen = mKvSeqlen;
     if (mHasMask) {
@@ -1171,7 +1208,7 @@ bool AttentionBufExecution::flashPrefillEligible(const std::vector<Tensor*>& inp
     // lq is FLOAT and ls is COMPUTE_FLOAT, and the two widths only agree outside the Normal
     // level, which stores in half but computes in float. See the three buildOptionsStr
     // branches in OpenCLRuntime::buildKernelWithCache.
-    const auto precision = mOpenCLBackend->getPrecision();
+    const auto precision = flashPrefillPrecision();
     const int floatBytes =
         (BackendConfig::Precision_Normal == precision || BackendConfig::Precision_Low == precision) ? 2 : 4;
     const int computeBytes = (BackendConfig::Precision_Low == precision) ? 2 : 4;
@@ -1196,7 +1233,7 @@ bool AttentionBufExecution::flashPrefillEligible(const std::vector<Tensor*>& inp
             // Makes phase 1's (tileQ / 4) x (tileKV / 4) micro-tiles map exactly onto the
             // workgroup, and gives every softmax work-item 16 kv entries.
             const int tileKV = 16 * wg / tileQ;
-            // lq[ROUND_UP(headDim,4) * tileQ] FLOAT, ls[tileKV * tileQ] COMPUTE_FLOAT, then
+            // lq[ROUND_UP(headDim,4) * tileQ] FLOAT, ls[tileKV * tileQ], then
             // lred[tileQ * tpr] + ll[tileQ] + la[tileQ] as float. ROUND_UP because phase 0 fills
             // lq four dim rows at a time, so the dim axis is padded when headDim % 4 != 0.
             const uint64_t localBytes = (uint64_t)ROUND_UP(headDim, 4) * tileQ * floatBytes +
@@ -1247,14 +1284,26 @@ bool AttentionBufExecution::flashPrefillEligible(const std::vector<Tensor*>& inp
     return true;
 }
 
+int AttentionBufExecution::flashPrefillPrecision() const {
+    const int precision = mOpenCLBackend->getPrecision();
+    return mHasSinks && precision == BackendConfig::Precision_Low ? BackendConfig::Precision_Normal : precision;
+}
+
 std::set<std::string> AttentionBufExecution::flashPrefillBuildOptions(int headDim, int groupSize) const {
     std::set<std::string> buildOption;
     if (mIsAddMask) {
         buildOption.emplace("-DADD_MASK");
     } else if (mHasMask) {
         buildOption.emplace("-DSET_MASK");
-    } else {
-        buildOption.emplace("-DDEFAULT_MASK");
+    } else if (!mCausalLayout) {
+        // No dense mask and not causal: a one-shot (kv_cache=false) or explicitly
+        // bidirectional layer sees every key. This used to fall through to
+        // -DDEFAULT_MASK, which no kernel ever tested -- the causal branch is the
+        // bare #else -- so the no-mask state silently compiled to causal.
+        buildOption.emplace("-DNO_MASK");
+    }
+    if (mHasSinks) {
+        buildOption.emplace("-DATTENTION_SINKS");
     }
     buildOption.emplace("-DNUMHEAD_GROUP_SIZE=" + std::to_string(groupSize));
     buildOption.emplace("-DFA_TILE_Q=" + std::to_string(mFaTileQ));
@@ -1282,7 +1331,7 @@ ErrorCode AttentionBufExecution::flashPrefillResize(const std::vector<Tensor*>& 
     int kvNumHead = key->shape()[2];
     int headDim = shape[3];
     int groupSize = numHead / kvNumHead;
-    float scale = (mAttnScale == 0.0f) ? (1.0f / sqrt(headDim)) : mAttnScale;
+    float scale = attentionScale(headDim);
     int maskKvlen = mKvSeqlen;
     int maskQlen = seqlen;
     int maskBatchStride = 0;
@@ -1316,7 +1365,7 @@ ErrorCode AttentionBufExecution::flashPrefillResize(const std::vector<Tensor*>& 
             mFaTileKV = tiling.tileKV;
             auto probe = runtime->buildKernel("attention_flash_prefill_buf", "flash_attention_prefill",
                                               flashPrefillBuildOptions(headDim, groupSize),
-                                              mOpenCLBackend->getPrecision(), inputs[0], outputs[0]);
+                                              flashPrefillPrecision(), inputs[0], outputs[0]);
             if (nullptr != probe && (int)runtime->getMaxWorkGroupSize(probe) >= mFaWgSize) {
                 accepted = true;
                 break;
@@ -1342,7 +1391,9 @@ ErrorCode AttentionBufExecution::flashPrefillResize(const std::vector<Tensor*>& 
         valueBuffer = openCLBuffer(mTempV.get());
     }
 
-    {
+    // A shared layer's key / value inputs are placeholders; the owning layer, which runs earlier
+    // on the same in-order queue, already laid out the real rows.
+    if (!mIsKVShared) {
         // rearrange key -> kv cache
         std::set<std::string> buildOption;
         mKernel_rearrange = runtime->buildKernel("attention_kv_rearrange_buf", "rearrange_k", buildOption,
@@ -1380,7 +1431,7 @@ ErrorCode AttentionBufExecution::flashPrefillResize(const std::vector<Tensor*>& 
         mOpRecordUpdateInfo.emplace_back(&mRgUpdateInfo);
         mOpenCLBackend->recordKernel3d(mKernel_rearrange, mGlobalWorkSizeRearrg, mLocalWorkSizeRearrg, &mRgUpdateInfo);
     }
-    {
+    if (!mIsKVShared) {
         // rearrange value -> kv cache
         std::set<std::string> buildOption;
         if (TensorUtils::getDescribe(value)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4) {
@@ -1428,7 +1479,7 @@ ErrorCode AttentionBufExecution::flashPrefillResize(const std::vector<Tensor*>& 
     {
         // fused qk + mask + softmax + qkv
         mKernel_fa = runtime->buildKernel("attention_flash_prefill_buf", "flash_attention_prefill",
-                                          flashPrefillBuildOptions(headDim, groupSize), mOpenCLBackend->getPrecision(),
+                                          flashPrefillBuildOptions(headDim, groupSize), flashPrefillPrecision(),
                                           inputs[0], outputs[0]);
         mGlobalWorkSizeFa = {static_cast<uint32_t>(mFaWgSize * UP_DIV(seqlen, mFaTileQ)),
                              static_cast<uint32_t>(numHead * batch)};
@@ -1451,6 +1502,11 @@ ErrorCode AttentionBufExecution::flashPrefillResize(const std::vector<Tensor*>& 
         ret |= mKernel_fa->get().setArg(index++, batch);
         ret |= mKernel_fa->get().setArg(index++, maskQlen);
         ret |= mKernel_fa->get().setArg(index++, maskBatchStride);
+        if (mHasSinks) {
+            mSinkArgIndex = index;
+            mSinkBuffer = openCLBuffer(inputs[4])();
+            ret |= mKernel_fa->get().setArg(index++, openCLBuffer(inputs[4]));
+        }
         MNN_CHECK_CL_SUCCESS(ret, "setArg flash_attention_prefill");
 
         if (nullptr != mMeta) {
@@ -1459,6 +1515,9 @@ ErrorCode AttentionBufExecution::flashPrefillResize(const std::vector<Tensor*>& 
         }
         mFaUpdateInfo.update_kernel_args.push_back({0, 7, sizeof(mKvSeqlen), &mKvSeqlen});
         mFaUpdateInfo.update_kernel_args.push_back({0, 9, sizeof(mKeyValueMaxlen), &mKeyValueMaxlen});
+        if (mHasSinks) {
+            mFaUpdateInfo.update_kernel_args.push_back({0, mSinkArgIndex, sizeof(cl_mem), &mSinkBuffer});
+        }
         mOpRecordUpdateInfo.emplace_back(&mFaUpdateInfo);
         mOpenCLBackend->recordKernel2d(mKernel_fa, mGlobalWorkSizeFa, mLocalWorkSizeFa, &mFaUpdateInfo);
     }
@@ -1483,7 +1542,7 @@ ErrorCode AttentionBufExecution::flashDecodeResize(const std::vector<Tensor*>& i
     int kvNumHead = inputs[1]->shape()[2];
     int headDim = shape[3];
     int group_size = numHead / kvNumHead;
-    float scale = (mAttnScale == 0.0f) ? (1.0f / sqrt(headDim)) : mAttnScale;
+    float scale = attentionScale(headDim);
 
     // Without a KVMeta the cache manager never allocated anything (handleKVCache returns early),
     // so a caller that skips the KVCACHE_INFO hint needs scratch of its own -- same shape as the
@@ -1531,6 +1590,9 @@ ErrorCode AttentionBufExecution::flashDecodeResize(const std::vector<Tensor*>& i
         buildOption.emplace("-DFD_HEAD_DIM=" + std::to_string(headDim));
         buildOption.emplace("-DFD_WG_SIZE=" + std::to_string(mFdWgSize));
         buildOption.emplace("-DFD_CHUNK=" + std::to_string(mFdChunk));
+        if (mHasSinks) {
+            buildOption.emplace("-DATTENTION_SINKS");
+        }
         if (runtime->getGpuType() == MALI) {
             buildOption.emplace("-DFD_QK_PAIR=1");
         }
@@ -1538,6 +1600,14 @@ ErrorCode AttentionBufExecution::flashDecodeResize(const std::vector<Tensor*>& i
         // reduce has.
         if (mOutputC4) {
             buildOption.emplace("-DATTENTION_C4");
+        }
+        if (mIsKVShared) {
+            buildOption.emplace("-DFD_SKIP_KV_WRITE");
+        }
+        // Causal decode needs no mask, but a sliding window hides old keys.
+        const bool addMask = mHasMask && mIsAddMask;
+        if (addMask) {
+            buildOption.emplace("-DFD_ADD_MASK");
         }
         mKernel_fdPartial = runtime->buildKernel("attention_flash_decode_partial_buf", "flash_decode_partial",
                                                  buildOption, mOpenCLBackend->getPrecision(), inputs[0], outputs[0]);
@@ -1562,6 +1632,16 @@ ErrorCode AttentionBufExecution::flashDecodeResize(const std::vector<Tensor*>& i
         // the qk main loop needs; see the kernel comment.
         ret |= mKernel_fdPartial->get().setArg(index++, keyBuffer);
         ret |= mKernel_fdPartial->get().setArg(index++, valueBuffer);
+        if (addMask) {
+            auto mask = inputs[3];
+            ret |= mKernel_fdPartial->get().setArg(index++, openCLBuffer(mask));
+            ret |= mKernel_fdPartial->get().setArg(index++, mask->shape()[mask->dimensions() - 1]);
+        }
+        if (mHasSinks) {
+            mSinkArgIndex = index;
+            mSinkBuffer = openCLBuffer(inputs[4])();
+            ret |= mKernel_fdPartial->get().setArg(index++, openCLBuffer(inputs[4]));
+        }
         MNN_CHECK_CL_SUCCESS(ret, "setArg flash_decode_partial");
         if (nullptr != mMeta) {
             mFdPartialUpdateInfo.update_kernel_args.push_back({0, 1, sizeof(cl_mem), &(*(mKVCacheCLManager->key()))()});
@@ -1582,6 +1662,9 @@ ErrorCode AttentionBufExecution::flashDecodeResize(const std::vector<Tensor*>& i
         mFdPartialGlobal_size[0] = mGwsFdPartial[0];
         mFdPartialGlobal_size[1] = mGwsFdPartial[1];
         mFdPartialUpdateInfo.update_global_size.push_back({0, mFdPartialGlobal_size});
+        if (mHasSinks) {
+            mFdPartialUpdateInfo.update_kernel_args.push_back({0, mSinkArgIndex, sizeof(cl_mem), &mSinkBuffer});
+        }
         mOpRecordUpdateInfo.emplace_back(&mFdPartialUpdateInfo);
         mOpenCLBackend->recordKernel2d(mKernel_fdPartial, mGwsFdPartial, mLwsFdPartial, &mFdPartialUpdateInfo);
     }
@@ -1624,6 +1707,12 @@ ErrorCode AttentionBufExecution::flashDecodeResize(const std::vector<Tensor*>& i
 }
 
 ErrorCode AttentionBufExecution::onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+    // A rank-2 mask is dense on CPU / Metal, but the kernels here index the mask by its last
+    // two axes without broadcasting a 1-row plane over the queries. Refuse it rather than drop it.
+    if (inputs.size() > 3 && inputs[3]->dimensions() == 2) {
+        MNN_ERROR("OpenCL attention: rank-2 mask is not supported, pass it as rank-4 [1, 1, q, kv]\n");
+        return NOT_SUPPORT;
+    }
     mOpenCLBackend->startRecord(mRecording);
     auto shape = inputs[0]->shape();
 
@@ -1632,8 +1721,14 @@ ErrorCode AttentionBufExecution::onResize(const std::vector<Tensor*>& inputs, co
     int numHead = shape[2];
     int headDim = shape[3];
     int kvNumHead = inputs[1]->shape()[2];
-    mHasMask = inputs.size() > 3 && inputs[3]->dimensions() > 2;
+    // Mask classification is by shape only (core/AttentionCommon.hpp): a dense
+    // per-element plane (dims > 2) is read elementwise; anything of lower rank is a sentinel.
+    const bool hasMaskInput = inputs.size() > 3;
+    const int maskDims = hasMaskInput ? inputs[3]->dimensions() : 0;
+    mHasSinks = inputs.size() > 4;
+    mHasMask = hasMaskInput && maskDims > 2;
     mIsAddMask = mHasMask && inputs[3]->getType() == halide_type_of<float>();
+    mCausalLayout = IsAttentionMaskCausal(hasMaskInput, maskDims, mKVCache);
     // Decode kernels have no batch axis, so batched single-token inputs use the prefill path.
     mIsDecode = seqlen == 1 && batch == 1 && (nullptr == mMeta || mMeta->add == 1);
 
@@ -1646,9 +1741,18 @@ ErrorCode AttentionBufExecution::onResize(const std::vector<Tensor*>& inputs, co
         return flashDecodeResize(inputs, outputs);
     } else {
         const bool flashOk = flashPrefillEligible(inputs, outputs);
+        if (mHasSinks) {
+            if (!flashOk) {
+                return NOT_SUPPORT;
+            }
+            mFlashPrefill = true;
+            return flashPrefillResize(inputs, outputs);
+        }
         // Long prefill treats the mask as a full additive GEMM bias and only lays out incoming KV,
-        // so it requires an exact float mask plane and an empty cache.
-        bool longOk = mHasMask && mIsAddMask && 0 == mPastKvSeqlen;
+        // so it requires an exact float mask plane and an empty cache. It is also the one path
+        // that lays out K and V from the op inputs rather than reading the cache, which a shared
+        // layer cannot do.
+        bool longOk = !mIsKVShared && mHasMask && mIsAddMask && 0 == mPastKvSeqlen;
         if (longOk) {
             auto mask = inputs[3];
             int dim = mask->dimensions();
@@ -1785,7 +1889,9 @@ ErrorCode AttentionBufExecution::onExecute(const std::vector<Tensor*>& inputs, c
 #ifdef LOG_VERBOSE
     MNN_PRINT("start AttentionBufExecution onExecute !\n");
 #endif
-    if (nullptr != mMeta) {
+    // A shared layer must not touch the bookkeeping: the owning layer already sized the buffers
+    // and applied Remove, and repeating it would re-trim the rows this layer is about to read.
+    if (nullptr != mMeta && !mIsKVShared) {
         // If allocKVCache already ran reallocKVCache(true) during resize phase,
         // skip it here to avoid double-executing Remove. For subsequent decode
         // iterations (no resize), mReallocDone is false so we still run it.
@@ -1807,12 +1913,14 @@ ErrorCode AttentionBufExecution::onExecute(const std::vector<Tensor*>& inputs, c
 #ifdef ENABLE_OPENCL_TIME_PROFILER
     if (mFlashPrefill) {
         cl::Event event0, event1, event2;
-        run3DKernelDefault(mKernel_rearrange, mGlobalWorkSizeRearrg, mLocalWorkSizeRearrg,
-                           mOpenCLBackend->getOpenCLRuntime(), &event0);
-        mOpenCLBackend->getOpenCLRuntime()->pushEvent({"rearrange_k", event0});
-        run3DKernelDefault(mKernel_rearrangeV, mGlobalWorkSizeRearrgV, mLocalWorkSizeRearrgV,
-                           mOpenCLBackend->getOpenCLRuntime(), &event1);
-        mOpenCLBackend->getOpenCLRuntime()->pushEvent({"rearrange_v", event1});
+        if (!mIsKVShared) {
+            run3DKernelDefault(mKernel_rearrange, mGlobalWorkSizeRearrg, mLocalWorkSizeRearrg,
+                               mOpenCLBackend->getOpenCLRuntime(), &event0);
+            mOpenCLBackend->getOpenCLRuntime()->pushEvent({"rearrange_k", event0});
+            run3DKernelDefault(mKernel_rearrangeV, mGlobalWorkSizeRearrgV, mLocalWorkSizeRearrgV,
+                               mOpenCLBackend->getOpenCLRuntime(), &event1);
+            mOpenCLBackend->getOpenCLRuntime()->pushEvent({"rearrange_v", event1});
+        }
         runKernel2D(mKernel_fa, mGlobalWorkSizeFa, mLocalWorkSizeFa, mOpenCLBackend->getOpenCLRuntime(), &event2);
         mOpenCLBackend->getOpenCLRuntime()->pushEvent({"flash_attention_prefill", event2});
     } else if (mLongPrefill) {
@@ -1863,10 +1971,12 @@ ErrorCode AttentionBufExecution::onExecute(const std::vector<Tensor*>& inputs, c
     }
 
     if (mFlashPrefill) {
-        run3DKernelDefault(mKernel_rearrange, mGlobalWorkSizeRearrg, mLocalWorkSizeRearrg,
-                           mOpenCLBackend->getOpenCLRuntime());
-        run3DKernelDefault(mKernel_rearrangeV, mGlobalWorkSizeRearrgV, mLocalWorkSizeRearrgV,
-                           mOpenCLBackend->getOpenCLRuntime());
+        if (!mIsKVShared) {
+            run3DKernelDefault(mKernel_rearrange, mGlobalWorkSizeRearrg, mLocalWorkSizeRearrg,
+                               mOpenCLBackend->getOpenCLRuntime());
+            run3DKernelDefault(mKernel_rearrangeV, mGlobalWorkSizeRearrgV, mLocalWorkSizeRearrgV,
+                               mOpenCLBackend->getOpenCLRuntime());
+        }
         runKernel2D(mKernel_fa, mGlobalWorkSizeFa, mLocalWorkSizeFa, mOpenCLBackend->getOpenCLRuntime());
     } else if (mLongPrefill) {
         int seq_idx = 0;
@@ -1902,7 +2012,8 @@ ErrorCode AttentionBufExecution::onExecute(const std::vector<Tensor*>& inputs, c
     // Safe against the record queue: the LLM engine disables it during prefill (sets
     // OP_ENCODER_NUMBER_FOR_COMMIT=0), so the write path always reaches here via synchronous
     // dispatch rather than the addRecord early-return above.
-    if (!mIsDecode && nullptr != mMeta && mMeta->file_flag == KVMeta::PendingWrite &&
+    // Shared layers are skipped: the owning layer dumps the same buffers under the same name.
+    if (!mIsDecode && nullptr != mMeta && !mIsKVShared && mMeta->file_flag == KVMeta::PendingWrite &&
         mKVCacheCLManager->savingPrefix()) {
         mKVCacheCLManager->savePrefixKVCache();
     }
@@ -1918,7 +2029,9 @@ AttentionBufExecution::AttentionBufExecution(const MNN::Op* op, Backend* backend
     : CommonExecution(backend, op) {
     mMeta = (KVMeta*)(backend->getMetaPtr());
     mOutputC4 = outputC4;
-    mAttnScale = op->main_as_AttentionParam()->attnScale();
+    // Export-time attribute (schema default true); a different notion from the meta-presence
+    // flag KVCacheCLManager is constructed with just below.
+    mKVCache = op->main_as_AttentionParam()->kv_cache();
     mKVCacheCLManager.reset(new KVCacheCLManager(backend, nullptr != mMeta));
     mOpenCLBackend = static_cast<OpenCLBackend*>(backend);
     mKVCacheCLManager->setPrefixCacheDir(mOpenCLBackend->getRuntime()->hint().prefixcacheDirPath);
@@ -1935,7 +2048,9 @@ AttentionBufExecution::AttentionBufExecution(std::shared_ptr<KVCacheCLManager> m
     mOpenCLBackend = static_cast<OpenCLBackend*>(backend);
     auto param = op->main_as_AttentionParam();
     mOutputC4 = param->output_c4();
-    mAttnScale = param->attnScale();
+    // Only reached through onClone, which hands over the owning layer's cache manager.
+    mIsKVShared = nullptr != param && param->kv_shared_layer_index() >= 0;
+    mKVCache = param->kv_cache();
     auto kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel(
         "softmax_buf", "softmax_buf", {"-DSOFTMAX_LOCAL_SIZE=512"}, mOpenCLBackend->getPrecision());
     OPENCL_CHECK_KERNEL_CTOR(kernel);
@@ -1945,6 +2060,10 @@ AttentionBufExecution::AttentionBufExecution(std::shared_ptr<KVCacheCLManager> m
 void AttentionBufExecution::prebuildOpenCLPrograms(const std::vector<Tensor*>& inputs,
                                                    const std::vector<Tensor*>& outputs) {
     if (inputs.size() < 3 || outputs.empty() || inputs[0]->dimensions() < 4 || inputs[1]->dimensions() < 3) {
+        return;
+    }
+    // onResize rejects a rank-2 mask; nothing to compile for it.
+    if (inputs.size() > 3 && inputs[3]->dimensions() == 2) {
         return;
     }
     auto runtime = mOpenCLBackend->getOpenCLRuntime();
@@ -1964,11 +2083,17 @@ void AttentionBufExecution::prebuildOpenCLPrograms(const std::vector<Tensor*>& i
         runtime->submitPrebuild("attention_kv_rearrange_buf", {"-DVALUE_C4"}, precision, inputs[0], outputs[0], true);
     }
 
-    mHasMask = inputs.size() > 3 && inputs[3]->dimensions() > 2;
+    mHasSinks = inputs.size() > 4;
+    // Same shape-only classification as onResize; the prebuild must compile the same kernel
+    // variant the real resize will pick.
+    const bool hasMaskInput = inputs.size() > 3;
+    const int maskDims = hasMaskInput ? inputs[3]->dimensions() : 0;
+    mHasMask = hasMaskInput && maskDims > 2;
     mIsAddMask = mHasMask && inputs[3]->getType() == halide_type_of<float>();
+    mCausalLayout = IsAttentionMaskCausal(hasMaskInput, maskDims, mKVCache);
     if (flashPrefillEligible(inputs, outputs)) {
-        runtime->submitPrebuild("attention_flash_prefill_buf", flashPrefillBuildOptions(headDim, groupSize), precision,
-                                inputs[0], outputs[0], true);
+        runtime->submitPrebuild("attention_flash_prefill_buf", flashPrefillBuildOptions(headDim, groupSize),
+                                flashPrefillPrecision(), inputs[0], outputs[0], true);
     }
 
     const int fdWgSize = std::min(kFdChunk, static_cast<int>(mMaxWorkGroupSize));
@@ -1978,11 +2103,17 @@ void AttentionBufExecution::prebuildOpenCLPrograms(const std::vector<Tensor*>& i
         "-DFD_WG_SIZE=" + std::to_string(fdWgSize),
         "-DFD_CHUNK=" + std::to_string(kFdChunk),
     };
+    if (mHasSinks) {
+        partialOptions.emplace("-DATTENTION_SINKS");
+    }
     if (runtime->getGpuType() == MALI) {
         partialOptions.emplace("-DFD_QK_PAIR=1");
     }
     if (mOutputC4) {
         partialOptions.emplace("-DATTENTION_C4");
+    }
+    if (mHasMask && mIsAddMask) {
+        partialOptions.emplace("-DFD_ADD_MASK");
     }
     runtime->submitPrebuild("attention_flash_decode_partial_buf", partialOptions, precision, inputs[0], outputs[0],
                             true);
@@ -1999,25 +2130,258 @@ bool AttentionBufExecution::onClone(Backend* bn, const Op* op, Execution** dst) 
     if (nullptr == dst) {
         return true;
     }
+    auto param = op->main_as_AttentionParam();
     if (bn->getMetaPtr() == mMeta && mMeta != nullptr) {
         *dst = new AttentionBufExecution(mKVCacheCLManager, op, bn);
+    } else if (nullptr != param && param->kv_shared_layer_index() >= 0) {
+        // Without the shared KVMeta the cache cannot be shared; a private one would hold placeholders.
+        return false;
     } else {
-        *dst = new AttentionBufExecution(op, bn, op->main_as_AttentionParam()->output_c4());
+        *dst = new AttentionBufExecution(op, bn, param->output_c4());
     }
     return true;
 }
+
+class SparseAttentionBufExecution : public CommonExecution {
+    struct Cache {
+        int length = 0;
+        std::shared_ptr<cl::Buffer> tokens;
+        int capacity = 0;
+        int kvDim = 0;
+        size_t elemBytes = 0;
+    };
+
+public:
+    SparseAttentionBufExecution(const MNN::Op* op, Backend* backend) : CommonExecution(backend, op) {
+        mOpenCLBackend = static_cast<OpenCLBackend*>(backend);
+        // Keep recorded producers and consumers ordered with our direct kernel submissions.
+        mOpenCLBackend->requirePerOpRecording();
+        bindSparseAttentionState(mKVCache, backend, op, backend->getRuntime());
+    }
+
+    virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override {
+        if (!dst) {
+            return true;
+        }
+        auto execution = new SparseAttentionBufExecution(op, bn);
+        execution->mKVCache.shareFrom(mKVCache);
+        *dst = execution;
+        return true;
+    }
+
+    virtual ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        if (outputs.size() != 1 || !validateIndexedSparseAttention(mOp, inputs)) {
+            return INPUT_DATA_ERROR;
+        }
+        if (inputs[0]->length(3) > 1024) {
+            return NOT_SUPPORT;
+        }
+        const bool intMask = inputs[3]->getType().code == halide_type_int;
+        if (mKernelsReady && mCachedIntMask == intMask) {
+            return NO_ERROR;
+        }
+        auto runtime = mOpenCLBackend->getOpenCLRuntime();
+        std::set<std::string> buildOptions;
+        if (intMask) {
+            buildOptions.emplace("-DINTEGER_MASK=1");
+            buildOptions.emplace("-DMASK_TYPE=int");
+        } else {
+            buildOptions.emplace("-DINTEGER_MASK=0");
+            buildOptions.emplace("-DMASK_TYPE=FLOAT");
+        }
+        mKernelCopy = runtime->buildKernel("sparse_attention_buf", "sparse_copy", buildOptions, mOpenCLBackend->getPrecision());
+        mKernelAppend = runtime->buildKernel("sparse_attention_buf", "sparse_append", buildOptions, mOpenCLBackend->getPrecision());
+        mKernelVisible = runtime->buildKernel("sparse_attention_buf", "sparse_visible", buildOptions, mOpenCLBackend->getPrecision());
+        mKernelAttention = runtime->buildKernel("sparse_attention_buf", "sparse_attention", buildOptions, mOpenCLBackend->getPrecision());
+        if (!mKernelCopy || !mKernelAppend || !mKernelVisible || !mKernelAttention) {
+            return NOT_SUPPORT;
+        }
+        mKernelsReady = true;
+        mCachedIntMask = intMask;
+        return NO_ERROR;
+    }
+
+    virtual ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        const int length = inputs[0]->length(1);
+        const int heads = inputs[0]->length(2);
+        const int headDim = inputs[0]->length(3);
+        const int kvHeads = inputs[1]->length(2);
+        const int kvDim = kvHeads * headDim;
+        const int stride = 2 * kvDim;
+        const int rowStride = inputs[4]->length(2);
+
+        auto runtime = mOpenCLBackend->getOpenCLRuntime();
+        auto& queue = runtime->commandQueue();
+        const size_t elemBytes = runtime->isSupportedFP16() && mOpenCLBackend->getPrecision() != BackendConfig::Precision_High ? 2 : 4;
+        SparseAttentionStep step;
+        auto code = planSparseAttention(mKVCache.meta(), mKVCache.length(), length, step);
+        if (code != NO_ERROR) {
+            return code;
+        }
+        const int retained = step.keptLen;
+        const int total = step.committedLen;
+        int maskMode = 0, maskStride = total, maskGap = 0;
+        code = parseSparseAttentionMaskDims(inputs[3], length, total, maskMode, maskStride, maskGap);
+        if (code != NO_ERROR) {
+            return code;
+        }
+        if (int64_t(stride) > INT_MAX / total) {
+            return NOT_SUPPORT;
+        }
+        const bool differentShape = mKVCache->kvDim != kvDim || mKVCache->elemBytes != elemBytes;
+        if (retained > 0 && differentShape) {
+            return INPUT_DATA_ERROR;
+        }
+
+        std::shared_ptr<cl::Buffer> nextTokens = mKVCache->tokens;
+        int capacity = differentShape ? 0 : mKVCache->capacity;
+        if (!nextTokens || capacity < total || step.hasCompaction() || differentShape) {
+            capacity = step.tokenCapacity(capacity, stride);
+            cl_int err = CL_SUCCESS;
+            nextTokens.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, size_t(capacity) * stride * elemBytes, nullptr, &err));
+            if (err != CL_SUCCESS || !nextTokens) {
+                return OUT_OF_MEMORY;
+            }
+            if (retained > 0 && mKVCache->tokens) {
+                auto runCopy = [&](int srcTok, int dstTok, int tokCount) {
+                    if (err != CL_SUCCESS) {
+                        return;
+                    }
+                    int cnt = tokCount * stride;
+                    auto& k = mKernelCopy->get();
+                    k.setArg(0, *mKVCache->tokens);
+                    k.setArg(1, *nextTokens);
+                    k.setArg(2, srcTok * stride);
+                    k.setArg(3, dstTok * stride);
+                    k.setArg(4, cnt);
+                    err = queue.enqueueNDRangeKernel(k, cl::NullRange, cl::NDRange(cnt), cl::NullRange);
+                };
+                step.copyRetained(runCopy);
+                if (err != CL_SUCCESS) {
+                    return INVALID_VALUE;
+                }
+            }
+        }
+        mKVCache->tokens = nextTokens;
+        mKVCache->capacity = capacity;
+        mKVCache->kvDim = kvDim;
+        mKVCache->elemBytes = elemBytes;
+
+        {
+            auto& k = mKernelAppend->get();
+            k.setArg(0, openCLBuffer(inputs[1]));
+            k.setArg(1, openCLBuffer(inputs[2]));
+            k.setArg(2, *mKVCache->tokens);
+            k.setArg(3, length);
+            k.setArg(4, retained);
+            k.setArg(5, kvDim);
+            k.setArg(6, stride);
+            if (queue.enqueueNDRangeKernel(k, cl::NullRange, cl::NDRange(size_t(length) * stride), cl::NullRange) != CL_SUCCESS) {
+                return INVALID_VALUE;
+            }
+        }
+
+        const size_t visBytes = maskMode == 0 ? size_t(length) * total * sizeof(int) : sizeof(int);
+        const size_t cntBytes = size_t(length) * sizeof(int);
+        if (!mVisibleBuf || mVisibleCap < visBytes) {
+            cl_int err = CL_SUCCESS;
+            const size_t grown = std::max(visBytes, mVisibleCap + std::max<size_t>(mVisibleCap / 2, 4096));
+            mVisibleBuf.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, grown, nullptr, &err));
+            if (err != CL_SUCCESS || !mVisibleBuf) {
+                return OUT_OF_MEMORY;
+            }
+            mVisibleCap = grown;
+        }
+        if (!mCountsBuf || mCountsCap < cntBytes) {
+            cl_int err = CL_SUCCESS;
+            const size_t grown = std::max(cntBytes, mCountsCap + std::max<size_t>(mCountsCap / 2, 4096));
+            mCountsBuf.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, grown, nullptr, &err));
+            if (err != CL_SUCCESS || !mCountsBuf) {
+                return OUT_OF_MEMORY;
+            }
+            mCountsCap = grown;
+        }
+
+        if (maskMode == 0) {
+            auto& k = mKernelVisible->get();
+            k.setArg(0, openCLBuffer(inputs[3]));
+            k.setArg(1, *mVisibleBuf);
+            k.setArg(2, *mCountsBuf);
+            k.setArg(3, length);
+            k.setArg(4, retained);
+            k.setArg(5, total);
+            k.setArg(6, maskMode);
+            k.setArg(7, maskStride);
+            k.setArg(8, maskGap);
+            if (queue.enqueueNDRangeKernel(k, cl::NullRange, cl::NDRange(length), cl::NullRange) != CL_SUCCESS) {
+                return INVALID_VALUE;
+            }
+        }
+
+        {
+            auto& k = mKernelAttention->get();
+            k.setArg(0, openCLBuffer(inputs[0]));
+            k.setArg(1, *mKVCache->tokens);
+            k.setArg(2, *mVisibleBuf);
+            k.setArg(3, *mCountsBuf);
+            k.setArg(4, openCLBuffer(inputs[4]));
+            k.setArg(5, openCLBuffer(outputs[0]));
+            k.setArg(6, length);
+            k.setArg(7, heads);
+            k.setArg(8, kvHeads);
+            k.setArg(9, headDim);
+            k.setArg(10, retained);
+            k.setArg(11, total);
+            k.setArg(12, stride);
+            k.setArg(13, maskMode);
+            k.setArg(14, rowStride);
+            if (queue.enqueueNDRangeKernel(k, cl::NullRange, cl::NDRange(size_t(heads) * 64, length), cl::NDRange(64, 1)) != CL_SUCCESS) {
+                return INVALID_VALUE;
+            }
+        }
+
+        mKVCache.stage(total);
+        return NO_ERROR;
+    }
+
+private:
+    OpenCLBackend* mOpenCLBackend;
+    RuntimeStateBinding<Cache> mKVCache;
+    std::shared_ptr<cl::Buffer> mVisibleBuf;
+    std::shared_ptr<cl::Buffer> mCountsBuf;
+    size_t mVisibleCap = 0;
+    size_t mCountsCap = 0;
+    std::shared_ptr<KernelWrap> mKernelCopy;
+    std::shared_ptr<KernelWrap> mKernelAppend;
+    std::shared_ptr<KernelWrap> mKernelVisible;
+    std::shared_ptr<KernelWrap> mKernelAttention;
+    bool mKernelsReady = false;
+    bool mCachedIntMask = false;
+};
 
 class AttentionBufCreator : public OpenCLBackend::Creator {
 public:
     virtual Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                 const MNN::Op* op, Backend* backend) const override {
+        auto param = op->main_as_AttentionParam();
+        if (!param) {
+            return nullptr;
+        }
         for (int i = 0; i < inputs.size(); ++i) {
             TensorUtils::setTensorSupportPack(inputs[i], false);
         }
         for (int i = 0; i < outputs.size(); ++i) {
             TensorUtils::setTensorSupportPack(outputs[i], false);
         }
-        auto param = op->main_as_AttentionParam();
+        if (param && param->has_token_indices()) {
+            if (inputs.size() == 6) {
+                return nullptr;
+            }
+            if (backend->getRuntime()->hint().attention.quantizedKVCache()) {
+                MNN_PRINT("Sparse attention: using native KV precision for quantized cache request.\n");
+            }
+            OPENCL_CREATOR_CHECK(new SparseAttentionBufExecution(op, backend));
+        }
         OPENCL_CREATOR_CHECK(new AttentionBufExecution(op, backend, param->output_c4()));
     }
 };

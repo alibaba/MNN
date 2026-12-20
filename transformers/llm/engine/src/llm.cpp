@@ -6,7 +6,9 @@
 //
 // #define MNN_OPEN_TIME_TRACE 1
 
+#include <algorithm>
 #include <fstream>
+#include <limits>
 #include <iostream>
 #include <sstream>
 #include <iomanip>
@@ -15,14 +17,24 @@
 #include "prompt_cache_utils.hpp"
 #include <MNN/AutoTime.hpp>
 #include "core/TensorUtils.hpp"
+#include "core/Backend.hpp"
+#include "core/AttentionCommon.hpp"
 #include "cpp/ExprDebug.hpp"
 #include "llm/llm.hpp"
 #include "kvmeta.hpp"
 #include "llmconfig.hpp"
+#ifdef MNN_LLM_DELEGATES
+#include "../delegates/LlmDelegate.hpp"
+#endif
 #include "tokenizer/tokenizer.hpp"
+#ifdef MNN_LLM_TOKEN_COMPRESS
+#include "token_compressor.hpp"
+#endif
 #include "diskembedding.hpp"
 #include "sampler.hpp"
+#if MNN_BUILD_LLM_OMNI
 #include "omni.hpp"
+#endif
 #include "speculative_decoding/generate.hpp"
 #include "core/MNNFileUtils.h"
 
@@ -33,6 +45,51 @@
 namespace MNN {
 using namespace Express;
 namespace Transformer {
+
+bool LlmResources::Resource::valid() const {
+    if (data) {
+        return size > 0 && size <= std::numeric_limits<size_t>::max() && path.empty() && !bounded && offset == 0;
+    }
+    if (path.empty()) {
+        return false;
+    }
+    if (!bounded) {
+        return offset == 0 && size == 0;
+    }
+    return size > 0 && offset <= INT64_MAX && size <= uint64_t(INT64_MAX) - offset;
+}
+
+std::string LlmResources::Resource::filePath() const {
+    if (!valid() || data) {
+        return {};
+    }
+    return bounded ? FileLoader::fileRegion(path, int64_t(offset), int64_t(size)) : path;
+}
+
+Llm* Llm::createLLM(std::shared_ptr<LlmResources> resources) {
+    if (!resources) {
+        return nullptr;
+    }
+    std::shared_ptr<LlmConfig> config(new LlmConfig(resources));
+    if (!config->config_.is_object()) {
+        MNN_ERROR("Invalid resource model configuration.\n");
+        return nullptr;
+    }
+#ifdef MNN_LLM_DELEGATES
+    if (!config->delegate().empty()) {
+        return createLlmDelegate(config);
+    }
+#endif
+    if (config->is_visual() || config->is_audio() || config->has_talker()) {
+#if MNN_BUILD_LLM_OMNI
+        return new Omni(config);
+#else
+        MNN_ERROR("Multimodal model requires MNN_BUILD_LLM_OMNI=ON.\n");
+        return nullptr;
+#endif
+    }
+    return new Llm(config);
+}
 
 static MNNForwardType backend_type_convert(const std::string& type_str) {
     if (type_str == "cpu")
@@ -87,11 +144,42 @@ static inline void _llmOrigError(const char* msg) {
     } while (0)
 #endif // LLM_LOG_TO_STRING
 
+#if defined(MNN_LLM_PACKAGE_EXT) && MNN_LLM_PACKAGE_EXT
+bool openPackageFormat(const std::string& path, std::shared_ptr<LlmResources>& result);
+#else
+static bool openPackageFormat(const std::string& path, std::shared_ptr<LlmResources>& result) {
+    return tryReadLlmPackage(path, result);
+}
+#endif
+
+bool tryOpenLlmFile(const std::string& path, std::shared_ptr<LlmResources>& result) {
+    if (openPackageFormat(path, result)) {
+        return true;
+    }
+    return (has_suffix(path, ".mpack") || has_suffix(path, ".llm") || has_suffix(path, ".mnnllm")) &&
+           !MNNDirExist(path.c_str());
+}
+
 Llm* Llm::createLLM(const std::string& config_path) {
+    std::shared_ptr<LlmResources> resources;
+    if (tryOpenLlmFile(config_path, resources)) {
+        return createLLM(std::move(resources));
+    }
     std::shared_ptr<LlmConfig> config(new LlmConfig(config_path));
     Llm* llm = nullptr;
+#ifdef MNN_LLM_DELEGATES
+    if (!config->delegate().empty()) {
+        return createLlmDelegate(config);
+    }
+#endif
     if (config->is_visual() || config->is_audio() || config->has_talker()) {
+#if MNN_BUILD_LLM_OMNI
         llm = new Omni(config);
+#elif defined(LLM_LOG_TO_STRING)
+        _llmOrigError("Multimodal model requires MNN_BUILD_LLM_OMNI=ON.\n");
+#else
+        MNN_ERROR("Multimodal model requires MNN_BUILD_LLM_OMNI=ON.\n");
+#endif
     } else {
         llm = new Llm(config);
     }
@@ -113,31 +201,32 @@ std::string Llm::dump_config() {
 void Llm::setChatTemplate() {
     if (!mTokenizer || !mConfig->config_.contains("jinja")) return;
     auto jinja = mConfig->config_["jinja"];
-    if (jinja.contains("chat_template")) {
-        ujson::json context_json = jinja.contains("context") ? jinja["context"] : ujson::json::object();
-        if (!context_json.is_object()) {
-            context_json = ujson::json::object();
-        }
-        if (mConfig->config_.contains("asr_language")) {
-            context_json["asr_language"] = mConfig->asr_language();
-        }
-        mTokenizer->set_chat_template(jinja["chat_template"].get<std::string>(), jinja.value("eos", ""),
-                                      context_json.dump());
+
+    auto context = ujson::json::object();
+    if (jinja.contains("bos") && jinja["bos"].is_string()) {
+        context["bos_token"] = jinja["bos"];
     }
-    if (jinja.contains("context") || mConfig->config_.contains("asr_language")) {
-        ujson::json context_json = jinja.contains("context") ? jinja["context"] : ujson::json::object();
-        if (!context_json.is_object()) {
-            context_json = ujson::json::object();
-        }
-        if (mConfig->config_.contains("asr_language")) {
-            context_json["asr_language"] = mConfig->asr_language();
-        }
-        mTokenizer->set_chat_template_context(context_json.dump());
+    if (jinja.contains("context") && jinja["context"].is_object()) {
+        context.merge(jinja["context"]);
+    }
+    if (mConfig->config_.contains("asr_language")) {
+        context["asr_language"] = mConfig->asr_language();
+    }
+
+    if (jinja.contains("chat_template")) {
+        mTokenizer->set_chat_template(jinja["chat_template"].get<std::string>(), jinja.value("eos", ""),
+                                      context.dump());
+    } else if (jinja.contains("bos") || jinja.contains("context") || mConfig->config_.contains("asr_language")) {
+        mTokenizer->set_chat_template_context(context.dump());
     }
 }
 
 bool Llm::set_config(const std::string& content) {
-    mConfig->config_.merge(ujson::json::parse(content));
+    auto config = ujson::json::parse(content);
+    mConfig->config_.merge(config);
+    if (mSampler) {
+        mSampler->setConfig(mConfig);
+    }
     mConfig->mllm_config_ = mConfig->config_.contains("mllm") ? mConfig->config_["mllm"] : ujson::json();
     setChatTemplate();
     mAsync = mConfig->config_.value("async", true);
@@ -167,6 +256,10 @@ bool Llm::set_config(const std::string& content) {
 }
 
 void Llm::setDebugCallback(MNN::TensorCallBackWithInfo&& before, MNN::TensorCallBackWithInfo&& after) {
+    if (!mConfig->debugCallbacksEnabled()) {
+        MNN_ERROR("Debug callbacks are disabled for this resource provider.\n");
+        return;
+    }
     mExecutor->setCallBack(std::move(before), std::move(after));
 }
 
@@ -185,20 +278,12 @@ void Llm::setRuntimeHint(std::shared_ptr<Express::Executor::RuntimeManager> &rtg
 
     rtg->setHint(MNN::Interpreter::MEM_ALLOCATOR_TYPE, 0);
 
-    /* 'quant_qkv' is deprecated, use 'attention_mode '*/
-    int legacyAttentionMode = mConfig->config_.value("quant_qkv", 8); // compatibility
-    int attentionMode = mConfig->config_.value("attention_mode", legacyAttentionMode); // try to read 'attention_mode'
-
-    // 3. 设置 Hint
-    rtg->setHint(MNN::Interpreter::ATTENTION_OPTION, attentionMode);
-    if (mConfig->reuse_kv() && attentionMode == 10) {
-        rtg->setHint(MNN::Interpreter::ATTENTION_OPTION, 9);
-    }
+    rtg->setHint(MNN::Interpreter::ATTENTION_OPTION, mConfig->attention_mode());
     if (mConfig->use_cached_mmap()) {
         rtg->setHint(MNN::Interpreter::USE_CACHED_MMAP, 1);
     }
     std::string tmpPath = mConfig->tmp_path();
-    if (!tmpPath.empty() && !MNNCreateDir(tmpPath.c_str())) {
+    if (mConfig->diskCacheEnabled() && !tmpPath.empty() && !MNNCreateDir(tmpPath.c_str())) {
         // Everything below only writes into tmpPath, so a missing directory
         // costs the GPU shader cache and the mmap'd weight / KV cache -- a
         // silent per-run recompile, not a failure. Say so once, with the name,
@@ -223,9 +308,11 @@ void Llm::setRuntimeHint(std::shared_ptr<Express::Executor::RuntimeManager> &rtg
     if (!mllm) {
         rtg->setHintPtr(Interpreter::KVCACHE_INFO, mMeta.get());
     }
-    if (backend_type_convert(mConfig->backend_type(mllm)) != 0) { // not cpu
+    if (mConfig->diskCacheEnabled() && backend_type_convert(mConfig->backend_type(mllm)) != 0) { // not cpu
         std::string cacheFilePath = tmpPath.length() != 0 ? tmpPath : ".";
-        rtg->setCache(cacheFilePath + "/mnn_cachefile.bin");
+        std::string cacheFileName =
+            (mBaseModule != nullptr || mConfig->lora_ != nullptr) ? "/mnn_cachefile_lora.bin" : "/mnn_cachefile.bin";
+        rtg->setCache(cacheFilePath + cacheFileName);
     }
     rtg->setHint(MNN::Interpreter::CPU_SME2_NEON_DIVISION_RATIO, mConfig->config_.value("cpu_sme2_neon_division_ratio", 41));
     rtg->setHint(MNN::Interpreter::MMAP_FILE_SIZE, mConfig->mmap_size());
@@ -274,11 +361,12 @@ void Llm::initRuntime() {
     _initDebug();
 #endif
     // get linear input thresholds and max values
-    if (mConfig->config_.value("enable_debug", false)) {
+    if (mConfig->debugCallbacksEnabled() && mConfig->config_.value("enable_debug", false)) {
         mRuntimeManager->setMode(MNN::Interpreter::Session_Debug);
     }
 }
 
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
 static bool canSpecDecode(std::shared_ptr<Express::Module> module) {
     bool canSpec = false;
     auto info = module->getInfo();
@@ -293,7 +381,10 @@ static bool canSpecDecode(std::shared_ptr<Express::Module> module) {
     }
     return canSpec;
 }
+#endif
+
 void Llm::setSpeculativeConfig() {
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
     auto specultive_type = mConfig->speculative_type();
     if(!specultive_type.empty()) {
         if(!canSpecDecode(mModule)) {
@@ -315,6 +406,9 @@ void Llm::setSpeculativeConfig() {
         }
         mInSpec = true;
     }
+#else
+    mInSpec = false;
+#endif
 }
 
 bool Llm::checkFile(const std::string& path, const char* name) {
@@ -335,9 +429,17 @@ bool Llm::load() {
     std::string tokenizer_path = mConfig->tokenizer_file();
     std::string model_path = mConfig->llm_model();
     std::string weight_path = mConfig->llm_weight();
-    if (!checkFile(tokenizer_path, "tokenizer file") ||
-        !checkFile(model_path, "LLM model file") ||
-        !checkFile(weight_path, "LLM weight file")) {
+    auto readable = [&](const std::string& path) {
+        const auto r = mConfig->resource(path);
+        if (!r.valid() || (!r.data && !FileLoader(r.filePath().c_str(), true).valid())) {
+            MNN_ERROR("Cannot read model resource: %s\n", path.c_str());
+            return false;
+        }
+        return true;
+    };
+    if (!readable(model_path) || !readable(tokenizer_path) || !readable(weight_path) ||
+        (mConfig->needsEmbeddingFile() && !readable(mConfig->embedding_file())) ||
+        (mConfig->has_ple() && !readable(mConfig->ple_embed_file()))) {
         return false;
     }
     MNN::Express::ExecutorScope s(mExecutor);
@@ -345,18 +447,28 @@ bool Llm::load() {
     // Must release old module before runtime, because module's Execution objects
     // reference Backend owned by RuntimeManager. Releasing runtime first would
     // destroy the Backend, causing use-after-free when module destructor runs.
+    if (mModule) {
+        mCacheInspected = false;
+        mPrefixCacheMode = false;
+    }
     mModulePool.clear();
     mModule.reset();
+    mMaskCache.clear();
+    mPleInput = nullptr;
+    mPleInputs.clear();
+    mPleConvState = nullptr;
+    mPleEmbedding.reset();
+    mNgramEmbedding.reset();
     initRuntime();
     // init module status
     // 1. load vocab
-    mTokenizer.reset(Tokenizer::createTokenizer(tokenizer_path));
+    mTokenizer.reset(Tokenizer::createTokenizer(mConfig->resource(tokenizer_path)));
     if (mTokenizer == nullptr) {
         MNN_ERROR("[Error]: Failed to load tokenizer from: %s\n", tokenizer_path.c_str());
         return false;
     }
     // 2. load context
-    {
+    if (!mConfig->resources_) {
         std::ifstream contextFile(mConfig->context_file());
         if (contextFile.is_open()) {
             std::ostringstream contextStream;
@@ -375,12 +487,28 @@ bool Llm::load() {
         }
     }
     mDiskEmbedding.reset(new DiskEmbedding(mConfig));
+    if (!mDiskEmbedding->valid()) {
+        return false;
+    }
     // PLE (Per-Layer Embeddings) for gemma4
     if (mConfig->has_ple()) {
         mPleEmbedding.reset(new DiskEmbedding(mConfig, mConfig->ple_embed_file(), mConfig->ple_embed_dim(), mConfig->ple_quant()));
+        if (!mPleEmbedding->valid()) {
+            return false;
+        }
+    }
+    // Qwen4 PLE: n-gram rows come from the runtime and the conv state is fed back through the graph.
+    if (mConfig->config_.contains("ple_ngram")) {
+        mNgramEmbedding.reset(new NgramEmbedding(mConfig));
+        if (!mNgramEmbedding->valid()) {
+            return false;
+        }
     }
     setChatTemplate();
     mSampler.reset(Sampler::createSampler(mContext, mConfig));
+    if (mConfig->backend_type() == "metal") {
+        mSampler->setRuntimeManager(mRuntimeManager);
+    }
     // 3. load model
     Module::Config module_config;
     if (mConfig->backend_type() == "opencl" || mConfig->backend_type() == "vulkan" ||
@@ -392,7 +520,7 @@ bool Llm::load() {
     module_config.rearrange    = true;
     // using base module for lora module
     if (mBaseModule != nullptr) {
-        module_config.base = mBaseModule;
+        module_config.base = mBaseModule.get();
     }
     // load single model
     std::vector<std::string> inputNames {"input_ids", "attention_mask", "position_ids", "logits_index"};
@@ -401,22 +529,29 @@ bool Llm::load() {
         outputNames.emplace_back("talker_embeds");
     }
     bool needHiddenState = mConfig->config_.value("hidden_states", false);
-    if(mConfig->speculative_type() == "mtp") {
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
+    const auto specType = mConfig->speculative_type();
+    if (specType == "mtp" || (mNgramEmbedding && (specType == "eagle" || specType == "dflash"))) {
         needHiddenState = true;
     }
+#endif
     if (needHiddenState) {
         outputNames.emplace_back("hidden_states");
     }
 
-    mRuntimeManager->setExternalFile(weight_path);
     if (mConfig->has_deepstack()) {
         inputNames.emplace_back("deepstack_embeds");
     }
-    if (mConfig->has_ple()) {
+    if (mConfig->has_ple() || mNgramEmbedding) {
         inputNames.emplace_back("ple_embeddings");
     }
-    mModule.reset(Module::load(inputNames, outputNames, model_path.c_str(), mRuntimeManager, &module_config));
-    mRuntimeManager->setExternalFile("");
+    if (mNgramEmbedding) {
+        inputNames.emplace_back("ple_conv_state");
+        mPleStateIndex = static_cast<int>(outputNames.size());
+        outputNames.emplace_back("ple_conv_state_next");
+    }
+    mModule.reset(
+        mConfig->loadModule(inputNames, outputNames, model_path, mRuntimeManager, &module_config, weight_path));
     if(nullptr == mModule) {
         MNN_ERROR("[Error]: Load module failed, please check model.\n");
         if(outputNames.size() > 1) {
@@ -431,6 +566,7 @@ bool Llm::load() {
 
     int decode_type_num = 1;
     int verify_length = 1;
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
     if(mInSpec) {
         // decode one token or mDraftLength token
         decode_type_num = 2;
@@ -438,6 +574,7 @@ bool Llm::load() {
         // speculative decode module
         mModulePool[std::make_pair(verify_length, true)].reset(Module::clone(mModule.get()));
     }
+#endif
 
     // autoregressive decode module
     mModulePool[std::make_pair(1, false)].reset(Module::clone(mModule.get()));
@@ -448,31 +585,12 @@ bool Llm::load() {
     logitsLastIdx = _var<int>({-1}, {1});
     logitsAllIdx = _var<int>({0}, {1});
     // index match with seq_len
-    mAttentionMaskVarVec.resize(decode_type_num);
     mPositionIdsVarVec.resize(decode_type_num);
     for(int i = 0; i < decode_type_num; i++) {
         int index = 1;
         if(i > 0) {
             index = verify_length;
         }
-        // attentiion mask var
-        {
-            // Mask: lower triangular
-           if ((mConfig->backend_type() == "cpu" || mConfig->backend_type() == "metal") && mValidBlockSize.empty()) {
-               mAttentionMaskVarVec[i] = _Input({}, NCHW, halide_type_of<float>());
-               auto ptr = mAttentionMaskVarVec[i]->writeMap<float>();
-               ptr[0] = 0;
-           } else {
-                mAttentionMaskVarVec[i] = _Input({1, 1, index, index}, NCHW, halide_type_of<float>());
-                auto ptr = mAttentionMaskVarVec[i]->writeMap<float>();
-                for (int i = 0; i < index; i++) {
-                    for (int j = 0; j < index; j++) {
-                        ptr[index * i + j] = (j > i) * std::numeric_limits<float>::lowest();
-                    }
-                }
-           }
-        }
-
         if (mConfig->is_mrope()) {
             mPositionIdsVarVec[i] = _Input({mConfig->mrope_axes(), index}, NCHW, halide_type_of<int>());
         } else {
@@ -495,9 +613,52 @@ bool Llm::load() {
 }
 
 Llm* Llm::create_lora(const std::string& lora_path) {
+    if (!mModule || mConfig->lora_) {
+        MNN_ERROR("Create LoRA adapters from a loaded base model.\n");
+        return nullptr;
+    }
     auto llm = new Llm(std::make_shared<LlmConfig>(*mConfig));
-    llm->set_config("{\"llm_model\": \"" + lora_path + "\", \"use_mmap\": false, \"use_cached_mmap\": false}");
-    llm->mBaseModule = mModule.get();
+    std::shared_ptr<LlmResources> adapter;
+    const bool qualified = LlmConfig::isQualifiedPath(lora_path);
+    const auto adapterPath = !qualified && !mConfig->resources_ ? mConfig->base_dir_ + lora_path : lora_path;
+    if (tryOpenLlmFile(adapterPath, adapter)) {
+        if (!adapter || !adapter->resource("lora.mnn").valid()) {
+            MNN_ERROR("Invalid LoRA package.\n");
+            delete llm;
+            return nullptr;
+        }
+        llm->mConfig->lora_ = adapter;
+        llm->mConfig->resource_policy_.diskCache &= adapter->policy().diskCache;
+        llm->mConfig->resource_policy_.debugCallbacks &= adapter->policy().debugCallbacks;
+        llm->set_config("{\"use_mmap\": false, \"use_cached_mmap\": false}");
+    } else if (mConfig->resources_) {
+        struct LoraResources final : LlmResources {
+            std::shared_ptr<LlmResources> base;
+            std::string model, adapter;
+            Resource resource(const std::string& path) const override {
+                if (path != model) {
+                    return base->resource(path);
+                }
+                Resource result;
+                result.path = adapter;
+                return result;
+            }
+            Policy policy() const override { return base->policy(); }
+        };
+        auto resources = std::make_shared<LoraResources>();
+        resources->base = mConfig->resources_;
+        resources->model = LlmConfig::relativeResourcePath("", mConfig->llm_model());
+        resources->adapter = lora_path;
+        llm->mConfig->resources_ = std::move(resources);
+        llm->set_config("{\"use_mmap\": false, \"use_cached_mmap\": false}");
+    } else {
+        ujson::json patch = ujson::json::object();
+        patch["llm_model"] = lora_path;
+        patch["use_mmap"] = false;
+        patch["use_cached_mmap"] = false;
+        llm->set_config(patch.dump());
+    }
+    llm->mBaseModule = mModule;
     auto res = llm->load();
     if (!res) {
         MNN_ERROR("[MNN:LLM] Load Lora error\n");
@@ -515,7 +676,12 @@ void Llm::tuning(TuneType type, std::vector<int> candidates) {
         return;
     }
     // FIXME: Currently OpenCL Don't support KVMeta
-    if (mConfig->backend_type() == "opencl") {
+    if (!mRuntimeManager || mConfig->backend_type() == "opencl") {
+        return;
+    }
+    // The tuned hint (OP_ENCODER_NUMBER_FOR_COMMIT) is only read by the Metal and OpenCL backends. On Hexagon
+    // the 7 x 3 decode forwards below change nothing and cost about a second of startup on Qwen3.5-4B.
+    if (mConfig->backend_type() == "hexagon") {
         return;
     }
     int decode_seq = 1;
@@ -592,6 +758,7 @@ void Llm::setKVCacheInfo(size_t add, size_t remove, int* reserve, int n_reserve)
         remove = mMeta->previous;
     }
 
+    mPendingEraseEnd = 0;
     mMeta->remove = remove;
     mMeta->reserve = reserve;
     mMeta->n_reserve = n_reserve;
@@ -601,6 +768,9 @@ void Llm::setKVCacheInfo(size_t add, size_t remove, int* reserve, int n_reserve)
 std::vector<Express::VARP> Llm::forwardRaw(Express::VARP hiddenState, Express::VARP mask, Express::VARP inputPos, Express::VARPS extraArgs) {
     CHECK_LLM_RUNNING_RET(mContext, std::vector<Express::VARP>());
     MNN::Express::ExecutorScope s(mExecutor);
+    if (mPendingEraseEnd && !replayPendingSuffix()) {
+        return {};
+    }
     
     Express::VARP logitsIndex;
     bool inDecode = mContext->gen_seq_len > 0;
@@ -642,21 +812,41 @@ std::vector<Express::VARP> Llm::forwardRaw(Express::VARP hiddenState, Express::V
     std::vector<Express::VARP> outputs = selectModule->onForward(inputs);
 
     if (outputs.empty()) {
+        mMeta->finishStates(false);
         MNN_ERROR("[Error]: onForward returned no outputs. seqLen=%d, inDecode=%d, inputs=%zu, moduleKey=(%d,%d)\n",
                   seqLen, (int)inDecode, inputs.size(), seqLenKey, (int)isAllLogists);
         mContext->status = LlmStatus::INTERNAL_ERROR;
         return outputs;
     }
-    // Validate output VARP and readMap
-    for (auto o : outputs) {
-        if(nullptr == o || nullptr == o->readMap<float>()) {
-            MNN_ERROR("[Error]: invalid output tensor from onForward. output_count=%zu\n", outputs.size());
-            mContext->status = LlmStatus::INTERNAL_ERROR;
-            return outputs;
+    if (mSampler) {
+        mSampler->clearDeviceSampleCache();
+    }
+    const bool deviceSampled = (mConfig->backend_type() == "metal" && outputs.size() == 1 && mSampler &&
+                                mSampler->prepareDeviceSample(outputs[0]));
+    if (!deviceSampled) {
+        // Validate output VARP and readMap
+        for (auto o : outputs) {
+            if(nullptr == o || nullptr == o->readMap<float>()) {
+                mMeta->finishStates(false);
+                MNN_ERROR("[Error]: invalid output tensor from onForward. output_count=%zu\n", outputs.size());
+                mContext->status = LlmStatus::INTERNAL_ERROR;
+                return {};
+            }
+        }
+        if (!mAsync) {
+            ((MNN::Tensor*)(outputs[0]->getTensor()))->wait(Tensor::MAP_TENSOR_READ, true);
         }
     }
-    if (!mAsync) {
-        ((MNN::Tensor*)(outputs[0]->getTensor()))->wait(Tensor::MAP_TENSOR_READ, true);
+    if (mNgramEmbedding) {
+        if (!mPleConvState.get() || mPleStateIndex < 0 || size_t(mPleStateIndex) >= outputs.size() ||
+            outputs[mPleStateIndex]->getInfo()->dim != mPleConvState->getInfo()->dim) {
+            MNN_ERROR("Missing or invalid PLE convolution state\n");
+            mMeta->finishStates(false);
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            return {};
+        }
+        ::memcpy(mPleConvState->writeMap<float>(), outputs[mPleStateIndex]->readMap<float>(),
+                 mPleConvState->getInfo()->size * sizeof(float));
     }
     mGenerateParam->input_embeds = hiddenState;
     mGenerateParam->outputs = outputs;
@@ -714,6 +904,18 @@ std::vector<Express::VARP> Llm::forwardRaw(Express::VARP hiddenState, Express::V
         }
     }
 #endif
+    // A successful chat response will re-render the cache for the new KV contents.
+    mCachedPromptText.clear();
+    // An erase can be replaced before the next forward. Apply only the committed edit to token history.
+    if (mPendingEraseEnd) {
+        const size_t begin = mMeta->previous - mMeta->remove;
+        std::lock_guard<std::mutex> lock(mContext->mutex);
+        auto& history = mContext->history_tokens;
+        if (begin < mPendingEraseEnd && mPendingEraseEnd <= history.size()) {
+            history.erase(history.begin() + begin, history.begin() + mPendingEraseEnd);
+        }
+        mPendingEraseEnd = 0;
+    }
     mMeta->sync();
     return outputs;
 }
@@ -724,7 +926,15 @@ VARP Llm::forward(const std::vector<int>& input_ids, bool is_prefill) {
     if(hidden_states == nullptr) {
         return nullptr;
     }
-    return forward(hidden_states);
+    auto logits = forward(hidden_states);
+    if (logits.get()) {
+        std::lock_guard<std::mutex> lock(mContext->mutex);
+        auto& history = mContext->history_tokens;
+        if (history.size() + input_ids.size() == mMeta->previous) {
+            history.insert(history.end(), input_ids.begin(), input_ids.end());
+        }
+    }
+    return logits;
 }
 VARP Llm::forward(MNN::Express::VARP input_embeds) {
     MNN::Express::ExecutorScope s(mExecutor);
@@ -748,107 +958,107 @@ std::vector<VARP> Llm::forwardVec(const std::vector<int>& input_ids) {
 std::vector<VARP> Llm::forwardVec(MNN::Express::VARP input_embeds) {
     CHECK_LLM_RUNNING_RET(mContext, std::vector<VARP>());
     MNN::Express::ExecutorScope s(mExecutor);
+    if (mPendingEraseEnd && !replayPendingSuffix()) {
+        return {};
+    }
     
-    int seq_len         = input_embeds->getInfo()->dim[mSeqLenIndex];
-    // Prepare PLE extra arg
-    Express::VARPS extraArgs;
-    if (mPleInput.get()) {
-        extraArgs.push_back(mPleInput);
+    const int seq_len = input_embeds->getInfo()->dim[mSeqLenIndex];
+    int pleOffset = 0;
+    const std::vector<int>* pleIds = nullptr;
+    if (mNgramEmbedding) {
+        auto expr = input_embeds->expr().first;
+        for (const auto& input : mPleInputs) {
+            if (input.first.lock() == expr) {
+                pleIds = &input.second;
+                break;
+            }
+        }
+        if (!pleIds || pleIds->size() != size_t(seq_len)) {
+            MNN_ERROR("PLE forward requires the matching token embeddings\n");
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            return {};
+        }
+        prepareNgramInput(*pleIds);
     }
-    if (0 == mBlockSize) {
-        mMeta->add = seq_len;
-        auto attention_mask = gen_attention_mask(seq_len);
-        auto position_ids = gen_position_ids(seq_len);
-        auto res = forwardRaw(input_embeds, attention_mask, position_ids, extraArgs);
-        return res;
+    auto forwardBlock = [&](VARP embed, VARP ple, int valid) {
+        const int length = embed->getInfo()->dim[mSeqLenIndex];
+        mMeta->add = valid;
+        VARPS args;
+        if (ple.get()) {
+            args.push_back(ple);
+        }
+        if (mNgramEmbedding) {
+            args.push_back(mPleConvState);
+        }
+        auto mask = gen_attention_mask(length);
+        auto outputs = forwardRaw(embed, mask, gen_position_ids(length), args);
+        if (mNgramEmbedding && !outputs.empty()) {
+            // Advance the n-gram window alongside the convolution state, one successful block at a time.
+            pleOffset += valid;
+            const int count = std::min(valid, static_cast<int>(mPleHistory.size()));
+            std::move(mPleHistory.begin() + count, mPleHistory.end(), mPleHistory.begin());
+            std::copy_n(pleIds->begin() + pleOffset - count, count, mPleHistory.end() - count);
+        }
+        return outputs;
+    };
+    if (mBlockSize <= 0) {
+        return forwardBlock(input_embeds, mPleInput, seq_len);
     }
-    // For decode can't support seq_len <= mBlockSize
     MNN_ASSERT(mContext->gen_seq_len <= 0 || seq_len <= mBlockSize);
-    auto blockNumber = seq_len / mBlockSize;
-    auto blockRemain = seq_len % mBlockSize;
-    std::vector<VARP> logits;
-    std::vector<VARP> embeddings;
-    auto blockSize = mBlockSize;
-    INTS sizeSplits;
-    if (0 < blockNumber) {
-        sizeSplits.resize(blockNumber);
-        for (int i=0; i<blockNumber; ++i) {
-            sizeSplits[i] = blockSize;
+    const int tail = seq_len % mBlockSize;
+    int padded = tail;
+    if (tail && !mValidBlockSize.empty() && !mPleInput.get()) {
+        padded = *std::lower_bound(mValidBlockSize.begin(), mValidBlockSize.end(), tail);
+        // Padding would advance the sparse indexer beyond the valid KV prefix.
+        if (padded > tail) {
+            if (!inspectCacheLayout()) {
+                mContext->status = LlmStatus::INTERNAL_ERROR;
+                return {};
+            }
+            if (mHasSparseCache) {
+                padded = tail;
+            }
         }
-        if (blockRemain > 0) {
-            sizeSplits.emplace_back(blockRemain);
-        }
     }
-    if (sizeSplits.size() > 1) {
-        embeddings = MNN::Express::_Split(input_embeds, sizeSplits);
-    } else {
-        embeddings = {input_embeds};
+    if (seq_len <= mBlockSize && padded == tail) {
+        return forwardBlock(input_embeds, mPleInput, seq_len);
     }
-    int addSize = blockSize;
-    // Split PLE if needed
-    std::vector<VARP> pleChunks;
-    if (mPleInput.get() && sizeSplits.size() > 1) {
-        pleChunks = MNN::Express::_Split(mPleInput, sizeSplits, 1); // split on seq_len dim (dim=1)
-    } else if (mPleInput.get()) {
-        pleChunks = {mPleInput};
+    INTS sizes(seq_len / mBlockSize, mBlockSize);
+    if (tail) {
+        sizes.push_back(tail);
     }
-    for (int i=0; i<blockNumber; ++i) {
-        logits.clear();
-        mMeta->add = blockSize;
+    auto embeddings = sizes.size() > 1 ? _Split(input_embeds, sizes, mSeqLenIndex) : VARPS{input_embeds};
+    VARPS ple;
+    if (mPleInput.get()) {
+        ple = _Split(mPleInput, sizes, 1);
+    }
+    VARPS logits;
+    int consumed = 0;
+    for (size_t i = 0; i < sizes.size(); ++i) {
         auto embed = embeddings[i];
-        auto attention_mask = gen_attention_mask(blockSize);
-        auto position_ids = gen_position_ids(blockSize);
-        Express::VARPS blockExtraArgs;
-        if (!pleChunks.empty()) blockExtraArgs.push_back(pleChunks[i]);
-        logits = forwardRaw(embed, attention_mask, position_ids, blockExtraArgs);
-        if(logits.empty()) {
-            return logits;
+        if (sizes[i] < padded) {
+            auto dim = embed->getInfo()->dim;
+            dim[mSeqLenIndex] = padded;
+            auto buffer = _Input(dim, NCHW);
+            const int count = embed->getInfo()->size;
+            auto data = buffer->writeMap<float>();
+            ::memcpy(data, embed->readMap<float>(), count * sizeof(float));
+            std::fill(data + count, data + buffer->getInfo()->size, 0.0f);
+            embed = buffer;
         }
-        updateContext(blockSize, 0);
+        logits = forwardBlock(embed, ple.empty() ? VARP{} : ple[i], sizes[i]);
+        if (logits.empty() || i + 1 == sizes.size()) {
+            break;
+        }
+        updateContext(sizes[i], 0);
+        consumed += sizes[i];
     }
-    bool hasPad = false;
-    if (blockRemain != 0) {
-        logits.clear();
-        mMeta->add = blockRemain;
-        addSize = blockRemain;
-        int forwardSize = blockRemain;
-        input_embeds = embeddings[embeddings.size()-1];
-        if (!mValidBlockSize.empty()) {
-            forwardSize = mValidBlockSize[mValidBlockSize.size()-1];
-            for (int j=mValidBlockSize.size()-2; j>=0; --j) {
-                if (mValidBlockSize[j] < blockRemain) {
-                    break;
-                }
-                forwardSize = mValidBlockSize[j];
-            }
-            if (blockRemain < forwardSize) {
-                // Pad
-                hasPad = true;
-                auto dim = input_embeds->getInfo()->dim;
-                dim[mSeqLenIndex] = forwardSize;
-                auto newEmbed = _Input(dim, NCHW);
-                ::memcpy(newEmbed->writeMap<void>(), input_embeds->readMap<void>(), input_embeds->getInfo()->size * sizeof(float));
-                ::memset(newEmbed->writeMap<float>() + input_embeds->getInfo()->size, 0, (newEmbed->getInfo()->size - input_embeds->getInfo()->size) * sizeof(float));
-                input_embeds = newEmbed;
-            }
-        }
-        auto attention_mask = gen_attention_mask(forwardSize);
-        auto position_ids = gen_position_ids(forwardSize);
-        Express::VARPS remainExtraArgs;
-        if (!pleChunks.empty()) remainExtraArgs.push_back(pleChunks.back());
-        logits = forwardRaw(input_embeds, attention_mask, position_ids, remainExtraArgs);
-        if(logits.empty()) {
-            return logits;
-        }
-    }
-    updateContext(-blockSize * blockNumber, 0);
-    if (hasPad) {
+    updateContext(-consumed, 0);
+    if (!logits.empty() && padded > tail) {
         auto logitSize = logits[0]->getInfo()->dim[2];
-        // encode
-        mGenerateParam->validLogitStart = ((int)addSize - 1) * logitSize;
+        mGenerateParam->validLogitStart = (tail - 1) * logitSize;
         mGenerateParam->validLogitSize = logitSize;
     }
-
     return logits;
 }
 
@@ -875,6 +1085,8 @@ int Llm::sample(VARP logits, int offset, int size) {
 }
 
 void Llm::reset() {
+    mPleConvState = nullptr;
+    mPleHistory.clear();
     {
         std::lock_guard<std::mutex> _l(mContext->mutex);
         mContext->output_tokens.clear();
@@ -886,7 +1098,7 @@ void Llm::reset() {
     mContext->pixels_mp = 0.0f;
     mContext->audio_us = 0;
     mContext->audio_input_s = 0.0f;
-    mMeta->remove = mMeta->previous;
+    setKVCacheInfo(0, mMeta->previous);
     mCachedPromptText.clear();
 }
 
@@ -903,6 +1115,10 @@ void Llm::generate_init(std::ostream* os, const char* end_with) {
         }
         if (!mConfig->reuse_kv()) {
             mContext->history_tokens.clear();
+        } else if (!hasPendingHistoryErase() && mContext->all_seq_len >= 0 &&
+                   mContext->history_tokens.size() > size_t(mContext->all_seq_len)) {
+            // A sampled stop token was returned to the caller but never entered KV.
+            mContext->history_tokens.resize(mContext->all_seq_len);
         }
         mContext->output_tokens.clear();
     }
@@ -913,7 +1129,7 @@ void Llm::generate_init(std::ostream* os, const char* end_with) {
     mContext->sample_us = 0;
     if (!mConfig->reuse_kv()) {
         mContext->all_seq_len = 0;
-        mMeta->remove = mMeta->previous;
+        setKVCacheInfo(0, mMeta->previous);
     }
     if (mGenerationStrategy) {
         mGenerationStrategy->reset();
@@ -927,32 +1143,135 @@ size_t Llm::getCurrentHistory() const {
     return mMeta->previous;
 }
 void Llm::eraseHistory(size_t begin, size_t end) {
-    if (0 == end) {
-        end = mMeta->previous;
+    // Rejected drafts can still occupy physical KV slots until the next forward.
+    const bool pendingDraft = mInSpec && !hasPendingHistoryErase() && mMeta->remove != 0;
+    const size_t previous = pendingDraft ? size_t(mContext->all_seq_len) : mMeta->previous;
+    if (0 == end || end == mMeta->previous) {
+        end = previous;
     }
-    if (end > mMeta->previous || begin >= end) {
+    if (previous > mMeta->previous || end > previous || begin >= end) {
         MNN_ERROR("Invalid erase range history larger than current\n");
         return;
     }
-    if (mMeta->remove != 0) {
+    if (hasPendingHistoryErase()) {
         MNN_ERROR("MNN-LLM: erase history hasn't been executed by response, override erase info\n");
     }
-    mMeta->remove = mMeta->previous - begin;
-    int revertNumber = 0;
-    if (end != mMeta->previous) {
-        mMeta->reserveHost.resize(2);
-        mMeta->reserve = mMeta->reserveHost.data();
-        mMeta->n_reserve = 1;
-        mMeta->reserve[0] = end - begin;
-        mMeta->reserve[1] = mMeta->previous - end;
-        revertNumber = mMeta->reserve[1];
+    if (begin > 0 || end < previous) {
+        if (!mNgramEmbedding && !inspectCacheLayout()) {
+            return;
+        }
+        if (mNgramEmbedding || mHasLinearAttention || pendingDraft) {
+            replayKeptHistory(begin, end, previous);
+            return;
+        }
+    } else {
+        end = mMeta->previous;
+        mPleConvState = nullptr;
     }
-    mContext->all_seq_len = mMeta->previous - mMeta->remove + revertNumber;
-    // FIXME: support history_tokens erease the tokens with correct position
-    if(revertNumber == 0 && mMeta->remove <  mContext->history_tokens.size()){
+    {
+        std::lock_guard<std::mutex> lock(mContext->mutex);
+        auto& history = mContext->history_tokens;
+        if (history.size() > previous) {
+            history.resize(previous);
+        }
+        if (end == mMeta->previous && history.size() < end) {
+            // A raw embedding or rejected draft need not have a matching history entry.
+            history.resize(std::min(begin, history.size()));
+            mCachedPromptText.clear();
+            mContext->all_seq_len = begin;
+            setKVCacheInfo(0, mMeta->previous - begin);
+            return;
+        }
+    }
+    // Never move a retained suffix: its KV was computed with the erased context.
+    mMeta->eraseHistory(begin);
+    mPendingEraseEnd = end;
+    mContext->all_seq_len = mMeta->previous - (end - begin);
+}
+
+size_t Llm::reusableHistoryPrefix() const {
+    // A quantized prefix computed in a different prefill block can change the next logits.
+    if (AttentionConfig::parseAttentionOption(mConfig->attention_mode()).quantizedKVCache()) {
+        return 0;
+    }
+    return mMeta->previous - mMeta->remove;
+}
+
+bool Llm::replayPendingSuffix(std::vector<int>* prefill) {
+    const size_t begin = mMeta->previous - mMeta->remove;
+    if (mPendingEraseEnd == mMeta->previous && (begin == 0 || reusableHistoryPrefix() == begin)) {
+        return true;
+    }
+    const size_t add = mMeta->add;
+    auto ple = mPleInput;
+    const bool ok = replayKeptHistory(begin, mPendingEraseEnd, mMeta->previous, prefill);
+    mPleInput = ple;
+    mMeta->add = add;
+    return ok;
+}
+
+// Linear attention and PLE rebuild from zero. Ordinary attention can keep the unchanged prefix.
+bool Llm::replayKeptHistory(size_t begin, size_t end, size_t previous, std::vector<int>* prefill) {
+    if (mContext->status == LlmStatus::NOT_LOADED || mContext->status == LlmStatus::INTERNAL_ERROR) {
+        return false;
+    }
+    const bool deferred = hasPendingHistoryErase() && !mNgramEmbedding && !mHasLinearAttention;
+    const size_t prefix = deferred ? reusableHistoryPrefix() : 0;
+    std::vector<int> suffix;
+    {
         std::lock_guard<std::mutex> _l(mContext->mutex);
-        mContext->history_tokens.resize(mContext->history_tokens.size() - mMeta->remove);
+        if (mContext->history_tokens.size() < previous) {
+            MNN_ERROR("MNN-LLM: replay needs the full token history to erase part of it\n");
+            return false;
+        }
+        const auto& history = mContext->history_tokens;
+        suffix.assign(history.begin() + prefix, history.begin() + begin);
+        suffix.insert(suffix.end(), history.begin() + end, history.begin() + previous);
     }
+    if (!prepareHistoryReplay(suffix)) {
+        MNN_ERROR("MNN-LLM: replay cannot erase part of a multimodal history; erase all of it instead\n");
+        return false;
+    }
+    if (prefill) {
+        // The token API can prefill the retained suffix and the new input in one pass.
+        *prefill = std::move(suffix);
+        mMeta->eraseHistory(prefix);
+        mPendingEraseEnd = previous;
+        mContext->all_seq_len = prefix;
+        return true;
+    }
+    MNN::Express::ExecutorScope s(mExecutor);
+    auto embeds = embedding(suffix);
+    if (embeds == nullptr) {
+        return false;
+    }
+    const auto status = mContext->status;
+    const int genSeqLen = mContext->gen_seq_len;
+    // A cancelled or finished generation must not block the rebuild; zero gen_seq_len selects the prefill module.
+    mContext->status = LlmStatus::RUNNING;
+    mContext->gen_seq_len = 0;
+    mContext->all_seq_len = prefix;
+    mCachedPromptText.clear();
+    setKVCacheInfo(0, mMeta->previous - prefix);
+    auto outputs = forwardVec(embeds);
+    mContext->gen_seq_len = genSeqLen;
+    std::lock_guard<std::mutex> _l(mContext->mutex);
+    if (outputs.empty()) {
+        // Leave a pending full reset so the next prefill starts from an empty, consistent history.
+        setKVCacheInfo(0, mMeta->previous);
+        mContext->history_tokens.clear();
+        mContext->all_seq_len = 0;
+        mPleConvState = nullptr;
+        return false;
+    }
+    mContext->status = status;
+    updateContext((int)suffix.size(), 0);
+    auto& history = mContext->history_tokens;
+    if (!deferred) {
+        history.resize(previous);
+    }
+    history.erase(history.begin() + begin, history.begin() + end);
+    return true;
 }
 
 bool Llm::stoped() {
@@ -973,9 +1292,17 @@ void Llm::generate(int max_token) {
     mGenerationStrategy->generate(*mGenerateParam);
 }
 
-std::vector<int> Llm::generate(const std::vector<int>& input_ids, int max_tokens) {
+std::vector<int> Llm::generate(const std::vector<int>& tokens, int max_tokens) {
     CHECK_LLM_RUNNING_RET(mContext, std::vector<int>());
     MNN::Express::ExecutorScope s(mExecutor);
+    std::vector<int> combined;
+    if (mPendingEraseEnd && !replayPendingSuffix(&combined)) {
+        return {};
+    }
+    if (!combined.empty()) {
+        combined.insert(combined.end(), tokens.begin(), tokens.end());
+    }
+    const auto& input_ids = combined.empty() ? tokens : combined;
     if (max_tokens < 0) {
         max_tokens = mConfig->max_new_tokens();
     }
@@ -1008,6 +1335,7 @@ std::vector<int> Llm::generate(const std::vector<int>& input_ids, int max_tokens
         }
     }
 
+    KVMeta::CapacityScope capacityScope(mMeta.get(), input_ids.size(), max_tokens);
     {
         std::lock_guard<std::mutex> _l(mContext->mutex);
         mContext->history_tokens.insert(mContext->history_tokens.end(), input_ids.begin(), input_ids.end()); // push to history_ids_
@@ -1019,6 +1347,7 @@ std::vector<int> Llm::generate(const std::vector<int>& input_ids, int max_tokens
                 return {};
             }
             auto result = generate(hidden_states, max_tokens);
+            mContext->prompt_len = static_cast<int>(tokens.size());
             completePrefixWrite();
             return result;
         }
@@ -1036,6 +1365,7 @@ std::vector<int> Llm::generate(const std::vector<int>& input_ids, int max_tokens
                 return {};
             }
             generate(input_embeds, 0);
+            CHECK_LLM_RUNNING_RET(mContext, std::vector<int>());
         }
         completePrefixWrite();
     } else {
@@ -1044,8 +1374,12 @@ std::vector<int> Llm::generate(const std::vector<int>& input_ids, int max_tokens
     }
 
     generate(max_tokens);
-    mContext->prompt_len = static_cast<int>(input_ids.size());
+    mContext->prompt_len = static_cast<int>(tokens.size());
     return mContext->output_tokens;
+}
+
+bool Llm::has_chat_template() const {
+    return !mTokenizer->chat_template().empty();
 }
 
 std::string Llm::apply_chat_template(const std::string& user_content) const {
@@ -1056,12 +1390,17 @@ std::string Llm::apply_chat_template(const ChatMessages& chat_prompts) const {
     return mTokenizer->apply_chat_template(chat_prompts, true);
 }
 
-std::vector<int> Llm::tokenizer_encode(const std::string& user_content) {
-    return mTokenizer->encode(user_content);
+std::vector<int> Llm::tokenizer_encode(const std::string& user_content, bool add_special_tokens) {
+#ifdef MNN_LLM_TOKEN_COMPRESS
+    return TokenCompression::encodePrompt(mTokenizer.get(), user_content, mConfig->token_compress(),
+                                          add_special_tokens);
+#else
+    return mTokenizer->encode(user_content, add_special_tokens);
+#endif
 }
 
-std::vector<int> Llm::tokenizer_encode(const MultimodalPrompt& multimodal_input) {
-    return mTokenizer->encode(multimodal_input.prompt_template);
+std::vector<int> Llm::tokenizer_encode(const MultimodalPrompt& multimodal_input, bool add_special_tokens) {
+    return Llm::tokenizer_encode(multimodal_input.prompt_template, add_special_tokens);
 }
 
 void Llm::response(const MultimodalPrompt& multimodal_input,
@@ -1072,7 +1411,8 @@ void Llm::response(const MultimodalPrompt& multimodal_input,
     if (mConfig->use_template()) {
         multimodal_input_copy.prompt_template = apply_chat_template(multimodal_input_copy.prompt_template);
     }
-    std::vector<int> input_ids = tokenizer_encode(multimodal_input_copy);
+    const bool add_special_tokens = !mConfig->use_template() || mTokenizer->chat_template().empty();
+    std::vector<int> input_ids = tokenizer_encode(multimodal_input_copy, add_special_tokens);
     response(input_ids, os, end_with, max_new_tokens);
 }
 
@@ -1084,6 +1424,7 @@ std::vector<int> Llm::generate(MNN::Express::VARP input_embeds, int max_tokens) 
         max_tokens = mConfig->max_new_tokens();
     }
     int seqLen = input_embeds->getInfo()->dim[mSeqLenIndex];
+    KVMeta::CapacityScope capacityScope(mMeta.get(), seqLen, max_tokens);
     mContext->prompt_len = seqLen;
 
     // Disable record queue during prefill for better performance
@@ -1092,7 +1433,7 @@ std::vector<int> Llm::generate(MNN::Express::VARP input_embeds, int max_tokens) 
     }
     Timer _t;
     auto outputs = forwardVec(input_embeds);
-    if(mGenerateParam->outputs.size() < 1) {
+    if (outputs.empty()) {
         mContext->status = LlmStatus::INTERNAL_ERROR;
         return {};
     }
@@ -1191,13 +1532,16 @@ void Llm::response(const std::string& user_content, std::ostream* os, const char
     CHECK_LLM_RUNNING(mContext);
     MNN::Express::ExecutorScope s(mExecutor);
     auto prompt = user_content;
+    bool add_special_tokens = true;
     if (mConfig->use_template()) {
         prompt = apply_chat_template(user_content);
         if (prompt.empty()) {
             prompt = user_content;
+        } else {
+            add_special_tokens = mTokenizer->chat_template().empty();
         }
     }
-    std::vector<int> input_ids = tokenizer_encode(prompt);
+    std::vector<int> input_ids = tokenizer_encode(prompt, add_special_tokens);
     if (input_ids.empty()) {
         MNN_ERROR("[Error]: empty input_ids after tokenizer_encode in Llm::response(text)\n");
         mContext->status = LlmStatus::INTERNAL_ERROR;
@@ -1213,63 +1557,62 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
         return;
     }
     std::string prompt = apply_chat_template(chat_prompts);
+    const bool add_special_tokens = mTokenizer->chat_template().empty();
 
-    // Prompt cache: compare current prompt text against the previous turn's to
-    // find the common prefix, then only tokenize and prefill the new suffix.
-    if (mConfig->prompt_cache() && !mCachedPromptText.empty()) {
-        // Use add_generation_prompt=false for comparison to avoid enable_thinking
-        // asymmetry: the template adds <think> to the LAST assistant message only
-        // when true. Using false renders all messages consistently.
-        std::string prompt_for_compare = mTokenizer->apply_chat_template(chat_prompts, false);
-        size_t text_common = 0;
-        size_t text_max = std::min(mCachedPromptText.size(), prompt_for_compare.size());
-        while (text_common < text_max && mCachedPromptText[text_common] == prompt_for_compare[text_common])
-            text_common++;
-
-        // If history was trimmed (text_common < cached), fall back to full
-        // re-prefill rather than conditioning on stale KV entries.
-        if (text_common < mCachedPromptText.size()) {
-            // History was trimmed — clear all stale state and do full re-prefill.
+    // A text prefix alone cannot restore the PLE convolution and n-gram history.
+    const bool cachePrompt = mConfig->prompt_cache() && !mNgramEmbedding;
+    if (cachePrompt && !mCachedPromptText.empty()) {
+        // An edited KV prefix may no longer match the previously rendered chat.
+        const bool edited = hasPendingHistoryErase();
+        bool reuse = !edited || reusableHistoryPrefix() > 0;
+        if (!edited) {
+            // Omit the generation prompt to compare historical assistant messages consistently.
+            const auto rendered = mTokenizer->apply_chat_template(chat_prompts, false);
+            reuse = rendered.compare(0, mCachedPromptText.size(), mCachedPromptText) == 0;
+        }
+        reuse = reuse && preparePromptCache(prompt);
+        auto full_tokens = tokenizer_encode(prompt, add_special_tokens);
+        size_t token_split = 0;
+        if (reuse && edited) {
+            std::lock_guard<std::mutex> lock(mContext->mutex);
+            auto& history = mContext->history_tokens;
+            token_split = matchEditedPromptPrefix(history, full_tokens, *mMeta, mPendingEraseEnd);
+            reuse = token_split != 0;
+            if (reuse) {
+                // The rendered prompt supplies the entire suffix, including any retained tokens.
+                mPendingEraseEnd = mMeta->previous;
+                mContext->all_seq_len = token_split;
+            }
+        }
+        if (!reuse) {
             mCachedPromptText.clear();
             mContext->all_seq_len = 0;
             {
-                std::lock_guard<std::mutex> _l(mContext->mutex);
+                std::lock_guard<std::mutex> lock(mContext->mutex);
                 mContext->history_tokens.clear();
             }
-            mMeta->remove = mMeta->previous;
-            std::vector<int> input_ids = tokenizer_encode(prompt);
-            size_t history_before = input_ids.size(); // generate() pushes these first
-            response(input_ids, os, end_with, max_new_tokens);
-            if (mConfig->prompt_cache()) {
-                updateCachedPromptText(chat_prompts, history_before);
-            }
+            setKVCacheInfo(0, mMeta->previous);
+            response(full_tokens, os, end_with, max_new_tokens);
+            updateCachedPromptText(chat_prompts, full_tokens.size());
             return;
         }
 
-        // Tokenize the full prompt and split at a token boundary rather than
-        // tokenizing a text substring (which can land mid-token for BPE/UTF-8).
-        std::vector<int> full_tokens = tokenizer_encode(prompt);
-        // Detect prefix token count (BOS, etc.) by encoding an empty string.
-        // tokenizer_encode("") returns only the prefix tokens that are
-        // automatically prepended to every input (e.g., <|begin_of_text|>).
-        // This count is used to skip prefix tokens when mapping text
-        // positions to token indices, since they don't correspond to any
-        // prompt text bytes. Assumption: prefix tokens are constant across
-        // inputs for a given tokenizer configuration.
-        size_t prefix_count = tokenizer_encode("").size();
-        size_t char_pos = 0;
-        size_t token_split = prefix_count; // start after prefix tokens
-        for (size_t i = prefix_count; i < full_tokens.size(); i++) {
-            std::string piece = tokenizer_decode(full_tokens[i]);
-            if (char_pos + piece.size() > text_common)
-                break;
-            char_pos += piece.size();
-            token_split++;
+        if (!edited) {
+            // Split the full encoding at a token boundary, including automatically inserted prefix tokens.
+            token_split = tokenizer_encode("", add_special_tokens).size();
+            size_t char_pos = 0;
+            while (token_split < full_tokens.size()) {
+                const auto piece = tokenizer_decode(full_tokens[token_split]);
+                if (char_pos + piece.size() > mCachedPromptText.size()) {
+                    break;
+                }
+                char_pos += piece.size();
+                ++token_split;
+            }
         }
         std::vector<int> delta(full_tokens.begin() + token_split, full_tokens.end());
-        MNN_PRINT("[prompt_cache] cached=%d, compare=%d, common=%d, token_split=%d, delta=%d\n",
-                  (int)mCachedPromptText.size(), (int)prompt_for_compare.size(), (int)text_common, (int)token_split,
-                  (int)delta.size());
+        MNN_PRINT("[prompt_cache] cached=%d, edited=%d, token_split=%d, delta=%d\n",
+                  (int)mCachedPromptText.size(), (int)edited, (int)token_split, (int)delta.size());
 
         // Save/restore KV state across generate_init — only the delta path
         // should preserve KV; other response() overloads clear as normal.
@@ -1281,22 +1624,26 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
             std::lock_guard<std::mutex> _l(mContext->mutex);
             saved_history = std::move(mContext->history_tokens);
         }
-        size_t saved_previous = mMeta->previous;
-        size_t saved_remove = mMeta->remove;
+        const auto savedRemove = mMeta->remove;
+        const auto savedAdd = mMeta->add;
+        auto savedReserve = mMeta->reserve;
+        const int savedCount = mMeta->n_reserve;
+        const auto savedEraseEnd = mPendingEraseEnd;
         generate_init(os, end_with);
         mContext->all_seq_len = saved_all_seq_len;
         {
             std::lock_guard<std::mutex> _l(mContext->mutex);
             mContext->history_tokens = std::move(saved_history);
         }
-        mMeta->previous = saved_previous;
-        mMeta->remove = saved_remove;
+        setKVCacheInfo(savedAdd, savedRemove, savedReserve, savedCount);
+        mPendingEraseEnd = savedEraseEnd;
         CHECK_LLM_RUNNING(mContext);
-        // history_before must account for the delta tokens that generate()
-        // pushes into history_tokens before decode starts, so that
-        // updateCachedPromptText only sees the assistant response tokens.
-        size_t history_before = mContext->history_tokens.size() + delta.size();
+        // After the erase commits, only the matched prefix and delta precede the reply.
+        const size_t history_before = edited ? full_tokens.size() : mContext->history_tokens.size() + delta.size();
         generate(delta, max_new_tokens);
+        if (mPendingEraseEnd) {
+            return;
+        }
 
         // Update cache after generation so non-Android callers (llm_demo,
         // mls) don't need to call syncPromptCache() externally.
@@ -1305,19 +1652,19 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
         // First turn or prompt_cache disabled: full tokenization, full prefill.
         // Clear any existing KV state before a full re-prefill. generate_init()
         // only clears KV when reuse_kv=false, so handle reuse_kv=true here.
-        if (mContext->all_seq_len > 0) {
+        if (mContext->all_seq_len > 0 || hasPendingHistoryErase()) {
             mContext->all_seq_len = 0;
             {
                 std::lock_guard<std::mutex> _l(mContext->mutex);
                 mContext->history_tokens.clear();
             }
-            mMeta->remove = mMeta->previous;
+            setKVCacheInfo(0, mMeta->previous);
         }
-        std::vector<int> input_ids = tokenizer_encode(prompt);
+        std::vector<int> input_ids = tokenizer_encode(prompt, add_special_tokens);
         // history_before accounts for input_ids that generate() pushes first
         size_t history_before = input_ids.size();
         response(input_ids, os, end_with, max_new_tokens);
-        if (mConfig->prompt_cache()) {
+        if (cachePrompt) {
             updateCachedPromptText(chat_prompts, history_before);
         } else {
             // Cache text must not survive while caching is disabled —
@@ -1329,6 +1676,10 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
 }
 
 void Llm::updateCachedPromptText(const ChatMessages& chat_prompts, size_t history_before) {
+    if (hasPendingHistoryErase() || mContext->status == LlmStatus::INTERNAL_ERROR) {
+        mCachedPromptText.clear();
+        return;
+    }
     // Re-render the template with the assistant response included.
     // Response tokens = history_tokens[history_before:] — the entries added
     // during generate(). Using history_before (snapshot before generate) rather
@@ -1342,15 +1693,15 @@ void Llm::updateCachedPromptText(const ChatMessages& chat_prompts, size_t histor
     std::string response_text;
     for (size_t i = history_before; i < mContext->history_tokens.size(); i++) {
         int tok = mContext->history_tokens[i];
-        if (mTokenizer->is_stop(tok))
+        if (mTokenizer->is_stop(tok)) {
             continue;
+        }
         response_text += tokenizer_decode(tok);
     }
     if (!response_text.empty()) {
         msgs_with_response.emplace_back("assistant", response_text);
     }
-    mCachedPromptText = mTokenizer->apply_chat_template(msgs_with_response, false);
-    MNN::Transformer::stripThinkBlocks(mCachedPromptText);
+    syncPromptCache(msgs_with_response);
 }
 
 Llm::Llm(std::shared_ptr<LlmConfig> config) : mConfig(config) {
@@ -1359,6 +1710,8 @@ Llm::Llm(std::shared_ptr<LlmConfig> config) : mConfig(config) {
     mContext.reset(new LlmContext);
     mMeta.reset(new KVMeta);
     mMeta->layer_nums = mConfig->layer_nums();
+    // KV-shared layers reuse their owner's cache file.
+    mPrefixCacheNums = mConfig->layer_nums() - mConfig->num_kv_shared_layers();
     mMeta->attn_scale = mConfig->attn_scale();
     mGenerateParam.reset(new GenerationParams);
     mGenerateParam->timeout_ms = mConfig->timeout_ms();
@@ -1371,6 +1724,7 @@ Llm::~Llm() {
     }
 #endif
     mGenerateParam.reset();
+    mSampler.reset();
     mModulePool.clear();
     mModule.reset();
     mRuntimeManager.reset();
@@ -1393,6 +1747,19 @@ std::vector<Express::VARP> Llm::getOutputs() const {
     return mGenerateParam->outputs;
 }
 
+bool Llm::inspectCacheLayout() {
+    if (!mCacheInspected) {
+        const auto graph = mConfig->resource(mConfig->llm_model());
+        std::vector<uint8_t> buffer;
+        const auto net = loadVerifiedNet(graph.filePath(), buffer, graph.data, graph.size);
+        mCacheInspected = inspectAttentionLayout(net, mHasLinearAttention, mHasSparseCache, mPrefixNeedsValue);
+        if (!mCacheInspected) {
+            MNN_ERROR("Cannot inspect model cache layout.\n");
+        }
+    }
+    return mCacheInspected;
+}
+
 bool Llm::setPrefixCacheFile(const std::string& filename, int flag) {
     // Prefix cache requires kvcache_mmap. Without it mKVCacheDir is unset and
     // the disk-backed alloc in CPUKVCacheManager::onAlloc crashes with a
@@ -1407,75 +1774,18 @@ bool Llm::setPrefixCacheFile(const std::string& filename, int flag) {
     mPrefixCacheFileName = filename;
     mCallIndex = 0;
     mPrefixCacheMode = true;
+    mMeta->layer_index = 0;
     ++mMeta->prefix_session_id;
 
-    mIsPrefixFileExist = true;
-    // check kvcache, validate file existence
-    for(int i = 0; i < mConfig->layer_nums(); i++) {
-        auto k_file = MNNFilePathConcat(mConfig->prefix_cache_path(), mPrefixCacheFileName) + "_" + std::to_string(i) + "_sync.k";
-        if(!MNNFileExist(k_file.c_str())) {
-            mIsPrefixFileExist = false;
-            break;
-        }
-        auto v_file = MNNFilePathConcat(mConfig->prefix_cache_path(), mPrefixCacheFileName) + "_" + std::to_string(i) + "_sync.v";
-        if(!MNNFileExist(v_file.c_str())) {
-            mIsPrefixFileExist = false;
-            break;
-        }
+    if (mConfig->config_.contains("ple_ngram") || !inspectCacheLayout() || mPrefixCacheNums <= 0 ||
+        mPrefixNeedsValue.size() != static_cast<size_t>(mPrefixCacheNums)) {
+        MNN_PRINT("Prefix cache unavailable for this model or layer layout. Running normal prefill.\n");
+        mPrefixCacheMode = false;
+        return false;
     }
 
-    // Further check: the real .k/.v data files must exist, be non-empty, and have consistent
-    // sizes across layers. This guards against cases where _sync markers remain but the
-    // actual data files were deleted / truncated / partially written, which would otherwise
-    // lead to a crash in CPUKVCacheManager::onAlloc (e.g. memset on a null mmap address).
-    if (mIsPrefixFileExist) {
-        // Only "mix" (LA + regular attention) has intrinsically non-uniform
-        // per-layer KV sizes. Everything else (full / sliding / unset → "full")
-        // stays under the cross-layer uniformity check that catches partial or
-        // corrupted writes.
-        const bool isHybrid = (mConfig->attention_type() == "mix");
-        size_t refKeySize = 0;
-        size_t refValueSize = 0;
-        for (int i = 0; i < mConfig->layer_nums(); i++) {
-            auto base = MNNFilePathConcat(mConfig->prefix_cache_path(), mPrefixCacheFileName) + "_" + std::to_string(i);
-            auto k_data = base + ".k";
-            auto v_data = base + ".v";
-            if (!MNNFileExist(k_data.c_str()) || !MNNFileExist(v_data.c_str())) {
-                MNN_PRINT("Prefix cache data file missing: %s or %s\n", k_data.c_str(), v_data.c_str());
-                mIsPrefixFileExist = false;
-                break;
-            }
-            auto kfd = MNNOpenFile(k_data.c_str(), MNN_FILE_READ);
-            auto vfd = MNNOpenFile(v_data.c_str(), MNN_FILE_READ);
-            size_t kSize = (kfd == INVALID_FILE) ? INVALID_SIZE : MNNGetFileSize(kfd);
-            size_t vSize = (vfd == INVALID_FILE) ? INVALID_SIZE : MNNGetFileSize(vfd);
-            if (kfd != INVALID_FILE)
-                MNNCloseFile(kfd);
-            if (vfd != INVALID_FILE)
-                MNNCloseFile(vfd);
-            if (kSize == INVALID_SIZE || kSize == 0 || vSize == INVALID_SIZE || vSize == 0) {
-                MNN_PRINT("Prefix cache data file has invalid size: %s(%zu) %s(%zu)\n", k_data.c_str(), kSize,
-                          v_data.c_str(), vSize);
-                mIsPrefixFileExist = false;
-                break;
-            }
-            if (!isHybrid) {
-                if (i == 0) {
-                    refKeySize = kSize;
-                    refValueSize = vSize;
-                } else if (kSize != refKeySize || vSize != refValueSize) {
-                    // Non-hybrid: all layers share the same model shape, so their .k (and .v)
-                    // files must have identical sizes. Any mismatch means the cache directory
-                    // has been corrupted / partially overwritten and must be rebuilt.
-                    MNN_PRINT("Prefix cache size mismatch at layer %d: k=%zu(ref=%zu) v=%zu(ref=%zu)\n", i, kSize,
-                              refKeySize, vSize, refValueSize);
-                    mIsPrefixFileExist = false;
-                    break;
-                }
-            }
-        }
-    }
-
+    mIsPrefixFileExist = validatePrefixCacheFiles(
+        MNNFilePathConcat(mConfig->prefix_cache_path(), filename), mPrefixNeedsValue);
     // If the cache is deemed unusable (missing / truncated / size-mismatched /
     // partially written), wipe all related files under prefix_cache_path for this
     // filename so that the subsequent PendingWrite path starts from a clean slate.
@@ -1505,9 +1815,10 @@ void Llm::completePrefixWrite() {
     mMeta->file_flag = KVMeta::NoChange;
     mMeta->file_name = "";
     mMeta->layer_index = 0;
+    CHECK_LLM_RUNNING(mContext);
     // Create sync files to mark prefix cache as valid
     auto prefixDir = mConfig->prefix_cache_path();
-    for (int i = 0; i < mConfig->layer_nums(); i++) {
+    for (int i = 0; i < mPrefixCacheNums; i++) {
         auto base = MNNFilePathConcat(prefixDir, mPrefixCacheFileName) + "_" + std::to_string(i);
         auto k_file = base + ".k";
         if (MNNFileExist(k_file.c_str())) {
@@ -1526,14 +1837,34 @@ void Llm::completePrefixWrite() {
 
 bool Llm::reuse_kv() { return mConfig->reuse_kv(); }
 
+bool Llm::preparePromptCache(const std::string& prompt) {
+    if (!mConfig->prompt_cache_preserve_template()) {
+        return true;
+    }
+    const auto tokens = Llm::tokenizer_encode(prompt);
+    const size_t cached = mContext->all_seq_len;
+    std::lock_guard<std::mutex> lock(mContext->mutex);
+    auto& history = mContext->history_tokens;
+    if (mMeta->remove != 0 || cached == 0 || cached >= tokens.size() || cached > history.size() ||
+        !std::equal(history.begin(), history.begin() + cached, tokens.begin())) {
+        return false;
+    }
+    history.resize(cached);
+    return true;
+}
+
 void Llm::syncPromptCache(const ChatMessages& chat_prompts) {
-    if (!mConfig->prompt_cache() || chat_prompts.empty())
+    if (mNgramEmbedding || !mConfig->prompt_cache() || chat_prompts.empty()) {
         return;
-    // Override cached text with caller-provided messages (e.g. after
-    // deleteThinkPart processing in Android). Uses the same rendering
-    // and <think> stripping as updateCachedPromptText.
+    }
     mCachedPromptText = mTokenizer->apply_chat_template(chat_prompts, false);
-    MNN::Transformer::stripThinkBlocks(mCachedPromptText);
+    if (mConfig->prompt_cache_preserve_template()) {
+        mCachedPromptText = evaluatedPromptText(mCachedPromptText, mContext->history_tokens, mContext->all_seq_len,
+                                              Llm::tokenizer_encode("").size(),
+                                              [this](int token) { return tokenizer_decode(token); });
+    } else {
+        MNN::Transformer::stripThinkBlocks(mCachedPromptText);
+    }
 }
 
 static inline bool needNewVar(VARP var, int axis, int seq_len, int kv_seq_len = 0) {
@@ -1549,9 +1880,7 @@ static inline bool needNewVar(VARP var, int axis, int seq_len, int kv_seq_len = 
     return false;
 }
 
-VARP Llm::embedding(const std::vector<int>& input_ids) {
-    MNN::Express::ExecutorScope s(mExecutor);
-    AUTOTIME;
+VARP Llm::tokenEmbedding(const std::vector<int>& input_ids) {
     int hidden_size = mConfig->hidden_size();
     int seq_len = static_cast<int>(input_ids.size());
 
@@ -1559,11 +1888,17 @@ VARP Llm::embedding(const std::vector<int>& input_ids) {
     // disk embedding to save memory
     mDiskEmbedding->embedding(input_ids, res->writeMap<float>());
     // scale_emb is in ONNX model, not here. C++ passes raw embedding.
+    return res;
+}
 
-    // PLE embedding lookup (gemma4)
-    // mPleInput may be pre-set by Omni::embedding for multimodal prefill;
-    // update only if null or if seq_len matches (decode single token)
-    if (mPleEmbedding && (!mPleInput.get() || seq_len == 1)) {
+VARP Llm::embedding(const std::vector<int>& input_ids) {
+    MNN::Express::ExecutorScope s(mExecutor);
+    AUTOTIME;
+    auto res = tokenEmbedding(input_ids);
+    int seq_len = static_cast<int>(input_ids.size());
+
+    // PLE embedding lookup (gemma4). Omni::embedding overrides it for multimodal prefill.
+    if (mPleEmbedding) {
         int ple_dim = mConfig->ple_embed_dim();
         float ple_scale = mConfig->ple_embed_scale();
         mPleInput = _Input({1, seq_len, ple_dim}, NCHW);
@@ -1572,7 +1907,34 @@ VARP Llm::embedding(const std::vector<int>& input_ids) {
             mPleInput = mPleInput * _Scalar<float>(ple_scale);
         }
     }
+    if (mNgramEmbedding) {
+        bindNgramTokens(res, input_ids);
+    }
     return res;
+}
+
+void Llm::bindNgramTokens(const VARP& embeds, const std::vector<int>& ids) {
+    // Lookups may be interleaved. Keep the ids only while their embedding is live, without pinning its tensor.
+    for (auto& input : mPleInputs) {
+        if (input.first.expired()) {
+            input.first = embeds->expr().first;
+            input.second = ids;
+            return;
+        }
+    }
+    mPleInputs.emplace_back(embeds->expr().first, ids);
+}
+
+void Llm::prepareNgramInput(const std::vector<int>& input_ids) {
+    const auto& info = mConfig->config_["ple_ngram"];
+    const int context = mNgramEmbedding->ngramSize() - 1;
+    if (!mPleConvState.get() || (mMeta->previous == mMeta->remove && !mMeta->n_reserve)) {
+        mPleHistory.assign(context, mNgramEmbedding->eosTokenId());
+        mPleConvState = _Input({1, info.value("conv_state_len", 0), info.value("conv_channels", 0)}, NCHW);
+        ::memset(mPleConvState->writeMap<float>(), 0, mPleConvState->getInfo()->size * sizeof(float));
+    }
+    mPleInput = _Input({1, static_cast<int>(input_ids.size()), mNgramEmbedding->embedDim()}, NCHW);
+    mNgramEmbedding->embedding(mPleHistory, input_ids, mPleInput->writeMap<float>());
 }
 
 std::string Llm::tokenizer_decode(int id) {
@@ -1588,99 +1950,36 @@ std::string Llm::tokenizer_decode(int id) {
 VARP Llm::gen_attention_mask(int seq_len) {
     MNN::Express::ExecutorScope s(mExecutor);
     int kv_seq_len = mContext->all_seq_len + seq_len;
-    if (mConfig->attention_mask() == "float") {
-        // full and sliding mix, using normal mask
-        if (mConfig->attention_type() == "mix") {
-            const int sliding_window = mConfig->sliding_window();
-            // mix attention mask
-            attentionMask = _Input({2, 1, 1, seq_len, kv_seq_len}, NCHW, halide_type_of<float>());
-            auto full_attn_ptr = attentionMask->writeMap<float>();
-            // full attn mask
-            for (int i = 0; i < seq_len; i++) {
-                const int query_pos = i + (kv_seq_len - seq_len);
-                for (int j = 0; j < kv_seq_len; j++) {
-                    if (j > query_pos) {
-                        full_attn_ptr[kv_seq_len * i + j] = std::numeric_limits<float>::lowest();
-                    } else {
-                        full_attn_ptr[kv_seq_len * i + j] = 0.0f;
-                    }
-                }
-            }
-            // sliding attn mask
-            auto sliding_attn_ptr = full_attn_ptr + seq_len * kv_seq_len;
-            const int query_pos_offset = kv_seq_len - seq_len;
-            for (int i = 0; i < seq_len; i++) {
-                const int query_pos = i + query_pos_offset;
-                for (int j = 0; j < kv_seq_len; j++) {
-                    const int key_pos = j;
-                    bool is_allowed = (key_pos <= query_pos) && (key_pos > query_pos - sliding_window);
-                    if (is_allowed) {
-                        sliding_attn_ptr[kv_seq_len * i + j] = 0.0f;
-                    } else {
-                        sliding_attn_ptr[kv_seq_len * i + j] = std::numeric_limits<float>::lowest();
-                    }
-                }
-            }
-            return attentionMask;
-        }
-        // Use square mask just for new generation token, save memory of attention mask
-        kv_seq_len = seq_len;
-        if (mAttentionMaskVarVec.size() > 0) {
-            if(seq_len == 1) {
-                return mAttentionMaskVarVec[0];
-            }
-            if (mAttentionMaskVarVec.size() > 1 && seq_len == mDraftLength + 1) {
-                return mAttentionMaskVarVec[1];
-            }
-        }
-
-        // Mask: lower triangular
-        // Backends whose Attention op derives the causal mask itself take a scalar
-        // sentinel instead of an O(seqLen * kvLen) mask: it saves the host-side build
-        // plus the upload, and lets the kernel skip fully-masked kv blocks.
-        const std::string backendType = mConfig->backend_type();
-        const bool causalSentinel =
-            backendType == "cpu" || backendType == "hexagon" || backendType == "metal" || backendType == "opencl";
-        if (causalSentinel && mValidBlockSize.empty()) {
-            attentionMask = _Input({}, NCHW, halide_type_of<float>());
-            auto ptr = attentionMask->writeMap<float>();
-            ptr[0] = 0;
-        } else {
-            attentionMask = _Input({1, 1, seq_len, kv_seq_len}, NCHW, halide_type_of<float>());
-            auto ptr = attentionMask->writeMap<float>();
-            for (int i = 0; i < seq_len; i++) {
-                for (int j = 0; j < kv_seq_len; j++) {
-                    ptr[kv_seq_len * i + j] = (j > i) * std::numeric_limits<float>::lowest();
-                }
-            }
+    if (mConfig->attention_mask() == "none") {
+        if (!attentionMask.get()) {
+            attentionMask = _Scalar<float>(0.0f);
         }
         return attentionMask;
+    }
+    if (mConfig->attention_mask() == "float") {
+        // Use square mask just for new generation token, save memory of attention mask
+        kv_seq_len = seq_len;
+
+        MaskRequest req;
+        req.type     = AttentionMaskType::Causal;
+        req.seqLen   = seq_len;
+        req.kvSeqLen = kv_seq_len;
+        req.rank     = 4;
+        // chunk_limits needs a stable mask rank across chunked forwards.
+        req.forceDense = !mValidBlockSize.empty();
+        if (seq_len == 1 || (mInSpec && seq_len == mDraftLength + 1)) {
+            return mMaskCache.obtain(req, mConfig->backend_type());
+        }
+        attentionMask = buildAttentionMask(req, mConfig->backend_type());
+        return attentionMask;
     } else {
+        // Reused across steps, refilled only when the shape changes.
         if (needNewVar(attentionMask, 2, seq_len, kv_seq_len)) {
             attentionMask = _Input({1, 1, seq_len, kv_seq_len}, NCHW, halide_type_of<int>());
         } else {
             return attentionMask;
         }
-        auto ptr = attentionMask->writeMap<int>();
-        if (mConfig->attention_mask() == "glm") {
-            // chatglm
-            for (int i = 0; i < seq_len * kv_seq_len; i++) {
-                ptr[i] = 0;
-            }
-            if (seq_len > 1) {
-                for (int i = 1; i < seq_len; i++) {
-                    ptr[seq_len * i - 1] = 1;
-                }
-            }
-        } else {
-            bool is_glm2 = mConfig->attention_mask() == "glm2";
-            for (int i = 0; i < seq_len; i++) {
-                for (int j = 0; j < kv_seq_len; j++) {
-                    int row              = i + mContext->all_seq_len;
-                    ptr[seq_len * i + j] = is_glm2 ? j > row : j <= row;
-                }
-            }
-        }
+        fillCausalInt(attentionMask->writeMap<int>(), seq_len, kv_seq_len, mContext->all_seq_len);
         return attentionMask;
     }
 }

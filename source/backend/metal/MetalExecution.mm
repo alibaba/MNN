@@ -8,7 +8,6 @@
 
 #include "MetalExecution.hpp"
 #import "backend/metal/MetalBackend.hpp"
-#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -56,6 +55,14 @@ MetalExecution::MetalExecution(Backend *backend) : Execution(backend) {
     // Do nothing
 }
 
+void MetalExecution::invalidateReplay() {
+    mReplayEvents.clear();
+    mReplayKey = 0;
+    mReplayStable = 0;
+    mReplayState = 0;
+    mReplayFailCount = 0;
+}
+
 // FNV-1a over the current device buffer+offset of every input/output tensor:
 // a cheap fingerprint of "this encode would bind the same addresses as last
 // time". Two consecutive identical fingerprints arm the recording pass.
@@ -79,7 +86,31 @@ static uint64_t _replayHashIO(const std::vector<Tensor *> &inputs, const std::ve
 }
 
 ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
+    // Every Metal encode goes through this funnel. Encoders and command buffers are
+    // autoreleased objects that keep every MTLBuffer bound to them alive until the pool
+    // drains, so a caller looping without runloop turns would grow memory unboundedly.
+    // Draining here is safe: the backend strong-holds the encoder and committed command
+    // buffers track their own resources.
+    @autoreleasepool {
     auto backend = static_cast<MetalBackend *>(this->backend());
+    if (backend->runtime()->runFailed()) {
+        return NO_EXECUTION;
+    }
+    if (!mValid) {
+        return NOT_SUPPORT;
+    }
+    auto preStatus = this->onBeforeExecute(inputs, outputs);
+    if (preStatus != NO_ERROR) {
+        return preStatus;
+    }
+    auto finish = [&](ErrorCode code) {
+        this->onAfterExecute(inputs, outputs, code);
+        return code;
+    };
+    if (backend->runtime()->runFailed()) {
+        return finish(NO_EXECUTION);
+    }
+    mEncodeStatus = NO_ERROR;
 #ifdef MNN_SESSION_CPU_TRACE
     auto t0 = std::chrono::steady_clock::now();
 #endif
@@ -105,7 +136,13 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
                 this->onReplayUpdate(inputs, outputs) && metalReplayEmit(mReplayEvents, encoder)) {
                 encoded = true;
                 mReplayFailCount = 0;
+                if (MetalEnv::get().replayDebug) {
+                    MNN_PRINT("[MetalReplay] replay exe=%p events=%zu\n", this, mReplayEvents.size());
+                }
             } else {
+                if (backend->runtime()->runFailed()) {
+                    return finish(NO_EXECUTION);
+                }
                 // Stale recording (address moved or dynamic hook bailed):
                 // drop it and re-observe; the normal encode below re-arms.
                 mReplayState  = 0;
@@ -138,6 +175,12 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
                 gMetalReplayProxy = proxy;
                 this->onEncode(inputs, outputs, (id<MTLComputeCommandEncoder>)proxy);
                 gMetalReplayProxy = nil;
+                if (backend->runtime()->runFailed()) {
+                    mReplayState  = 0;
+                    mReplayStable = 0;
+                    mReplayEvents.clear();
+                    return finish(NO_EXECUTION);
+                }
                 if (proxy.failed) {
                     mReplayState = -1; // unrecordable encode: stay on normal path
                     mReplayEvents.clear();
@@ -156,6 +199,15 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
     }
     if (!encoded) {
         this->onEncode(inputs, outputs, encoder);
+    }
+    if (backend->runtime()->runFailed()) {
+        return finish(NO_EXECUTION);
+    }
+    if (mEncodeStatus != NO_ERROR) {
+        mReplayEvents.clear();
+        mReplayState = 0;
+        mReplayStable = 0;
+        return finish(mEncodeStatus);
     }
 #if MNN_METAL_OP_PROFILE
     // counter mode: per-op encoder boundary (cheap, same command buffer)
@@ -179,7 +231,8 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
 #endif
     }
 
-    return NO_ERROR;
+    return finish(NO_ERROR);
+    }
 }
 
 

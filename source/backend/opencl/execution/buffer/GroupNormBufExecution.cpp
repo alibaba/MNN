@@ -142,11 +142,10 @@ ErrorCode GroupNormBufExecution::onEncode(const std::vector<Tensor*>& inputs, co
         int local_size = getLocalSize(UP_DIV(inner_size, 4), MaxLocalSize);
         buildOptions.emplace("-DLOCAL_SIZE=" + std::to_string(local_size));
         unit.kernel = runtime->buildKernel("groupnorm_buf", kernelName, buildOptions, mOpenCLBackend->getPrecision());
-        
-        mGWS = {static_cast<uint32_t>(local_size),
-                static_cast<uint32_t>(1),
-                static_cast<uint32_t>(outter_size)};
-        
+        OPENCL_CHECK_KERNEL(unit.kernel);
+
+        mGWS = {static_cast<uint32_t>(local_size), static_cast<uint32_t>(1), static_cast<uint32_t>(outter_size)};
+
         mLWS = {static_cast<uint32_t>(local_size), 1, 1};
 
         unit.globalWorkSize  = {mGWS[0], mGWS[1], mGWS[2]};

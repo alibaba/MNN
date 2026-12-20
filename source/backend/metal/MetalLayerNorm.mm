@@ -82,10 +82,8 @@ std::shared_ptr<MetalLayerNorm::Resource> MetalLayerNorm::makeResource(Backend *
 }
 
 int MetalLayerNorm::rmsSimdGroups(int legacy) const {
-    // One row == one threadgroup. At prefill `mOutside` is the token count, so the
-    // dispatch already has plenty of threadgroups and a wider one only steals
-    // occupancy; at decode `mOutside` is 1 and the entire norm runs as a single
-    // threadgroup, which is where extra simdgroups buy real parallelism.
+    // One row per threadgroup. Prefill has many rows and widening steals
+    // occupancy; decode runs a single threadgroup where more simdgroups help.
     if (mOutside > 1) {
         return legacy;
     }
@@ -95,16 +93,13 @@ int MetalLayerNorm::rmsSimdGroups(int legacy) const {
     if (mChannelUnit < kMinChannelUnit) {
         return legacy;
     }
-    // Keep the wide-row decode shape identical on M4 and M5.
     return 8;
 }
 
 int MetalLayerNorm::rmsTokensPerGroup() const {
-    // One threadgroup per token wastes a threadgroup slot on 32 threads. Packing
-    // several tokens into one threadgroup keeps the per-simdgroup work and the
-    // reduction identical while cutting the threadgroup count by the same
-    // factor. Only pays once there are far more tokens than the pack width, so
-    // decode (mOutside == 1) stays on the one-threadgroup-per-token form.
+    // Packing several tokens into one threadgroup keeps the per-simdgroup work and the
+    // reduction identical while cutting the threadgroup count by the pack width. Only
+    // pays with far more tokens than that width, so decode stays one token per group.
     constexpr int kMinOutside = 256;
     if (mOutside < kMinOutside) {
         return 1;
@@ -114,7 +109,6 @@ int MetalLayerNorm::rmsTokensPerGroup() const {
 }
 
 ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
-    mIsFused = false;
     auto backend = static_cast<MetalBackend *>(this->backend());
     auto context = (__bridge MNNMetalContext *)backend->context();
 
@@ -177,16 +171,12 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                 if(mResource->mRMSNorm) {
                     const int tokensPerTg = rmsTokensPerGroup();
                     const bool rowParallel = tokensPerTg > 1;
-                    const bool tokenLane = MetalEnv::get().lnTokenLane && mOutside >= 32;
                     const int simds = rowParallel ? tokensPerTg : rmsSimdGroups(2);
-                    const int sumReread = MetalEnv::get().lnSumReread ? 1 : 0;
-                    const char* fname = tokenLane    ? "binary_layernorm_c4_rms_tok_sg"
-                                      : rowParallel ? "binary_layernorm_c4_rms_row_sg"
+                    const char* fname = rowParallel ? "binary_layernorm_c4_rms_row_sg"
                                                     : "binary_layernorm_c4_rms_sg";
                     auto keys = baseKeys;
                     keys.emplace_back(fname);
                     keys.emplace_back(std::to_string(simds));
-                    keys.emplace_back(std::to_string(sumReread));
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
                         auto rmsOption = [[MTLCompileOptions alloc] init];
@@ -194,15 +184,12 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                             @"ftype" : @(ftype.c_str()),
                             @"ftype4" : @(ftype4.c_str()),
                             @"LN_SIMDS" : @(simds),
-                            @"LN_SUM_REREAD" : @(sumReread),
                         };
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, fname, rmsOption);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), fname, rmsOption);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
-                    if (tokenLane) {
-                        mThreads = std::make_pair(MTLSizeMake(1, UP_DIV(mOutside, simds * 32), 1), MTLSizeMake(simds * 32, 1, 1));
-                    } else if (rowParallel) {
+                    if (rowParallel) {
                         mThreads = std::make_pair(MTLSizeMake(1, UP_DIV(mOutside, simds), 1), MTLSizeMake(simds * 32, 1, 1));
                     } else {
                         mThreads = std::make_pair(MTLSizeMake(1, mOutside, 1), MTLSizeMake(simds * 32, 1, 1));
@@ -212,7 +199,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("binary_layernorm_c4_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "binary_layernorm_c4_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "binary_layernorm_c4_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
@@ -257,7 +244,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                         @"ftype4" : @(ftype4.c_str()),
                         @"LN_SIMDS" : @(simds),
                     };
-                    pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, fname, rmsOption);
+                    pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), fname, rmsOption);
                     rt->insertPipeline(keys, pipeline);
                 }
                 mPipeline = pipeline;
@@ -271,7 +258,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                 keys.emplace_back("layernorm_c4_sg");
                 auto pipeline = rt->findPipeline(keys);
                 if (nil == pipeline) {
-                    pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_c4_sg", option);
+                    pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_c4_sg", option);
                     rt->insertPipeline(keys, pipeline);
                 }
                 mPipeline = pipeline;
@@ -310,7 +297,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("binary_layernorm_x4_rms_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "binary_layernorm_x4_rms_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "binary_layernorm_x4_rms_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
@@ -318,24 +305,16 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("binary_layernorm_x4_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "binary_layernorm_x4_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "binary_layernorm_x4_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
                 }
                 mThreads = std::make_pair(MTLSizeMake(1, mOutside, 1), MTLSizeMake(64, 1, 1));
             } else if(mResource->mRMSNorm) {
-                // pretty much threads compute all inside dims in a threadgroup
-                // Also use this path for small outside (e.g. LLM decode) to avoid
-                // redundant square_sum computation in layernorm_x4_rms_sg — but only
-                // when the alternative (x4_rms_sg) grid is too small to saturate the
-                // GPU. On Apple GPUs (~10 cores * 32 lanes), once UP_DIV(inside,4) *
-                // outside > 32 the x4 kernel already fills the SMs, so the cost of
-                // its duplicated square_sum is negligible compared to serializing
-                // through a single-simdgroup in_all_rms dispatch. Without this cap
-                // Qwen3-0.6B decode (outside=1, inside=1024, x4 grid=256) hits the
-                // in_all path and only lights up 32 lanes per RMSNorm, adding ~5%
-                // total decode latency.
+                // One threadgroup covers all inside dims. Taken at small outside
+                // only while the x4 grid can't fill the GPU; past that, the
+                // single-simdgroup in_all form serializes.
                 const int mInsideSg = (mInside + 3) / 4;  // grid width for x4_rms_sg
                 const bool smallXforInAll = (mInsideSg * mOutside) <= 32;
                 if(mOutside / 512.0 * mInside / 512.0 > 1.0 ||
@@ -344,7 +323,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("layernorm_in_all_rms_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_in_all_rms_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_in_all_rms_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
@@ -355,7 +334,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                         keys.emplace_back("layernorm_x16_rms_sg");
                         auto pipeline = rt->findPipeline(keys);
                         if (nil == pipeline) {
-                            pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_x16_rms_sg", option);
+                            pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_x16_rms_sg", option);
                             rt->insertPipeline(keys, pipeline);
                         }
                         mPipeline = pipeline;
@@ -365,7 +344,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                         keys.emplace_back("layernorm_x4_rms_sg");
                         auto pipeline = rt->findPipeline(keys);
                         if (nil == pipeline) {
-                            pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_x4_rms_sg", option);
+                            pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_x4_rms_sg", option);
                             rt->insertPipeline(keys, pipeline);
                         }
                         mPipeline = pipeline;
@@ -376,7 +355,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("layernorm_x1_rms_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_x1_rms_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_x1_rms_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
@@ -388,7 +367,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("layernorm_in_all_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_in_all_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_in_all_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
@@ -398,7 +377,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("layernorm_x4_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_x4_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_x4_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
@@ -408,7 +387,7 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                     keys.emplace_back("layernorm_x1_sg");
                     auto pipeline = rt->findPipeline(keys);
                     if (nil == pipeline) {
-                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce, "layernorm_x1_sg", option);
+                        pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), "layernorm_x1_sg", option);
                         rt->insertPipeline(keys, pipeline);
                     }
                     mPipeline = pipeline;
@@ -432,13 +411,6 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
 }
 
 void MetalLayerNorm::onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, id<MTLComputeCommandEncoder> encoder) {
-
-    if (mIsFused) {
-#if MNN_METAL_OP_PROFILE
-        static_cast<MetalBackend *>(this->backend())->profileDropCurrentSample();
-#endif
-        return;  // LN is fused into Conv1x1 GEMV kernel — skip dispatch
-    }
 
     auto backend = static_cast<MetalBackend *>(this->backend());
     auto context = (__bridge MNNMetalContext *)backend->context();

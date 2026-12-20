@@ -79,6 +79,10 @@ QnnBackendKind getLoadedQNNBackend();
 const char* getLoadedQNNBackendName();
 bool isLoadedQNNLibraryCompatible(QnnBackendKind backend,
                                   const std::string& libraryDirectory);
+// A failed DSP create may leave an unsafe partial backend. Retain it and its
+// logger/library for process lifetime; no subsequent initialization is allowed.
+void retainFailedQnnBackend(Qnn_ErrorHandle_t status, Qnn_LogHandle_t logger, Qnn_BackendHandle_t backend);
+bool getQnnBackendInitFailure(Qnn_ErrorHandle_t* status = nullptr);
 bool checkCapability(QNN_INTERFACE_VER_TYPE qnnInterface, QnnProperty_Key_t key);
 
 #ifdef ENABLE_QNN_ONLINE_FINALIZE

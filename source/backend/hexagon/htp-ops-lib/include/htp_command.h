@@ -1,8 +1,62 @@
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+// DSP_OP_MATMUL_Q4A16_GEMV_I8_FUSED: one M=1 decode GEMV over the members of a FusedLinear group,
+// reading each member's own DSP_OP_MATMUL_Q4A16_GEMV_I8 weight blob (no concatenated copy).
+// params:  the 10 GEMV_I8 ints (K at [1], scale blocks at [8], asymmetric at [9]),
+//          [10] gateUp, [11] memberCount, [12 + p] N of member p (DSP_GEMV_I8_MAX_SEGMENTS slots).
+// inputs:  activation, then per member: weight blob, bias (fp16, fd -1 when absent).
+// outputs: gateUp == 0: one per member. gateUp == 1 (members gate, up): one, holding up * silu(gate).
+#define DSP_GEMV_I8_MAX_SEGMENTS 5
+
+struct DSPHyperConnectionParam {
+  int32_t phase, rows, streams, hidden, rank, inject;
+  float epsilon;
+};
+
+// DSP_OP_LINEAR_ATTN (OpType_LinearAttention, packed C4 layout, batch 1).
+// inputs:  qkv, in1 (gate or raw a), in2 (beta or raw b), convWeight [Dc,1,K], gateConst ([coef, bias] fp32,
+//          fd -1 unless gateFold); in1 / in2 / gateConst are fd -1 for short_conv.
+// outputs: out, convState, rnnState (fd -1 for short_conv), convOut workspace (fd -1 for short_conv).
+#define DSP_LINEAR_ATTN_GATED_DELTA   0
+#define DSP_LINEAR_ATTN_SHORT_CONV    1
+// gated_delta_rule workspace = seqLen * convDim fp32 conv output, then per-worker vector scratch.
+#define DSP_LINEAR_ATTN_MAX_WORKERS   16
+#define DSP_LINEAR_ATTN_SCRATCH_BYTES (88 * 128 + 80 * 1024)
+
+struct DSPLinearAttnParam {
+  int32_t type;
+  int32_t seqLen;
+  int32_t convDim;
+  int32_t numKHeads;
+  int32_t numVHeads;
+  int32_t headKDim;
+  int32_t headVDim;
+  int32_t kernelSize;
+  int32_t useL2Norm;
+  int32_t gateFold;
+};
+
+// DSP_OP_GATED_RMS_NORM (OpType_GatedRMSNorm, packed C4 layout, inside % pack == 0):
+//   out = (rmsnorm(x) * gamma + beta) * silu(z).
+// x is [outside = batch * heads][inside]; z and out are [batch][heads * inside].
+// inputs:  x, z, gamma (fp32, fd -1 when absent), beta (fp32, fd -1 when absent or zero). outputs: out.
+struct DSPGatedRMSNormParam {
+  int32_t batch;
+  int32_t heads;
+  int32_t inside;
+  float   epsilon;
+};
+
+// hmx_matmulq4fp16 only double-buffers a weight panel from this many oy up, and the host mirrors it when it
+// decides whether an int4 GEMM is worth splitting into row windows. Shared so the two cannot drift apart.
+#define DSP_Q4_MIN_DOUBLE_BUFFER_NP 4
 
 struct DSPCommandGroup {
     int* commands; // interleaved: cmdFd, cmdOffset, cmdSize (negative means dirty)
@@ -77,8 +131,34 @@ enum DSPOpType {
   DSP_OP_VISION_ATTENTION_FP16                = 43,
   DSP_OP_VISION_FLASH_ATTENTION_FP16          = 44,
   DSP_OP_MATMUL_W8A16_GEMV_I8                 = 45,
+  DSP_OP_INTERP                                   = 46,
+  DSP_OP_MATMUL_Q4A16_GEMV_I8_FUSED           = 47,
+  DSP_OP_LINEAR_ATTN                          = 48,
+  DSP_OP_GATED_RMS_NORM                       = 49,
+  DSP_OP_CONCAT_C64                           = 50,
+  DSP_OP_TOPKV2_FP16                          = 51,
+  DSP_OP_HYPER_CONNECTION                     = 52,
   DSP_OP_COMMAND_GROUP                        = 99,
   DSP_OP_MAX                                  = 100
+};
+
+// Skel capability bits, reported in getInfo word 19 (bits 0 and 1 are reserved).
+enum DSPCapability {
+  DSP_CAP_GEMV_I8_FUSED  = 1u << 2,
+  DSP_CAP_LINEAR_ATTN    = 1u << 3,
+  DSP_CAP_GATED_RMS_NORM = 1u << 4,
+  DSP_CAP_Q4_ROW_WINDOW  = 1u << 5,       // Q4A16 block matmul row-window params[11..12]
+  DSP_CAP_DECONV_S2_PHASE = 1u << 6,      // Stride-2 deconv parity-phase scattered store
+  DSP_CAP_CONV_DENSEK_SMALLIC = 1u << 7,  // Dense-K small-ic conv over NCHW fp16 staging (512B slack)
+  DSP_CAP_CONV_CROUTON = 1u << 8,         // Crouton tap-window fp16 conv
+  DSP_CAP_INTERP = 1u << 9,               // DSP_OP_INTERP (nearest-neighbour)
+  DSP_CAP_CONCAT_C64 = 1u << 10,          // DSP_OP_CONCAT_C64 (direct pack64 concat)
+  DSP_CAP_TOPKV2 = 1u << 11,              // DSP_OP_TOPKV2_FP16 (general largest-k)
+  DSP_CAP_IM2COL_ABI_V2 = 1u << 12,       // HmxIm2ColConvParam ABI v2 (srcZeroInsert2/denseKSmallIc)
+  DSP_CAP_ATTN_VFIX = 1u << 13,           // Vision flash attention fixes (kv>=993, causal, unaligned dim)
+  DSP_CAP_SOFTMAX_PADZERO = 1u << 14,     // DSP_OP_SOFTMAX optional padTo tail zeroing
+  DSP_CAP_HYPER_CONNECTION = 1u << 15,
+  DSP_CAP_GEMV_I8_FIVE = 1u << 16,
 };
 
 #ifdef __cplusplus
@@ -87,4 +167,13 @@ enum DSPOpType {
 // Host and skel are built separately and exchange these values over FastRPC.
 static_assert(DSP_OP_MATMUL_Q4A16_GEMV_I8 == 41, "DSP_OP_MATMUL_Q4A16_GEMV_I8 must stay 41");
 static_assert(DSP_OP_MATMUL_W8A16_GEMV_I8 == 45, "DSP_OP_MATMUL_W8A16_GEMV_I8 must stay 45");
+static_assert(DSP_OP_MATMUL_Q4A16_GEMV_I8_FUSED == 47, "DSP_OP_MATMUL_Q4A16_GEMV_I8_FUSED must stay 47");
+static_assert(DSP_OP_LINEAR_ATTN == 48, "DSP_OP_LINEAR_ATTN must stay 48");
+static_assert(sizeof(DSPLinearAttnParam) == 40, "DSPLinearAttnParam ABI changed");
+static_assert(sizeof(DSPHyperConnectionParam) == 28, "DSPHyperConnectionParam ABI changed");
+static_assert(DSP_OP_GATED_RMS_NORM == 49, "DSP_OP_GATED_RMS_NORM must stay 49");
+static_assert(sizeof(DSPGatedRMSNormParam) == 16, "DSPGatedRMSNormParam ABI changed");
+static_assert(DSP_OP_INTERP == 46, "DSP_OP_INTERP must stay 46 (reused a reserved slot)");
+static_assert(DSP_OP_CONCAT_C64 == 50, "DSP_OP_CONCAT_C64 must stay 50");
+static_assert(DSP_OP_TOPKV2_FP16 == 51, "DSP_OP_TOPKV2_FP16 must stay 51");
 #endif

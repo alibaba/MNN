@@ -15,10 +15,12 @@ public:
                                  const std::vector<Tensor*>& outputs);
 
 private:
-    explicit HexagonTopKV2(Backend* backend);
+    explicit HexagonTopKV2(Backend* backend, int k);
 
     ErrorCode onBuildCmd(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                          std::vector<HexagonCommand>& dst) override;
+
+    int mK = 1;
 };
 
 } // namespace MNN

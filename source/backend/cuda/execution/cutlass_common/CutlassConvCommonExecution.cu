@@ -22,6 +22,13 @@ Execution(backend)
 }
 
 ErrorCode CutlassConvCommonExecution::runCutlassGemmFunc() {
+    if (mGemmAmpere) {
+        if (!mGemmAmpere->run()) {
+            MNN_ERROR("Ampere GEMM launch failed\n");
+            return INVALID_VALUE;
+        }
+        return NO_ERROR;
+    }
     #ifdef ENABLE_CUDA_BF16
     if(mBf16Infer) {
         if(mActivationType == 1) {

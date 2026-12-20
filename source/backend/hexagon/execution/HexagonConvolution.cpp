@@ -6,10 +6,17 @@
 #include <cstdlib>
 #include <cmath>
 #include <vector>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <functional>
+#include <string>
+#include "core/MNNFileUtils.h"
 #include "HexagonConvolution.hpp"
 #include "HexagonSharedGather.hpp"
 #include "HexagonBackend.hpp"
 #include "HexagonRuntime.hpp"
+#include "core/TensorUtils.hpp"
 #include "backend/hexagon/htp-ops-lib/include/dsp/ops.h"
 #include "htp_command.h"
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
@@ -95,26 +102,27 @@ enum class Q4ScaleMode {
 static HexagonTileShape chooseIm2ColTileShape(int totalMp, int totalNp, int KAlign, int availSize,
                                               bool useInt8Staging = false, int scaleBlockNum = 1,
                                               int scaleAsymmetric = 0) {
-    const int bytesPerMp = 64 * KAlign;
+    if (totalMp <= 0 || totalNp <= 0 || KAlign <= 0 || availSize <= 0) {
+        return {0, 0};
+    }
+    const int64_t bytesPerMp = (int64_t)64 * KAlign;
     // W8A16 stages the per-oy scale region of each oy-chunk into VTCM (fp16 64 +
     // int8 32 per KAligned unit), plus scaleBlockNum * scaleUnit * 2 scale bytes.
     const int scaleUnit = scaleAsymmetric ? 128 : (scaleBlockNum > 1 ? 64 : 0);
-    const int scaleBytesPerNp = (useInt8Staging && (scaleBlockNum > 1 || scaleAsymmetric))
-                                    ? scaleBlockNum * scaleUnit * 2
-                                    : 0;
-    const int bytesPerNp = useInt8Staging ? 96 * KAlign + scaleBytesPerNp : 64 * KAlign;
-    int maxSum = availSize / std::max(bytesPerMp, bytesPerNp);
-    maxSum = std::max(maxSum, 2);
+    const int64_t scaleBytesPerNp = (useInt8Staging && (scaleBlockNum > 1 || scaleAsymmetric))
+                                        ? (int64_t)scaleBlockNum * scaleUnit * 2
+                                        : 0;
+    const int64_t bytesPerNp = useInt8Staging ? (int64_t)96 * KAlign + scaleBytesPerNp : (int64_t)64 * KAlign;
+    if (bytesPerMp + bytesPerNp > availSize) {
+        return {0, 0};
+    }
 
-    HexagonTileShape best;
+    HexagonTileShape best{0, 0};
     int64_t bestCost = INT64_MAX;
     int bestChunkPairs = INT_MAX;
     int bestTileArea = 0;
-    const int maxMp = std::min(totalMp, maxSum - 1);
+    const int maxMp = std::min(totalMp, (int)((availSize - bytesPerNp) / bytesPerMp));
     for (int candMp = 1; candMp <= maxMp; ++candMp) {
-        if ((int64_t)candMp * bytesPerMp >= availSize) {
-            continue;
-        }
         const int maxNp = std::min(totalNp, (int)((availSize - (int64_t)candMp * bytesPerMp) / bytesPerNp));
         for (int candNp = 1; candNp <= maxNp; ++candNp) {
             const int oxChunks = UP_DIV(totalMp, candMp);
@@ -294,7 +302,8 @@ static int limitQ4BlockDecodeNp(int currentNp, int totalNp, int KAlign, int scal
     const size_t topReservedBytes = 16 * 1024;
     const size_t safeVtcmSize = vtcmSize > (int)topReservedBytes ? (size_t)vtcmSize - topReservedBytes : (size_t)vtcmSize;
     const size_t kp = UP_DIV(KAlign, 32);
-    const size_t fixedBytes = (size_t)64 * KAlign + kp * 128 + 256;
+    // + 2 x 2 KB: the DSP aligns its HMX output tile and scale block to 2 KB (matmul_q4block_fp16_mle32.c).
+    const size_t fixedBytes = (size_t)64 * KAlign + kp * 128 + 256 + 2 * 2048;
     const size_t bytesPerNp = (size_t)64 * KAlign + (size_t)16 * KAlign + (size_t)outputPartitions * 2048 +
                               // Asymmetric packed scale entries carry a qbias next to every scale, so
                               // that plane is twice as wide on the DSP too. This must stay in lockstep
@@ -552,18 +561,19 @@ static bool reorderInt8SymWeightForHmx(uint8_t* dst, size_t dstBytes, const int8
 
 static bool reorderInt4WeightForVrmpyGemv(uint8_t* dst, size_t dstBytes, const uint8_t* rawInt4Data,
                                           const float* rawAlphaData, int ic, int oc, int nblk, bool asymmetric) {
-    if ((ic % 32) != 0 || (oc % 32) != 0 || nblk <= 0) {
+    if ((ic % 32) != 0 || nblk <= 0) {
         return false;
     }
+    // oc is padded to whole 32-channel tiles: the pad channels get zero-point weights and zero scale / qbias,
+    // so they compute 0 (the packed output already has room for them).
     const int icP = ic / 32;
-    const int ocP = oc / 32;
+    const int ocP = UP_DIV(oc, 32);
     const int icBytes = UP_DIV(ic, 2);
     const int alphaUnit = asymmetric ? 2 : 1;
-    // Scale entry per (oc-tile, block) is 32 fp32, followed by 32 fp32 qbias when asymmetric, so the
-    // GEMV's single scale DMA per oc-tile still covers both.
-    const int entryUnit = asymmetric ? 2 : 1;
+    // Scale entry per (oc-tile, block) is 128 B: 32 fp32 scale, or when asymmetric 32 fp16 (scale, qbias)
+    // pairs (half the DDR traffic of fp32 scale + qbias; see vrmpy_to_hmx.h).
     const size_t weightBytes = (size_t)icP * ocP * 512;
-    const size_t scaleBytes = (size_t)ocP * nblk * 32 * entryUnit * sizeof(float);
+    const size_t scaleBytes = (size_t)ocP * nblk * 128;
     if (weightBytes + scaleBytes > dstBytes) {
         return false;
     }
@@ -583,7 +593,7 @@ static bool reorderInt4WeightForVrmpyGemv(uint8_t* dst, size_t dstBytes, const u
                         const int kLo = x * 32 + 4 * g + 2 * p;
                         const int kHi = kLo + 1;
                         tile[g * 64 + ocIn * 2 + p] =
-                            (uint8_t)(rawNibble(o, kLo) | (rawNibble(o, kHi) << 4));
+                            o < oc ? (uint8_t)(rawNibble(o, kLo) | (rawNibble(o, kHi) << 4)) : (uint8_t)0x88;
                     }
                 }
             }
@@ -591,14 +601,21 @@ static bool reorderInt4WeightForVrmpyGemv(uint8_t* dst, size_t dstBytes, const u
     }
     for (int y = 0; y < ocP; ++y) {
         for (int b = 0; b < nblk; ++b) {
-            float* entry = dstScale + ((size_t)y * nblk + b) * 32 * entryUnit;
+            float* entry = dstScale + ((size_t)y * nblk + b) * 32;
+            float pairs[64];
             for (int ocIn = 0; ocIn < 32; ++ocIn) {
                 const int o = y * 32 + ocIn;
                 const size_t src = ((size_t)o * nblk + b) * alphaUnit;
-                entry[ocIn] = asymmetric ? rawAlphaData[src + 1] : rawAlphaData[src];
+                const float scale = o >= oc ? 0.0f : (asymmetric ? rawAlphaData[src + 1] : rawAlphaData[src]);
                 if (asymmetric) {
-                    entry[32 + ocIn] = rawAlphaData[src];
+                    pairs[2 * ocIn] = scale;
+                    pairs[2 * ocIn + 1] = o < oc ? rawAlphaData[src] : 0.0f;
+                } else {
+                    entry[ocIn] = scale;
                 }
+            }
+            if (asymmetric) {
+                HexagonBackend::fp32ToFp16(pairs, reinterpret_cast<int16_t*>(entry), 64);
             }
         }
     }
@@ -735,9 +752,52 @@ static void reorderFp16WeightForHmx(int16_t* dst, const int16_t* src, int ic, in
     }
 }
 
+
+// Dense-K HMX weight for the small-ic path: K lane k = (ky*kernelX + kx)*ic + c (zero-padded to
+// kp*32), same row-pair interleaved tile layout as reorderFp16WeightForHmx. src = [oc][ic][ky][kx].
+static void reorderDenseKFp16WeightForHmx(int16_t* dst, const float* src, int ic, int oc, int kernelX, int kernelY) {
+    const int kReal = kernelX * kernelY * ic;
+    const int kp = UP_DIV(kReal, 32);
+    const int ocP = UP_DIV(oc, 32);
+    ::memset(dst, 0, (size_t)ocP * kp * 1024 * sizeof(int16_t));
+    // Size to the padded lane count (kp*32), not kReal: the reorder loop reads kk in [0, kp*32) and
+    // the extra zero lanes are exactly the K-padding the DSP expects.
+    std::vector<int16_t> denseH((size_t)kp * 32 * ocP * 32, 0);
+    std::vector<float> denseF((size_t)ocP * 32, 0.0f);
+    for (int k = 0; k < kReal; ++k) {
+        const int t = k / ic;
+        const int c = k - t * ic;
+        const int ky = t / kernelX;
+        const int kx = t - ky * kernelX;
+        for (int o = 0; o < oc; ++o) {
+            denseF[o] = src[(((size_t)o * ic + c) * kernelY + ky) * kernelX + kx];
+        }
+        if (ocP * 32 > oc) {
+            for (int o = oc; o < ocP * 32; ++o) {
+                denseF[o] = 0.0f;
+            }
+        }
+        HexagonBackend::fp32ToFp16(denseF.data(), denseH.data() + (size_t)k * ocP * 32, (size_t)ocP * 32);
+    }
+    for (int oz = 0; oz < ocP; ++oz) {
+        for (int kk = 0; kk < kp * 32; ++kk) {
+            const int kt = kk / 32;
+            const int kr = kk - kt * 32;
+            const size_t blockBase = ((size_t)oz * kp + kt) * 1024;
+            const int16_t* row = denseH.data() + (size_t)kk * ocP * 32 + oz * 32;
+            for (int o = 0; o < 32; ++o) {
+                dst[blockBase + (size_t)(kr / 2) * 64 + o * 2 + (kr & 1)] = row[o];
+            }
+        }
+    }
+}
+
 HexagonConvolution::Resource::~Resource() {
     if (weight.first != nullptr) {
         allocator->free(weight);
+    }
+    if (denseWeight.first != nullptr) {
+        allocator->free(denseWeight);
     }
     if (bias.first != nullptr) {
         allocator->free(bias);
@@ -794,6 +854,9 @@ ErrorCode HexagonConvolution::onBuildCmd(const std::vector<Tensor *> &inputs, co
     int ih = inputs[0]->dimensions() > 2 ? inputs[0]->length(2) : 1;
     int iw = inputs[0]->dimensions() > 3 ? inputs[0]->length(3) : 1;
     int ic = inputs[0]->length(1);
+    if (mResource == nullptr || (mResource->gatherInputChannels > 0 && ic != mResource->gatherInputChannels)) {
+        return NOT_SUPPORT;
+    }
 
     int M = area;
     int icP = UP_DIV(ic, 32);
@@ -803,6 +866,8 @@ ErrorCode HexagonConvolution::onBuildCmd(const std::vector<Tensor *> &inputs, co
 
     HmxIm2ColConvParam im2colParams{};
     bool useConv1x1Direct = false;
+    bool useCrouton = false;
+    int croutonNp = 1;
     if (mUseIm2Col) {
         auto conv2d = mOp->main_as_Convolution2D();
         auto common = conv2d->common();
@@ -816,8 +881,78 @@ ErrorCode HexagonConvolution::onBuildCmd(const std::vector<Tensor *> &inputs, co
         mParam.kernelCountUnit = common->kernelX() * common->kernelY() * UP_DIV(ic, 32);
         mParam.ic = UP_DIV(ic, 32) * 32;
         mParam.icup4 = UP_DIV(ic, 32) * 32;
+        mDenseK = false;
+        if (!useConv1x1Direct && mResource != nullptr && mResource->denseWeight.first != nullptr &&
+            !mResource->useInt8W8A16 && ic > 0 && ic <= 4 && batch == 1 && inputs[0]->dimensions() == 4 && ow >= 64 &&
+            common->dilateX() == 1 && common->dilateY() == 1 &&
+            common->strideX() == common->strideY() &&
+            (common->strideX() == 1 || common->strideX() == 2) &&
+            (runtime->info().capabilities & DSP_CAP_CONV_DENSEK_SMALLIC) != 0) {
+            auto describe = TensorUtils::getDescribe(inputs[0]);
+            const size_t stageBytes = (size_t)ic * ih * iw * sizeof(int16_t);
+            // Dense-K reads the NCHW staging that HexagonBackend::stagedNchwUpload fills at run
+            // time; these conditions MUST stay a subset of stagedNchwUpload's gate.
+            if (describe != nullptr && describe->usage == Tensor::InsideDescribe::INPUT &&
+                ih * iw >= 64 && stageBytes >= 16384) {
+                const MemChunk stageData =
+                    static_cast<HexagonBackend*>(backend())->ensureUploadStaging(inputs[0], stageBytes);
+                if (stageData.first != nullptr) {
+                    mDenseK = true;
+                    mDenseStaging = HexagonBackend::getDevicePtr(stageData);
+                }
+            }
+        }
+        if (mDenseK) {
+            // Dense K over the NCHW fp16 staging: lane k = (ky*kx + kx)*ic + c, zero-padded to 32.
+            const int kpD = UP_DIV(common->kernelX() * common->kernelY() * ic, 32);
+            mParam.kernelCountUnit = kpD;
+            mParam.ic = ic;
+            mParam.icup4 = ic;
+            mParam.denseKSmallIc = 1;
+            mParam.destICStride = ih * iw;   // channel plane size in elements
+            mParam.srcYStep = iw;
+            mParam.srcZStep = ic * ih * iw;  // batch plane stride (unused: batch == 1)
+        }
+        // Crouton tap-window path: s1 d1 same-pad fp16 conv with activation resident in VTCM.
+        if (!useConv1x1Direct && !mDenseK && mResource != nullptr && mResource->weight.first != nullptr &&
+            !mResource->useInt8W8A16 && !mResource->useInt4W4A16 && batch == 1 &&
+            (runtime->info().capabilities & DSP_CAP_CONV_CROUTON) != 0 &&
+            common->strideX() == 1 && common->strideY() == 1 && common->dilateX() == 1 &&
+            common->dilateY() == 1 && (mKernelX & 1) == 1 && (mKernelY & 1) == 1 &&
+            mKernelX <= 7 && mKernelY <= 7 && mKernelX * mKernelY > 1 &&
+            pads.first == mKernelX / 2 && pads.second == mKernelY / 2 && oh == ih &&
+            ow == iw && (ic % 16) == 0) {
+            const int KX = mKernelX, KY = mKernelY;
+            const int nCc = UP_DIV(ic, 32);
+            const int nCcPad = (nCc + 1) & ~1;  // skel builds channel planes in pairs
+            const int nRt = UP_DIV(oc, 32);     // mirrors skel; weight/bias are padded to nRt*32
+            const int sr = (ow + 2 * pads.first + 31) & ~31;
+            const int nBc = (((oh + KY - 1) * sr / 32 + 1) / 2 * 2 + (KY + 31) / 32 + 2) & ~1;  // mirrors skel (even crouton count)
+            const int kp = KX * KY * nCc;
+            const int64_t actBytes = (int64_t)nCcPad * nBc * 2048;
+            const int64_t srcBytes = (int64_t)ih * iw * UP_DIV(ic, 64) * 64 * sizeof(int16_t);  // whole-image pack64 staging
+            const int64_t nTiles = ((int64_t)oh * sr / 32 + 1) & ~1LL;  // padded to even (dummy tail tile)
+            // Pipelined mode keeps two full chunks of out tiles (2 rt x nTiles x 2KB) resident.
+            const int64_t outBytes = 4 * nTiles * 2048 + 4096;
+            const int64_t avail = (int64_t)vtcmSize - 8 * 1024;
+            int npC = (int)((avail - actBytes - srcBytes - outBytes) / ((int64_t)kp * 2048));
+            if (npC > nRt) {
+                npC = nRt;
+            }
+            if (npC >= 2) {
+                npC &= ~1;  // even chunks let the skel pair-store full pack64 lines
+            }
+            if (npC >= 1) {
+                useCrouton = true;
+                croutonNp = npC;
+            }
+        }
         ::memcpy(&im2colParams.im2col, &mParam, sizeof(mParam));
         im2colParams.oc = oc;
+    }
+    if (mDenseK) {
+        K = UP_DIV(mKernelX * mKernelY * ic, 32) * 32;
+        KAlign = K;
     }
 
     int total_mp = UP_DIV(M, 32);
@@ -835,8 +970,8 @@ ErrorCode HexagonConvolution::onBuildCmd(const std::vector<Tensor *> &inputs, co
     // tile shape that minimizes min(activation-outer, weight-outer).
     // For int4
     // (mNp + 2 * mMp + mNp / 4) * 64 * K + other_vtcm_overhead <= vtcmSize
-    // We reserve some space for other structures (approx 8KB)
-    const int avail_size = vtcmSize - 4 * 1024 - 256;
+    // Reserve 8KB for aligned output/scale workspace (hmx_im2col_convolution_fp16 allocates 6144 + 512 = 6656B).
+    const int avail_size = vtcmSize - 8 * 1024;
     Q4ScaleMode q4ScaleMode = Q4ScaleMode::None;
     if (!mUseIm2Col && mResource != nullptr && mResource->useInt4W4A16) {
         if (mResource->int4ScaleBlockNum > 1) {
@@ -858,8 +993,9 @@ ErrorCode HexagonConvolution::onBuildCmd(const std::vector<Tensor *> &inputs, co
     mNp = tile.np;
     mKp = UP_DIV(K, 32);
     if (mUseIm2Col) {
-        im2colParams.mp = mMp;
-        im2colParams.np = mNp;
+        im2colParams.mp = useCrouton ? 0 : mMp;
+        im2colParams.np = useCrouton ? croutonNp : mNp;
+        im2colParams.croutonMode = useCrouton ? 1 : 0;
         im2colParams.relu = mRelu;
         im2colParams.relu6 = mRelu6;
         im2colParams.batch = batch;
@@ -868,10 +1004,6 @@ ErrorCode HexagonConvolution::onBuildCmd(const std::vector<Tensor *> &inputs, co
         im2colParams.scaleAsymmetric =
             mResource && mResource->useInt8W8A16 && mResource->int8ScaleAsymmetric ? 1 : 0;
     }
-//    FUNC_PRINT(vtcmSize);
-//    FUNC_PRINT(mMp);
-//    FUNC_PRINT(mNp);
-//    FUNC_PRINT(maxNp);
 
     auto input = HexagonBackend::getDevicePtr(inputs[0]);
     auto output = HexagonBackend::getDevicePtr(outputs[0]);
@@ -899,9 +1031,15 @@ ErrorCode HexagonConvolution::onBuildCmd(const std::vector<Tensor *> &inputs, co
         dst.back().build(static_cast<HexagonBackend*>(backend()), DSP_OP_MATMUL_W8A16_GEMV_I8, params,
                          sizeof(params), inputFds, outputFds, inputs, outputs);
     } else if (mUseIm2Col) {
+        if (!useCrouton && (mMp <= 0 || mNp <= 0)) {
+            return NOT_SUPPORT;
+        }
         auto weight = mResource->useInt8W8A16 ? HexagonBackend::getDevicePtr(mResource->int8Weight)
-                                              : HexagonBackend::getDevicePtr(mResource->weight);
-        std::vector<std::pair<int, int>> inputFds = {input, weight, bias};
+                                              : (mDenseK ? HexagonBackend::getDevicePtr(mResource->denseWeight)
+                                                         : HexagonBackend::getDevicePtr(mResource->weight));
+        // Dense-K reads the compact NCHW fp16 upload staging instead of the pack64 tensor.
+        const auto actInput = mDenseK ? mDenseStaging : input;
+        std::vector<std::pair<int, int>> inputFds = {actInput, weight, bias};
         dst.emplace_back();
         const auto opType = mResource->useInt8W8A16 ? DSP_OP_MATMUL_W8A16_BLOCK_FP16
                                                     : (useConv1x1Direct ? DSP_OP_CONV1X1_DIRECT_FP16 : DSP_OP_IM2COL_CONVOLUTION_FP16);
@@ -921,14 +1059,58 @@ ErrorCode HexagonConvolution::onBuildCmd(const std::vector<Tensor *> &inputs, co
             mResource->int4ScaleBlockNum > 1 && mResource->useGemvI8 && mResource->gemvI8Weight.first != nullptr;
         auto weight = pathA ? HexagonBackend::getDevicePtr(mResource->gemvI8Weight)
                             : HexagonBackend::getDevicePtr(mResource->int4Weight);
-        int params[] = {area, icP * 32, ocP * 32, mResource->int4WeightType, mResource->int4LayoutType,
-                        mMp, mNp, mKp, mResource->int4ScaleBlockNum,
-                        mResource->int4ScaleAsymmetric ? 1 : 0, pathA ? 1 : 0};
-        std::vector<std::pair<int, int>> inputFds = {input, weight, bias};
         const auto opType = mResource->int4ScaleBlockNum > 1 ? DSP_OP_MATMUL_Q4A16_BLOCK_FP16 : DSP_OP_MATMUL_Q4A16_FP16;
-        dst.emplace_back();
-        dst.back().build(static_cast<HexagonBackend*>(backend()), opType, params, sizeof(params),
-                         inputFds,  outputFds,  inputs, outputs);
+        // When the whole activation does not fit VTCM next to two weight panels, run the GEMM as row windows
+        // that do: each window stages its activation once and double-buffers the weights, at the price of
+        // dequantizing the weights once per window. The alternative -- one activation chunk re-staged for
+        // every weight panel, or a single weight panel whose dequantization cannot overlap HMX -- ran
+        // Qwen3.5-4B's ffn_down (K = 9216) at 24% of HMX peak and 2B's (K = 6144) at 53%.
+        int windows = 1;
+        int windowMp = total_mp;
+        HexagonTileShape windowTile(mMp, mNp);
+        const bool rowWindowOk = (runtime->info().capabilities & DSP_CAP_Q4_ROW_WINDOW) != 0;
+        if (rowWindowOk && opType == DSP_OP_MATMUL_Q4A16_BLOCK_FP16 && area > 32 &&
+            (mMp < total_mp || mNp < DSP_Q4_MIN_DOUBLE_BUFFER_NP)) {
+            for (int w = 2; w <= total_mp; ++w) {
+                const int mpw = UP_DIV(total_mp, w);
+                // The DSP routes m <= 32 to a kernel without a row stride, so every window must be larger.
+                if (area - (w - 1) * mpw * 32 <= 32) {
+                    continue;
+                }
+                const HexagonTileShape t = chooseDirectTileShape(mpw, total_np, KAlign, avail_size, vtcmSize,
+                                                                 q4ScaleMode, mResource->int4ScaleBlockNum);
+                if (t.mp >= mpw && t.np >= DSP_Q4_MIN_DOUBLE_BUFFER_NP) {
+                    windows = w;
+                    windowMp = mpw;
+                    windowTile = t;
+                    break;
+                }
+            }
+        }
+        // The window's first row goes in the params rather than into the tensor offsets: commands are re-patched
+        // with the tensors' device pointers when those move, which only works while the offsets are exact.
+        for (int w = 0; w < windows; ++w) {
+            const int m0 = w * windowMp * 32;
+            const int rows = std::min(area - m0, windowMp * 32);
+            int params[] = {rows,
+                            icP * 32,
+                            ocP * 32,
+                            mResource->int4WeightType,
+                            mResource->int4LayoutType,
+                            windowTile.mp,
+                            windowTile.np,
+                            mKp,
+                            mResource->int4ScaleBlockNum,
+                            mResource->int4ScaleAsymmetric ? 1 : 0,
+                            pathA ? 1 : 0,
+                            area,
+                            m0};
+            std::vector<std::pair<int, int>> inputFds = {input, weight, bias};
+            dst.emplace_back();
+            dst.back().build(static_cast<HexagonBackend*>(backend()), opType, params,
+                             windows > 1 ? sizeof(params) : sizeof(params) - 2 * sizeof(int), inputFds, outputFds,
+                             inputs, outputs);
+        }
     }
 
     return NO_ERROR;
@@ -954,15 +1136,113 @@ bool HexagonConvolution::onClone(Backend* bn, const Op* op, Execution** dst) {
     }
     auto exe = new HexagonConvolution(bn, mResource, op);
     exe->mParam = mParam;
+    // onBuildCmd re-evaluates dense-K for the clone; don't carry over a stale flag/pointer pair.
+    exe->mDenseK = false;
+    exe->mDenseStaging = {-1, 0};
     *dst = exe;
     return true;
 }
-HexagonConvolution* HexagonConvolution::create(Backend *backend, const Op* op) {
+
+// ---- Reordered-weight cache ----
+// Building the DSP weight layout (vrmpy / HMX tile order) is a CPU pass over every weight byte on each load. When
+// the runtime has a weight cache directory (llm `use_mmap`, which sets EXTERNAL_WEIGHT_DIR), the finished buffer
+// of each int4 convolution is written there once and later loads read it straight into DSP memory, skipping
+// both the read of the raw weights and the reorder. Each file is validated against the op (shape, block count,
+// the external offsets of its weights) and silently ignored when it does not match. Like the CPU / OpenCL weight
+// caches, the files carry no model identity, so the directory must be per model (llm_demo derives it from the
+// config path).
+struct HexagonWeightCacheHeader {
+    uint32_t magic;
+    uint32_t version;
+    int32_t ic, oc, blocks, asymmetric, kind; // kind 1: vrmpy GEMV blob, 2: HMX int4 blob
+    int32_t hvxArch;                          // the layout choice depends on it
+    uint64_t bytes;
+};
+static constexpr uint32_t kHexagonWeightCacheMagic = 0x32575848; // "HXW2"
+static constexpr uint32_t kHexagonWeightCacheVersion = 1;
+
+static std::string hexagonWeightCachePath(const std::string& dir, const Op* op, const Convolution2D* conv2d) {
+    std::string key = op->name() != nullptr ? op->name()->str() : std::string();
+    key += "|" + std::to_string(conv2d->common()->inputCount()) + "x" + std::to_string(conv2d->common()->outputCount());
+    if (conv2d->external() != nullptr) {
+        for (auto v : *conv2d->external()) {
+            key += "|" + std::to_string(v);
+        }
+    }
+    char name[64];
+    snprintf(name, sizeof(name), "hexagon_w_%016zx.bin", std::hash<std::string>()(key));
+    return MNNFilePathConcat(dir, name);
+}
+
+static bool hexagonWeightCacheRead(const std::string& path, HexagonWeightCacheHeader& header, int expectIc,
+                                   int expectOc, int hvxArch, BufferAllocator* alloc, MemChunk& chunk) {
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    bool ok = ::pread(fd, &header, sizeof(header), 0) == (ssize_t)sizeof(header) &&
+              header.magic == kHexagonWeightCacheMagic && header.version == kHexagonWeightCacheVersion &&
+              header.hvxArch == hvxArch && header.oc == expectOc && (expectIc == 0 || header.ic == expectIc) &&
+              header.ic > 0 && (header.kind == 1 || header.kind == 2) && header.bytes > 0;
+    if (ok) {
+        struct stat st;
+        ok = ::fstat(fd, &st) == 0 && (uint64_t)st.st_size == sizeof(header) + header.bytes;
+    }
+    if (ok) {
+        chunk = alloc->alloc((size_t)header.bytes);
+        ok = chunk.first != nullptr;
+        if (ok) {
+            uint8_t* dst = (uint8_t*)HexagonBackend::getPtr(chunk);
+            size_t done = 0;
+            while (ok && done < header.bytes) {
+                const ssize_t n = ::pread(fd, dst + done, (size_t)header.bytes - done, (off_t)(sizeof(header) + done));
+                ok = n > 0;
+                done += ok ? (size_t)n : 0;
+            }
+            if (!ok) {
+                alloc->free(chunk);
+                chunk = MemChunk();
+            }
+        }
+    }
+    ::close(fd);
+    return ok;
+}
+
+static void hexagonWeightCacheWrite(const std::string& path, const HexagonWeightCacheHeader& header, const void* data) {
+    const std::string tmp = path + ".tmp";
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        return;
+    }
+    bool ok = ::write(fd, &header, sizeof(header)) == (ssize_t)sizeof(header);
+    size_t done = 0;
+    while (ok && done < header.bytes) {
+        const ssize_t n = ::write(fd, (const uint8_t*)data + done, (size_t)header.bytes - done);
+        ok = n > 0;
+        done += ok ? (size_t)n : 0;
+    }
+    // Flush before the rename, not after: the rename's metadata can reach storage ahead of the data
+    // blocks, leaving a file whose name and st_size both check out while part of its contents is a zero
+    // page. The reader only validates the header and the size, so it would take that file as a hit.
+    ok = ok && ::fsync(fd) == 0;
+    ok = (::close(fd) == 0) && ok;
+    if (ok) {
+        ::rename(tmp.c_str(), path.c_str());
+    } else {
+        ::unlink(tmp.c_str());
+    }
+}
+
+std::shared_ptr<HexagonConvolution::Resource> HexagonConvolution::makeResource(Backend* backend, const Op* op) {
     auto conv2d = op->main_as_Convolution2D();
     if (conv2d == nullptr || conv2d->common() == nullptr) {
         return nullptr;
     }
     auto common = conv2d->common();
+    if (common->group() != 1) {
+        return nullptr;
+    }
     int ic = common->inputCount();
     int oc = common->outputCount();
     const bool fastWay = common->kernelY() == 1 && common->kernelX() == 1 && common->strideX() == 1 &&
@@ -991,6 +1271,43 @@ HexagonConvolution* HexagonConvolution::create(Backend *backend, const Op* op) {
             useInt4W4A16 = true;
         }
     }
+    const auto convRuntime = static_cast<const HexagonRuntime*>(backend->getRuntime());
+    const int convHvxArch = convRuntime != nullptr ? convRuntime->info().hvxArch : 0;
+    std::string weightCachePath;
+    if (useInt4W4A16 && !backend->getRuntime()->hint().weightMemoryPath.empty()) {
+        weightCachePath = hexagonWeightCachePath(backend->getRuntime()->hint().weightMemoryPath, op, conv2d);
+        HexagonWeightCacheHeader header;
+        MemChunk chunk;
+        auto cacheAlloc = static_cast<HexagonBackend*>(backend)->getAllocator(2);
+        if (hexagonWeightCacheRead(weightCachePath, header, ic, oc, convHvxArch, cacheAlloc, chunk)) {
+            std::shared_ptr<Resource> res(new Resource);
+            res->allocator = cacheAlloc;
+            res->hasBias = hasNonZeroBias(originBias, std::min(oc, originBiasSize));
+            if (res->hasBias) {
+                const int biasSize = UP_DIV(oc, ocPack) * ocPack * (int)sizeof(int16_t) + 64;
+                res->bias = cacheAlloc->alloc((size_t)biasSize);
+                auto biasPtr = HexagonBackend::getPtr(res->bias);
+                ::memset(biasPtr, 0, (size_t)biasSize);
+                HexagonBackend::fp32ToFp16(originBias, (int16_t*)biasPtr, std::min(oc, originBiasSize));
+                static_cast<HexagonBackend*>(backend)->markHostInput(res->bias, biasSize);
+            }
+            res->gatherInputChannels = header.ic;
+            res->gatherOutputChannels = oc;
+            res->int4WeightType = int4WeightType;
+            res->int4LayoutType = int4LayoutType;
+            res->int4ScaleBlockNum = header.blocks;
+            res->int4ScaleAsymmetric = header.asymmetric != 0;
+            res->useInt4W4A16 = true;
+            if (header.kind == 1) {
+                res->gemvI8Weight = chunk;
+                res->useGemvI8 = true;
+            } else {
+                res->int4Weight = chunk;
+            }
+            static_cast<HexagonBackend*>(backend)->markHostInput(chunk, (int)header.bytes);
+            return res;
+        }
+    }
     bool useIm2Col = !useInt4W4A16;
     if (nullptr != conv2d->quanParameter()) {
         if (useInt4W4A16) {
@@ -999,9 +1316,11 @@ HexagonConvolution* HexagonConvolution::create(Backend *backend, const Op* op) {
             originWeightSize = quanCommon->weight.size();
         } else {
             quanCommon = ConvolutionCommon::load(op, backend, false, true, nullptr);
+            // The HMX W8A16 block kernel only supports symmetric scales; asymmetric weights take
+            // the fp16 dequant path.
             if (fastWay && quanCommon != nullptr && quanCommon->weight.get() != nullptr &&
                 quanCommon->alpha.get() != nullptr && quanCommon->alpha.size() >= oc &&
-                conv2d->quanParameter()->index() == nullptr) {
+                conv2d->quanParameter()->index() == nullptr && !quanCommon->asymmetric) {
                 useInt8W8A16 = true;
                 originWeight = nullptr;
                 originWeightSize = quanCommon->weight.size();
@@ -1064,6 +1383,20 @@ HexagonConvolution* HexagonConvolution::create(Backend *backend, const Op* op) {
             int8ScaleBlockNum = 1;
         }
     }
+    if (useIm2Col) {
+        const int vtcmSize = (convRuntime != nullptr && convRuntime->info().vtcmSize > 0)
+                                 ? convRuntime->info().vtcmSize
+                                 : (4 * 1024 * 1024);
+        const int availSize = vtcmSize - 8 * 1024;
+        const int64_t fullK = (int64_t)kernelSize * icP * icPack;
+        const int scaleUnit = useInt8W8A16 && int8ScaleBlockNum > 1 ? 64 : 0;
+        const int64_t minTileBytes = useInt8W8A16
+                                         ? ((int64_t)160 * fullK + (int64_t)int8ScaleBlockNum * scaleUnit * 2)
+                                         : ((int64_t)128 * fullK);
+        if (availSize <= 0 || minTileBytes > availSize) {
+            return nullptr;
+        }
+    }
     auto weightIC = useIm2Col ? (kernelSize * icP * icPack) : ic;
     auto weightICP = UP_DIV(weightIC, icPack);
     const size_t im2colBlockedWeightSize = (size_t)ocP * icP * common->kernelY() * common->kernelX() * ocPack * icPack;
@@ -1109,14 +1442,15 @@ HexagonConvolution* HexagonConvolution::create(Backend *backend, const Op* op) {
         res->int4LayoutType = int4LayoutType;
         res->int4ScaleBlockNum = int4ScaleBlockNum;
         res->int4ScaleAsymmetric = scaleAsymmetric;
-        const int hvxArch = static_cast<const HexagonRuntime*>(backend->getRuntime())->info().hvxArch;
-        const bool gemvShapeOk = dequantInWeight && (ic % 32 == 0) && (oc % 32 == 0) && (ic % 64 == 0) &&
+        // The vrmpy layout wins decode on both v79 and v81 (v79: +16..33% tok/s, prefill -2..6% through
+        // path A), so from v79 up only the shape decides. Older architectures were never measured and the
+        // kernel has no capability bit to fall back on, so they keep the plain layout.
+        const bool gemvShapeOk = dequantInWeight && convHvxArch >= 79 && (ic % 32 == 0) && (ic % 64 == 0) &&
                                  ((ic / 32) % int4ScaleBlockNum == 0);
-        if (hvxArch >= 81 && gemvShapeOk) {
+        if (gemvShapeOk) {
             const size_t gemvWeightBytes = (size_t)icP * ocP * 512;
-            // Asymmetric entries are 32 fp32 scale + 32 fp32 qbias, so one scale DMA covers both.
-            const size_t gemvScaleBytes =
-                (size_t)ocP * int4ScaleBlockNum * 32 * (scaleAsymmetric ? 2 : 1) * sizeof(float);
+            // 128 B per (oc-tile, block) entry; see reorderInt4WeightForVrmpyGemv.
+            const size_t gemvScaleBytes = (size_t)ocP * int4ScaleBlockNum * 128;
             const size_t gemvBytes = gemvWeightBytes + gemvScaleBytes;
             res->gemvI8Weight = bufferAlloc->alloc(gemvBytes);
             if (res->gemvI8Weight.first != nullptr &&
@@ -1144,6 +1478,23 @@ HexagonConvolution* HexagonConvolution::create(Backend *backend, const Op* op) {
         if (res->int4Weight.first != nullptr || res->useGemvI8) {
             int4Success = true;
             res->useInt4W4A16 = true;
+            if (!weightCachePath.empty()) {
+                HexagonWeightCacheHeader header;
+                ::memset(&header, 0, sizeof(header));
+                header.magic = kHexagonWeightCacheMagic;
+                header.version = kHexagonWeightCacheVersion;
+                header.ic = ic;
+                header.oc = oc;
+                header.blocks = int4ScaleBlockNum;
+                header.asymmetric = scaleAsymmetric ? 1 : 0;
+                header.kind = res->useGemvI8 ? 1 : 2;
+                header.hvxArch = convHvxArch;
+                const MemChunk& blob = res->useGemvI8 ? res->gemvI8Weight : res->int4Weight;
+                header.bytes = res->useGemvI8
+                                   ? (uint64_t)((size_t)icP * ocP * 512 + (size_t)ocP * int4ScaleBlockNum * 128)
+                                   : (uint64_t)int4WeightSize;
+                hexagonWeightCacheWrite(weightCachePath, header, HexagonBackend::getPtr(blob));
+            }
         }
     }
 
@@ -1212,8 +1563,42 @@ HexagonConvolution* HexagonConvolution::create(Backend *backend, const Op* op) {
                                 useIm2Col ? common->kernelX() : 1,
                                 useIm2Col ? common->kernelY() : 1);
         static_cast<HexagonBackend*>(backend)->markHostInput(res->weight, (int)(reorderedWeightSize * sizeof(int16_t)));
+
+        // Prebuild dense-K small-ic weight when caps allow; tensor-level gates run in onBuildCmd.
+        if (useIm2Col && ic <= 4 && kernelSize >= 4 && common->kernelX() <= 8 &&
+            common->dilateX() == 1 && common->dilateY() == 1 &&
+            common->strideX() == common->strideY() &&
+            (common->strideX() == 1 || common->strideX() == 2)) {
+            auto hexBackend = static_cast<HexagonBackend*>(backend);
+            auto runtime = static_cast<const HexagonRuntime*>(hexBackend->getRuntime());
+            if (runtime != nullptr && (runtime->info().capabilities & DSP_CAP_CONV_DENSEK_SMALLIC) != 0) {
+                const int kpD = UP_DIV(kernelSize * ic, 32);
+                const size_t denseElems = (size_t)ocP * kpD * 1024;
+                res->denseWeight = bufferAlloc->alloc(denseElems * sizeof(int16_t));
+                if (res->denseWeight.first != nullptr) {
+                    reorderDenseKFp16WeightForHmx((int16_t*)HexagonBackend::getPtr(res->denseWeight),
+                                                  originWeight, ic, oc, common->kernelX(), common->kernelY());
+                    hexBackend->markHostInput(res->denseWeight, (int)(denseElems * sizeof(int16_t)));
+                }
+            }
+        }
     }
 
+    return res;
+}
+
+HexagonConvolution* HexagonConvolution::create(Backend* backend, const Op* op) {
+    auto res = makeResource(backend, op);
+    if (res == nullptr) {
+        return nullptr;
+    }
+    // Only the im2col/conv1x1/w8a16-block path sends HmxIm2ColConvParam; Q4A16 matmul does not.
+    if (!res->useInt4W4A16) {
+        auto runtime = static_cast<const HexagonRuntime*>(static_cast<HexagonBackend*>(backend)->getRuntime());
+        if (runtime == nullptr || (runtime->info().capabilities & DSP_CAP_IM2COL_ABI_V2) == 0) {
+            return nullptr;
+        }
+    }
     return new HexagonConvolution(backend, res, op);
 }
 

@@ -2,34 +2,16 @@
 //  FusedProjBufExecution.cpp
 //  MNN
 //
-//  OpenCL (buffer mode) execution for the export-time fused projection op
-//  (OpType_FusedLinear). Both flavours land here: act_silu_mul (gate/up, two
-//  convs joined by MUL_SILU) and QKV (three or four convs writing straight to
-//  the group outputs).
-//
-//  Why a container at all: decode dispatches up to five kernels per group
-//  (binary add, layernorm, the projection GEMVs, MUL_SILU) and rounds the
-//  intermediates through DRAM. Keeping the op whole is what lets a later change
-//  collapse those.
-//
-//  At decode the container collapses the projections into one GEMV dispatch
-//  (fused_proj_gemv_buf.cl) that reads the member convs' packed weights in
-//  place: gate/up additionally keep the MUL_SILU epilogue in registers, so
-//  neither projection is written to DRAM. See _fusedGemvUsable for the envelope.
-//
-//  Outside it — prefill, non-int4 members, channel counts with leaves — the
-//  container drives the member child executions one by one, which is
-//  byte-for-byte the work the geometry decomposition would have emitted. That
-//  also has to stay the permanent fallback: an OpenCL execution cannot decline
-//  at onResize, since backend selection already happened back at onCreate.
+//  OpenCL FusedLinear drives the member projections on both images and buffers.
+//  Compatible int4 decode projections share a single buffer GEMV dispatch.
 //
 
-#ifndef MNN_OPENCL_BUFFER_CLOSED
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
 #include "backend/opencl/execution/buffer/FusedProjBufExecution.hpp"
 #include "core/FusedProjCommon.hpp"
-#ifdef MNN_LOW_MEMORY
+#include "backend/opencl/execution/image/LayerNormExecution.hpp"
+#if defined(MNN_LOW_MEMORY) && !defined(MNN_OPENCL_BUFFER_CLOSED)
 #include "backend/opencl/execution/buffer/ConvBufLowMemoryExecution.hpp"
 #endif
 
@@ -77,7 +59,7 @@ FusedProjBufExecution::FusedProjBufExecution(const std::vector<Tensor *> &inputs
     if (mHasLn) {
         mSubOps->layerNorm = FusedProjCommon::makeLayerNormOp(mParam->ln(), fmt);
     }
-    if (!_createConvs(backend)) {
+    if (!_createWeightedChildren(backend)) {
         mValid = false;
     }
 }
@@ -93,78 +75,87 @@ FusedProjBufExecution::FusedProjBufExecution(std::shared_ptr<FusedProjSubOps> su
     mSubOps     = subOps;
 }
 
-// Create the member convs — and thus load the folded weights — before the first
-// onResize. Module::clone shares weights through each child's own onClone, so
-// lazily created children would leave nothing to share and every cloned session
-// would load a second full copy of every folded weight.
-bool FusedProjBufExecution::_createConvs(Backend *backend) {
+// Create the weight-carrying children before the first onResize. Module::clone
+// shares their resources through each child's own onClone, and mmap-backed
+// resources must be allocated before onClearBuffer seals the pool.
+bool FusedProjBufExecution::_createWeightedChildren(Backend* backend) {
     mConvs.resize(mNumConvs);
     for (int i = 0; i < mNumConvs; ++i) {
         auto conv = mParam->convs()->GetAs<Convolution2D>(i);
         // The conv creator inspects the tensors for dispatch selection; feed
         // shaped dummies (weights come from the op, not the tensors).
-        std::shared_ptr<Tensor> dummyIn(
-            Tensor::createDevice<float>({1, conv->common()->inputCount(), 1, 1}));
-        std::shared_ptr<Tensor> dummyOut(
-            Tensor::createDevice<float>({1, conv->common()->outputCount(), 1, 1}));
-        TensorUtils::getDescribe(dummyIn.get())->dimensionFormat  = MNN_DATA_FORMAT_NC4HW4;
+        std::shared_ptr<Tensor> dummyIn(Tensor::createDevice<float>({1, conv->common()->inputCount(), 1, 1}));
+        std::shared_ptr<Tensor> dummyOut(Tensor::createDevice<float>({1, conv->common()->outputCount(), 1, 1}));
+        TensorUtils::getDescribe(dummyIn.get())->dimensionFormat = MNN_DATA_FORMAT_NC4HW4;
         TensorUtils::getDescribe(dummyOut.get())->dimensionFormat = MNN_DATA_FORMAT_NC4HW4;
-        Execution *exe =
-            backend->onCreate({dummyIn.get()}, {dummyOut.get()}, FusedProjCommon::opOf(mSubOps->convs[i]));
+        Execution* exe = backend->onCreate({dummyIn.get()}, {dummyOut.get()}, FusedProjCommon::opOf(mSubOps->convs[i]));
         if (exe == nullptr) {
             return false;
         }
         mConvs[i].reset(exe);
     }
+    if (mHasLn) {
+        auto norm = FusedProjCommon::opOf(mSubOps->layerNorm);
+        if (static_cast<OpenCLBackend*>(backend)->getMemoryType() == IMAGE) {
+            mLn.reset(new LayerNormExecution(std::vector<Tensor*>{}, norm, backend));
+        } else {
+            mLn.reset(backend->onCreate({}, {}, norm));
+        }
+        if (!mLn || !mLn->valid()) {
+            return false;
+        }
+    }
     return true;
 }
 
-bool FusedProjBufExecution::_createRest(Backend *backend, const std::vector<Tensor *> &inputs,
-                                        const std::vector<Tensor *> &outputs) {
+bool FusedProjBufExecution::_createMulSilu(Backend* backend, const std::vector<Tensor*>& outputs) {
     // The fused GEMV applies the SiLU-mul in registers, so no child is needed.
     if (mIsGateUp && !mUseFusedGemv && !mMulSilu) {
         // MUL_SILU: out = in0 * silu(in1), so in0 = up and in1 = gate.
-        Execution *exe = backend->onCreate({mUp.get(), mGate.get()}, {outputs[0]},
-                                           FusedProjCommon::opOf(mSubOps->mulSilu));
+        Execution* exe =
+            backend->onCreate({mUp.get(), mGate.get()}, {outputs[0]}, FusedProjCommon::opOf(mSubOps->mulSilu));
         if (exe == nullptr) {
             return false;
         }
         mMulSilu.reset(exe);
     }
-    if (mHasLn && !mLn) {
-        // Binary RMSNorm: in [residual, hidden], out [residual_out, normalized].
-        Execution *exe = backend->onCreate({inputs[0], inputs[1]}, {outputs[mNumProjOut], mNormalized.get()},
-                                           FusedProjCommon::opOf(mSubOps->layerNorm));
-        if (exe == nullptr) {
-            return false;
-        }
-        mLn.reset(exe);
-    }
     return true;
 }
 
-bool FusedProjBufExecution::onClone(Backend *bn, const Op *op, Execution **dst) {
-    if (!mValid) {
+bool FusedProjBufExecution::_cloneChild(const std::shared_ptr<Execution>& src, Backend* bn,
+                                        const std::shared_ptr<BufferStorage>& op, std::shared_ptr<Execution>& dst) {
+    Execution* exe = nullptr;
+    if (!src->onClone(bn, FusedProjCommon::opOf(op), &exe) || nullptr == exe) {
         return false;
     }
-    if ((int)mConvs.size() != mNumConvs) {
+    dst.reset(exe);
+    return true;
+}
+
+bool FusedProjBufExecution::onClone(Backend* bn, const Op* op, Execution** dst) {
+    if (!mValid || (int)mConvs.size() != mNumConvs || (mHasLn && !mLn)) {
         return false;
     }
     if (nullptr == dst) {
-        return true;
+        for (int i = 0; i < mNumConvs; ++i) {
+            if (!mConvs[i]->onClone(bn, FusedProjCommon::opOf(mSubOps->convs[i]), nullptr)) {
+                return false;
+            }
+        }
+        return !mHasLn || mLn->onClone(bn, FusedProjCommon::opOf(mSubOps->layerNorm), nullptr);
     }
-    // Share the member conv weights through each child's own onClone, exactly
-    // as a graph-level conv would; mMulSilu / mLn carry no bulk weights and are
-    // re-created lazily on the clone's first onResize.
+    // mMulSilu carries no weights; the clone re-creates it on its first
+    // onResize. LN is cloned because the shared old sub-op can still contain
+    // only external metadata after rearrange has inlined the target op.
     std::unique_ptr<FusedProjBufExecution> clone(new FusedProjBufExecution(mSubOps, op, bn));
     clone->mConvs.resize(mNumConvs);
     for (int i = 0; i < mNumConvs; ++i) {
-        Execution *childClone = nullptr;
-        if (!mConvs[i]->onClone(bn, FusedProjCommon::opOf(mSubOps->convs[i]), &childClone) ||
-            nullptr == childClone) {
+        if (!_cloneChild(mConvs[i], bn, mSubOps->convs[i], clone->mConvs[i])) {
             return false;
         }
-        clone->mConvs[i].reset(childClone);
+    }
+    if (mHasLn && !_cloneChild(mLn, bn, mSubOps->layerNorm, clone->mLn)) {
+        return false;
     }
     *dst = clone.release();
     return true;
@@ -176,22 +167,20 @@ bool FusedProjBufExecution::onClone(Backend *bn, const Op *op, Execution **dst) 
 // Anything else keeps the per-member children.
 bool FusedProjBufExecution::_fusedGemvUsable(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
     mConvRes.clear();
-#ifndef MNN_LOW_MEMORY
+#if !defined(MNN_LOW_MEMORY) || defined(MNN_OPENCL_BUFFER_CLOSED)
     return false;
 #else
     if ((int)mConvs.size() != mNumConvs) {
         return false;
     }
-    // The fused GEMV kernel uses compile-time #if NUM_CONV>N guards for members
-    // 2..4; anything outside that range needs a kernel change.
-    if (mNumConvs < 2 || mNumConvs > 4) {
+    if (mNumConvs < 2 || mNumConvs > 5) {
         return false;
     }
     auto openCLBackend = static_cast<OpenCLBackend*>(backend());
     // The children inherit from ConvBufCommonExecution (which exposes
     // getConvResource()) exactly when ConvolutionBufCreator took its low-memory
     // branch: memory mode Low, an int-quantized non-scaleInt weight, one input.
-    if (openCLBackend->getMemory() != BackendConfig::Memory_Low) {
+    if (openCLBackend->getMemoryType() != BUFFER || openCLBackend->getMemory() != BackendConfig::Memory_Low) {
         return false;
     }
     Tensor* hidden = mHasLn ? inputs[1] : inputs[0];
@@ -253,33 +242,58 @@ bool FusedProjBufExecution::_fusedGemvUsable(const std::vector<Tensor*>& inputs,
 }
 
 ErrorCode FusedProjBufExecution::onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
-#ifndef MNN_LOW_MEMORY
-    return NOT_SUPPORT;
-#else
     auto openCLBackend = static_cast<OpenCLBackend*>(backend());
     auto runtime = openCLBackend->getOpenCLRuntime();
+    if (mParam->row_mul()) {
+        mUnits.resize(1);
+        auto& unit = mUnits.front();
+        const uint32_t rows = outputs[0]->batch();
+        const uint32_t blocks = UP_DIV(outputs[0]->channel(), 4);
+        cl_int status = CL_SUCCESS;
+        if (mProjected) {
+            unit.kernel = runtime->buildKernel("binary", "projection_row_mul", {"-DPROJECTION_ROW_MUL"},
+                                               openCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(unit.kernel);
+            status |= unit.kernel->get().setArg(0, openCLImage(mProjected.get()));
+            status |= unit.kernel->get().setArg(1, openCLImage(inputs[1]));
+            status |= unit.kernel->get().setArg(2, openCLImage(outputs[0]));
+        }
+#ifndef MNN_OPENCL_BUFFER_CLOSED
+        else {
+            unit.kernel = runtime->buildKernel("fused_proj_gemv_buf", "projection_row_mul", {},
+                                               openCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(unit.kernel);
+            status |= unit.kernel->get().setArg(0, openCLBuffer(outputs[0]));
+            status |= unit.kernel->get().setArg(1, openCLBuffer(inputs[1]));
+            status |= unit.kernel->get().setArg(2, rows);
+        }
+#endif
+        MNN_CHECK_CL_SUCCESS(status, "projection_row_mul");
+        unit.globalWorkSize = {blocks, rows};
+        unit.localWorkSize = {0, 0};
+        openCLBackend->recordKernel2d(unit.kernel, {blocks, rows}, {0, 0});
+        return NO_ERROR;
+    }
+#if !defined(MNN_LOW_MEMORY) || defined(MNN_OPENCL_BUFFER_CLOSED)
+    return NOT_SUPPORT;
+#else
     Tensor* projInput = mHasLn ? mNormalized.get() : inputs[0];
     const auto& first = mConvRes[0];
     const int srcChannelC4 = UP_DIV(first->mInputChannel, 4);
 
-    // Kernel parameters are passed as cl_int4 / cl_float4, so the arrays are
-    // fixed at 4 — the maximum NUM_CONV the kernel supports (guarded by the
-    // mNumConvs range check in _fusedGemvUsable).  Unused slots keep their
-    // identity-safe defaults (0 tiles / 1.0 coef).
-    static constexpr int kMaxConvs = 4;
     int totalTiles = 0;
-    int ocTiles[kMaxConvs] = {0, 0, 0, 0};
-    int dstChannelC4[kMaxConvs] = {1, 1, 1, 1};
-    float coef[kMaxConvs] = {1.0f, 1.0f, 1.0f, 1.0f};
+    cl_int8 ocTiles = {};
+    cl_int8 dstChannelC4 = {};
+    cl_float8 coef = {};
     for (int i = 0; i < mNumConvs; ++i) {
-        ocTiles[i] = UP_DIV(mConvRes[i]->mOutputChannel, 8);
-        dstChannelC4[i] = UP_DIV(mConvRes[i]->mOutputChannel, 4);
-        coef[i] = mConvRes[i]->mCoef;
-        totalTiles += ocTiles[i];
+        ocTiles.s[i] = UP_DIV(mConvRes[i]->mOutputChannel, 8);
+        dstChannelC4.s[i] = UP_DIV(mConvRes[i]->mOutputChannel, 4);
+        coef.s[i] = mConvRes[i]->mCoef;
+        totalTiles += ocTiles.s[i];
     }
     // gate/up: both members share one tile, and the SiLU-mul happens in registers.
     if (mIsGateUp) {
-        totalTiles = ocTiles[0];
+        totalTiles = ocTiles.s[0];
     }
 
     std::set<std::string> buildOptions;
@@ -329,14 +343,9 @@ ErrorCode FusedProjBufExecution::onEncode(const std::vector<Tensor*>& inputs, co
     }
     ret |= unit.kernel->get().setArg(idx++, static_cast<int32_t>(srcChannelC4));
     ret |= unit.kernel->get().setArg(idx++, static_cast<int32_t>(first->mInputChannel / first->mBlockSize));
-    {
-        cl_int4 dst = {dstChannelC4[0], dstChannelC4[1], dstChannelC4[2], dstChannelC4[3]};
-        cl_int4 tiles = {ocTiles[0], ocTiles[1], ocTiles[2], ocTiles[3]};
-        cl_float4 cf = {coef[0], coef[1], coef[2], coef[3]};
-        ret |= unit.kernel->get().setArg(idx++, dst);
-        ret |= unit.kernel->get().setArg(idx++, tiles);
-        ret |= unit.kernel->get().setArg(idx++, cf);
-    }
+    ret |= unit.kernel->get().setArg(idx++, dstChannelC4);
+    ret |= unit.kernel->get().setArg(idx++, ocTiles);
+    ret |= unit.kernel->get().setArg(idx++, coef);
     MNN_CHECK_CL_SUCCESS(ret, "setArg fused_proj_gemv_buf");
 
     openCLBackend->recordKernel2d(unit.kernel, mFusedGws, mFusedLws);
@@ -353,6 +362,22 @@ ErrorCode FusedProjBufExecution::onResize(const std::vector<Tensor *> &inputs,
     // Backend::DYNAMIC, not DYNAMIC_IN_EXECUTION: the latter parks an
     // OpenCLBufferNode* in deviceId, which only openCLDeferBuffer can read, and
     // every child execution here reaches for openCLBuffer.
+    if (mParam->row_mul()) {
+        Tensor* projected = outputs[0];
+        if (openCLBackend->getMemoryType() == IMAGE) {
+            mProjected = _makeLike(hidden, outputs[0]->channel());
+            OPENCL_CHECK_ALLOC(openCLBackend->onAcquireBuffer(mProjected.get(), Backend::DYNAMIC));
+            projected = mProjected.get();
+        }
+        auto err = mConvs[0]->onResize({hidden}, {projected});
+        if (err == NO_ERROR) {
+            err = CommonExecution::onResize(inputs, outputs);
+        }
+        if (mProjected) {
+            openCLBackend->onReleaseBuffer(projected, Backend::DYNAMIC);
+        }
+        return err;
+    }
     mUseFusedGemv = _fusedGemvUsable(inputs, outputs);
     if (mHasLn) {
         mNormalized = _makeLike(hidden, hidden->length(1));
@@ -367,7 +392,7 @@ ErrorCode FusedProjBufExecution::onResize(const std::vector<Tensor *> &inputs,
         OPENCL_CHECK_ALLOC(openCLBackend->onAcquireBuffer(mGate.get(), Backend::DYNAMIC));
         OPENCL_CHECK_ALLOC(openCLBackend->onAcquireBuffer(mUp.get(), Backend::DYNAMIC));
     }
-    if (!_createRest(openCLBackend, inputs, outputs)) {
+    if (!_createMulSilu(openCLBackend, outputs)) {
         MNN_ERROR("FusedProjBufExecution: failed to create sub-executions\n");
         return NOT_SUPPORT;
     }
@@ -383,7 +408,7 @@ ErrorCode FusedProjBufExecution::onResize(const std::vector<Tensor *> &inputs,
             err = CommonExecution::onResize(inputs, outputs);
         }
     } else {
-        err = _resize(inputs, outputs);
+        err = _forEachChild(&Execution::onResize, inputs, outputs);
     }
     if (mGate) {
         openCLBackend->onReleaseBuffer(mGate.get(), Backend::DYNAMIC);
@@ -395,41 +420,33 @@ ErrorCode FusedProjBufExecution::onResize(const std::vector<Tensor *> &inputs,
     return err;
 }
 
-// Run the member ops as separate dispatches — the unfused graph, driven from
-// here instead of from the geometry decomposition.
-ErrorCode FusedProjBufExecution::_resize(const std::vector<Tensor *> &inputs,
-                                         const std::vector<Tensor *> &outputs) {
-    Tensor *projInput = inputs[0];
+template <typename F>
+ErrorCode FusedProjBufExecution::_forEachChild(F run, const std::vector<Tensor*>& inputs,
+                                               const std::vector<Tensor*>& outputs) {
+    mConvInput[0] = inputs[0];
     if (mHasLn) {
-        auto err = mLn->onResize({inputs[0], inputs[1]}, {outputs[mNumProjOut], mNormalized.get()});
+        auto err = (mLn.get()->*run)(inputs, {outputs[mNumProjOut], mNormalized.get()});
         if (err != NO_ERROR) {
             return err;
         }
-        projInput = mNormalized.get();
+        mConvInput[0] = mNormalized.get();
     }
-    if (!mIsGateUp) {
-        for (int i = 0; i < mNumConvs; ++i) {
-            auto err = mConvs[i]->onResize({projInput}, {outputs[i]});
-            if (err != NO_ERROR) {
-                return err;
-            }
+    for (int i = 0; i < mNumConvs; ++i) {
+        mConvOutput[0] = mIsGateUp ? (i == 0 ? mGate.get() : mUp.get()) : outputs[i];
+        auto err = (mConvs[i].get()->*run)(mConvInput, mConvOutput);
+        if (err != NO_ERROR) {
+            return err;
         }
-        return NO_ERROR;
     }
-    auto err = mConvs[0]->onResize({projInput}, {mGate.get()});
-    if (err != NO_ERROR) {
-        return err;
-    }
-    err = mConvs[1]->onResize({projInput}, {mUp.get()});
-    if (err != NO_ERROR) {
-        return err;
-    }
-    return mMulSilu->onResize({mUp.get(), mGate.get()}, {outputs[0]});
+    return mIsGateUp ? (mMulSilu.get()->*run)({mUp.get(), mGate.get()}, {outputs[0]}) : NO_ERROR;
 }
 
 ErrorCode FusedProjBufExecution::onExecute(const std::vector<Tensor *> &inputs,
                                            const std::vector<Tensor *> &outputs) {
-    // In-order queue, so the members' data dependencies need no extra barrier.
+    if (mParam->row_mul()) {
+        auto err = mConvs[0]->onExecute({inputs[0]}, {mProjected ? mProjected.get() : outputs[0]});
+        return err == NO_ERROR ? CommonExecution::onExecute(inputs, outputs) : err;
+    }
     if (mUseFusedGemv) {
         if (mHasLn) {
             auto err = mLn->onExecute({inputs[0], inputs[1]}, {outputs[mNumProjOut], mNormalized.get()});
@@ -439,32 +456,7 @@ ErrorCode FusedProjBufExecution::onExecute(const std::vector<Tensor *> &inputs,
         }
         return CommonExecution::onExecute(inputs, outputs);
     }
-    Tensor *projInput = inputs[0];
-    if (mHasLn) {
-        auto err = mLn->onExecute({inputs[0], inputs[1]}, {outputs[mNumProjOut], mNormalized.get()});
-        if (err != NO_ERROR) {
-            return err;
-        }
-        projInput = mNormalized.get();
-    }
-    if (!mIsGateUp) {
-        for (int i = 0; i < mNumConvs; ++i) {
-            auto err = mConvs[i]->onExecute({projInput}, {outputs[i]});
-            if (err != NO_ERROR) {
-                return err;
-            }
-        }
-        return NO_ERROR;
-    }
-    auto err = mConvs[0]->onExecute({projInput}, {mGate.get()});
-    if (err != NO_ERROR) {
-        return err;
-    }
-    err = mConvs[1]->onExecute({projInput}, {mUp.get()});
-    if (err != NO_ERROR) {
-        return err;
-    }
-    return mMulSilu->onExecute({mUp.get(), mGate.get()}, {outputs[0]});
+    return _forEachChild(&Execution::onExecute, inputs, outputs);
 }
 
 class FusedProjBufCreator : public OpenCLBackend::Creator {
@@ -472,12 +464,7 @@ public:
     virtual ~FusedProjBufCreator() = default;
     virtual Execution *onCreate(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs,
                                 const MNN::Op *op, Backend *backend) const override {
-        if (FusedProjCommon::openCLDisabled()) {
-            return nullptr;
-        }
-        // Must match GeometryFusedProj::_keepWhole exactly: an op the geometry
-        // keeps whole but this refuses would fail session creation.
-        if (!FusedProjCommon::nativeEnvelopeOk(op, inputs.size(), outputs.size())) {
+        if (!FusedProjCommon::validParams(op, inputs.size(), outputs.size())) {
             return nullptr;
         }
         // The member conv executions would have set this on the real tensors in
@@ -492,10 +479,12 @@ public:
     }
 };
 
+REGISTER_OPENCL_OP_CREATOR_TRANSFORMER(FusedProjBufCreator, OpType_FusedLinear, IMAGE);
+#ifndef MNN_OPENCL_BUFFER_CLOSED
 REGISTER_OPENCL_OP_CREATOR_TRANSFORMER(FusedProjBufCreator, OpType_FusedLinear, BUFFER);
+#endif
 
 } // namespace OpenCL
 } // namespace MNN
 
 #endif /* MNN_SUPPORT_TRANSFORMER_FUSE */
-#endif /* MNN_OPENCL_BUFFER_CLOSED */

@@ -13,12 +13,18 @@ public:
     VulkanAttention(const Op* op, Backend* bn);
     ~VulkanAttention() override;
 
+    bool needsSeparateSegment(const std::vector<Tensor*>& inputs) const override {
+        return mNeedKvCache && inputs[0]->length(1) > 1;
+    }
     ErrorCode onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                        const VulkanCommandPool::Buffer* cmdBuffer) override;
     ErrorCode onBeforeExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     bool onClone(Backend* bn, const Op* op, VulkanBasicExecution** dst) override;
 
 private:
+    ErrorCode encode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                     const VulkanCommandPool::Buffer* cmdBuffer, bool reuseWorkspace);
+
     struct GpuParam {
         ivec4 s0; // qLen, kLen, headNum, kvHeadNum
         ivec4 s1; // headDim, group, pastLen, totalLen
@@ -41,6 +47,7 @@ private:
 
     const Op* mOp = nullptr;
     bool mNeedKvCache = false;
+    bool mIsKVShared = false;
     bool mUseFP16 = false;
     bool mValueC4 = false;
     bool mOutputC4 = false;
@@ -66,7 +73,8 @@ private:
     std::shared_ptr<VulkanLayout::DescriptorSet> mDecodeQ1SubgroupHD128Set;
     std::shared_ptr<VulkanLayout::DescriptorSet> mUpdateSet;
 
-    bool mUsePrefill = false;
+    // Owned by the execution or its isolated batch segment until the next resize.
+    const VulkanCommandPool::Buffer* mPrefillCmd = nullptr;
     int mPrefillTotalLen = 0; // encoded totalLen for prefill multi-pass
     int mQueryLen4 = 0; // padded qLen for rearranged Qtmp (multiple of 4)
     std::shared_ptr<Tensor> mTempQuery;

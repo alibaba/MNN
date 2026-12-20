@@ -93,14 +93,14 @@ TILE_1:
     mov x24, x27
 
 LoopDz_TILE1:
-    // load bias
-    lsl x10, x5, #3
-    mov x11, #64
-    .inst 0x25aa67f1  // whilelt pn9.s, xzr, x10, vlx4
-    .inst 0x25aa6572  // whilelt pn10.s, x11, x10, vlx4
-    .inst 0xa040c698  // ld1w {z24.s-z27.s}, pn9/z, [x20]
-    .inst 0xa041ca9c  // ld1w {z28.s-z31.s}, pn10/z, [x20, #4, MUL VL]
-    .inst 0x04345114  // addvl x20, x20, #8
+    .inst 0x25b8c018  // mov z24.s, #0
+    .inst 0x25b8c019  // mov z25.s, #0
+    .inst 0x25b8c01a  // mov z26.s, #0
+    .inst 0x25b8c01b  // mov z27.s, #0
+    .inst 0x25b8c01c  // mov z28.s, #0
+    .inst 0x25b8c01d  // mov z29.s, #0
+    .inst 0x25b8c01e  // mov z30.s, #0
+    .inst 0x25b8c01f  // mov z31.s, #0
 
     mov x11, x1             // src
     mov x15, x26
@@ -266,6 +266,22 @@ LoopSzEnd_TILE_1:
 
 
     TILE1_STORE:
+    // Match the 16x32 kernel: add output bias after reducing the quantization blocks.
+    lsl x10, x5, #3
+    mov x11, #64
+    .inst 0x25aa67f1  // whilelt pn9.s, xzr, x10, vlx4
+    .inst 0x25aa6572  // whilelt pn10.s, x11, x10, vlx4
+    .inst 0xa040c680  // ld1w {z0.s-z3.s}, pn9/z, [x20]
+    .inst 0xa041ca84  // ld1w {z4.s-z7.s}, pn10/z, [x20, #4, MUL VL]
+    .inst 0x04345114  // addvl x20, x20, #8
+    .inst 0x65800318  // fadd z24.s, z24.s, z0.s
+    .inst 0x65810339  // fadd z25.s, z25.s, z1.s
+    .inst 0x6582035a  // fadd z26.s, z26.s, z2.s
+    .inst 0x6583037b  // fadd z27.s, z27.s, z3.s
+    .inst 0x6584039c  // fadd z28.s, z28.s, z4.s
+    .inst 0x658503bd  // fadd z29.s, z29.s, z5.s
+    .inst 0x658603de  // fadd z30.s, z30.s, z6.s
+    .inst 0x658703ff  // fadd z31.s, z31.s, z7.s
     .inst 0x84c0a9c8  // ld1rh {z8.h}, p2/z, [x14]
     .inst 0x84c1a9c9  // ld1rh {z9.h}, p2/z, [x14, #2]
     .inst 0xc120e314  // fcvt z20.h, {z24.s-z25.s}

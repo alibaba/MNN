@@ -77,8 +77,12 @@ extern void ___CPURasterDiffCreator__OpType_RasterDiff__();
 extern void ___CPUTextureCreator__OpType_Texture__();
 #endif
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+extern void ___CPUFusedProjCreator__OpType_FusedLinear__();
 extern void ___CPUAttentionCreator__OpType_Attention__();
+extern void ___CPUSparseAttentionIndexerCreator__OpType_SparseAttentionIndexer__();
+extern void ___CPUIndexedLinearCreator__OpType_IndexedLinear__();
 extern void ___CPULinearAttentionCreator__OpType_LinearAttention__();
+extern void ___CPUHyperConnectionCreator__OpType_HyperConnection__();
 #endif
 void registerCPUOps() {
 ___CPUCropAndResizeCreator__OpType_CropAndResize__();
@@ -157,8 +161,12 @@ ___CPURasterDiffCreator__OpType_RasterDiff__();
 ___CPUTextureCreator__OpType_Texture__();
 #endif
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+___CPUFusedProjCreator__OpType_FusedLinear__();
 ___CPUAttentionCreator__OpType_Attention__();
+___CPUSparseAttentionIndexerCreator__OpType_SparseAttentionIndexer__();
+___CPUIndexedLinearCreator__OpType_IndexedLinear__();
 ___CPULinearAttentionCreator__OpType_LinearAttention__();
+___CPUHyperConnectionCreator__OpType_HyperConnection__();
 #endif
 }
 }

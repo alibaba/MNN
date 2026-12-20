@@ -9,6 +9,8 @@
 #define MNN_OPEN_TIME_TRACE 1
 #include <MNN/AutoTime.hpp>
 #include "tokenizer.hpp"
+#include "unicode.hpp"
+#include "core/FileLoader.hpp"
 #ifdef LLM_USE_JINJA
 #include "jinja.hpp"
 #include "../ujson.hpp"
@@ -19,7 +21,6 @@
 #include <functional>
 #include <random>
 #include <codecvt>
-#include <regex>
 #include <set>
 #include <climits>
 #include <cctype>
@@ -73,73 +74,59 @@ static inline void to_lower_case(std::string& str) {
 }
 
 Tokenizer* Tokenizer::createTokenizer(const std::string& filename) {
-    // AUTOTIME;
-    Tokenizer* tokenizer = nullptr;
-    // check file
-    std::ifstream tok_file(filename);
-    if (!tok_file.good()) {
-        printf("Failed: can't load tokenzier from: %s.\n", filename.c_str());
-        return tokenizer;
+    std::ifstream file(filename, std::ios::binary);
+    if (!file) {
+        MNN_ERROR("Failed: can't load tokenizer from: %s.\n", filename.c_str());
+        return nullptr;
     }
-    // check tokenizer info
+    auto tokenizer = createTokenizer(file);
+    if (!tokenizer) {
+        MNN_ERROR("Failed: malformed tokenizer in: %s.\n", filename.c_str());
+    }
+    return tokenizer;
+}
+
+Tokenizer* Tokenizer::createTokenizer(std::istream& file) {
     std::string line;
-    std::getline(tok_file, line);
-    std::istringstream line_str(line);
-    int magic_number, tokenizer_type;
-    line_str >> magic_number;
-    if (magic_number != MAGIC_NUMBER) {
-        printf("Failed: magic number is wrong from: %s.\n", filename.c_str());
-        return tokenizer;
+    if (!std::getline(file, line)) {
+        return nullptr;
     }
-    line_str >> tokenizer_type;
-    if (tokenizer_type == PIPELINE) {
-        // .mtok binary format (PipelineTokenizer)
-        tok_file.close();
-        // Reopen from the beginning in binary mode instead of reusing a
-        // text-mode tellg() position, that position isn't guaranteed to
-        // line up with a byte offset in a separately-opened stream on
-        // Windows/MSVC.
-        auto* pt = new PipelineTokenizer();
-        tokenizer = pt;
-        std::ifstream bin_file(filename, std::ios::binary);
-        std::string bin_line;
-        std::getline(bin_file, bin_line);   // re-consume the magic/type line
-        tokenizer->load_special(bin_file);
-        pt->load_vocab_binary(bin_file);
-        bin_file.close();
-        tokenizer->cache_special_tokens();
-        return tokenizer;
+    std::istringstream header(line);
+    int magic = 0, type = -1;
+    if (!(header >> magic >> type) || magic != MAGIC_NUMBER) {
+        return nullptr;
     }
-    // create tokenizer
-    switch (tokenizer_type)
-    {
+    std::unique_ptr<Tokenizer> tokenizer;
+    switch (type) {
         case SENTENCEPIECE:
-            tokenizer = new Sentencepiece();
+            tokenizer.reset(new Sentencepiece);
             break;
         case TIKTOIKEN:
-            tokenizer = new Tiktoken();
+            tokenizer.reset(new Tiktoken);
             break;
         case BERT:
-            tokenizer = new BertTokenizer();
+            tokenizer.reset(new BertTokenizer);
             break;
         case HUGGINGFACE:
-            tokenizer = new HuggingfaceTokenizer();
+            tokenizer.reset(new HuggingfaceTokenizer);
+            break;
+        case PIPELINE:
+            tokenizer.reset(new PipelineTokenizer);
             break;
         default:
-            return tokenizer;
+            return nullptr;
     }
-    // load special tokens
-    tokenizer->load_special(tok_file);
-    // load vocabs
-    tokenizer->load_vocab(tok_file);
-    tok_file.close();
+    if (!tokenizer->load_special(file) || !tokenizer->load_vocab(file)) {
+        return nullptr;
+    }
     tokenizer->cache_special_tokens();
-    return tokenizer;
+    return tokenizer.release();
 }
 
 std::string Tokenizer::decode(const std::vector<int>& ids) {
     std::string result;
-    for (int id : ids) result += decode(id);
+    for (int id : ids)
+        result += decode(id);
     return result;
 }
 
@@ -147,39 +134,85 @@ bool Tokenizer::is_stop(int token) {
     return std::find(stop_tokens_.begin(), stop_tokens_.end(), token) != stop_tokens_.end();
 }
 
+Tokenizer* Tokenizer::createTokenizer(const LlmResources::Resource& source) {
+    if (!source.valid() || ((source.data || source.bounded) && source.size > INT_MAX)) {
+        return nullptr;
+    }
+    if (!source.data && !source.bounded) {
+        return createTokenizer(source.path);
+    }
+    AutoStorage<uint8_t> buffer;
+    const uint8_t* data = source.data;
+    if (!data) {
+        FileLoader loader(source.filePath().c_str());
+        if (!loader.read() || !loader.merge(buffer)) {
+            return nullptr;
+        }
+        data = buffer.get();
+    }
+    // std::istream reads this view without copying or modifying the source bytes.
+    class MemoryBuffer : public std::streambuf {
+    public:
+        MemoryBuffer(const uint8_t* data, size_t size) {
+            auto begin = const_cast<char*>(reinterpret_cast<const char*>(data));
+            setg(begin, begin, begin + size);
+        }
+
+    protected:
+        pos_type seekoff(off_type offset, std::ios_base::seekdir way, std::ios_base::openmode mode) override {
+            if (!(mode & std::ios_base::in) || (mode & std::ios_base::out)) {
+                return pos_type(off_type(-1));
+            }
+            const off_type size = egptr() - eback();
+            const off_type base = way == std::ios_base::beg ? 0 : way == std::ios_base::cur ? gptr() - eback() : size;
+            if (offset < -base || offset > size - base) {
+                return pos_type(off_type(-1));
+            }
+            setg(eback(), eback() + base + offset, egptr());
+            return pos_type(base + offset);
+        }
+        pos_type seekpos(pos_type pos, std::ios_base::openmode mode) override {
+            return seekoff(off_type(pos), std::ios_base::beg, mode);
+        }
+    } view(data, static_cast<size_t>(source.size));
+    std::istream file(&view);
+    return createTokenizer(file);
+}
+
 bool Tokenizer::is_special(int token) {
     return std::find(special_tokens_.begin(), special_tokens_.end(), token) != special_tokens_.end();
 }
 
-void Tokenizer::load_special(std::ifstream& tok_file) {
-    std::string line;
-    std::getline(tok_file, line);
-    std::istringstream line_str(line);
-    int special_num, stop_num, prefix_num;
-    line_str >> special_num >> stop_num >> prefix_num;
-    std::getline(tok_file, line);
-    std::istringstream specail_line(line);
-    if (special_num) {
-        // load special tokens
-        special_tokens_.resize(special_num);
-        for (int i = 0; i < special_num; i++) {
-            specail_line >> special_tokens_[i];
+bool Tokenizer::load_special(std::istream& file) {
+    std::string sizes, ids;
+    if (!std::getline(file, sizes) || !std::getline(file, ids)) {
+        return false;
+    }
+    int counts[3] = {};
+    std::istringstream sizesStream(sizes), idsStream(ids);
+    if (!(sizesStream >> counts[0] >> counts[1] >> counts[2])) {
+        return false;
+    }
+    size_t total = 0;
+    for (int count : counts) {
+        if (count < 0 || size_t(count) > ids.size()) {
+            return false;
+        }
+        total += size_t(count);
+    }
+    if (total > ids.size()) {
+        return false;
+    }
+    std::vector<int>* groups[] = {&special_tokens_, &stop_tokens_, &prefix_tokens_};
+    for (int group = 0; group < 3; ++group) {
+        groups[group]->resize(counts[group]);
+        for (int& id : *groups[group]) {
+            if (!(idsStream >> id) || id < 0) {
+                return false;
+            }
         }
     }
-    if (stop_num) {
-        // load stop tokens
-        stop_tokens_.resize(stop_num);
-        for (int i = 0; i < stop_num; i++) {
-            specail_line >> stop_tokens_[i];
-        }
-    }
-    if (prefix_num) {
-        // load prefix tokens
-        prefix_tokens_.resize(prefix_num);
-        for (int i = 0; i < prefix_num; i++) {
-            specail_line >> prefix_tokens_[i];
-        }
-    }
+    return true;
 }
 
 void Tokenizer::cache_special_tokens() {
@@ -194,6 +227,8 @@ void Tokenizer::cache_special_tokens() {
 
 Tokenizer::PostProcessorInfo Tokenizer::apply_post_processor(std::vector<int>& ids) const {
     PostProcessorInfo info;
+    ids.insert(ids.begin(), prefix_tokens_.begin(), prefix_tokens_.end());
+    info.prefix_size = prefix_tokens_.size();
     if (post_single_ops_.empty()) {
         return info;
     }
@@ -217,13 +252,14 @@ Tokenizer::PostProcessorInfo Tokenizer::apply_post_processor(std::vector<int>& i
     info.has_single_sequence_a = sequence_a_count == 1;
     if (info.has_single_sequence_a) {
         info.suffix_size = processed.size() - info.prefix_size - base_ids.size();
+        info.prefix_size += prefix_tokens_.size();
     }
     ids.swap(processed);
     return info;
 }
 
-std::vector<int> Tokenizer::encode(const std::string& str, bool with_post_processor) {
-    std::vector<int> ids = prefix_tokens_;
+std::vector<int> Tokenizer::encode(const std::string& str, bool add_special_tokens) {
+    std::vector<int> ids;
     if (special_tokens_cache_.empty() && !special_tokens_.empty()) {
         cache_special_tokens();
     }
@@ -253,13 +289,13 @@ std::vector<int> Tokenizer::encode(const std::string& str, bool with_post_proces
     } else {
         encode(str, ids);
     }
-    if (with_post_processor) {
+    if (add_special_tokens) {
         apply_post_processor(ids);
     }
     return ids;
 }
 
-bool Sentencepiece::load_vocab(std::ifstream& tok_file) {
+bool Sentencepiece::load_vocab(std::istream& tok_file) {
     AUTOTIME;
     std::string line;
     if (!std::getline(tok_file, line)) return false;
@@ -514,7 +550,7 @@ bool Sentencepiece::is_control(int id) const {
     return sentence_pieces_[id].type == PieceType::CONTROL;
 }
 
-bool Tiktoken::load_vocab(std::ifstream& tok_file) {
+bool Tiktoken::load_vocab(std::istream& tok_file) {
     std::string line;
     std::getline(tok_file, line);
     int vocab_len = std::stoi(line);
@@ -551,7 +587,7 @@ std::string Tiktoken::decode(int id) {
     return decoder_[id];
 }
 
-bool BertTokenizer::load_vocab(std::ifstream& tok_file) {
+bool BertTokenizer::load_vocab(std::istream& tok_file) {
     std::string line;
     std::getline(tok_file, line);
     int vocab_len = std::stoi(line);
@@ -812,24 +848,35 @@ void byte_encode_token(const std::string& token,
     }
 }
 
-bool HuggingfaceTokenizer::load_vocab(std::ifstream& tok_file) {
+bool HuggingfaceTokenizer::load_vocab(std::istream& tok_file) {
     std::string line;
     line.reserve(256); // Reduce allocation during getline
 
     // 1. Get nums
     int vocab_len = 0;
     int merge_len = 0;
+    bool crlf = false;
     if (std::getline(tok_file, line)) {
+        crlf = !tok_file.eof() && !line.empty() && line.back() == '\r';
         std::istringstream line_str(line);
         line_str >> vocab_len >> merge_len;
     }
+
+    // The numeric header identifies consistent record endings, not token content.
+    // Preserve trailing CR data in LF files and in the final unterminated record.
+    auto read_line = [&tok_file, crlf](std::string& value) {
+        std::getline(tok_file, value);
+        if (crlf && !tok_file.eof() && !value.empty() && value.back() == '\r') {
+            value.pop_back();
+        }
+    };
 
     // 2. Load vocab
     decoder_.resize(vocab_len);
     encoder_.reserve(vocab_len);
 
     for (int i = 0; i < vocab_len; i++) {
-        std::getline(tok_file, line);
+        read_line(line);
         // Move string to decoder to avoid copy, then use reference for encoder
         decoder_[i] = std::move(line);
         encoder_.emplace(decoder_[i], i);
@@ -838,7 +885,7 @@ bool HuggingfaceTokenizer::load_vocab(std::ifstream& tok_file) {
     // 3. Load merge_rules
     bpe_ranks_.reserve(merge_len);
     for (int i = 0; i < merge_len; i++) {
-        std::getline(tok_file, line);
+        read_line(line);
 
         size_t d = line.find(' ');
         if (d != std::string::npos) {
@@ -957,23 +1004,13 @@ void HuggingfaceTokenizer::bpe(const std::wstring& token, const BPERanks& bpe_ra
 }
 
 void HuggingfaceTokenizer::encode(const std::string& str, std::vector<int>& ids) {
-    /* original regex from tokenizer.json
-        "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
-     //    std::regex re("('s|'t|'re|'ve|'m|'ll|'d| ?[[:alpha:]]+| ?[[:digit:]]+| ?[^\\s\\w]+|\\s+)");
-     */
-    static const std::regex re("('s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n[:alpha:][:digit:]]?[[:alpha:]]+|[[:digit:]]| ?[^\\s[:alpha:][:digit:]]+[\r\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+", std::regex_constants::icase);
-
-    std::string input = str;
     std::vector<std::string> result;
-    std::smatch match;
 
-    std::string token;
-    while (std::regex_search(input, match, re)) {
-        token = match.str(0);
-        input = match.suffix().str();
+    for (size_t pos = 0; pos < str.size();) {
+        const size_t end = Unicode::legacyBpeTokenEnd(str, pos);
         std::wstring wtoken;
-        for (char c : token) {
-            wtoken.push_back(b2u_.at(uint8_t(c)));
+        while (pos < end) {
+            wtoken.push_back(b2u_.at(uint8_t(str[pos++])));
         }
 
         std::vector<std::wstring> bpe_tokens;
@@ -1077,8 +1114,6 @@ std::string Tokenizer::apply_chat_template(const std::string& user_content, cons
 } // namespace Transformer
 } // namespace MNN
 
-#include "unicode.hpp"
-
 namespace MNN {
 namespace Transformer {
 
@@ -1120,9 +1155,11 @@ static std::vector<std::string> create_bytes_char_map() {
 
 class NFKCNormalizer : public Normalizer {
     std::vector<std::pair<uint32_t, std::string>> table_;
+    bool clean_controls_ = true;
 public:
     NFKCNormalizer() = default;
-    NFKCNormalizer(std::vector<std::pair<uint32_t, std::string>>&& t) : table_(std::move(t)) {}
+    NFKCNormalizer(std::vector<std::pair<uint32_t, std::string>>&& t, bool clean_controls = true)
+        : table_(std::move(t)), clean_controls_(clean_controls) {}
     std::string normalize(const std::string& text) const override {
         if (table_.empty()) return text;
         std::string out;
@@ -1134,7 +1171,7 @@ public:
             int r = Unicode::utf8_decode(ptr + i, len - i, &cp);
             // SentencePiece replaces control/format chars (Cc/Cf) with space,
             // except for common whitespace chars that are kept as-is
-            if (cp != 0 && cp != '\n' && cp != '\r' && cp != '\t' &&
+            if (clean_controls_ && cp != 0 && cp != '\n' && cp != '\r' && cp != '\t' &&
                 ((cp >= 1 && cp <= 0x1F) || cp == 0x7F ||  // Cc: C0/C1 control
                  (cp >= 0x80 && cp <= 0x9F) ||              // Cc: C1 control
                  cp == 0x200D || cp == 0x200C ||             // Cf: ZWJ, ZWNJ
@@ -2041,7 +2078,16 @@ std::string PipelineTokenizer::decode(const std::vector<int>& ids) {
     for (int id : ids) {
         // Skip special tokens (like [UNK], [CLS], [SEP], etc.)
         if (is_special(id)) continue;
-        tokens.push_back(model_->id_to_token(id));
+        std::string token = model_->id_to_token(id);
+        if (token.empty()) {
+            for (const auto& added : added_tokens_) {
+                if (added.id == id) {
+                    token = added.content;
+                    break;
+                }
+            }
+        }
+        tokens.push_back(std::move(token));
     }
     if (decoder_) {
         decoder_->decode_chain(tokens);
@@ -2069,6 +2115,12 @@ std::string PipelineTokenizer::decode(const std::vector<int>& ids) {
 std::string PipelineTokenizer::decode(int id) {
     if (!model_) return "";
     std::string token = model_->id_to_token(id);
+    if (token.empty()) {
+        // Added control tokens can live beyond the base model vocabulary.
+        for (const auto& added : added_tokens_) {
+            if (added.id == id) return added.content;
+        }
+    }
     // For single-token decode (streaming), apply Replace/ByteFallback/ByteLevel
     // but not Strip/Fuse which are meant for full-sequence decode.
     // Simple approach: replace ▁ with space (Metaspace/SentencePiece convention)
@@ -2176,7 +2228,6 @@ static inline StringView read_token(const char*& p, const char* line_end) {
     return {start, (size_t)(p - start)};
 }
 
-bool PipelineTokenizer::load_vocab(std::ifstream& file) { return false; }
 
 
 // ==========================================
@@ -2225,34 +2276,80 @@ static inline StringRef read_str_ref(const char*& p) {
 }
 
 // ==========================================
-// load_vocab_binary - binary .mtok format
+// load_vocab - binary .mtok format
 // ==========================================
-bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
+bool PipelineTokenizer::load_vocab(std::istream& file) {
     // Fast file read: seek to get size, then read all at once
     auto cur_pos = file.tellg();
     file.seekg(0, std::ios::end);
     auto end_pos = file.tellg();
+    if (cur_pos < 0 || end_pos <= cur_pos) {
+        return false;
+    }
     size_t remaining = (size_t)(end_pos - cur_pos);
     file.seekg(cur_pos);
     binary_buf_.resize(remaining);
     file.read(&binary_buf_[0], remaining);
+    if (!file) {
+        return false;
+    }
     const char* ptr = binary_buf_.c_str();
+    const char* buf_end = ptr + binary_buf_.size();
+    bool valid = true;
+    auto available = [&](const char*& p, size_t count) -> bool {
+        if (count > size_t(buf_end - p)) {
+            valid = false;
+            p = buf_end;
+            return false;
+        }
+        return true;
+    };
+    auto read_u8 = [&](const char*& p) -> uint8_t { return available(p, 1) ? MNN::Transformer::read_u8(p) : 0; };
+    auto read_u16 = [&](const char*& p) -> uint16_t { return available(p, 2) ? MNN::Transformer::read_u16(p) : 0; };
+    auto read_u32 = [&](const char*& p) -> uint32_t { return available(p, 4) ? MNN::Transformer::read_u32(p) : 0; };
+    auto read_f64 = [&](const char*& p) -> double { return available(p, 8) ? MNN::Transformer::read_f64(p) : 0; };
+    auto read_str_ref = [&](const char*& p) -> StringRef {
+        const uint16_t length = read_u16(p);
+        if (!available(p, length)) {
+            return {"", 0};
+        }
+        StringRef value = {p, length};
+        p += length;
+        return value;
+    };
+    auto read_str = [&](const char*& p) -> std::string {
+        const auto value = read_str_ref(p);
+        return std::string(value.ptr, value.len);
+    };
+    struct DepthGuard {
+        int& depth;
+        explicit DepthGuard(int& value) : depth(value) { ++depth; }
+        ~DepthGuard() { --depth; }
+    };
+    int depth = 0;
 
     // --- Normalizer ---
-    auto read_norm_table = [](const char*& p) -> std::vector<std::pair<uint32_t, std::string>> {
+    auto read_norm_table = [&](const char*& p) -> std::vector<std::pair<uint32_t, std::string>> {
         uint32_t count = read_u32(p);
         std::vector<std::pair<uint32_t, std::string>> table;
+        if (count > size_t(buf_end - p) / 6) {
+            valid = false;
+            return table;
+        }
         table.reserve(count);
-        for (uint32_t i = 0; i < count; i++) {
+        for (uint32_t i = 0; i < count && valid; i++) {
             uint32_t cp = read_u32(p);
-            uint16_t len = read_u16(p);
-            table.push_back({cp, std::string(p, len)});
-            p += len;
+            table.push_back({cp, read_str(p)});
         }
         return table;
     };
     std::function<std::unique_ptr<Normalizer>(const char*&)> read_normalizer_bin;
     read_normalizer_bin = [&](const char*& p) -> std::unique_ptr<Normalizer> {
+        DepthGuard guard(depth);
+        if (depth > 32) {
+            valid = false;
+            return nullptr;
+        }
         uint8_t type = read_u8(p);
         switch (type) {
             case 0: return nullptr;
@@ -2262,8 +2359,12 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
                        return make_unique_<ReplaceNormalizer>(pat, content); }
             case 4: {
                 uint32_t count = read_u32(p);
+                if (count > size_t(buf_end - p)) {
+                    valid = false;
+                    return nullptr;
+                }
                 std::vector<std::shared_ptr<Normalizer>> norms;
-                for (uint32_t i = 0; i < count; i++) {
+                for (uint32_t i = 0; i < count && valid; i++) {
                     auto child = read_normalizer_bin(p);
                     if (!child) {
                         MNN_ERROR("[Tokenizer] Skip null normalizer in sequence.\n");
@@ -2284,6 +2385,10 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
                 auto table = read_norm_table(p);
                 return make_unique_<NFKCNormalizer>(std::move(table));
             }
+            case 9: { // NFC preserves control/format characters, unlike SentencePiece cleanup.
+                auto table = read_norm_table(p);
+                return make_unique_<NFKCNormalizer>(std::move(table), false);
+            }
             case 7: {  // new BertNormalizer with embedded NFD
                 uint8_t clean = read_u8(p);
                 uint8_t chinese = read_u8(p);
@@ -2298,15 +2403,25 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
                 uint8_t strip_right = read_u8(p);
                 return make_unique_<StripNormalizer>((bool)strip_left, (bool)strip_right);
             }
-            default: break;
+            default:
+                valid = false;
+                break;
         }
         return nullptr;
     };
     normalizer_ = read_normalizer_bin(ptr);
+    if (!valid) {
+        return false;
+    }
 
     // --- PreTokenizer ---
     std::function<std::unique_ptr<PreTokenizer>(const char*&)> read_pre_tokenizer_bin;
     read_pre_tokenizer_bin = [&](const char*& p) -> std::unique_ptr<PreTokenizer> {
+        DepthGuard guard(depth);
+        if (depth > 32) {
+            valid = false;
+            return nullptr;
+        }
         uint8_t type = read_u8(p);
         switch (type) {
             case 0: return nullptr;
@@ -2320,8 +2435,12 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
             case 5: return make_unique_<BertPreTokenizer>();
             case 6: {
                 uint32_t count = read_u32(p);
+                if (count > size_t(buf_end - p)) {
+                    valid = false;
+                    return nullptr;
+                }
                 std::vector<std::shared_ptr<PreTokenizer>> pts;
-                for (uint32_t i = 0; i < count; i++) {
+                for (uint32_t i = 0; i < count && valid; i++) {
                     auto child = read_pre_tokenizer_bin(p);
                     if (!child) {
                         MNN_ERROR("[Tokenizer] Skip null pre-tokenizer in sequence.\n");
@@ -2331,11 +2450,16 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
                 }
                 return make_unique_<SequencePreTokenizer>(pts);
             }
-            default: break;
+            default:
+                valid = false;
+                break;
         }
         return nullptr;
     };
     pre_tokenizer_ = read_pre_tokenizer_bin(ptr);
+    if (!valid) {
+        return false;
+    }
 
     // --- Model --- (zero-copy: StringRef points into buf)
     {
@@ -2347,6 +2471,10 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
             uint8_t byte_level = read_u8(ptr);
             uint32_t merge_size = read_u32(ptr);
             (void)byte_fallback;
+            if (!valid || vocab_size > size_t(buf_end - ptr) / 6 ||
+                merge_size > (size_t(buf_end - ptr) - size_t(vocab_size) * 6) / 12) {
+                return false;
+            }
 
             // Vocab stored sorted by string: [len][bytes][uint32 id]
             std::vector<StringRef> id_to_token(vocab_size);
@@ -2354,6 +2482,11 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
             for (uint32_t i = 0; i < vocab_size; i++) {
                 StringRef sr = read_str_ref(ptr);
                 int id = (int)read_u32(ptr);
+                // id is a signed 32-bit file field used directly as a vector index.
+                if (id < 0 || (uint32_t)id >= vocab_size) {
+                    MNN_ERROR("[Tokenizer] Vocab entry %u has id %d outside [0, %u).\n", i, id, vocab_size);
+                    return false;
+                }
                 id_to_token[id] = sr;
                 sorted_vocab[i] = {sr.ptr, sr.len, id};
             }
@@ -2371,6 +2504,9 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
             std::string unk_token = read_str(ptr);
             std::string prefix = read_str(ptr);
             uint32_t max_chars = read_u32(ptr);
+            if (!valid || vocab_size > size_t(buf_end - ptr) / 6) {
+                return false;
+            }
             auto wp = make_unique_<WordPieceModel>(unk_token, prefix, (int)max_chars);
 
             std::vector<StringRef> id_to_token(vocab_size);
@@ -2378,6 +2514,10 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
             for (uint32_t i = 0; i < vocab_size; i++) {
                 StringRef sr = read_str_ref(ptr);
                 int id = (int)read_u32(ptr);
+                if (id < 0 || (uint32_t)id >= vocab_size) {
+                    MNN_ERROR("[Tokenizer] Vocab entry %u has id %d outside [0, %u).\n", i, id, vocab_size);
+                    return false;
+                }
                 id_to_token[id] = sr;
                 sorted_vocab[i] = {sr.ptr, sr.len, id};
             }
@@ -2386,6 +2526,9 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
         } else if (type == 2) { // Unigram
             uint32_t unk_id = read_u32(ptr);
             uint8_t byte_fallback = read_u8(ptr);
+            if (!valid || vocab_size > size_t(buf_end - ptr) / 14) {
+                return false;
+            }
             auto ug = make_unique_<UnigramModel>((int)unk_id, (bool)byte_fallback);
 
             std::vector<StringRef> id_to_token(vocab_size);
@@ -2395,18 +2538,32 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
                 StringRef sr = read_str_ref(ptr);
                 int id = (int)read_u32(ptr);
                 double score = read_f64(ptr);
+                if (id < 0 || (uint32_t)id >= vocab_size) {
+                    MNN_ERROR("[Tokenizer] Vocab entry %u has id %d outside [0, %u).\n", i, id, vocab_size);
+                    return false;
+                }
                 id_to_token[id] = sr;
                 scores[id] = score;
                 sorted_vocab[i] = {sr.ptr, sr.len, id};
             }
             ug->load_direct_sorted(std::move(id_to_token), std::move(scores), std::move(sorted_vocab));
             model_ = std::move(ug);
+        } else {
+            return false;
         }
     }
 
+    if (!valid) {
+        return false;
+    }
     // --- Decoder ---
     std::function<std::unique_ptr<TokenDecoder>(const char*&)> read_decoder_bin;
     read_decoder_bin = [&](const char*& p) -> std::unique_ptr<TokenDecoder> {
+        DepthGuard guard(depth);
+        if (depth > 32) {
+            valid = false;
+            return nullptr;
+        }
         uint8_t type = read_u8(p);
         switch (type) {
             case 0: byte_level_ = true; return make_unique_<ByteLevelDecoder>();
@@ -2423,8 +2580,12 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
                        return make_unique_<StripDecoder>(content, (int)start, (int)stop); }
             case 7: {
                 uint32_t count = read_u32(p);
+                if (count > size_t(buf_end - p)) {
+                    valid = false;
+                    return nullptr;
+                }
                 std::vector<std::shared_ptr<TokenDecoder>> decs;
-                for (uint32_t i = 0; i < count; i++) {
+                for (uint32_t i = 0; i < count && valid; i++) {
                     auto child = read_decoder_bin(p);
                     if (!child) {
                         MNN_ERROR("[Tokenizer] Skip null decoder in sequence.\n");
@@ -2434,16 +2595,24 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
                 }
                 return make_unique_<SequenceDecoder>(decs);
             }
-            default: break;
+            default:
+                valid = false;
+                break;
         }
         return nullptr;
     };
     decoder_ = read_decoder_bin(ptr);
+    if (!valid) {
+        return false;
+    }
 
     // --- Added Tokens ---
     {
         uint32_t count = read_u32(ptr);
-        for (uint32_t i = 0; i < count; i++) {
+        if (count > size_t(buf_end - ptr) / 9) {
+            return false;
+        }
+        for (uint32_t i = 0; i < count && valid; i++) {
             uint32_t id = read_u32(ptr);
             uint8_t special = read_u8(ptr);
             uint8_t lstrip = read_u8(ptr);
@@ -2458,15 +2627,20 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
     }
 
     // --- Chat Template (optional) ---
-    const char* buf_end = binary_buf_.c_str() + binary_buf_.size();
     if (ptr < buf_end) {
         uint32_t tpl_len = read_u32(ptr);
+        if (!available(ptr, tpl_len)) {
+            return false;
+        }
         if (tpl_len > 0) {
             chat_template_ = std::string(ptr, tpl_len);
             ptr += tpl_len;
         }
         if (ptr < buf_end) {
             uint16_t eos_len = read_u16(ptr);
+            if (!available(ptr, eos_len)) {
+                return false;
+            }
             if (eos_len > 0) {
                 chat_template_eos_ = std::string(ptr, eos_len);
                 ptr += eos_len;
@@ -2483,6 +2657,9 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
     // --- BOS token (optional) ---
     if (ptr < buf_end) {
         uint16_t bos_len = read_u16(ptr);
+        if (!available(ptr, bos_len)) {
+            return false;
+        }
         if (bos_len > 0) {
             chat_template_bos_ = std::string(ptr, bos_len);
             ptr += bos_len;
@@ -2500,14 +2677,14 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
             PostProcessorOp sequenceA;
             sequenceA.type = Tokenizer::POST_OP_SEQUENCE_A;
             post_single_ops_.push_back(sequenceA);
-            for (uint16_t i = 0; i < post_single_count && ptr < buf_end; ++i) {
+            for (uint16_t i = 0; i < post_single_count; ++i) {
                 PostProcessorOp op;
                 op.type = Tokenizer::POST_OP_SPECIAL_TOKEN;
                 op.token_id = (int)read_u32(ptr);
                 post_single_ops_.push_back(op);
             }
         } else {
-            for (uint16_t i = 0; i < post_single_count && ptr < buf_end; ++i) {
+            for (uint16_t i = 0; i < post_single_count; ++i) {
                 uint8_t op_type = read_u8(ptr);
                 if (op_type == Tokenizer::POST_OP_SEQUENCE_A) {
                     PostProcessorOp op;
@@ -2516,7 +2693,7 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
                     post_single_ops_.push_back(op);
                     continue;
                 }
-                if (op_type == Tokenizer::POST_OP_SPECIAL_TOKEN && ptr + sizeof(uint32_t) <= buf_end) {
+                if (op_type == Tokenizer::POST_OP_SPECIAL_TOKEN && size_t(buf_end - ptr) >= sizeof(uint32_t)) {
                     PostProcessorOp op;
                     op.type = op_type;
                     op.token_id = (int)read_u32(ptr);
@@ -2524,12 +2701,12 @@ bool PipelineTokenizer::load_vocab_binary(std::ifstream& file) {
                     continue;
                 }
                 MNN_ERROR("[Tokenizer] Unsupported post-processor op type %u.\n", op_type);
-                break;
+                return false;
             }
         }
     }
 
-    return true;
+    return valid;
 }
 
 } // namespace Transformer

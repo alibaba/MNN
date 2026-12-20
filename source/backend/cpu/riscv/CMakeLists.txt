@@ -2,6 +2,7 @@ IF(NOT DEFINED ARCHS)
   set(ARCHS ${CMAKE_SYSTEM_PROCESSOR})
 ENDIF()
 
+# Standard RVV sources only; vendor sources are listed explicitly below.
 FILE(GLOB MNN_RVV_SRC ${CMAKE_CURRENT_LIST_DIR}/rvv/*.cpp)
 
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64" OR ARCHS STREQUAL "riscv64")
@@ -20,6 +21,22 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64" OR ARCHS STREQUAL "riscv64")
     endif()
 
     if (MNN_RVV_SPACEMIT_IME2)
+        include(CheckCXXSourceCompiles)
+        include(CMakePushCheckState)
+        cmake_push_check_state(RESET)
+        set(CMAKE_REQUIRED_FLAGS "-march=${MNN_RVV_BASE_MARCH}_xsmtvdotii -mabi=lp64d")
+        if (MNN_RVV_MCPU)
+            string(APPEND CMAKE_REQUIRED_FLAGS " -mcpu=${MNN_RVV_MCPU}")
+        endif()
+        unset(MNN_IME2_HAS_ZVFH CACHE)
+        check_cxx_source_compiles("#ifndef __riscv_zvfh
+            #error No vector half arithmetic
+            #endif
+            int main() { return 0; }" MNN_IME2_HAS_ZVFH)
+        cmake_pop_check_state()
+        if (NOT MNN_IME2_HAS_ZVFH)
+            message(WARNING "IME2 configured without Zvfh: FP16 prefill is disabled; integer kernels remain enabled.")
+        endif()
         # The IME2 target supplies the mutually exclusive K3 registration
         # entry point. Standard RVV kernels stay in MNNRVV as fallbacks.
         list(REMOVE_ITEM MNN_RVV_SRC
@@ -31,6 +48,9 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64" OR ARCHS STREQUAL "riscv64")
     target_include_directories(MNNRVV PRIVATE ${CMAKE_CURRENT_LIST_DIR}/rvv/)
     target_compile_definitions(MNNCPU PRIVATE MNN_USE_RVV)
     target_compile_definitions(MNNRVV PRIVATE MNN_USE_RVV)
+    if (TARGET MNNTransform)
+        target_compile_definitions(MNNTransform PRIVATE MNN_USE_RVV)
+    endif()
     target_compile_options(MNNRVV PRIVATE -march=${MNN_RVV_BASE_MARCH} -mabi=lp64d)
     if (MNN_RVV_MCPU)
         target_compile_options(MNNRVV PRIVATE -mcpu=${MNN_RVV_MCPU})
@@ -45,26 +65,35 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64" OR ARCHS STREQUAL "riscv64")
     list(APPEND MNN_TARGETS MNNRVV)
 
     if (MNN_RVV_SPACEMIT_IME2)
+        set_property(SOURCE
+            ${CMAKE_CURRENT_LIST_DIR}/rvv/MNNLinearAttentionKernels.cpp
+            ${CMAKE_CURRENT_LIST_DIR}/rvv/MNNNorm.cpp
+            ${CMAKE_CURRENT_LIST_DIR}/rvv/RVVBackend.cpp
+            APPEND PROPERTY COMPILE_DEFINITIONS MNN_USE_SPACEMIT_IME2)
         set(MNN_SPACEMIT_IME2_RUNTIME_SRC
-            ${CMAKE_CURRENT_LIST_DIR}/rvv/spacemit_ime2/MNNSpacemitIme2AttentionFunctions.cpp
-            ${CMAKE_CURRENT_LIST_DIR}/rvv/spacemit_ime2/MNNSpacemitIme2FastPathRegistration.cpp
+            ${CMAKE_CURRENT_LIST_DIR}/spacemit_ime2/MNNSpacemitIme2AttentionFunctions.cpp
+            ${CMAKE_CURRENT_LIST_DIR}/spacemit_ime2/MNNSpacemitIme2FastPathRegistration.cpp
         )
         if (MNN_LOW_MEMORY)
             list(APPEND MNN_SPACEMIT_IME2_RUNTIME_SRC
-                ${CMAKE_CURRENT_LIST_DIR}/rvv/spacemit_ime2/MNNSpacemitIme2ConvInt8Executor.cpp
+                ${CMAKE_CURRENT_LIST_DIR}/spacemit_ime2/MNNSpacemitIme2ConvInt8Executor.cpp
             )
         endif()
         set(MNN_SPACEMIT_IME2_SRC
-            ${CMAKE_CURRENT_LIST_DIR}/rvv/spacemit_ime2/MNNSpacemitIme2AttentionKernels.cpp
-            ${CMAKE_CURRENT_LIST_DIR}/rvv/spacemit_ime2/MNNSpacemitIme2GemmI8I4Local.cpp
-            ${CMAKE_CURRENT_LIST_DIR}/rvv/spacemit_ime2/MNNSpacemitIme2GemmInt8.cpp
+            ${CMAKE_CURRENT_LIST_DIR}/spacemit_ime2/MNNSpacemitIme2AttentionKernels.cpp
+            ${CMAKE_CURRENT_LIST_DIR}/spacemit_ime2/MNNSpacemitIme2GemmI8I4Local.cpp
+            ${CMAKE_CURRENT_LIST_DIR}/spacemit_ime2/MNNSpacemitIme2GemmInt8.cpp
+            ${CMAKE_CURRENT_LIST_DIR}/spacemit_ime2/MNNSpacemitIme2HalfGemm.cpp
+            ${CMAKE_CURRENT_LIST_DIR}/spacemit_ime2/MNNSpacemitIme2HalfAttention.cpp
+            ${CMAKE_CURRENT_LIST_DIR}/spacemit_ime2/MNNSpacemitIme2HalfProjection.cpp
+            ${CMAKE_CURRENT_LIST_DIR}/spacemit_ime2/MNNSpacemitIme2TiedBit.cpp
         )
         set(MNN_SPACEMIT_IME2_MARCH "${MNN_RVV_BASE_MARCH}_xsmtvdotii")
 
         add_library(MNNSpacemitIme2Runtime OBJECT ${MNN_SPACEMIT_IME2_RUNTIME_SRC})
         target_include_directories(MNNSpacemitIme2Runtime PRIVATE
             ${CMAKE_CURRENT_LIST_DIR}/rvv/
-            ${CMAKE_CURRENT_LIST_DIR}/rvv/spacemit_ime2/
+            ${CMAKE_CURRENT_LIST_DIR}/spacemit_ime2/
         )
         target_compile_definitions(MNNSpacemitIme2Runtime PRIVATE MNN_USE_RVV MNN_USE_SPACEMIT_IME2)
         target_compile_options(MNNSpacemitIme2Runtime PRIVATE
@@ -84,7 +113,7 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64" OR ARCHS STREQUAL "riscv64")
         add_library(MNNSpacemitIme2 OBJECT ${MNN_SPACEMIT_IME2_SRC})
         target_include_directories(MNNSpacemitIme2 PRIVATE
             ${CMAKE_CURRENT_LIST_DIR}/rvv/
-            ${CMAKE_CURRENT_LIST_DIR}/rvv/spacemit_ime2/
+            ${CMAKE_CURRENT_LIST_DIR}/spacemit_ime2/
         )
         target_compile_definitions(MNNSpacemitIme2 PRIVATE MNN_USE_RVV MNN_USE_SPACEMIT_IME2)
         target_compile_options(MNNSpacemitIme2 PRIVATE

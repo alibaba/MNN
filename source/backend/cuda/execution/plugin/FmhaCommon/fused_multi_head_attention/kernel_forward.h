@@ -126,7 +126,8 @@ template <
     // Set to false if you know at compile-time you will never need dropout
     bool kSupportsDropout_ = true,
     bool kSupportsBias_ = true,
-    typename ToBatchHookType_ = DefaultToBatchHook>
+    typename ToBatchHookType_ = DefaultToBatchHook,
+    bool kRoundScoresToHalf_ = false>
 struct AttentionKernel {
   enum CustomMaskType {
     NoCustomMask = 0,
@@ -145,6 +146,7 @@ struct AttentionKernel {
   using output_accum_t = accum_t;
   static constexpr bool kSupportsDropout = kSupportsDropout_;
   static constexpr bool kSupportsBias = kSupportsBias_;
+  static constexpr bool kRoundScoresToHalf = kRoundScoresToHalf_;
   static constexpr int kKeysPerBlock = kKeysPerBlock_;
   static constexpr int kQueriesPerBlock = kQueriesPerBlock_;
   static constexpr int kMaxK = kMaxK_;
@@ -882,6 +884,17 @@ struct AttentionKernel {
             },
             [&](int accum_m) {});
       }
+      // Preserve the score storage precision of a separate FP16 QK/softmax path.
+      if (kRoundScoresToHalf) {
+        if (!kSupportsBias) {
+          accum = cutlass::multiplies<typename MM0::Mma::FragmentC>()(p.scale, accum);
+        }
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < accum.size(); ++i) {
+          float score = fminf(fmaxf(float(accum[i]), -65504.0f), 65504.0f);
+          accum[i] = float(cutlass::half_t(score));
+        }
+      }
       // Update `mi` from accum stored in registers
       // Also does accum[i] <- exp(accum[i] - mi)
       iterative_softmax<typename MM0::Mma::Operator::IteratorC>(
@@ -898,7 +911,7 @@ struct AttentionKernel {
           p.num_keys - iter_key_start,
           iter_key_start == 0,
           iteratorC_tile_offset,
-          kSupportsBias ? 1.0f : p.scale);
+          (kSupportsBias || kRoundScoresToHalf) ? 1.0f : p.scale);
 
       // Output results to shared-memory
       int warp_idx_mn_0 = my_warp_id %

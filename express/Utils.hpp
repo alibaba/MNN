@@ -28,7 +28,8 @@ struct Expr::Inside {
     bool mInfoDirty = true;
     bool mContentDirty = true;
     bool mOwnTensor = true;
-    Tensor* mHostTensor = nullptr;
+    bool mHostTensorDirty = false;
+    std::shared_ptr<Tensor> mHostTensor;
     std::shared_ptr<Backend> mHoldBackend;
 };
 struct Executor::DebugTools {

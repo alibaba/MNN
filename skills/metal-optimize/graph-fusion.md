@@ -42,7 +42,7 @@
 ② Converter 图优化 (tools/converter/source/optimizer/postconvert/)
    FuseTransformerC4.cpp（融合算子的唯一创建者）
    ├─ fuseProjGroups()              构造 FusedLinear（管线第一步，见 §2）：
-   │    fuseAttentionProjGroups        attention q/k/v(+输出门) → 3~4 成员
+   │    fuseAttentionProjGroups        attention q/k/v + 可选索引投影和输出门 → 3~5 成员
    │    fuseLinearAttentionProjGroups  linear-attn qkv/z/b/a → 4 成员
    │    fuseGateUpProjGroups           dense SwiGLU gate/up → act_silu_mul
    ├─ foldBinaryLnIntoFusedProj()   把前置 LayerNorm 吸进 FusedLinear（置 has_ln）
@@ -51,9 +51,8 @@
                                     Reshape/Cast*/RMSNorm/SILU/MUL 链就地构造成 GatedRMSNorm
                                     （旧模型里导出期发出的两种 op 仍被识别/加工）
         ↓
-③ Geometry 兜底 (source/geometry/)
-   GeometryFusedProj.cpp::_keepWhole()      Metal / OpenCL-buffer / Vulkan-buffer / CUDA 整体透传
-                                            （后两者是组合执行，见 §3）；其余 ⇒ 拆回原始 conv1x1 图
+③ Geometry (source/geometry/)
+   FusedLinear                             保留原算子，各后端直接执行
    GeometryGatedRMSNorm.cpp                 谓词不过 ⇒ 分解成 LayerNorm + SILU + MUL
         ↓
 ④ Metal 运行时 (source/backend/metal/)
@@ -82,15 +81,15 @@
 `lora_split` 时 qkv/gateup 自动置 0，保持成员 conv 独立可匹配 lora 权重）：
 
 ```
---disable_fuse_qkv_proj        关掉 q/k/v（及 linear-attn 四路）分组
+--disable_fuse_qkv_proj        关闭 Attention 投影分组，保留 LinearAttention 必需的四路分组
 --disable_fuse_gate_up_proj    关掉 MLP gate/up 分组
 --disable_fuse_ln_proj         关掉 LayerNorm 吸收
 ```
 
 GatedRMSNorm 没有单独开关：由 `--transformerFuseC4` 统一控制（见 §5）。
 
-⚠️ **旧模型（转换时未跑该 pass 的）在 Metal 上不享有融合**（实测 Qwen3.5-0.8B
-decode dispatch 246 → 365）。**换收益的方式是重新转换模型，不是改后端**。
+⚠️ **旧模型（转换时未跑该 pass 的）在 Metal 上不享有融合**（表现为每 token 的
+dispatch 数明显上升）。**换收益的方式是重新转换模型，不是改后端**。
 
 **成员语义**：`act_silu_mul == true` ⇒ 这组是 (gate, up)，运行时会追加 SiLU×Mul；
 否则是 q/k/v（3 成员）或 q/k/v + 第四投影（4 成员：gated 变体的输出门，
@@ -116,7 +115,7 @@ Qwen3.5 linear-attention 的输出门控段（RMSNorm × SiLU(z) 的双输入形
 
 | 函数 | 行 | 作用 |
 |---|---|---|
-| `fuseProjGroups()` | 管线第一步 | **构造 FusedLinear**：`fuseAttentionProjGroups`（RoPE q/k + attention v + 可选输出门投影）、`fuseLinearAttentionProjGroups`（qkv/z/b/a）、`fuseGateUpProjGroups`（SILU+MUL 两侧的等宽 conv 对）。把各成员 Convolution2D 的 external/bias/quan 参数**原样搬入** `FusedLinearParam.convs`（offset 不变，量化字节不变）；morph 到最早成员的 op 位置上，成员各自的 post Convert/Reshape 原样保留，多余的 pre 链删除。粒度开关：`--transformerFuseQkvProj / --transformerFuseGateUpProj`，`ln_fold` 位由 `--transformerFuseLnProj` 决定 |
+| `fuseProjGroups()` | 管线第一步 | **构造 FusedLinear**：`fuseAttentionProjGroups`（RoPE q/k + attention v，可选共享输入的 index_qk_proj 和 q_gate_proj）、`fuseLinearAttentionProjGroups`（qkv/z/b/a）、`fuseGateUpProjGroups`（SILU+MUL 两侧的等宽 conv 对）。把各成员 Convolution2D 的 external/bias/quan 参数**原样搬入** `FusedLinearParam.convs`（offset 不变，量化字节不变）；morph 到最早成员的 op 位置上，成员各自的 post Convert/Reshape 原样保留，多余的 pre 链删除。粒度开关：`--transformerFuseQkvProj / --transformerFuseGateUpProj`，`ln_fold` 位由 `--transformerFuseLnProj` 决定 |
 | `foldBinaryLnIntoFusedProj()` | | 把 `FusedLinear` 前面的 residual-add + LayerNorm 折进去，置 `has_ln` |
 | `fuseFusedGateUpOutputC4()` | | gate/up 输出的 C4 布局整理 |
 | GatedRMSNorm 折叠 | `canFoldGatedNorm` + `matchHiddenBlockFromLinearAttention` 的 legacy 分支 | linear-attention 区域匹配成功后，把 Reshape/Cast*/RMSNorm/SILU/MUL 链就地 morph 成 `GatedRMSNorm`，并**删掉两侧 identity Reshape**（kernel 索引已吸收两次 C4 重排，输出直接喂 out_proj）；旧模型里导出期发出的 GatedRMSNorm op 走识别分支 |
@@ -134,31 +133,13 @@ convs[1]=up，`out = up * silu(gate)`）。构造顺序沿用旧导出约定：q
 
 ---
 
-## 3. Geometry 兜底：其余后端拆回去
+## 3. 融合投影的后端执行
 
-`source/geometry/GeometryFusedProj.cpp:48 _keepWhole()`
+`FusedLinear` 整体交给目标后端。`FusedProjCommon::validParams` 校验投影参数和输入输出数量。
+后端根据数据布局、精度、权重和形状选择内核。验证时先用回调核对算子数量和实际后端，
+再用设备分析工具确认 dispatch 数量。一个融合算子内部仍可能调用多个内核。
 
-四个后端把 `FusedLinear` 整体透传：
-- **Metal**：原生融合 kernel（`nativeEnvelopeOk + allMembersAre1x1`）；
-- **OpenCL-buffer**：组合执行容器 `FusedProjBufExecution`（env `MNN_OPENCL_FUSED_PROJ_DISABLE` 可关）；
-- **Vulkan-buffer / CUDA**：组合执行容器（`VulkanFusedProj` / CUDA `FusedProjExecution`），
-  经 `STATUS_SUPPORT_FUSED_PROJ` runtime status 握手（Vulkan image 变体与旧运行时答 0 自动关门），
-  谓词是 `FusedProjCommon::compositeEnvelopeOk`（额外要求全部成员为 int 量化 type=1——
-  fp16 权重成员在 Vulkan 会落到 `VulkanConvolutionImpl::create` 的不确定分支，保守走分解）。
-  组合容器把成员 conv / 二元 RMSNorm / MUL_SILU 作为子执行驱动，数值与分解路径逐字节等价，
-  保留整 op 是为将来收敛 kernel 数做准备。CUDA 无本仓 CI，生产启用前需 Linux+NVIDIA 人工验证；
-  CUDA Memory_High（或未编译 MNN_LOW_MEMORY）时成员 conv 走 float 反量化路径，LLM 权重显存放大。
-
-其它情况在 geometry 阶段把它**拆回原始的 conv1x1 子图**（外加 LayerNorm / SiLU-Mul）。
-所以同一个 .mnn 模型在任何后端上跑得到完全相同的数值结果，只是没有融合收益。
-
-`GeometryGatedRMSNorm` 同理：`OpCommonUtils::gatedRMSNormFusable` 通过才整 op 透传，
-否则分解 `LayerNorm + SILU + MUL`。非 Metal 后端一律走分解；Metal 上 prefill 与 decode
-都融合（见 §5.1）。
-
-> ⚠️ **geometry 的保留门与后端 Creator 的接受条件必须是同一个谓词**——这条坑见 §5.2，
-> 是本仓踩过两次的同构 bug。OpenCL/Vulkan/CUDA 的 creator 与 `_keepWhole` 共用
-> `FusedProjCommon` 里的谓词，新增拒绝条件必须加进谓词而不是 creator。
+`GatedRMSNorm` 有独立的 Geometry 实现，见 §5。
 
 ---
 
@@ -191,23 +172,23 @@ MetalBackend::onResizeEnd()        （MetalBackend.mm:1042）
 ```cpp
 // ① 融合 kernel 只存在于 decode-GEMV 管线；其它（含全部 prefill）保持逐成员 dispatch
 for (auto &conv : mConvs) {
-    if (!conv->is2sgDecodePipeline()) { return; }
+    if (!conv->decodeFusionEligible()) { return; }
 }
 
 // ② 分组直接来自导出的成员顺序，运行时不做任何模式推断
 bool projFused = false;
 if (mIsGateUp) {                                          // act_silu_mul
-    if (mConvs.size() == 2 && !MetalEnv::get().gateUpFusionDisabled)
+    if (mConvs.size() == 2)
         projFused = mConvs[0]->setupGateUpFusion(mConvs[1].get(), mUp.get());
-} else if (mConvs.size() >= 3 && !MetalEnv::get().qkvFusionDisabled) {
+} else if (mConvs.size() >= 3) {
     projFused = (mConvs.size() == 3)
         ? mConvs[0]->setupQKVFusion(/* k,v */)
         : mConvs[0]->setupQKVFusion(/* k,v,w —— 第 4 投影 */);
 }
 
 // ③ LN 折叠必须以投影融合成功为前提（见 §4.4）
-if (!projFused || !mHasLn || !mLn || MetalEnv::get().lnFusionDisabled) return;
-if (!mLn->isNC4HW4() || !mLn->isRMSNormWithGammaBeta())                return;
+if (!projFused || !mHasLn || !mLn) return;
+if (!mLn->isNC4HW4() || !mLn->isRMSNormWithGammaBeta()) return;
 
 // ④ 别名检测 + STATIC re-home（见 §4.3）
 // ⑤ mConvs[0]->setupLNFusion(...) 成功后 mLn->setFused() 压掉 LayerNorm 自己的 dispatch
@@ -254,10 +235,8 @@ for (auto *out : written) {
 
 `setupFusion` 曾**忽略** `setupGateUpFusion`/`setupQKVFusion` 的返回值，无条件接着做 LN 折叠。
 LN 折叠会 `mLn->setFused()` 压掉 LayerNorm 自己的 dispatch，`mNormalized` 从此**无人写**；
-投影融合一旦失败（env 关闭 / pipeline 创建失败 / 量化布局不一致 / STATIC re-home 失败），
+投影融合一旦失败（pipeline 创建失败 / 量化布局不一致 / STATIC re-home 失败），
 非 leader 的 conv 仍各自 dispatch 去读 `mNormalized` → 输出错误。
-
-复现：`MNN_METAL_DISABLE_QKV_FUSION=1`（LN 融合保持默认开）即让 0.8B 输出乱码。
 
 修法：捕获返回值，`projFused == false` 直接跳过 LN 折叠。
 
@@ -273,8 +252,7 @@ LN 折叠会 `mLn->setFused()` 压掉 LayerNorm 自己的 dispatch，`mNormalize
 | `setupGateUpFusion(peer, peerOutput)` | `this` = gate（leader），`peer` = up（follower）|
 | `setupQKVFusion(k,kOut, v,vOut, [w,wOut])` | 成员顺序第一个当 leader；默认使用 `maxGridX × 3/4` 矩形网格，一个 kernel 打全部投影；可通过 env 显式启用紧凑网格；**follower 的 `onEncode` 变 no-op** |
 | `setupLNFusion(hiddenIn, residualIn, residualOut, gamma, eps)` | 把 residual-add + RMSNorm 折进 leader kernel 的前导 |
-| `is2sgDecodePipeline()` | 是否走 `conv1x1_gemv_g4m1_2sg_wquant_sg` 管线——**融合的准入条件** |
-| `isGateUpLeader/Follower()`、`isQKVLeader/Follower()` | 状态查询 |
+| `decodeFusionEligible()` | 是否走 `conv1x1_gemv_g4m1_2sg_wquant_sg` 管线——**融合的准入条件** |
 | `getWeight/getBias/getDequantScale()` | leader 在融合 encode 时取 peer 的 buffer |
 
 **kernel 侧**由编译宏区分变体：`GATE_UP_FUSED`（grid 加 z=2 维、强制 64 线程）、
@@ -287,26 +265,18 @@ LN 折叠会 `mLn->setFused()` 压掉 LayerNorm 自己的 dispatch，`mNormalize
 且只对非 tensor-API 设备开**。`setupLNFusion` 里另有一处
 `row2 && !mIsGateUpLeader && !mIsQKVLeader` 是 grid.x 减半的分支，不是宏门控，别混。
 
-### 4.6 env 开关（`MetalEnv.hpp:140-142`）
+### 4.6 融合条件与调参
 
-| 开关 | 默认 | 说明 |
-|---|---|---|
-| `MNN_METAL_DISABLE_QKV_FUSION` | 开融合 | `=1` 关掉 q/k/v(/w) leader 装配 |
-| `MNN_METAL_ENABLE_QKV_COMPACT_GRID` | 关（旧矩形网格） | `=1` 启用 `grid.x` 前缀和紧凑网格，其他融合保持不变；Mac M5 Pro 有收益，iPad M5 无收益 |
-| `MNN_METAL_DISABLE_GATE_UP_FUSION` | 开融合 | `=1` 关掉 gate/up leader 装配 |
-| `MNN_METAL_DISABLE_LN_FUSION` | LN 折入投影（两阶段关） | `=1` 改走独立 AddRMSNorm → 物化 normalized → 融合投影；Mac 有收益、iPad M5 无收益，故默认不启用两阶段（不影响 GatedRMSNorm）|
-
-三个融合 DISABLE 开关语义 = 默认开，仅 `=1` 关闭；compact grid 是默认关的实验路径，
-使用正向 ENABLE 开关。**所有 Metal env 走 `MetalEnv.hpp` 单一入口**，
-后端代码禁止散落 `getenv`。目前唯一例外：`MetalLinearAttention.mm:689` 的
-`MNN_METAL_DISABLE_LINEAR_ATTN_CONV_STATE_FUSION`。
+QKV、Gate/Up 与 LN 融合在满足 `MetalFusedProj::setupFusion()` 的条件时自动尝试；
+投影融合失败时保留独立 LN dispatch（见 §4.4）。布局、网格与 kernel 调参见
+[`env-registry.md`](./env-registry.md)；统一解析入口为 `MetalEnv.hpp`。
 
 ---
 
 ## 5. `GatedRMSNorm`：另一条独立链路
 
-Qwen3.5 linear-attention 输出门控段的融合，**不走 `FusedLinear`，也不受
-`MNN_METAL_DISABLE_LN_FUSION` 影响**——它是一个独立 op（`OpType_GatedRMSNorm = 308`）。
+Qwen3.5 linear-attention 输出门控段的融合**不走 `FusedLinear`**，
+而是一个独立 op（`OpType_GatedRMSNorm = 308`）。
 
 ### 5.1 链路
 
@@ -470,10 +440,10 @@ RoPE/Attention 形状放行 + Metal `kBaseOffset`/`v_channel_offset`）已**全�
 1. **模型是不是新导出的？** 旧模型图里根本没有 `FusedLinear` / `GatedRMSNorm`。
    用 `MNNDump2Json` 看图里有没有这两个 op type。
 2. **导出时有没有被 `--disable_fuse_*` / `--disable_transformer_c4` 关掉？**（默认全开，但脚本可能带了）
-3. **是不是 prefill？** 融合 kernel 只在 decode-GEMV 管线存在（`is2sgDecodePipeline()`），
+3. **是不是 prefill？** 融合 kernel 只在 decode-GEMV 管线存在（`decodeFusionEligible()`），
    prefill 全部逐成员 dispatch。**这条只针对 `FusedLinear`**；`GatedRMSNorm` 是独立链路，
    prefill 同样融合（§5.1）。
-4. **`is2sgDecodePipeline()` 为什么 false？** 量化位宽 / oc 对齐 / pipeline 创建失败。
+4. **`decodeFusionEligible()` 为什么 false？** 量化位宽 / oc 对齐 / pipeline 创建失败。
 5. **env 关了吗？** `MNN_METAL_DISABLE_{QKV,GATE_UP,LN}_FUSION`。
 6. **LN 没折？** 检查 converter 的 `has_ln` 是否置上（唯一消费者约束），
    以及运行时 `mLn->isNC4HW4() && isRMSNormWithGammaBeta()`。
@@ -484,7 +454,7 @@ RoPE/Attention 形状放行 + Metal `kBaseOffset`/`v_channel_offset`）已**全�
 1. **先跑 `precision: high`（fp32）对拍**。fp32 bit-identical ⇒ 索引/布局/数学都对，
    问题在 fp16 rounding，多半可接受（本仓已合入的融合大多会改 fp16 token）。
 2. **fp32 也不对 ⇒ 查内存别名**（§4.3）。特征是"输出偶尔不同"、
-   对 `MNN_METAL_COMMIT_NUM=1` / `MNN_METAL_DISABLE_REPLAY=1` **不敏感**。
+   对 `MNN_METAL_DISABLE_REPLAY=1` **不敏感**。
 3. **稳定乱码 ⇒ 查链式门控**（§4.4）。用 env 逐项关融合二分：
    关掉某一项反而正确 ⇒ 那一项的前置依赖没检查。
 4. **崩在 `Create execution error : <optype>` ⇒ geometry 保留门与 Creator 谓词分叉**（§5.2）。

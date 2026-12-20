@@ -5,7 +5,7 @@
 > **不在本文**：权重从导出那一刻就是坏的（与缓存无关）见 [`export-and-quant.md`](export-and-quant.md)；
 > 拿到的不是缓存而是同进程内的野内存见 [`nondeterminism.md`](nondeterminism.md) §9。
 >
-> **边界**：不读不改 `schema/private/`、`source/internal/`。
+> 遵守[仓库访问限制](../../AGENTS.md#restricted-access)，不得读取、修改或引用受限文件。
 
 **触发**（满足以下之一强烈怀疑本类）：
 - 开启 `use_mmap`（权重 mmap 落盘）后输出乱码/单字符刷屏（`!!!`、连续换行），关掉 `use_mmap` 或 `use_cached_mmap` 就好；

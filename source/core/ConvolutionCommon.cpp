@@ -308,6 +308,12 @@ static int8_t *ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int
             }
         } else {
             bool isBlobOutput = !(result->originBits <= 4 && forceQuant);
+#ifndef MNN_SUPPORT_SUB4BIT_WEIGHT
+            // Without repacking, the expanded weights fit the caller's int8 buffer.
+            if (result->originBits == 2 || result->originBits == 3) {
+                isBlobOutput = true;
+            }
+#endif
             if(isBlobOutput && canSetOutputPtr) {
                 blob = (int8_t *)outputPtr;
             } else {
@@ -372,7 +378,9 @@ static int8_t *ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int
                 }
                 MNNMemoryFreeAlign(blob);
                 blob = newBlob;
-            } else if ((result->originBits == 2 || result->originBits == 3) && forceQuant) {
+            }
+#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
+            else if ((result->originBits == 2 || result->originBits == 3) && forceQuant) {
                 // Keep blob as one byte per weight; conv executor will pack to w2/w3 layout.
                 if (result->originBits == 2) {
                     result->canUseInt2 = true;
@@ -380,6 +388,7 @@ static int8_t *ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int
                     result->canUseInt3 = true;
                 }
             }
+#endif
         }
     } while (0);
 

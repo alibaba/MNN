@@ -60,19 +60,23 @@ ErrorCode SoftmaxExecution::onResize(const std::vector<Tensor*>& inputs, const s
     auto shape = input->shape();
     int dims = shape.size();
     
-    if (mAxis < 0) {
-        mAxis = dims + mAxis;
+    int axis = mAxis;
+    if (axis < 0) {
+        axis += dims;
     }
-    
+    if (axis < 0 || axis >= dims) {
+        return INVALID_VALUE;
+    }
+
     mOuterCount = 1;
-    for (int i = 0; i < mAxis; i++) {
+    for (int i = 0; i < axis; i++) {
         mOuterCount *= shape[i];
     }
-    
-    mDepth = shape[mAxis];
-    
+
+    mDepth = shape[axis];
+
     mInnerCount = 1;
-    for (int i = mAxis + 1; i < dims; i++) {
+    for (int i = axis + 1; i < dims; i++) {
         mInnerCount *= shape[i];
     }
     

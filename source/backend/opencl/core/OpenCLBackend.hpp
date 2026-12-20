@@ -13,6 +13,7 @@
 #include "MNN_generated.h"
 #include <MNN/ErrorCode.hpp>
 
+#include <atomic>
 #include <list>
 #include <mutex>
 #include <set>
@@ -72,7 +73,8 @@ public:
     void onBackendRelease(OpenCLBackend* backend) const;
     void convertToDevice(const Tensor* srcTensor, const Tensor* dstTensor, MNN_DATA_FORMAT data_format, int precision,
                          int backend_memtype, bool svmFlag = false, int memtype = MNN_FORWARD_CPU) const;
-    void convertFromDevice(const Tensor* srcTensor, const Tensor* dstTensor, MNN_DATA_FORMAT data_format, int precision,
+    void markExecutionFailed(const char* info) const;
+    bool convertFromDevice(const Tensor* srcTensor, const Tensor* dstTensor, MNN_DATA_FORMAT data_format, int precision,
                            int backend_memtype, bool svmFlag = false, int memtype = MNN_FORWARD_CPU) const;
     void copyBetweenDevice(const Tensor* srcTensor, const Tensor* dstTensor, int precision, int backend_memtype) const;
 
@@ -87,6 +89,8 @@ private:
     BackendConfig::MemoryMode mMemory;
     bool mCLRuntimeError = false;
     mutable float mLastGpuTimeMs = -1.0f;
+    // Scoped like pExecutionStatus so backends sharing this Runtime agree on clearing a late error mark.
+    mutable std::atomic<bool> mResetStatusOnNextExecute{true};
     mutable std::set<OpenCLBackend*> mBackends;
     mutable std::mutex mBackendMutex;
 
@@ -102,6 +106,7 @@ public:
 
     OpenCLRuntime *getOpenCLRuntime();
     virtual Backend::MemObj* onAcquire(const Tensor *nativeTensor, StorageType storageType) override;
+    bool onCanShareBuffer(const Tensor* source, const Tensor* view) const override;
     virtual bool onClearBuffer() override;
 
     virtual Execution *onCreate(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs,
@@ -145,6 +150,10 @@ public:
         return mPrecision;
     }
 
+    GpuMemObject getMemoryType() const {
+        return mMemType;
+    }
+
     BackendConfig::MemoryMode getMemory() const {
         return mMemory;
     }
@@ -155,22 +164,29 @@ public:
     cl_channel_type fpType();
     int fpBytes();
     
-    void clearRecord() const;
     void enqeueRecord() const;
     void releaseRecord();
     bool isUseRecordQueue(){
         return mUseRecordQueue;
     }
+    void onFallback() override {
+        // Cached and cloned CPU executions can bypass our onCreate fallback checks.
+        requirePerOpRecording();
+    }
+    void requirePerOpRecording() {
+        mDivideOpRecord = true;
+    }
     CLTuneLevel getCLTuneLevel() {
         return mTuneLevel;
     }
-    void addRecord(cl_recording_qcom &record, std::vector<RecordUpdateInfo *>updateInfo);
+    void addRecord(cl_recording_qcom record, const std::vector<RecordUpdateInfo*>& updateInfo);
     void recordKernel2d(const std::shared_ptr<KernelWrap> &kernel, const std::vector<uint32_t> &gws, const std::vector<uint32_t> &lws, RecordUpdateInfo *updateInfo = nullptr);
     void recordKernel3d(const std::shared_ptr<KernelWrap> &kernel, const std::vector<uint32_t> &gws, const std::vector<uint32_t> &lws, RecordUpdateInfo *updateInfo = nullptr);
     void startRecord(cl_recording_qcom &recording);
     void endRecord(cl_recording_qcom &recording, bool flag = false);
 
     bool isCreateError() const;
+    void markExecutionFailed(const char* info) const;
     virtual void* onMapTensor(Tensor::MapType mtype, Tensor::DimensionType dtype, const Tensor* srcTensor) override;
     virtual bool onUnmapTensor(Tensor::MapType mtype, Tensor::DimensionType dtype, const Tensor* dstTensor, void* mapPtr) override;
     virtual const Runtime* getRuntime() override;
@@ -184,6 +200,10 @@ private:
 
     bool _allocHostBuffer(int length, const Tensor* srcTensor) const;
     void setGpuMode(const int cl_mode_num);
+    void _recordCLError(cl_int res, const char* info) const;
+    void _recordCLErrorStrict(cl_int res, const char* info) const;
+    void _resetTransientStatusIfNeeded() const;
+    bool _drainDispatchError() const;
 
     const CLRuntime* mCLRuntime;
 
@@ -203,18 +223,32 @@ private:
     BackendConfig::PrecisionMode mPrecision;
     BackendConfig::MemoryMode mMemory;
     bool mIsCreateError{false};
-    mutable std::vector<RecordInfo> mRecordings;
+    std::vector<RecordInfo> mRecordings;
     bool mUseRecordQueue = false;
     bool mDivideOpRecord = false;
     uint32_t mRecordNums = 0;
     uint32_t mUseRecordableQueueSize;
     friend class setRecordClose;
-private:
 
-    void* svmPtr = nullptr;
-    std::pair<int, void *> mMapMem;
-    bool mUseSvm = false;
+private:
+    // Device tensors whose last upload failed or was skipped; execute is refused until the
+    // caller re-uploads them, so a later round can never "succeed" over stale inputs.
+    mutable std::set<const Tensor*> mUploadPending;
+
+    // Pool of map buffers. A buffer is only recycled after its holder unmapped it; while a
+    // mapping is outstanding a new map allocates its own buffer, so concurrent holders never
+    // share (or free) each other's memory. pendingRelease defers freeing an in-use buffer
+    // whose owner (onClearBuffer) went away, until the holder unmaps it.
+    struct MapBuffer {
+        void* ptr = nullptr;
+        int size = 0;
+        bool svm = false;
+        bool inUse = false;
+        bool pendingRelease = false;
+    };
+    std::vector<MapBuffer> mMapBuffers;
     void* allocMapTensorMemory(int length, bool svmFlag = false, cl_device_svm_capabilities svm_cap_ = 0);
+    void freeMapBuffer(MapBuffer& mb);
     int mGpuMode;
     GpuMemObject mMemType = AUTO;
     CLTuneLevel mTuneLevel = Wide;

@@ -1,93 +1,28 @@
 ---
 name: add-new-op
-description: 为 MNN 框架新增算子。包含 Schema 定义、形状计算、几何计算、后端实现、单元测试的完整 TDD 流程。分 5 步执行，每步有独立测试标准。
+description: 在 MNN 新增或扩展算子，决定是否需要新 OpType、Geometry 分解或后端实现，完成注册、数值验证和多后端回归。
 ---
 
-# MNN 新增算子 SKILL
+# 新增或扩展算子
 
-> **触发条件**：当用户请求为 MNN 添加/实现一个新的算子时触发。常见表述包括："添加xxx算子"、"实现xxx op"、"支持xxx操作"等。
+先用一组输入、独立参考输出和边界条件定义语义。查现有算子、`CoreFunctions` 和共享 kernel。已有模式扩展放回原算子，单个辅助函数留在实现文件。独立新 `OpType` 按通用语义设计，各后端分别实现，避免绑定特定模型。
 
-## 概述
+## 实现顺序
 
-本 SKILL 指导 AI Agent 为 MNN 框架新增算子支持。采用 **TDD（测试驱动）模式**，每一步都有明确的测试标准。
+完成当前步骤的验证再继续。扩展已有算子只走受影响的步骤。
 
-### 核心原则
+| 步骤 | 要改什么 | 通过条件 |
+|---|---|---|
+| [1 定义 Schema](step1-schema.md) | 确需新语义时，在 `schema/default/MNN.fbs` 沿用同类编号区间，按需补参数与表达式 API | `flatc` 通过，生成物与构建实际使用的定义一致，旧模型可读 |
+| [2 推导形状](step2-shape.md) | 默认推导不适用时实现 `source/shape/Shape*.cpp` | 运行 `tools/script/register.py`，核对注册、编译与维度 |
+| [3 实现计算](step3-compute.md) | 普通算子可组合时优先后端无关的 Geometry，无法拆解或收益明确时实现 CPU 等原生路径 | 重新注册编译，检查实际执行后端、算子数和回退 |
+| [4 验证](step4-test.md) | 先查 `test/op/` 同类文件和注册名，复用建图与断言 | 在构建目录运行 `./run_test.out op/MyOp`，核实运行数、形状、边界和数值 |
+| [5 后端优化](step5-optimize.md) | 按需求扩展 Metal、OpenCL、Vulkan、CUDA 等 | 对照参考结果，真实模型验证命中和未命中路径，固定设备和输入分测 prefill、decode |
 
-**优先级顺序**：几何计算 > 后端实现
+## 算子改动自查
 
-- **几何计算**：如果新算子可以通过已有算子的拆解、组合实现，优先用几何计算，不需要为每个后端单独实现
-- **后端实现**：如果算子无法拆解，或性能敏感需要原生实现，则添加后端实现
-
-### 注意事项
-
-> **严禁访问以下目录**：`schema/private/` 和 `source/internal/`，包含内部私有代码，**不得读取、修改或引用**。
-
-> **名字必须等于真实物理量**：新增或修改任何后端算子 / kernel 代码时，变量、字段、宏名指代的必须是代码里真正装的那个量——`blockSize` 是"块内元素数"还是"每行块数"、`step` 是元素数还是字节数、shape 门禁的自变量是通道数还是 tile 数。名字骗人不会报错（编译、对拍、单测都过），但后续基于它写的阈值、门控、分档会一起错。写完对着实际索引 / 指针算术复核一遍，不符就改名。
-
----
-
-## 核心文件清单
-
-| 目录/文件 | 作用 | 何时修改 |
-|----------|------|---------|
-| `schema/default/MNN.fbs` | 算子类型和参数定义（开源版） | **每个新算子都需要**；内部仓库实际生成走 `schema/private/`，计划开源发布的算子**两份都要改**，详见 `step1-schema.md` §1.5 |
-| `schema/default/CaffeOps.fbs` | Caffe 框架算子参数 | 有参数时 |
-| `schema/default/TensorflowOp.fbs` | TF 框架算子参数 | 有参数时 |
-| `source/shape/Shape*.cpp` | 形状（维度）计算 | 输出形状与输入不同时 |
-| `source/geometry/Geometry*.cpp` | 几何计算（算子拆解） | 优先实现 |
-| `source/backend/cpu/CPU*.cpp/.hpp` | CPU 后端实现 | 无法几何拆解时 |
-| `source/backend/metal/Metal*.cpp/.hpp/.metal` | Metal 后端实现 | 扩展到 Metal |
-| `source/backend/opencl/execution/*.cpp/.h/.cl` | OpenCL 后端实现 | 扩展到 OpenCL |
-| `source/backend/vulkan/image/execution/Vulkan*.cpp/.hpp` | Vulkan 后端实现 | 扩展到 Vulkan |
-| `source/backend/cuda/execution/*.cu/.cuh` | CUDA 后端实现 | 扩展到 CUDA |
-| `include/MNN/expr/ExprCreator.hpp` | 表达式 API 函数 | 需要用户可调用时 |
-| `test/op/*Test.cpp` | 单元测试 | **每个新算子都需要** |
-| `tools/script/register.py` | 注册脚本 | 添加 shape/geometry/backend 后运行 |
-
----
-
-## 分步流程总览
-
-```
-┌──────────────────────────────────────────────────────────┐
-│  步骤 1: Schema 定义 (step1-schema.md)                    │
-│  输入: 算子名称、语义、输入输出定义                          │
-│  输出: MNN.fbs 中的 OpType + 可选的参数 table              │
-│  测试: flatc 编译通过                                      │
-├──────────────────────────────────────────────────────────┤
-│  步骤 2: 形状计算 (step2-shape.md)                        │
-│  输入: 算子的输入输出维度关系                                │
-│  输出: source/shape/Shape*.cpp                             │
-│  测试: register.py 运行成功 + cmake 编译通过               │
-├──────────────────────────────────────────────────────────┤
-│  步骤 3: 几何计算或 CPU 实现 (step3-compute.md)            │
-│  输入: 算子的计算逻辑                                      │
-│  输出: Geometry*.cpp 或 CPU*.cpp                           │
-│  测试: register.py + 编译通过                              │
-├──────────────────────────────────────────────────────────┤
-│  步骤 4: 单元测试 (step4-test.md)                         │
-│  输入: 算子的预期行为                                      │
-│  输出: test/op/*Test.cpp                                  │
-│  测试: ./run_test.out op/MyOp 全部通过                     │
-├──────────────────────────────────────────────────────────┤
-│  步骤 5: 扩展后端与优化 (step5-optimize.md)                │
-│  输入: 步骤 4 通过                                        │
-│  输出: Metal/OpenCL/Vulkan/CUDA 实现                      │
-│  测试: 各后端单元测试通过                                   │
-└──────────────────────────────────────────────────────────┘
-```
-
-### 步骤选择指南
-
-| 情况 | 需要执行的步骤 |
-|------|--------------|
-| 输出形状与输入完全一致，可几何拆解 | 1 → 3(几何) → 4 |
-| 输出形状与输入不同，可几何拆解 | 1 → 2 → 3(几何) → 4 |
-| 输出形状与输入不同，需要后端实现 | 1 → 2 → 3(CPU) → 4 → 5 |
-| 输出形状与输入完全一致，需要后端实现 | 1 → 3(CPU) → 4 → 5 |
-
----
-
-## 开始执行
-
-**现在请打开 `skills/add-new-op/step1-schema.md`，开始步骤 1。**
+- **分层。** 静态融合优先复用 Converter，融合算子由目标后端直接实现。Geometry 不引入后端私有头或宏，不按后端决定是否拆融合图。避免为单个模型改 `Schedule`、`Pipeline` 或 `Session`。`StaticModule` 筛选克隆候选，后端 `onClone` 判断能力。
+- **语义。** Indexer 选 token，Attention 消费索引。用显式参数区分算法，输入数只做校验或读取可选项。公共配置统一解析，字段用驼峰命名，核实字节、元素、块数和步长单位。保留已发布行为，清理开发阶段的旧分支、注册和别名。
+- **生命周期。** 静态约束放在 shape 或 resize，考虑静态图跳过推导。执行时只查动态状态。先复现固定形状复用命令读旧参数，再考虑禁用缓存。临时数组移出循环，按线程复用。临时自有 Tensor 用 `unique_ptr`，借用指针不接管。申请缓冲后失败，先 `onReleaseBuffer` 再析构对象。向上传递错误码，日志只补上层拿不到的信息。
+- **派发。** NEON 等放架构层，经函数表分派。声明、实现、注册、内嵌数据和指针赋值使用一致的编译条件，验证开关两种构建。Arm82/BF16 继承 FP32 表时将缺少低精度实现的指针清空。共用结构和汇编声明归入现有公共头。
+- **提交。** 遵守 [仓库规范](../../AGENTS.md)，包括着色器分支的大括号和新文件头。涉及 iOS 源文件、目标、编译选项或依赖时做 [podspec 检查](../test-ci/SKILL.md#ios-podspec)，同步清单。为性能增加专用路径时说明速度和[包大小](../binary-size/SKILL.md)。

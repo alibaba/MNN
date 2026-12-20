@@ -65,7 +65,7 @@ __kernel void gemm_conv(GLOBAL_SIZE_DIM2
         ScaleOffset.s1, ScaleOffset.s3, ScaleOffset.s5, ScaleOffset.s7);
         FLOAT4 in = RI_F(input, SAMPLER, (int2)(k, pos.y));
 #if QUANT_BIT == 8
-        FLOAT16 weights = CONVERT_FLOAT16(vload16(0, weight + weight_offset + k * weight_oc_offset)) * scale + offset;
+        FLOAT16 weights = CONVERT_FLOAT16(CONVERT_COMPUTE_FLOAT16(vload16(0, weight + weight_offset + k * weight_oc_offset)) * scale + offset);
 #else
         uchar8 charWeightsInt4 = vload8(0, weight + weight_offset + k * weight_oc_offset);
         char16 charWeights = 0;
@@ -85,7 +85,7 @@ __kernel void gemm_conv(GLOBAL_SIZE_DIM2
         charWeights.sd = (charWeightsInt4.s6 & 15);
         charWeights.se = (charWeightsInt4.s7 >> 4);
         charWeights.sf = (charWeightsInt4.s7 & 15);
-        FLOAT16 weights = CONVERT_FLOAT16(charWeights) * scale + offset;
+        FLOAT16 weights = CONVERT_FLOAT16(CONVERT_COMPUTE_FLOAT16(charWeights) * scale + offset);
 #endif
         PADZEROSVEC(k, srcChannel, weights.s0123, weights.s4567, weights.s89ab, weights.scdef);
         
@@ -125,7 +125,6 @@ __kernel void gemm_conv_b2(GLOBAL_SIZE_DIM2
 ) {
     int2 pos = (int2)(get_global_id(0), get_global_id(1)); //cout/4, b
     UNIFORM_BOUNDRY_CHECK(pos.x, pos.y);
-    int pos_x = pos.x << 2;
     int pos_y = pos.y << 1;
 
     FLOAT4 bias0 = RI_F(bias, SAMPLER, (int2)(pos.x, 0));
@@ -153,7 +152,7 @@ __kernel void gemm_conv_b2(GLOBAL_SIZE_DIM2
         FLOAT4 in0 = RI_F(input, SAMPLER, (int2)(k, pos_y));
         FLOAT4 in1 = RI_F(input, SAMPLER, (int2)(k, pos_y + 1));
 #if QUANT_BIT == 8
-        FLOAT16 weights = CONVERT_FLOAT16(vload16(0, weight + weight_offset + k * weight_oc_offset)) * scale + offset;
+        FLOAT16 weights = CONVERT_FLOAT16(CONVERT_COMPUTE_FLOAT16(vload16(0, weight + weight_offset + k * weight_oc_offset)) * scale + offset);
 #else
         uchar8 charWeightsInt4 = vload8(0, weight + weight_offset + k * weight_oc_offset);
         char16 charWeights = 0;
@@ -173,7 +172,7 @@ __kernel void gemm_conv_b2(GLOBAL_SIZE_DIM2
         charWeights.sd = (charWeightsInt4.s6 & 15);
         charWeights.se = (charWeightsInt4.s7 >> 4);
         charWeights.sf = (charWeightsInt4.s7 & 15);
-        FLOAT16 weights = CONVERT_FLOAT16(charWeights) * scale + offset;
+        FLOAT16 weights = CONVERT_FLOAT16(CONVERT_COMPUTE_FLOAT16(charWeights) * scale + offset);
 #endif
         PADZEROSVEC(k, srcChannel, weights.s0123, weights.s4567, weights.s89ab, weights.scdef);
         

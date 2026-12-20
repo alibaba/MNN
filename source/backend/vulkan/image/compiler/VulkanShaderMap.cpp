@@ -3,6 +3,12 @@
 #include "AllShader.h"
 namespace MNN {
 void VulkanShaderMap::init() {
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+mMaps.insert(std::make_pair("glsl_binaryImage_FUSED_PROJ_comp", std::make_pair(glsl_binaryImage_FUSED_PROJ_comp,glsl_binaryImage_FUSED_PROJ_comp_len)));
+#endif
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+mMaps.insert(std::make_pair("glsl_hyper_connection_comp", std::make_pair(glsl_hyper_connection_comp,glsl_hyper_connection_comp_len)));
+#endif
 mMaps.insert(std::make_pair("glsl_dwweightcopy_comp", std::make_pair(glsl_dwweightcopy_comp,glsl_dwweightcopy_comp_len)));
 mMaps.insert(std::make_pair("glsl_deconvCol2Im_comp", std::make_pair(glsl_deconvCol2Im_comp,glsl_deconvCol2Im_comp_len)));
 mMaps.insert(std::make_pair("glsl_softmaxImage_comp", std::make_pair(glsl_softmaxImage_comp,glsl_softmaxImage_comp_len)));
@@ -165,5 +171,7 @@ mMaps.insert(std::make_pair("glsl_convolution1x1_w4_RELU6_FP32_comp", std::make_
 mMaps.insert(std::make_pair("glsl_convolution1x1_w4_FP16_comp", std::make_pair(glsl_convolution1x1_w4_FP16_comp,glsl_convolution1x1_w4_FP16_comp_len)));
 mMaps.insert(std::make_pair("glsl_convolution1x1_w4_RELU_FP16_comp", std::make_pair(glsl_convolution1x1_w4_RELU_FP16_comp,glsl_convolution1x1_w4_RELU_FP16_comp_len)));
 mMaps.insert(std::make_pair("glsl_convolution1x1_w4_RELU6_FP16_comp", std::make_pair(glsl_convolution1x1_w4_RELU6_FP16_comp,glsl_convolution1x1_w4_RELU6_FP16_comp_len)));
+mMaps.insert(std::make_pair("glsl_softmaxHeight_NHWC_comp",
+                            std::make_pair(glsl_softmaxHeight_NHWC_comp, glsl_softmaxHeight_NHWC_comp_len)));
 }
 }

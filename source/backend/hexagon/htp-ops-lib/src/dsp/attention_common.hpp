@@ -2,6 +2,11 @@ static inline size_t attn_align_128(size_t offset) {
   return (offset + 127) & ~((size_t)127);
 }
 
+// HMX fp16 tile size: the mxmem operand fetches assume tile-aligned VTCM buffers.
+static inline size_t attn_align_2048(size_t offset) {
+  return (offset + 2047) & ~((size_t)2047);
+}
+
 static inline void sync_attention_matmul_lock_acquire() {
   hmx_unit_acquire();
 }
@@ -56,23 +61,34 @@ static inline dma_desc_1d_t* attn_prepare_weight_dma_descs(dma_desc_1d_t* curren
     weight_descs[weight_desc_count].cache_alloc = DMA_DESC_CACHEALLOC_READONLY;
     ++weight_desc_count;
   } else {
-    int weight_dma_count = oy_end - oy_start;
+    // One roi_height=1 descriptor per (k_tile block, oy): the kp*1024-element row pitch overflows
+    // the uint16 dst_stride at kp>=32, so the row offset goes in the full-width dst pointer instead.
     for (int k_tile_base = 0; k_tile_base < kp; k_tile_base += ATTN_HMX_KV_BLOCK_TILES) {
       int tiles = kp - k_tile_base;
       if (tiles > ATTN_HMX_KV_BLOCK_TILES) tiles = ATTN_HMX_KV_BLOCK_TILES;
-      const __fp16* weightSrc = (const __fp16*)b + attn_hmx_v_tile_index(oy_start, k_tile_base, kv_head, n_kv_heads, v_ocP) * 1024;
-      current_descs = attn_prepare_chained_dma_desc_2d(current_descs, &weight_descs[weight_desc_count], weightSrc,
-                                                       vtcm_weight_buf + k_tile_base * 1024,
-                                                       (uint32_t)(tiles * 1024 * sizeof(int16_t)), weight_dma_count,
-                                                       ATTN_HMX_KV_BLOCK_TILES * 1024 * 2, 1024 * kp * 2);
-      ++weight_desc_count;
+      for (int oy = oy_start; oy < oy_end; ++oy) {
+        if (weight_desc_count >= ATTN_HMX_MAX_WEIGHT_DESCS) {
+          FARF(ERROR, "attn v-weight descs overflow: kp=%d oy=%d..%d", kp, oy_start, oy_end);
+          return current_descs;
+        }
+        const __fp16* weightSrc = (const __fp16*)b + attn_hmx_v_tile_index(oy, k_tile_base, kv_head, n_kv_heads, v_ocP) * 1024;
+        current_descs = attn_prepare_chained_dma_desc_2d(current_descs, &weight_descs[weight_desc_count], weightSrc,
+                                                         vtcm_weight_buf + (size_t)(oy - oy_start) * kp * 1024 + k_tile_base * 1024,
+                                                         (uint32_t)(tiles * 1024 * sizeof(int16_t)), 1, 0, 0);
+        ++weight_desc_count;
+      }
     }
   }
   return current_descs;
 }
 
-static void attn_transform_activation_hmx(__fp16* dst, const __fp16* src_raw, int valid_xi, int pair_packs, int kp) {
-  int raw_row_stride = pair_packs * 64;
+// Transform `valid_xi` activation rows into HMX tile layout. `src_row_stride` is in __fp16 elements, so
+// the source can be either the DMA raw staging (stride pair_packs*64) or the activation buffer itself
+// (stride N_padded / head_dim) -- the latter lets a VTCM-resident activation skip the DMA and the raw
+// staging round trip entirely. Rows are read 128B at a time; `src_aligned` selects aligned loads, which
+// hold when both the base and the row stride are 128B multiples.
+static void attn_transform_activation_hmx_strided(__fp16 *dst, const __fp16 *src, int src_row_stride, int valid_xi,
+                                                  int pair_packs, int kp, int src_aligned) {
   for (int pair_idx = 0; pair_idx < pair_packs; ++pair_idx) {
     uint8_t* dst_addr_k0 = (uint8_t*)(dst + (pair_idx * 2 + 0) * 32 * 32);
     uint8_t* dst_addr_k1 = (uint8_t*)(dst + (pair_idx * 2 + 1) * 32 * 32);
@@ -81,10 +97,10 @@ static void attn_transform_activation_hmx(__fp16* dst, const __fp16* src_raw, in
 
     int i = 0;
     for (; i <= valid_xi - 2; i += 2) {
-      const uint8_t* src_addr_0 = (const uint8_t*)(src_raw + (size_t)i * raw_row_stride + src_col_offset);
-      const uint8_t* src_addr_1 = (const uint8_t*)(src_raw + (size_t)(i + 1) * raw_row_stride + src_col_offset);
-      HVX_Vector v0 = vmem(src_addr_0);
-      HVX_Vector v1 = vmem(src_addr_1);
+      const uint8_t *src_addr_0  = (const uint8_t *) (src + (size_t) i * src_row_stride + src_col_offset);
+      const uint8_t *src_addr_1  = (const uint8_t *) (src + (size_t) (i + 1) * src_row_stride + src_col_offset);
+      HVX_Vector     v0          = src_aligned ? vmem(src_addr_0) : vmemu(src_addr_0);
+      HVX_Vector     v1          = src_aligned ? vmem(src_addr_1) : vmemu(src_addr_1);
       HVX_VectorPair vp = Q6_W_vdeal_VVR(v1, v0, 64);
       vmem(dst_addr_k0 + i * 64) = Q6_Vh_vshuff_Vh(Q6_V_lo_W(vp));
       if (has_k1) {
@@ -92,8 +108,8 @@ static void attn_transform_activation_hmx(__fp16* dst, const __fp16* src_raw, in
       }
     }
     if (i < valid_xi) {
-      const uint8_t* src_addr_0 = (const uint8_t*)(src_raw + (size_t)i * raw_row_stride + src_col_offset);
-      HVX_Vector v0 = vmem(src_addr_0);
+      const uint8_t *src_addr_0  = (const uint8_t *) (src + (size_t) i * src_row_stride + src_col_offset);
+      HVX_Vector     v0          = src_aligned ? vmem(src_addr_0) : vmemu(src_addr_0);
       HVX_Vector v1 = Q6_V_vzero();
       HVX_VectorPair vp = Q6_W_vdeal_VVR(v1, v0, 64);
       vmem(dst_addr_k0 + i * 64) = Q6_Vh_vshuff_Vh(Q6_V_lo_W(vp));
@@ -103,6 +119,11 @@ static void attn_transform_activation_hmx(__fp16* dst, const __fp16* src_raw, in
       i += 2;
     }
   }
+}
+
+static void attn_transform_activation_hmx(__fp16 *dst, const __fp16 *src_raw, int valid_xi, int pair_packs, int kp) {
+  // The raw staging is 128B-aligned by construction and its row stride is pair_packs*64 __fp16.
+  attn_transform_activation_hmx_strided(dst, src_raw, pair_packs * 64, valid_xi, pair_packs, kp, 1);
 }
 
 static inline void attn_store_output_packed_fp16(uint8_t* c, __fp16* vtcm_output, int oy_start, int oy_end, int ox, int M,
@@ -286,17 +307,17 @@ static inline void attn_store_output_linear_fp16(uint8_t *c, __fp16 *vtcm_output
 
 static inline void run_locked_attn_hmx_matmul(uint8_t* c, const uint8_t* a, const uint8_t* b, int M, int K, int N, int max_K,
                                               int a_stride, int outputLayoutType, float outputScale, int weightLayoutType,
-                                              int kv_head, int n_kv_heads) {
+                                              int kv_head, int n_kv_heads, uint8_t* vtcm_base) {
   run_locked_attn_hmx_matmul_ex(c, a, b, M, K, N, max_K, a_stride, outputLayoutType, outputScale, weightLayoutType, kv_head,
-                                n_kv_heads, 0, 0);
+                                n_kv_heads, 0, 0, vtcm_base);
 }
 
 static inline void run_locked_attn_hmx_matmul_ex(uint8_t* c, const uint8_t* a, const uint8_t* b, int M, int K, int N,
                                                  int max_K, int a_stride, int outputLayoutType, float outputScale,
                                                  int weightLayoutType, int kv_head, int n_kv_heads, int output_stride,
-                                                 int output_row_offset) {
+                                                 int output_row_offset, uint8_t* vtcm_base) {
   queued_attn_hmx_matmul(c, a, b, M, K, N, max_K, a_stride, outputLayoutType, outputScale, weightLayoutType,
-                         kv_head, n_kv_heads, output_stride, output_row_offset);
+                         kv_head, n_kv_heads, output_stride, output_row_offset, vtcm_base);
 }
 
 static inline void run_locked_attn_hmx_matmul_pages_qk(const SyncAttentionTaskState* state, float* scores,

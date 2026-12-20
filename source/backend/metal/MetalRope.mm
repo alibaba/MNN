@@ -2,17 +2,8 @@
 //  MetalRope.mm
 //  MNN
 //
-//  Fused RoPE (Rotary Positional Embedding) kernel for Metal backend.
-//
-//  Inputs:  x, cos, sin
-//  Output:  same shape as x
-//
-//  For rotary dimension R (must be even), split x[..., 0:R] in half and
-//  leave x[..., R:D] unchanged.
-//  Then compute
-//    q0 = even * cos[i] - odd * sin[i]
-//    q1 = odd  * cos[i + ropeHalfD] + even * sin[i + ropeHalfD]
-//  and concatenate [q0, q1] along the last dimension.
+//  Fused RoPE kernel. Splits x[..., 0:R] in half and rotates each pair via
+//  (cos, sin); x[..., R:D] passes through unchanged.
 //
 
 #define MNN_UNUSED(x)
@@ -26,6 +17,7 @@
 #include "MNN_generated.h"
 #include <cstring>
 #include <vector>
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
@@ -33,20 +25,20 @@
 namespace MNN {
 
 static std::shared_ptr<MetalLayerNorm::Resource> makeRopeNormResource(Backend* backend, const LayerNorm* layerNorm) {
-    if (nullptr == layerNorm || nullptr == layerNorm->gamma()) {
+    if (nullptr == layerNorm) {
         return nullptr;
     }
-    int gammaSize = layerNorm->gamma()->size();
-    if (gammaSize <= 0) {
-        return nullptr;
-    }
+    int gammaSize = (nullptr == layerNorm->gamma()) ? 0 : layerNorm->gamma()->size();
     auto res = std::make_shared<MetalLayerNorm::Resource>();
     res->mGroup = layerNorm->group();
     res->mEps = layerNorm->epsilon();
     res->mAxisSize = layerNorm->axis() == nullptr ? 1 : layerNorm->axis()->size();
-    res->mHasGammaBeta = true;
     res->mRMSNorm = layerNorm->useRMSNorm();
     res->mGammaSize = gammaSize;
+    res->mHasGammaBeta = gammaSize > 0;
+    if (gammaSize <= 0) {
+        return res;
+    }
     res->mGammaBuffer.reset(Tensor::createDevice<uint8_t>({gammaSize * (int)sizeof(float)}));
     if (!backend->onAcquireBuffer(res->mGammaBuffer.get(), Backend::STATIC)) {
         MNN_ERROR("MetalRope: alloc q/k norm gamma buffer error.\n");
@@ -86,7 +78,7 @@ struct RopeParam {
 };
 
 // Metal kernel source. ftype is float / half selected by MNN_METAL_FLOAT16_STORAGE.
-static const char* gMetalRopeKernelSource = R"metal(
+static inline MNN_METAL_SHADER(gMetalRopeKernelSource, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -130,10 +122,10 @@ kernel void rope_kernel(
                         device ftype* qo                 [[ buffer(4) ]],
                         device ftype* ko                 [[ buffer(5) ]],
                         constant RopeParam& p           [[ buffer(6) ]],
-#ifdef Q_NORM
+#ifdef Q_GAMMA
                         const device float* qGamma      [[ buffer(7) ]],
 #endif
-#ifdef K_NORM
+#ifdef K_GAMMA
                         const device float* kGamma      [[ buffer(8) ]],
 #endif
 #ifdef USE_SG
@@ -178,25 +170,30 @@ kernel void rope_kernel(
     // the eps are one uniform choice per simdgroup rather than a per-lane branch.
     const device float* gamma = nullptr;
     float eps = 0.0f;
+    bool hasNorm = false;
 #ifdef Q_NORM
     if (isQ) {
-        gamma = qGamma;
+        hasNorm = true;
         eps = p.qEps;
+#ifdef Q_GAMMA
+        gamma = qGamma;
+#endif
     }
 #endif
 #ifdef K_NORM
     if (!isQ) {
-        gamma = kGamma;
+        hasNorm = true;
         eps = p.kEps;
+#ifdef K_GAMMA
+        gamma = kGamma;
+#endif
     }
 #endif
 
 #ifdef X_CACHE_N
-    // The lane's slice of the head, loaded once. The rotate pass needs index i and
-    // i + ropeHalfD; the host only defines X_CACHE_N when both D and ropeHalfD are
-    // multiples of the simdgroup step, so both land in this lane's slice and every
-    // trip count below is a compile-time constant -- which is what keeps xv in
-    // registers instead of spilling to thread-local memory.
+    // The lane's slice of the head, loaded once. The host only defines X_CACHE_N when
+    // the rotate pair (i, i + ropeHalfD) lands in one lane's slice and every trip count
+    // is a compile-time constant, which is what keeps xv in registers.
     ftype xv[X_CACHE_N];
     for (int s = 0; s < X_CACHE_N; ++s) {
         xv[s] = loadC4(xTensor, gid.y, xBase, start + s * step, xSeq);
@@ -210,16 +207,18 @@ kernel void rope_kernel(
 #ifdef USE_SG
     square_sum = simd_sum(square_sum);
 #endif
-    float var = (nullptr == gamma) ? 1.0f : 1.0f / sqrt(square_sum / ROPE_D + eps);
+    float var = hasNorm ? 1.0f / sqrt(square_sum / ROPE_D + eps) : 1.0f;
 
     const int halfSlots = ROPE_HALF_D / 32;
     for (int s = 0; s < halfSlots; ++s) {
         int i = start + s * step;
         ftype evenVal = xv[s];
         ftype oddVal  = xv[s + halfSlots];
+        evenVal = evenVal * var;
+        oddVal  = oddVal * var;
         if (nullptr != gamma) {
-            evenVal = evenVal * var * gamma[i];
-            oddVal  = oddVal * var * gamma[i + ROPE_HALF_D];
+            evenVal = evenVal * gamma[i];
+            oddVal  = oddVal * gamma[i + ROPE_HALF_D];
         }
 
         int cosIndex = gid.y * (2 * ROPE_HALF_D) + i;
@@ -234,30 +233,60 @@ kernel void rope_kernel(
     for (int s = 2 * halfSlots; s < X_CACHE_N; ++s) {
         int i = start + s * step;
         ftype value = xv[s];
+        value = value * var;
         if (nullptr != gamma) {
-            value = value * var * gamma[i];
+            value = value * gamma[i];
+        }
+        yTensor[yBase + i] = value;
+    }
+#else
+#ifdef POST_NORM
+    for (int i = start; i < p.ropeHalfD; i += step) {
+        ftype evenVal = loadC4(xTensor, gid.y, xBase, i, xSeq);
+        ftype oddVal  = loadC4(xTensor, gid.y, xBase, i + p.ropeHalfD, xSeq);
+        int cosIndex = gid.y * (2 * p.ropeHalfD) + i;
+        ftype cEven = cos[cosIndex];
+        ftype cOdd  = cos[cosIndex + p.ropeHalfD];
+        ftype sEven = sin[cosIndex];
+        ftype sOdd  = sin[cosIndex + p.ropeHalfD];
+        yTensor[yBase + i] = evenVal * cEven - oddVal * sEven;
+        yTensor[yBase + i + p.ropeHalfD] = oddVal * cOdd + evenVal * sOdd;
+    }
+    for (int i = 2 * p.ropeHalfD + start; i < p.D; i += step) {
+        yTensor[yBase + i] = loadC4(xTensor, gid.y, xBase, i, xSeq);
+    }
+    float square_sum = 0.0f;
+    for (int i = start; i < p.D; i += step) {
+        float val = yTensor[yBase + i];
+        square_sum += val * val;
+    }
+    float var = hasNorm ? 1.0f / sqrt(square_sum / p.D + eps) : 1.0f;
+    for (int i = start; i < p.D; i += step) {
+        ftype value = yTensor[yBase + i] * var;
+        if (nullptr != gamma) {
+            value = value * gamma[i];
         }
         yTensor[yBase + i] = value;
     }
 #else
     float square_sum = 0.0f;
-    if (nullptr != gamma) {
-        for (int i = start; i < p.D; i += step) {
-            float val = loadC4(xTensor, gid.y, xBase, i, xSeq);
-            square_sum += val * val;
-        }
+    for (int i = start; i < p.D; i += step) {
+        float val = loadC4(xTensor, gid.y, xBase, i, xSeq);
+        square_sum += val * val;
     }
 #ifdef USE_SG
     square_sum = simd_sum(square_sum);
 #endif
-    float var = (nullptr == gamma) ? 1.0f : 1.0f / sqrt(square_sum / p.D + eps);
+    float var = hasNorm ? 1.0f / sqrt(square_sum / p.D + eps) : 1.0f;
 
     for (int i = start; i < p.ropeHalfD; i += step) {
         ftype evenVal = loadC4(xTensor, gid.y, xBase, i, xSeq);
         ftype oddVal  = loadC4(xTensor, gid.y, xBase, i + p.ropeHalfD, xSeq);
+        evenVal = evenVal * var;
+        oddVal  = oddVal * var;
         if (nullptr != gamma) {
-            evenVal = evenVal * var * gamma[i];
-            oddVal  = oddVal * var * gamma[i + p.ropeHalfD];
+            evenVal = evenVal * gamma[i];
+            oddVal  = oddVal * gamma[i + p.ropeHalfD];
         }
 
         int cosIndex = gid.y * (2 * p.ropeHalfD) + i;
@@ -271,32 +300,29 @@ kernel void rope_kernel(
     }
     for (int i = 2 * p.ropeHalfD + start; i < p.D; i += step) {
         ftype value = loadC4(xTensor, gid.y, xBase, i, xSeq);
+        value = value * var;
         if (nullptr != gamma) {
-            value = value * var * gamma[i];
+            value = value * gamma[i];
         }
         yTensor[yBase + i] = value;
     }
+#endif
 #endif
 }
 
 #ifdef ROPE_TILE
 static inline ftype4 ropeNormQuad(const threadgroup ftype4* row, int qi, float var,
                                   const device float4* gamma) {
-    ftype4 v = row[qi];
+    ftype4 v = row[qi] * (ftype4)var;
     if (nullptr != gamma) {
-        v = ftype4(float4(v) * var * gamma[qi]);
+        v = ftype4(float4(v) * gamma[qi]);
     }
     return v;
 }
 
-// Token-tiled variant of the kernel above. The C4 input keeps only 4 channels
-// (8 B in fp16) contiguous per token, so with one lane per channel-slice every
-// simd load degenerates into 32 separate 8 B transactions. Tokens *are* adjacent
-// within a plane, so phase 1 maps lanes to ROPE_TILE_T consecutive tokens -- one
-// 64 B run per plane group -- and stages the tile in threadgroup memory. Phase 2
-// switches back to one lane per output quad, both because the rotate needs the
-// (i, i + ropeHalfD) pair in one lane and because the output layout is dense
-// [token][head][dim], i.e. already coalesced that way.
+// Token-tiled variant: phase 1 maps lanes to ROPE_TILE_T consecutive tokens
+// and stages them in threadgroup memory; phase 2 goes back to one lane per
+// output quad so the rotate holds the (i, i + ropeHalfD) pair in one lane.
 kernel void rope_kernel_tile(
                         const device ftype* q           [[ buffer(0) ]],
                         const device ftype* k           [[ buffer(1) ]],
@@ -305,10 +331,10 @@ kernel void rope_kernel_tile(
                         device ftype* qo                [[ buffer(4) ]],
                         device ftype* ko                [[ buffer(5) ]],
                         constant RopeParam& p           [[ buffer(6) ]],
-#ifdef Q_NORM
+#ifdef Q_GAMMA
                         const device float* qGamma      [[ buffer(7) ]],
 #endif
-#ifdef K_NORM
+#ifdef K_GAMMA
                         const device float* kGamma      [[ buffer(8) ]],
 #endif
                         uint3 gid                       [[ threadgroup_position_in_grid ]],
@@ -329,9 +355,13 @@ kernel void rope_kernel_tile(
     int yHead = (int)actual_z * ROPE_PLANES;
     const device float4* gamma = nullptr;
     float eps = 0.0f;
+    bool hasNorm = false;
 #ifdef Q_NORM
-    gamma = (const device float4*)qGamma;
+    hasNorm = true;
     eps = p.qEps;
+#ifdef Q_GAMMA
+    gamma = (const device float4*)qGamma;
+#endif
 #endif
     if (actual_z >= (uint)p.numHead) {
         xTensor = (const device ftype4*)k;
@@ -341,9 +371,13 @@ kernel void rope_kernel_tile(
         yHead = ((int)actual_z - p.numHead) * ROPE_PLANES;
         gamma = nullptr;
         eps = 0.0f;
+        hasNorm = false;
 #ifdef K_NORM
-        gamma = (const device float4*)kGamma;
+        hasNorm = true;
         eps = p.kEps;
+#ifdef K_GAMMA
+        gamma = (const device float4*)kGamma;
+#endif
 #endif
     }
 
@@ -383,7 +417,7 @@ kernel void rope_kernel_tile(
             }
         }
         ss = simd_sum(ss);
-        float var = (nullptr == gamma) ? 1.0f : 1.0f / sqrt(ss / ROPE_D + eps);
+        float var = hasNorm ? 1.0f / sqrt(ss / ROPE_D + eps) : 1.0f;
         int yBase = tok * headStride + yHead;
         int cosBase = tok * (ROPE_HALF_D / 2);
         for (int c = 0; c < ROPE_QUADS_PER_LANE; ++c) {
@@ -455,33 +489,177 @@ kernel void rope_kernel(
     }
 }
 #endif
-)metal";
+
+kernel void rope_kernel_interleaved(
+                        const device ftype* q           [[ buffer(0) ]],
+                        const device ftype* k           [[ buffer(1) ]],
+                        const device ftype* cos         [[ buffer(2) ]],
+                        const device ftype* sin         [[ buffer(3) ]],
+                        device ftype* qo                [[ buffer(4) ]],
+                        device ftype* ko                [[ buffer(5) ]],
+                        constant RopeParam& p           [[ buffer(6) ]],
+#ifdef Q_GAMMA
+                        const device float* qGamma      [[ buffer(7) ]],
+#endif
+#ifdef K_GAMMA
+                        const device float* kGamma      [[ buffer(8) ]],
+#endif
+#ifdef USE_SG
+                        uint3 gid                      [[ threadgroup_position_in_grid]],
+                        uint tiisg                     [[ thread_index_in_simdgroup]],
+                        uint sgitg                     [[ simdgroup_index_in_threadgroup ]]
+#else
+                        uint3 gid                      [[ thread_position_in_grid]]
+#endif
+) {
+#ifdef USE_SG
+    uint actual_z = gid.z * 2 + sgitg;
+    if (gid.y >= (uint)p.outerSize || actual_z >= p.fullHead) {
+        return;
+    }
+    const int start = tiisg;
+    const int step  = 32;
+#else
+    uint actual_z = gid.z;
+    if (gid.x >= 1 || gid.y >= (uint)p.outerSize || actual_z >= p.fullHead) {
+        return;
+    }
+    const int start = 0;
+    const int step  = 1;
+#endif
+    bool isQ = true;
+    const device ftype* xTensor = q;
+    int xBase = actual_z * p.D;
+    int xSeq  = p.outerSize;
+    device ftype* yTensor = qo;
+    int yBase = gid.y * p.numHead * p.D + actual_z * p.D;
+    if (actual_z >= p.numHead) {
+        xTensor = k;
+        xBase   = (actual_z - p.numHead) * p.D;
+        yTensor = ko;
+        yBase   = gid.y * p.kvnumHead * p.D + (actual_z - p.numHead) * p.D;
+        isQ     = false;
+    }
+    const device float* gamma = nullptr;
+    float eps    = 0.0f;
+    bool hasNorm = false;
+#ifdef Q_NORM
+    if (isQ) {
+        eps     = p.qEps;
+        hasNorm = true;
+#ifdef Q_GAMMA
+        gamma = qGamma;
+#endif
+    }
+#endif
+#ifdef K_NORM
+    if (!isQ) {
+        eps     = p.kEps;
+        hasNorm = true;
+#ifdef K_GAMMA
+        gamma = kGamma;
+#endif
+    }
+#endif
+#ifdef POST_NORM
+    for (int i = start; i < p.ropeHalfD; i += step) {
+        const int ch = 2 * i;
+        ftype evenVal = loadC4(xTensor, gid.y, xBase, ch, xSeq);
+        ftype oddVal  = loadC4(xTensor, gid.y, xBase, ch + 1, xSeq);
+        const int trig = gid.y * (2 * p.ropeHalfD) + 2 * i;
+        ftype c = cos[trig];
+        ftype s = sin[trig];
+        yTensor[yBase + ch]     = evenVal * c - oddVal * s;
+        yTensor[yBase + ch + 1] = evenVal * s + oddVal * c;
+    }
+    for (int ch = 2 * p.ropeHalfD + start; ch < p.D; ch += step) {
+        yTensor[yBase + ch] = loadC4(xTensor, gid.y, xBase, ch, xSeq);
+    }
+#ifdef USE_SG
+    simdgroup_barrier(mem_flags::mem_device);
+#endif
+    float square_sum = 0.0f;
+    for (int i = start; i < p.D; i += step) {
+        float v = yTensor[yBase + i];
+        square_sum += v * v;
+    }
+#ifdef USE_SG
+    square_sum = simd_sum(square_sum);
+#endif
+    float var = hasNorm ? 1.0f / sqrt(square_sum / p.D + eps) : 1.0f;
+    for (int i = start; i < p.D; i += step) {
+        ftype value = yTensor[yBase + i] * var;
+        if (nullptr != gamma) {
+            value = value * gamma[i];
+        }
+        yTensor[yBase + i] = value;
+    }
+#else
+    float var = 1.0f;
+    if (hasNorm) {
+        float square_sum = 0.0f;
+        for (int i = start; i < p.D; i += step) {
+            float v = loadC4(xTensor, gid.y, xBase, i, xSeq);
+            square_sum += v * v;
+        }
+#ifdef USE_SG
+        square_sum = simd_sum(square_sum);
+#endif
+        var = 1.0f / sqrt(square_sum / p.D + eps);
+    }
+    for (int i = start; i < p.ropeHalfD; i += step) {
+        const int ch = 2 * i;
+        ftype evenVal = loadC4(xTensor, gid.y, xBase, ch, xSeq);
+        ftype oddVal  = loadC4(xTensor, gid.y, xBase, ch + 1, xSeq);
+        if (hasNorm) {
+            evenVal = evenVal * var;
+            oddVal  = oddVal * var;
+            if (nullptr != gamma) {
+                evenVal = evenVal * gamma[ch];
+                oddVal  = oddVal * gamma[ch + 1];
+            }
+        }
+        const int trig = gid.y * (2 * p.ropeHalfD) + 2 * i;
+        ftype c = cos[trig];
+        ftype s = sin[trig];
+        yTensor[yBase + ch]     = evenVal * c - oddVal * s;
+        yTensor[yBase + ch + 1] = evenVal * s + oddVal * c;
+    }
+    for (int ch = 2 * p.ropeHalfD + start; ch < p.D; ch += step) {
+        ftype value = loadC4(xTensor, gid.y, xBase, ch, xSeq);
+        if (hasNorm) {
+            value = value * var;
+            if (nullptr != gamma) {
+                value = value * gamma[ch];
+            }
+        }
+        yTensor[yBase + ch] = value;
+    }
+#endif
+}
+)metal");
 
 // Token-tiled RoPE geometry. Tokens are the contiguous axis of the C4 input, so
-// ROPE_TILE_T tokens x 4 channels is one ROPE_TILE_T * 8 B run in fp16; 2
-// simdgroups keeps the 64-thread threadgroup of the scalar path. 8 tokens (one
-// 64 B run) measures best -- 16 is neutral and 32 loses to the occupancy cost of
-// its 16 KB of staging, so what pays is cutting the request *count*, not widening
-// the run.
+// ROPE_TILE_T tokens x 4 channels is one ROPE_TILE_T * 8 B run in fp16, a cache line at
+// 8 tokens; 2 simdgroups keeps the 64-thread threadgroup of the scalar path.
 static constexpr int kRopeTileTDefault = 8;
 static constexpr int kRopeTileNsg = 2;
-// Below this the kernel is launch-bound and the two arms tie, so decode and tiny
-// prefill stay on the scalar path. Above it the tile wins throughout, and wins
-// most while the input is still cache-resident: what it removes is L1/L2 request
-// count -- one per lane in the scalar path, since C4 keeps only 4 channels
-// contiguous -- not DRAM bytes, which both arms move identically.
+// Below this threshold the tile has nothing to amortize (launch-bound), so
+// decode and tiny prefill stay on the scalar path.
 static constexpr int kRopeTileMinSeq = 64;
 
 class MetalRopeExecution : public MetalExecution {
 public:
     explicit MetalRopeExecution(Backend *backend, int ropeCutHeadDim, std::shared_ptr<MetalLayerNorm::Resource> qNorm,
                                 std::shared_ptr<MetalLayerNorm::Resource> kNorm, int numHead, int kvNumHead,
-                                int headDim)
+                                int headDim, bool interleaved, bool normAfter)
         : MetalExecution(backend),
           mRopeCutHeadDim(ropeCutHeadDim),
           mNumHead(numHead),
           mKvNumHead(kvNumHead),
           mHeadDim(headDim),
+          mInterleaved(interleaved),
+          mNormAfter(normAfter),
           mQNorm(qNorm),
           mKNorm(kNorm) {
         auto mtbn = static_cast<MetalBackend *>(backend);
@@ -498,17 +676,46 @@ public:
         if (mQNorm) {
             macros[@"Q_NORM"] = @"1";
             keys.emplace_back("q_norm");
+            if (mQNorm->mGammaBuffer) {
+                macros[@"Q_GAMMA"] = @"1";
+                keys.emplace_back("q_gamma");
+            }
         }
         if (mKNorm) {
             macros[@"K_NORM"] = @"1";
             keys.emplace_back("k_norm");
+            if (mKNorm->mGammaBuffer) {
+                macros[@"K_GAMMA"] = @"1";
+                keys.emplace_back("k_gamma");
+            }
         }
-        if ((mQNorm || mKNorm) && rt->supportSimdGroupReduce()) {
+        if (mNormAfter) {
+            macros[@"POST_NORM"] = @"1";
+            keys.emplace_back("post");
+        }
+        bool sgEligible = (mQNorm || mKNorm) && rt->supportSimdGroupReduce() && (!mNormAfter || mInterleaved);
+        if (sgEligible) {
             macros[@"USE_SG"] = @"1";
             keys.emplace_back("sg");
             mUseSG = true;
         } else {
             mUseSG = false;
+        }
+        if (mInterleaved) {
+            option.preprocessorMacros = macros;
+            keys.emplace_back("interleaved");
+            auto pipeline = rt->findPipeline(keys);
+            if (nil == pipeline) {
+                pipeline = mtbn->makeComputePipelineWithSourceOption(gMetalRopeKernelSource(), "rope_kernel_interleaved",
+                                                                     option);
+                rt->insertPipeline(keys, pipeline);
+            }
+            mPipeline = pipeline;
+            if (nil == mPipeline) {
+                MNN_ERROR("MetalRope: failed to compile rope_kernel_interleaved.\n");
+            }
+            mActivePipeline = mPipeline;
+            return;
         }
         // Same derivation as onResize; headDim and ropeCutHeadDim are ctor arguments,
         // so the rotary geometry is already fixed here and can be baked in.
@@ -520,7 +727,7 @@ public:
         int ropeHalfD = ropeDim / 2;
         const int kStep = 32;
         // 8 entries caps the array at 16 B per lane in fp16, i.e. headDim <= 256.
-        if (mUseSG && !MetalEnv::get().ropeXCacheDisabled && ropeHalfD > 0 &&
+        if (mUseSG && ropeHalfD > 0 &&
             mHeadDim % kStep == 0 && ropeHalfD % kStep == 0 && mHeadDim / kStep <= 8) {
             macros[@"X_CACHE_N"] = [NSString stringWithFormat:@"%d", mHeadDim / kStep];
             macros[@"ROPE_D"] = [NSString stringWithFormat:@"%d", mHeadDim];
@@ -530,7 +737,7 @@ public:
         option.preprocessorMacros = macros;
         auto pipeline = rt->findPipeline(keys);
         if (nil == pipeline) {
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gMetalRopeKernelSource, "rope_kernel", option);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gMetalRopeKernelSource(), "rope_kernel", option);
             rt->insertPipeline(keys, pipeline);
         }
         mPipeline = pipeline;
@@ -538,23 +745,14 @@ public:
             MNN_ERROR("MetalRope: failed to compile rope_kernel.\n");
         }
         mActivePipeline = mPipeline;
-        // Token-tiled variant. Both pipelines are built here and onResize picks by
-        // sequence length, because the two arms tie in the launch-bound range.
-        // planes % ROPE_PLANE_GROUPS == 0 is what lets the 32 lanes split cleanly
-        // into whole token runs.
+        // Build both pipelines; onResize picks by sequence length. Clean
+        // 32-lane split requires planes % ROPE_PLANE_GROUPS == 0.
         int planes = mHeadDim / 4;
-        // Tokens per simdgroup: how wide a contiguous run each plane group reads,
-        // and equally how much threadgroup memory the tile costs, so the override
-        // trades request count against occupancy in both directions.
+        // Tokens per simdgroup: the run width of each plane group's read, and
+        // equally how much threadgroup memory the tile costs.
         int tileT = kRopeTileTDefault;
-        {
-            int e = MetalEnv::get().ropeTileT;
-            if (e > 0 && e <= 32 && (32 % e) == 0 && planes % (32 / e) == 0) {
-                tileT = e;
-            }
-        }
         const int planeGroups = 32 / tileT;
-        if (mUseSG && MetalEnv::get().ropeTile >= 0 && ropeHalfD > 0 && mHeadDim % 4 == 0 &&
+        if (mUseSG && ropeHalfD > 0 && mHeadDim % 4 == 0 &&
             ropeHalfD % 4 == 0 && planes % planeGroups == 0 && planes <= 128) {
             mTileT = tileT;
             macros[@"ROPE_TILE"] = @"1";
@@ -573,7 +771,7 @@ public:
                                   std::to_string(tileT));
             auto tilePipeline = rt->findPipeline(tileKeys);
             if (nil == tilePipeline) {
-                tilePipeline = mtbn->makeComputePipelineWithSourceOption(gMetalRopeKernelSource, "rope_kernel_tile",
+                tilePipeline = mtbn->makeComputePipelineWithSourceOption(gMetalRopeKernelSource(), "rope_kernel_tile",
                                                                         option);
                 rt->insertPipeline(tileKeys, tilePipeline);
             }
@@ -617,11 +815,20 @@ public:
         p->kEps       = mKNorm ? mKNorm->mEps : 0.0f;
         auto mtbn = static_cast<MetalBackend *>(backend());
         auto context = (__bridge MNNMetalContext *)mtbn->context();
+        if (mInterleaved) {
+            mActivePipeline = mPipeline;
+            if (mUseSG) {
+                mThreads = std::make_pair(MTLSizeMake(1, p->outerSize, (NSUInteger)(numHead + kvnumHead + 1) / 2),
+                                          MTLSizeMake(64, 1, 1));
+            } else {
+                mThreads = [context computeBestGroupAndLocal:mPipeline
+                                                     threads:MTLSizeMake(1, p->outerSize, (NSUInteger)(numHead + kvnumHead))];
+            }
+            return NO_ERROR;
+        }
         if (mQNorm || mKNorm) {
             if (mUseSG) {
-                int tileEnv = MetalEnv::get().ropeTile;
-                bool useTile = (nil != mPipelineTile) &&
-                               (1 == tileEnv || (0 == tileEnv && p->outerSize >= kRopeTileMinSeq));
+                bool useTile = (nil != mPipelineTile) && p->outerSize >= kRopeTileMinSeq;
                 if (useTile) {
                     mActivePipeline = mPipelineTile;
                     mThreads = std::make_pair(MTLSizeMake(1, UP_DIV(p->outerSize, mTileT),
@@ -670,7 +877,8 @@ public:
         if (nullptr == dst) {
             return true;
         }
-        auto rope = new MetalRopeExecution(bn, mRopeCutHeadDim, mQNorm, mKNorm, mNumHead, mKvNumHead, mHeadDim);
+        auto rope = new MetalRopeExecution(bn, mRopeCutHeadDim, mQNorm, mKNorm, mNumHead, mKvNumHead, mHeadDim,
+                                           mInterleaved, mNormAfter);
         *dst = rope;
         MNN_METAL_PROFILE_REGISTER_CLONE(bn, op, *dst);
         return true;
@@ -682,6 +890,8 @@ private:
     int mKvNumHead = 0;
     int mHeadDim = 0;
     int mTileT = 0;
+    bool mInterleaved = false;
+    bool mNormAfter = false;
     bool mUseSG = false;
     std::shared_ptr<MetalLayerNorm::Resource> mQNorm;
     std::shared_ptr<MetalLayerNorm::Resource> mKNorm;
@@ -702,15 +912,20 @@ public:
         int kvNumHead = 0;
         int headDim = 0;
         auto param = op == nullptr ? nullptr : op->main_as_RoPEParam();
+        bool interleaved = false;
+        bool normAfter = false;
         if (param != nullptr) {
             ropeCutHeadDim = param->rope_cut_head_dim();
             numHead = param->num_head();
             kvNumHead = param->kv_num_head();
             headDim = param->head_dim();
+            interleaved = param->interleaved();
+            normAfter = param->norm_after();
             qNorm = makeRopeNormResource(backend, param->q_norm());
             kNorm = makeRopeNormResource(backend, param->k_norm());
         }
-        return new MetalRopeExecution(backend, ropeCutHeadDim, qNorm, kNorm, numHead, kvNumHead, headDim);
+        return new MetalRopeExecution(backend, ropeCutHeadDim, qNorm, kNorm, numHead, kvNumHead, headDim,
+                                      interleaved, normAfter);
     }
 };
 REGISTER_METAL_OP_CREATOR(MetalRoPECreator, OpType_RoPE);

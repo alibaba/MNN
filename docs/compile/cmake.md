@@ -27,6 +27,7 @@ MNN使用CMake构建项目，CMake中的宏定义列表如下：
 | NATIVE_LIBRARY_OUTPUT | 如果构建为动态库，则指定动态库的输出路径，默认为`OFF` |
 | NATIVE_INCLUDE_OUTPUT | 如果构建为动态库，则指定动态库的头文件路径，默认为`OFF` |
 | MNN_AAPL_FMWK        | 是否构建`MNN.framework`替代`*.dylib`，默认为`OFF` |
+| MNN_IOS_FRAMEWORK_LTO | 用 AppleClang 编译 arm64 真机 Release 静态 framework 且开启 `MNN_REDUCE_SIZE` 时默认 `ON`，其他配置默认 `OFF`。打包机完成 LTO 并验证可链接符号，输出原生机器码，宿主无需开启 LTO。需要 Python 3.6+；可显式设为 `OFF`。 |
 | MNN_GENERATE_PODSPEC  | 是否构建`MNN.podspec`以支持CocoaPods发布，默认为`OFF` |
 | MNN_WITH_PLUGIN      | 是否支持`Plugin算子`，默认为`OFF` |
 | MNN_SKIPBUILD_GEOMETRY   | 是否跳过MNN的几何计算编译，若是，MNN引擎仅支持在模型转换工具时加上 --saveStaticModel 转换出来的固定输入形状的模型，默认为`OFF` |
@@ -42,6 +43,7 @@ MNN使用CMake构建项目，CMake中的宏定义列表如下：
 | MNN_METAL            | 是否构建`Metal`后端，默认为`OFF` |
 | MNN_METAL_TENSOR     | 是否启用`Metal Tensor`接口，该宏仅在`MNN_METAL=ON`时生效，默认为`ON` |
 | MNN_METAL_OP_PROFILE | 是否启用`Metal`后端的逐算子GPU耗时profiling，该宏仅在`MNN_METAL=ON`时生效，默认为`OFF` |
+| MNN_METAL_COMPRESS_SHADER_SOURCE | Metal 的 CMake 构建默认 `ON`：构建时压缩内嵌 shader，首次使用时解压。只在启用 Metal 压缩时需要 Python 3.6+；可显式设为 `OFF` 保留明文。[新增 shader 的写法](embedded_sources.md#新增-metal-shader) |
 | MNN_OPENCL           | 是否构建`OpenCL`后端，默认为`OFF` |
 | MNN_OPENGL           | 是否构建`OpenGL`后端，默认为`OFF` |
 | MNN_VULKAN           | 是否构建`Vulkan`后端，默认为`OFF` |
@@ -68,6 +70,7 @@ MNN使用CMake构建项目，CMake中的宏定义列表如下：
 | MNN_RKNN             | 是否构建`RKNN`运行时与模型转换支持，依赖`MNN_WITH_PLUGIN=ON`和`RKNN_API_INCLUDE_DIR`，默认为`OFF` |
 | MNN_HEXAGON          | 是否构建高通`Hexagon DSP`后端，默认为`OFF` ，使用说明见 `source/backend/hexagon/README.md` |
 | MNN_HEXAGON_ASAN     | 是否开启Hexagon后端内部内存一致性检查，该宏仅在`MNN_HEXAGON=ON`时生效，默认为`OFF` |
+| MNN_HEXAGON_APP_POWER_HOLD | 是否在命令flush之间保持DSP电源投票并在空闲后释放（面向App进程），该宏仅在`MNN_HEXAGON=ON`时生效，默认为`OFF` |
 | MNN_NEUROPILOT            | 是否构建MLA的`NPU`离线转换后端或执行插件，默认为`OFF`  |
 | MNN_NPU            | 是否构建HIAI的`NPU`后端，默认为`OFF`  |
 | MNN_USE_SPARSE_COMPUTE | 是否使用稀疏计算，默认为`ON` |
@@ -82,8 +85,6 @@ MNN使用CMake构建项目，CMake中的宏定义列表如下：
 | MNN_OPENCL_SIZE_CUT  | 是否为了降低OpenCL大小而关闭OpenCL Buffer实现，该宏仅在`MNN_OPENCL=ON`时生效，默认为`OFF` |
 | MNN_GPU_TIME_PROFILE | 是否打开OpenCL后端及Vulkan后端的Kernel性能Profile，该宏仅在`MNN_OPENCL=ON`或`MNN_VULKAN=ON`时生效，默认为`OFF` |
 | MNN_GPU_PROFILE_SILENT | 在GPU性能Profile开启时，仅累计总耗时而不打印每个Kernel的详细信息，可通过`Executor::getLastGpuTimeMs()`获取最近一次推理的GPU总耗时（毫秒），该宏仅在`MNN_GPU_TIME_PROFILE=ON`时生效，默认为`OFF` |
-| MNN_METALLIB_SOURCE  | 使用Metal时是否直接使用Metal源码，该宏仅在`MNN_METAL=ON`时生效，默认为`ON` |
-| MNN_VULKAN_DEBUG     | 是否打开Vulkan的DEBUG模式，该宏仅在`MNN_VULKAN=ON`时生效，默认为`OFF` |
 | MNN_OPENGL_REGEN     | 是否重新生成OpenGL Kenel，该宏仅在`MNN_OPENGL=ON`时生效，默认为`OFF` |
 | MNN_TRT_DYNAMIC      | 是否通过dlopen的方式引入TRT的动态库，该宏仅在`MNN_TENSORRT=ON`时生效，默认为`OFF` |
 | MNN_BUILD_TORCH      | 构建的`MNNConvert`是否支持`TorchScript`，该宏仅在`MNN_BUILD_CONVERTER=ON`时生效，默认为`OFF` |
@@ -104,11 +105,14 @@ MNN使用CMake构建项目，CMake中的宏定义列表如下：
 | MNN_AUDIO_TEST       | 构建MNN的Audio功能是否开启单元测试，默认为`OFF` |
 | MNN_VULKAN_IMAGE     | 构建MNN的Vulkan后端时采用Image内存模式，以便支持FP16和部分移动端上GPU的加速，默认为`ON` |
 | MNN_LOW_MEMORY       | 是否支持低内存模式，支持低内存模式使用权值量化模型并设置`low_memory`则会使用计算时反量化，默认为`OFF` |
+| MNN_SUPPORT_SUB4BIT_WEIGHT | 是否构建低内存模式下针对 2/3-bit 权值优化的 CPU、Metal、OpenCL、Vulkan 路径，默认为`OFF`；关闭后 2/3-bit 模型使用通用 8-bit 权值路径，仍保留 4-bit 优化 |
 | MNN_SUPPORT_RENDER   | 是否支持图形渲染相关算子实现，默认为 `OFF` |
 | MNN_SUPPORT_TRANSFORMER_FUSE | 是否支持Fuse Transformer相关OP实现，默认为 `OFF` |
 | MNN_GATED_RMS_NORM   | 是否启用 GatedRMSNorm 的 Metal 原生融合 kernel，默认为 `ON` 。仅在 MNN_SUPPORT_TRANSFORMER_FUSE 打开时生效；关闭时仅去掉原生 kernel，shape 推导与 geometry 兜底分解（LayerNorm+SILU+MUL）仍然可用，含该算子的模型可正常运行 |
 | MNN_BUILD_LLM        | 是否构建基于MNN的llm库和demo，默认为`OFF` ，打开时 MNN_LOW_MEMORY , MNN_SUPPORT_TRANSFORMER_FUSE 对应开启|
-| MNN_BUILD_LLM_OMNI        | 若构建基于MNN的llm库和demo，是否支持图像和音频输入功能，默认为`OFF` 。仅在MNN_BUILD_LLM 打开时生效。开启时 MNN_BUILD_OPENCV , MNN_IMGCODECS , MNN_BUILD_AUDIO 同时打开|
+| MNN_BUILD_LLM_OMNI | 编译 LLM 多模态推理（图像、音频），默认 `OFF`。开启时一并启用 OpenCV、IMGCODECS 和 AUDIO；关闭时仍可单独使用 OpenCV 或 AUDIO。 |
+| MNN_LLM_SUPPORT_SPECULATIVE_DECODING | 是否编译 dflash / eagle / lookahead / mtp 投机解码。默认 `ON`，iOS 的 `MNN_REDUCE_SIZE` 构建默认 `OFF`，关闭后使用常规自回归。 |
+| MNN_LLM_TOKEN_COMPRESS | 是否启用LLM分词后的Token压缩，默认为`OFF`，仅在`MNN_BUILD_LLM=ON`时生效。运行时需在模型`config.json`中设置正整数`token_compress`，作为触发阈值和压缩后完整输入的Token上限；缺省或`0`关闭。用法和限制见[Token压缩](../transformers/llm.md#token压缩) |
 | MNN_BUILD_DIFFUSION  | 是否构建基于MNN的diffusion demo，默认为`OFF` . 打开时MNN_BUILD_OPENCV , MNN_IMGCODECS, MNN_LOW_MEMORY, MNN_SUPPORT_TRANSFORMER_FUSE 同步开启|
 | MNN_KLEIDIAI         | 是否集成ARM的klediAI加速库，默认为`OFF` |
 | MNN_KLEIDIAI_DEFAULT_ON | 是否默认使用KLEIDIAI的Kernel, 默认为`OFF` |

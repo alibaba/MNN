@@ -30,6 +30,9 @@
 #ifdef MNN_USE_ARMV82
 #include "backend/arm82/Arm82Backend.hpp"
 #endif
+#if defined(__riscv) && defined(MNN_USE_RVV)
+#include "riscv/rvv/RVVBackend.hpp"
+#endif
 #define MAX_THREAD_NUMBER 32
 #define LARGE_MEMORY 1024 * 1024 * 500
 #ifdef MNN_SUPPORT_BF16
@@ -43,6 +46,7 @@
 #define MNN_CPU_MAX_BUFFER_INDEX 2
 #define MNN_CPU_CHECK_NAN 1
 #define MNN_CPU_USE_DEFAULT_BACKEND 4
+
 namespace MNN {
 void registerCPUOps();
 ErrorCode CastWrapExecution::onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
@@ -51,12 +55,9 @@ ErrorCode CastWrapExecution::onExecute(const std::vector<Tensor*>& inputs, const
     CPUCastCreator::cast(inputs[0], outputs[0], cpuBackend, convertType);
     return NO_ERROR;
 }
-void CPUBackend::computeDivideSizes(int size, int* dst, float avgDiv, int threads) const {
-    if (threads <= 0 || threads > mThreadNumber) {
-        threads = mThreadNumber;
-    }
-    // Group rates are defined over the full thread set; a capped caller needs an even split.
-    if (mGroupWithComputeRate.size() <= 1 || (avgDiv > 0 && avgDiv < mComputeI) || threads != mThreadNumber) {
+void CPUBackend::computeDivideSizes(int size, int* dst, float avgDiv) const {
+    const int threads = threadNumber();
+    if (mGroupWithComputeRate.size() <= 1 || (avgDiv > 0 && avgDiv < mComputeI)) {
         // Avg divide
         int length = UP_DIV(size, threads);
         int cur = length;
@@ -261,6 +262,7 @@ bool CPURuntime::onCheckInfo(Backend::Info& info) const {
     info.numThread = mThreadNumber;
     return true;
 }
+
 Backend* CPURuntime::onCreate(const BackendConfig* config, Backend* origin) const {
     {
         mCpuIds = hint().cpuIds;
@@ -352,6 +354,12 @@ Backend* CPURuntime::onCreate(const BackendConfig* config, Backend* origin) cons
             break;
         }
 #endif
+#if defined(__riscv) && defined(MNN_USE_RVV)
+        if (MNNGetCoreFunctions()->supportRVV) {
+            res = new RVVBackend(this, precision, memory, MNN_FORWARD_CPU, flags);
+            break;
+        }
+#endif
         res = new CPUBackend(this, precision, memory, MNN_FORWARD_CPU, flags);
     } while (false);
     mSharedDmaInfo = nullptr;
@@ -369,6 +377,11 @@ int CPURuntime::onGetRuntimeStatus(RuntimeStatus statusEnum) const {
             return MNNGetCoreFunctions()->supportSDot;
             break;
         }
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+        case STATUS_SUPPORT_FUSED_PROJ: {
+            return 1;
+        }
+#endif
         default: {
             MNN_ERROR("unsupported interface");
             break;
@@ -523,13 +536,6 @@ CPUBackend::~CPUBackend() {
     // Do nothing
 }
 
-int CPUBackend::computeThreadNumber(int workItems) const {
-    int perfCores = mCoreFunctions->perfCoreNumber;
-    if (workItems > 1 && perfCores > 0 && mThreadNumber > perfCores) {
-        return perfCores;
-    }
-    return mThreadNumber;
-}
 void CPUBackend::_prepareTensorMemory(const Tensor* srcTensor, const Tensor* dstTensor) const {
     // Only prepare the plans backing these tensors. Applying this backend's
     // unrelated plans can replace another graph's live shared arena.
@@ -669,6 +675,11 @@ void CPUBackend::enqueueTask(std::function<int()>&& task) {
     } else {
         task();
     }
+}
+
+bool CPUBackend::onCanShareBuffer(const Tensor* source, const Tensor* view) const {
+    return TensorUtils::isBufferLayoutCompatible(source, view, 0) &&
+        getTensorSize(source, true) == getTensorSize(view, true);
 }
 
 Backend::MemObj* CPUBackend::onAcquire(const MNN::Tensor* nativeTensorConst, StorageType storageType) {
@@ -1015,6 +1026,28 @@ extern void registerArm82RuntimeCreator();
 #endif
 void registerCPURuntimeCreator() {
     MNNCoreFunctionInit();
+#if defined(MNN_INTERNAL_ENABLED) && defined(__aarch64__)
+    // Stable metric bits describe available dispatch paths, not per-operator execution.
+    enum CPUISA : uint32_t {
+        ISA_NEON = 0,
+        ISA_FP16 = 1u << 0,
+        ISA_SDOT = 1u << 1,
+        ISA_I8MM = 1u << 2,
+        ISA_BFMMLA = 1u << 3,
+        ISA_SME2 = 1u << 4,
+    };
+    auto core = MNNGetCoreFunctions();
+    core->isaMask = (core->supportSDot ? ISA_SDOT : ISA_NEON) | (core->supportI8mm ? ISA_I8MM : ISA_NEON);
+#ifdef MNN_USE_ARMV82
+    core->isaMask |= core->supportFp16arith ? ISA_FP16 : ISA_NEON;
+#endif
+#ifdef MNN_SUPPORT_BF16
+    core->isaMask |= core->supportI8mm ? ISA_BFMMLA : ISA_NEON;
+#endif
+#ifdef MNN_SME2
+    core->isaMask |= core->supportSME2 ? ISA_SME2 : ISA_NEON;
+#endif
+#endif
     CPUBackend::initCreatorMap();
     registerCPUOps();
 #ifdef MNN_SUPPORT_BF16

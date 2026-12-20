@@ -65,6 +65,11 @@ Valid filters: `all` (default) · `cpu` · `opencl` · `opencl-image` ·
   `TEST_CASE_AMOUNT_UNIT` / `TEST_CASE` — `passed:0` means the case never ran
   (wrong filter name, or the file was never compiled in; see § Adding a new
   test). Never read the all-passed line as proof that a specific test ran.
+* `skipped:N` in the same line counts cases that gated themselves off the
+  running backend through `MNNTEST_CPU_ONLY()` (`test/MNNTestSuite.h`); they are
+  excluded from `passed`. A green GPU run reporting `skipped:N` means N cases
+  never executed — not that they passed. Each gate site records the backend gap
+  it stands in for.
 * When a remote transport has a shorter timeout than the device workload, a
   blank or truncated client response does not prove that the process exited.
   Write results on the device, then poll the process and result-file size
@@ -163,12 +168,23 @@ recommending deletion:
   `test_stages.json` self-documentation, developer docs, skill docs, and code
   comments in the same change so the old entrypoint disappears completely.
 
+## Bugfix 单测提交原则
+
+- **每个修复都验证，按需提交单测。** 优先跑已有测试、模型或最小复现。临时用例和脚本留在本地，在 CR/PR 记录复现方法、修复前后结果和实际验证。
+- **逐组说明现有断言漏掉的回归。** 追加到旧文件也要权衡复发风险、影响、稳定性及构建、运行和维护成本。用独立预期验证修复前失败、修复后通过。
+- **优先补一个输入或断言。** 核对参数展开后的组合数和耗时。文件已达数千行时，先合并等价组合，复用数据构造和比较逻辑，保留独有覆盖。测试职责独立且现有用例难以表达时再另建。
+
 ## Adding a new test
 
-1. Write the C++ test under `test/<area>/` (one file, registered with
-   `MNNTestSuiteRegister`). For operators the full template + conventions are in
+For bugfixes, first apply the [unit-test submission policy](#bugfix-单测提交原则).
+Use the steps below when a committed test is warranted; a bugfix alone does not require adding one.
+
+1. Look for an existing case in `test/<area>/` by operation, expression API or
+   registered name. Prefer adding the smallest missing input or assertion to
+   the same fixture. Reuse the setup and reference calculation across inputs.
+   Register new cases with `MNNTestSuiteRegister`. For operators see
    [`docs/testing.md`](../../docs/testing.md) § "新增算子测试".
-2. **Re-run `cmake` before building.** `test/CMakeLists.txt` collects sources
+2. **Re-run `cmake` if you added a file.** `test/CMakeLists.txt` collects sources
    with `GLOB_RECURSE`, which CMake expands at **configure** time — a new file
    is *not* picked up by an incremental `cmake --build`, and the test is simply
    absent from `run_test.out` with no error. Run `cmake .` in the build dir (or
@@ -187,9 +203,9 @@ recommending deletion:
 
 Since 2026-07-31 the causal assumption on Metal is **data-driven** — the old
 `MNN_METAL_QK_CAUSAL_TRI` env is deleted: `MetalAttention.mm`
-`_computePathFlags` derives `mCausalLayout` from the mask input. A scalar
+`_collectFacts` derives `AttnFacts::causal` from the mask input. A scalar
 sentinel mask (or no mask + KV cache) routes to the causal-optimized kernels
-(CAUSAL_TRI / CAUSAL_BOUND / FA); a real mask tensor disables all causal
+(CAUSAL_TRI / CAUSAL_BOUND / fused prefill); a real mask tensor disables all causal
 optimizations (including FA / faTc) and honors the mask element-wise.
 
 The remaining silent-error mode is therefore on the **export / mask-generation
@@ -205,7 +221,7 @@ smoke list, or when introducing a new Attention / softmax / prefill_qk /
 prefill_qkv shader change, you must:
 
 1. Verify the non-causal model actually emits a **real mask tensor** (not the
-   scalar sentinel), so `mCausalLayout == false`; then greedy-diff the first
+   scalar sentinel), so `AttnFacts::causal == false`; then greedy-diff the first
    20 tokens against the CPU backend (recipe in
    [`build-and-test.md`](../metal-optimize/build-and-test.md) § "Attention
    causal 假设"). If it garbles, the root cause is almost always the
@@ -214,9 +230,9 @@ prefill_qkv shader change, you must:
    (causal) model and one real-mask-tensor (non-causal) model — since the two
    compile and dispatch different kernel variants.
 
-No env pin in stage entries is needed anymore. `MNN_ENABLE_FLASH_ATTN_PREFILL=0`
-remains only as a developer A/B override, not a correctness workaround
-(real-mask models never route to FA).
+No env pin in stage entries is needed. Fused-prefill routing is data-driven
+(the resolver requires a causal mask) and real-mask models never route to the
+fused kernels, so no correctness workaround is required either.
 
 Full risk breakdown, gate conditions, and remediation options: see
 [`skills/general-debug/kernel-assumptions.md`](../general-debug/kernel-assumptions.md) (§7 后端 kernel 隐式假设违反)

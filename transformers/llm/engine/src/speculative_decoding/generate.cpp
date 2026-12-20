@@ -9,7 +9,10 @@
 #include "llm/llm.hpp"
 #include "../llmconfig.hpp"
 #include "../kvmeta.hpp"
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
+#include <algorithm>
 #include "lookahead.hpp"
+#endif
 
 using namespace MNN::Express;
 
@@ -18,6 +21,7 @@ namespace Transformer {
 
 std::shared_ptr<Generation> GenerationStrategyFactory::create(Llm* llm, std::shared_ptr<LlmContext> context, std::shared_ptr<LlmConfig> config, bool canSpec) {
     std::shared_ptr<Generation> res;
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
     if(canSpec) {
         if(config->speculative_type() == "lookahead") {
             res.reset(new LookaheadGeneration(llm, context, config));
@@ -35,6 +39,10 @@ std::shared_ptr<Generation> GenerationStrategyFactory::create(Llm* llm, std::sha
         // autoregressive generation
         res.reset(new ArGeneration(llm, context, config));
     }
+#else
+    (void)canSpec;
+    res.reset(new ArGeneration(llm, context, config));
+#endif
     return res;
 }
 
@@ -127,6 +135,94 @@ void ArGeneration::generate(GenerationParams& param) {
 #endif
 }
 
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
+VARP Generation::draftEmbedding(const std::vector<int>& ids) {
+    if (!mLlm->mNgramEmbedding) {
+        return mLlm->embedding(ids);
+    }
+    // Draft models consume only token embeddings and must not advance the target's history.
+    ExecutorScope scope(mLlm->mExecutor);
+    return mLlm->tokenEmbedding(ids);
+}
+
+VARPS Generation::forwardDraft(const std::vector<int>& ids) {
+    if (!mLlm->mNgramEmbedding) {
+        return mLlm->forwardVec(ids);
+    }
+    ExecutorScope scope(mLlm->mExecutor);
+    auto state = mLlm->mPleConvState;
+    if (!state.get() || state->getInfo()->dim[1] <= 0 || state->getInfo()->dim[2] <= 0) {
+        MNN_ERROR("Missing PLE convolution window for draft verification\n");
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return {};
+    }
+    const int window = state->getInfo()->dim[1];
+    const int channels = state->getInfo()->dim[2];
+    const int length = static_cast<int>(ids.size());
+    const int limit = mLlm->mBlockSize > 0 ? std::min(window, mLlm->mBlockSize) : window;
+    mPleTokens = mLlm->mPleHistory;
+    mPleTokens.insert(mPleTokens.end(), ids.begin(), ids.end());
+    mPleFrames.resize(size_t(window + length) * channels);
+    ::memcpy(mPleFrames.data(), state->readMap<float>(), state->getInfo()->size * sizeof(float));
+
+    // Each forward exposes only the last window of raw convolution inputs. Keep every
+    // new frame so that even a rejection in the first chunk can select its exact window.
+    VARPS outputs;
+    std::vector<VARPS> chunks;
+    const int specBlock = mLlm->mMeta->spec_block;
+    int offset = 0;
+    while (offset < length) {
+        int count = std::min(limit, length - offset);
+        if (length <= limit) {
+            outputs = mLlm->forwardVec(ids);
+        } else {
+            std::vector<int> part(ids.begin() + offset, ids.begin() + offset + count);
+            if (specBlock > 0) {
+                mLlm->mMeta->spec_block = count;
+            }
+            mLlm->updateContext(offset, 0);
+            outputs = mLlm->forwardVec(part);
+            mLlm->updateContext(-offset, 0);
+            mLlm->mMeta->spec_block = specBlock;
+        }
+        if (outputs.empty()) {
+            commitDraft(offset, 0);
+            return {};
+        }
+        auto tail = state->readMap<float>() + (window - count) * channels;
+        ::memcpy(mPleFrames.data() + (window + offset) * channels, tail, count * channels * sizeof(float));
+        offset += count;
+        if (length > limit) {
+            chunks.resize(mLlm->mPleStateIndex);
+            for (int i = 0; i < mLlm->mPleStateIndex; ++i) {
+                chunks[i].push_back(_Clone(outputs[i], true));
+            }
+        }
+    }
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        outputs[i] = _Concat(chunks[i], 1);
+    }
+    return outputs;
+}
+
+void Generation::commitDraft(int verified, int accepted) {
+    MNN_ASSERT(accepted >= 0 && accepted <= verified);
+    if (verified > 0) {
+        mLlm->mMeta->remove = verified - accepted;
+    }
+    if (!mLlm->mNgramEmbedding) {
+        return;
+    }
+    auto& history = mLlm->mPleHistory;
+    if (accepted + history.size() == mPleTokens.size()) {
+        return;
+    }
+    std::copy_n(mPleTokens.begin() + accepted, history.size(), history.begin());
+    auto state = mLlm->mPleConvState;
+    ::memcpy(state->writeMap<float>(), mPleFrames.data() + accepted * state->getInfo()->dim[2],
+             state->getInfo()->size * sizeof(float));
+}
+
 int Generation::draftVerify(VARP logits, const std::vector<int> &drafts, bool& stop) {
     // verify draft token whether be accepted
     int i_dft = 1;
@@ -168,8 +264,10 @@ int Generation::draftVerify(VARP logits, const std::vector<int> &drafts, bool& s
         }
     }
 
+    commitDraft(drafts.size(), i_dft);
     return i_dft;
 }
+#endif
 
 
 

@@ -13,6 +13,7 @@
 #import "core/TensorUtils.hpp"
 #import "backend/metal/MetalBackend.hpp"
 #import "backend/metal/MetalConvolution1x1.hpp"
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 namespace MNN {
@@ -103,7 +104,7 @@ NSString* MetalBinary::convert(int originOp, bool inputFloat) {
     return nil;
 }
 
-static const char* gBinaryTemplate = R"metal(
+static inline MNN_METAL_SHADER(gBinaryTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -123,9 +124,9 @@ kernel void binary(const device T0 *in0 [[buffer(0)]],
 #endif
     out[int(gid)] = val;
 }
-)metal";
+)metal");
 
-static const char* gMulSiluVecTemplate = R"metal(
+static inline MNN_METAL_SHADER(gMulSiluVecTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -139,7 +140,7 @@ kernel void mulsilu_vec(const device T *in0 [[buffer(0)]],
     float4 up = float4(in0[int(gid)]);
     out[int(gid)] = (T)(up * (gate / (1.0f + exp(-gate))));
 }
-)metal";
+)metal");
 
 class MetalMulSiluVec : public MetalExecution {
 public:
@@ -202,7 +203,7 @@ public:
             if (nil == pipeline) {
                 MTLCompileOptions *compileOptions = [[MTLCompileOptions alloc] init];
                 compileOptions.preprocessorMacros = @{@"T" : T};
-                pipeline = mtbn->makeComputePipelineWithSourceOption(gMulSiluVecTemplate, "mulsilu_vec", compileOptions);
+                pipeline = mtbn->makeComputePipelineWithSourceOption(gMulSiluVecTemplate(), "mulsilu_vec", compileOptions);
                 mtbn->runtime()->insertPipeline(keys, pipeline);
             }
             if (nil == pipeline) {
@@ -240,12 +241,12 @@ public:
             }
             [dic setValue:custom forKey:@"CUSTOM"];
             compileOptions.preprocessorMacros = dic;
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gBinaryTemplate, "binary", compileOptions);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gBinaryTemplate(), "binary", compileOptions);
             mtbn->runtime()->insertPipeline(keys, pipeline);
             keys.emplace_back("PLANE");
             [dic setValue:@"1" forKey:@"SAME_SIZE"];
             compileOptions.preprocessorMacros = dic;
-            plane = mtbn->makeComputePipelineWithSourceOption(gBinaryTemplate, "binary", compileOptions);
+            plane = mtbn->makeComputePipelineWithSourceOption(gBinaryTemplate(), "binary", compileOptions);
             mtbn->runtime()->insertPipeline(keys, plane);
         } else {
             keys.emplace_back("PLANE");

@@ -161,9 +161,6 @@ def generateOPENCLFile(rootDir):
     opNamesBuffer = []
     transformerNamse = []
     def collectFile(fileNames, dirname):
-        end = '__IMAGE__'
-        if "buffer" in dirname:
-            end = '__BUFFER__'
         for fi in fileNames:
             f = os.path.join(dirname, fi)
             if os.path.isdir(f):
@@ -177,10 +174,10 @@ def generateOPENCLFile(rootDir):
                     l = l.split(')')[0]
                     l = l.replace(' ', '')
                     l = l.split(',')
-                    funcName = '___' + 'OpenCL' + l[0] + '__' + l[1] + end
+                    funcName = '___' + 'OpenCL' + l[0] + '__' + l[1] + '__' + l[2] + '__'
                     if lo.find('REGISTER_OPENCL_OP_CREATOR_TRANSFORMER') >=0:
                         transformerNamse.append(funcName)
-                    elif end == '__IMAGE__':
+                    elif l[2] == 'IMAGE':
                         opNamesImage.append(funcName)
                     else:
                         opNamesBuffer.append(funcName)
@@ -207,7 +204,11 @@ def generateOPENCLFile(rootDir):
         f.write('\n')
         f.write('#ifdef ' + 'MNN_SUPPORT_TRANSFORMER_FUSE' + '\n')
         for l in transformerNamse:
+            if l.endswith('__BUFFER__'):
+                f.write('#ifndef MNN_OPENCL_BUFFER_CLOSED\n')
             f.write("extern void " + l + '();\n')
+            if l.endswith('__BUFFER__'):
+                f.write('#endif\n')
         f.write('#endif\n')
         f.write('void registerOpenCLOps() {\n')
         f.write('#ifndef ' + 'MNN_OPENCL_BUFFER_CLOSED' + '\n')
@@ -219,7 +220,11 @@ def generateOPENCLFile(rootDir):
         f.write('\n')
         f.write('#ifdef ' + 'MNN_SUPPORT_TRANSFORMER_FUSE' + '\n')
         for l in transformerNamse:
+            if l.endswith('__BUFFER__'):
+                f.write('#ifndef MNN_OPENCL_BUFFER_CLOSED\n')
             f.write(l+'();\n')
+            if l.endswith('__BUFFER__'):
+                f.write('#endif\n')
         f.write('#endif\n')
         f.write("}\n}\n}\n")
         f.write('#endif\n')

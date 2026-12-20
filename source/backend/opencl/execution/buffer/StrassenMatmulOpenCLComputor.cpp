@@ -52,6 +52,7 @@ ErrorCode StrassenMatrixComputor::_generateCFunction(cl::Buffer ptrC, int offset
     int vec_h = 1;
     buildOptions.emplace("-DVEC_H=" + std::to_string(vec_h));
     unit.kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("strassen_binary_buf", "binary_cfunction_buf", buildOptions, mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(unit.kernel);
     auto maxWorkGroupSize      = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(unit.kernel));
 
     std::vector<uint32_t> globalWorkSize =  {(uint32_t)UP_DIV(width, 8), (uint32_t)UP_DIV(height, vec_h)};
@@ -93,6 +94,7 @@ ErrorCode StrassenMatrixComputor::_generateBinary(cl::Buffer ptrC, cl::Buffer pt
     int vec_h = 1;
     buildOptions.emplace("-DVEC_H=" + std::to_string(vec_h));
     unit.kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("strassen_binary_buf", "binary_function_buf", buildOptions, mOpenCLBackend->getPrecision());
+    OPENCL_CHECK_KERNEL(unit.kernel);
     auto maxWorkGroupSize      = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(unit.kernel));
 
     std::vector<uint32_t> globalWorkSize =  {(uint32_t)UP_DIV(width, 8), (uint32_t)UP_DIV(height, vec_h)};
@@ -145,7 +147,8 @@ ErrorCode StrassenMatrixComputor::_generateBasicMatMul(int e, int l, int h, cons
     int alignK = l;
 
     unit.kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("matmul_params_buf", "Xgemm", buildOptions, mOpenCLBackend->getPrecision());
-    
+    OPENCL_CHECK_KERNEL(unit.kernel);
+
     int out_per_thread_m = tileM / localM;
     int out_per_thread_n = tileN / localN;
     
@@ -234,8 +237,11 @@ ErrorCode StrassenMatrixComputor::_generateMatMul(int e, int l, int h, const Mat
     if (!shouldSplitStrassen(e, l, h, currentDepth, mMaxDepth, mBytes)) {
         Unit unit;
         auto res = _generateBasicMatMul(e, l, h, AT, BT, CT, COT, postType, unit);
+        if (NO_ERROR != res) {
+            return res;
+        }
         mUnits.emplace_back(unit);
-        return res;
+        return NO_ERROR;
     }
     int eSub = e / 2;
     int hSub = h / 2;
@@ -294,12 +300,24 @@ ErrorCode StrassenMatrixComputor::_generateMatMul(int e, int l, int h, const Mat
         // S3=A11-A21, T3=B22-B12, P7=S3*T3
         {
             Unit unit;
-            _generateBinary(mStack[X.stackIndex], mStack[a11.stackIndex], mStack[a21.stackIndex], X.offsetBytes/mBytes, a11.offsetBytes/mBytes, a21.offsetBytes/mBytes, X.lineStrideBytes/mBytes, a11.lineStrideBytes/mBytes, a21.lineStrideBytes/mBytes, eSub, lSub, false, unit);
+            auto res = _generateBinary(mStack[X.stackIndex], mStack[a11.stackIndex], mStack[a21.stackIndex],
+                                       X.offsetBytes / mBytes, a11.offsetBytes / mBytes, a21.offsetBytes / mBytes,
+                                       X.lineStrideBytes / mBytes, a11.lineStrideBytes / mBytes,
+                                       a21.lineStrideBytes / mBytes, eSub, lSub, false, unit);
+            if (NO_ERROR != res) {
+                return res;
+            }
             mUnits.emplace_back(unit);
         }
         {
             Unit unit;
-            _generateBinary(mStack[Y.stackIndex], mStack[b22.stackIndex], mStack[b12.stackIndex], Y.offsetBytes/mBytes, b22.offsetBytes/mBytes, b12.offsetBytes/mBytes, Y.lineStrideBytes/mBytes, b22.lineStrideBytes/mBytes, b12.lineStrideBytes/mBytes, hSub, lSub, false, unit);
+            auto res = _generateBinary(mStack[Y.stackIndex], mStack[b22.stackIndex], mStack[b12.stackIndex],
+                                       Y.offsetBytes / mBytes, b22.offsetBytes / mBytes, b12.offsetBytes / mBytes,
+                                       Y.lineStrideBytes / mBytes, b22.lineStrideBytes / mBytes,
+                                       b12.lineStrideBytes / mBytes, hSub, lSub, false, unit);
+            if (NO_ERROR != res) {
+                return res;
+            }
             mUnits.emplace_back(unit);
         }
 
@@ -312,12 +330,24 @@ ErrorCode StrassenMatrixComputor::_generateMatMul(int e, int l, int h, const Mat
         // S1=A21+A22, T1=B12-B11, P5=S1T1
         {
             Unit unit;
-            _generateBinary(mStack[X.stackIndex], mStack[a21.stackIndex], mStack[a22.stackIndex], X.offsetBytes/mBytes, a21.offsetBytes/mBytes, a22.offsetBytes/mBytes, X.lineStrideBytes/mBytes, a21.lineStrideBytes/mBytes, a22.lineStrideBytes/mBytes, eSub, lSub, true, unit);
+            auto res = _generateBinary(mStack[X.stackIndex], mStack[a21.stackIndex], mStack[a22.stackIndex],
+                                       X.offsetBytes / mBytes, a21.offsetBytes / mBytes, a22.offsetBytes / mBytes,
+                                       X.lineStrideBytes / mBytes, a21.lineStrideBytes / mBytes,
+                                       a22.lineStrideBytes / mBytes, eSub, lSub, true, unit);
+            if (NO_ERROR != res) {
+                return res;
+            }
             mUnits.emplace_back(unit);
         }
         {
             Unit unit;
-            _generateBinary(mStack[Y.stackIndex], mStack[b12.stackIndex], mStack[b11.stackIndex], Y.offsetBytes/mBytes, b12.offsetBytes/mBytes, b11.offsetBytes/mBytes, Y.lineStrideBytes/mBytes, b12.lineStrideBytes/mBytes, b11.lineStrideBytes/mBytes, hSub, lSub, false, unit);
+            auto res = _generateBinary(mStack[Y.stackIndex], mStack[b12.stackIndex], mStack[b11.stackIndex],
+                                       Y.offsetBytes / mBytes, b12.offsetBytes / mBytes, b11.offsetBytes / mBytes,
+                                       Y.lineStrideBytes / mBytes, b12.lineStrideBytes / mBytes,
+                                       b11.lineStrideBytes / mBytes, hSub, lSub, false, unit);
+            if (NO_ERROR != res) {
+                return res;
+            }
             mUnits.emplace_back(unit);
         }
   
@@ -330,12 +360,24 @@ ErrorCode StrassenMatrixComputor::_generateMatMul(int e, int l, int h, const Mat
         // S2=S1-A11, T2=B22-T1, P6=S2T2
         {
             Unit unit;
-            _generateBinary(mStack[X.stackIndex], mStack[X.stackIndex], mStack[a11.stackIndex], X.offsetBytes/mBytes, X.offsetBytes/mBytes, a11.offsetBytes/mBytes, X.lineStrideBytes/mBytes, X.lineStrideBytes/mBytes, a11.lineStrideBytes/mBytes, eSub, lSub, false, unit);
+            auto res = _generateBinary(mStack[X.stackIndex], mStack[X.stackIndex], mStack[a11.stackIndex],
+                                       X.offsetBytes / mBytes, X.offsetBytes / mBytes, a11.offsetBytes / mBytes,
+                                       X.lineStrideBytes / mBytes, X.lineStrideBytes / mBytes,
+                                       a11.lineStrideBytes / mBytes, eSub, lSub, false, unit);
+            if (NO_ERROR != res) {
+                return res;
+            }
             mUnits.emplace_back(unit);
         }
         {
             Unit unit;
-            _generateBinary(mStack[Y.stackIndex], mStack[b22.stackIndex], mStack[Y.stackIndex], Y.offsetBytes/mBytes, b22.offsetBytes/mBytes, Y.offsetBytes/mBytes, Y.lineStrideBytes/mBytes, b22.lineStrideBytes/mBytes, Y.lineStrideBytes/mBytes, hSub, lSub, false, unit);
+            auto res = _generateBinary(mStack[Y.stackIndex], mStack[b22.stackIndex], mStack[Y.stackIndex],
+                                       Y.offsetBytes / mBytes, b22.offsetBytes / mBytes, Y.offsetBytes / mBytes,
+                                       Y.lineStrideBytes / mBytes, b22.lineStrideBytes / mBytes,
+                                       Y.lineStrideBytes / mBytes, hSub, lSub, false, unit);
+            if (NO_ERROR != res) {
+                return res;
+            }
             mUnits.emplace_back(unit);
         }
   
@@ -348,7 +390,13 @@ ErrorCode StrassenMatrixComputor::_generateMatMul(int e, int l, int h, const Mat
         // S4=A12-S2, P3=S4*B22, P1=A11*B11
         {
             Unit unit;
-            _generateBinary(mStack[X.stackIndex], mStack[a12.stackIndex], mStack[X.stackIndex], X.offsetBytes/mBytes, a12.offsetBytes/mBytes, X.offsetBytes/mBytes, X.lineStrideBytes/mBytes, a12.lineStrideBytes/mBytes, X.lineStrideBytes/mBytes, eSub, lSub, false, unit);
+            auto res = _generateBinary(mStack[X.stackIndex], mStack[a12.stackIndex], mStack[X.stackIndex],
+                                       X.offsetBytes / mBytes, a12.offsetBytes / mBytes, X.offsetBytes / mBytes,
+                                       X.lineStrideBytes / mBytes, a12.lineStrideBytes / mBytes,
+                                       X.lineStrideBytes / mBytes, eSub, lSub, false, unit);
+            if (NO_ERROR != res) {
+                return res;
+            }
             mUnits.emplace_back(unit);
         }
 
@@ -366,13 +414,23 @@ ErrorCode StrassenMatrixComputor::_generateMatMul(int e, int l, int h, const Mat
         // U5=U4+P3, T4=T2-B21, P4=A22*T4
         {
             Unit unit;
-            _generateCFunction(mStack[CT.stackIndex], CT.offsetBytes/mBytes, CT.lineStrideBytes/mBytes, mStack[CX.stackIndex], hSub, eSub, unit);
+            auto res = _generateCFunction(mStack[CT.stackIndex], CT.offsetBytes / mBytes, CT.lineStrideBytes / mBytes,
+                                          mStack[CX.stackIndex], hSub, eSub, unit);
+            if (NO_ERROR != res) {
+                return res;
+            }
             mUnits.emplace_back(unit);
         }
 
         {
             Unit unit;
-            _generateBinary(mStack[Y.stackIndex], mStack[Y.stackIndex], mStack[b21.stackIndex], Y.offsetBytes/mBytes, Y.offsetBytes/mBytes, b21.offsetBytes/mBytes, Y.lineStrideBytes/mBytes, Y.lineStrideBytes/mBytes, b21.lineStrideBytes/mBytes, hSub, lSub, false, unit);
+            auto res = _generateBinary(mStack[Y.stackIndex], mStack[Y.stackIndex], mStack[b21.stackIndex],
+                                       Y.offsetBytes / mBytes, Y.offsetBytes / mBytes, b21.offsetBytes / mBytes,
+                                       Y.lineStrideBytes / mBytes, Y.lineStrideBytes / mBytes,
+                                       b21.lineStrideBytes / mBytes, hSub, lSub, false, unit);
+            if (NO_ERROR != res) {
+                return res;
+            }
             mUnits.emplace_back(unit);
         }
     }
@@ -384,7 +442,13 @@ ErrorCode StrassenMatrixComputor::_generateMatMul(int e, int l, int h, const Mat
         // U6=U3-P4, P2=A12*B21, U1=P1+P2
         {
             Unit unit;
-            _generateBinary(mStack[c21.stackIndex], mStack[c21.stackIndex], mStack[c11.stackIndex], c21.offsetBytes/mBytes, c21.offsetBytes/mBytes, c11.offsetBytes/mBytes, c21.lineStrideBytes/mBytes, c21.lineStrideBytes/mBytes, c11.lineStrideBytes/mBytes, hSub, eSub, false, unit);
+            auto res = _generateBinary(mStack[c21.stackIndex], mStack[c21.stackIndex], mStack[c11.stackIndex],
+                                       c21.offsetBytes / mBytes, c21.offsetBytes / mBytes, c11.offsetBytes / mBytes,
+                                       c21.lineStrideBytes / mBytes, c21.lineStrideBytes / mBytes,
+                                       c11.lineStrideBytes / mBytes, hSub, eSub, false, unit);
+            if (NO_ERROR != res) {
+                return res;
+            }
             mUnits.emplace_back(unit);
         }
         
@@ -394,7 +458,13 @@ ErrorCode StrassenMatrixComputor::_generateMatMul(int e, int l, int h, const Mat
                 return code;
             }
             Unit unit;
-            _generateBinary(mStack[c11.stackIndex], mStack[c11.stackIndex], mStack[CX.stackIndex], c11.offsetBytes/mBytes, c11.offsetBytes/mBytes, CX.offsetBytes/mBytes, c11.lineStrideBytes/mBytes, c11.lineStrideBytes/mBytes, CX.lineStrideBytes/mBytes, hSub, eSub, true, unit);
+            auto res = _generateBinary(mStack[c11.stackIndex], mStack[c11.stackIndex], mStack[CX.stackIndex],
+                                       c11.offsetBytes / mBytes, c11.offsetBytes / mBytes, CX.offsetBytes / mBytes,
+                                       c11.lineStrideBytes / mBytes, c11.lineStrideBytes / mBytes,
+                                       CX.lineStrideBytes / mBytes, hSub, eSub, true, unit);
+            if (NO_ERROR != res) {
+                return res;
+            }
             mUnits.emplace_back(unit);
         }
 
@@ -431,14 +501,25 @@ ErrorCode StrassenMatrixComputor::onEncode(int e, int l, int h, int as, int bs, 
     c.stackIndex = 2;
     c.lineStrideBytes = cs * mBytes;
     c.offsetBytes = 0;
-    return _generateMatMul(e, l, h, a, b, c, bias, 0, useBias);
+    auto encodeRes = _generateMatMul(e, l, h, a, b, c, bias, 0, useBias);
+    if (NO_ERROR != encodeRes) {
+        // Don't leave half-built units and released stack buffers behind for getExecuteTime/onExecute.
+        onReset();
+    }
+    return encodeRes;
 }
 
 int StrassenMatrixComputor::getExecuteTime() {
     // All is done in onResize, just execute it
     auto res = CL_SUCCESS;
     int executeTime = 0;
+    // Validate everything before enqueueing anything: a mid-loop bail would leave a partially run graph.
     for (auto &unit : mUnits) {
+        if (nullptr == unit.kernel) {
+            return -1; // caller maps any negative to INT_MAX
+        }
+    }
+    for (auto& unit : mUnits) {
         if(unit.localWorkSize[0] == 0 || unit.localWorkSize[1] == 0) {
             unit.localWorkSize = cl::NullRange;
         }
@@ -458,7 +539,15 @@ void StrassenMatrixComputor::onExecute() {
     // All is done in onResize, just execute it
     auto res = CL_SUCCESS;
     int count = 0;
+    // Validate everything before enqueueing anything: a mid-loop bail would leave a partially run graph.
     for (auto &unit : mUnits) {
+        if (nullptr == unit.kernel) {
+            MNN_ERROR("Strassen onExecute: null kernel in unit, abort\n");
+            mOpenCLBackend->markExecutionFailed("Strassen onExecute: null kernel");
+            return;
+        }
+    }
+    for (auto& unit : mUnits) {
         if(unit.localWorkSize[0] == 0 || unit.localWorkSize[1] == 0) {
             unit.localWorkSize = cl::NullRange;
         }

@@ -57,6 +57,9 @@ int32_t to_lower(int32_t cp);
 // Uses text folding (Unicode → single-byte) + lightweight byte-regex engine (no std::regex).
 std::vector<std::string> regex_scanner(const std::string& text, const std::string& pattern);
 
+// End of the next byte-level BPE piece in a legacy Huggingface tokenizer.txt.
+size_t legacyBpeTokenEnd(const std::string& text, size_t pos);
+
 // Split text by regex pattern with behavior control.
 // behavior: "Isolated" | "MergedWithPrevious" | "MergedWithNext" | "Removed"
 // invert: if true, swap the roles of matched and non-matched parts

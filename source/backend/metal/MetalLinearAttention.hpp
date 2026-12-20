@@ -23,6 +23,11 @@ namespace MNN {
 struct MetalStateCache {
     std::shared_ptr<Tensor> mConvState;      // Conv1D padding state: [B, D, kernel_size - 1]
     std::shared_ptr<Tensor> mRecurrentState; // Gated Delta Rule recurrent state S: [B, H, d_k, d_v]
+    // Prefix-cache file index captured once per session (previous == remove);
+    // chunks 2..N reuse it instead of re-advancing mMeta->layer_index, which
+    // would drift LA past Full Attention layers in hybrid models.
+    // Sentinel -1 = not captured.
+    int mPrefixLayerIndex = -1;
     // Pending verify block: the states above always hold the committed prefix only.
     std::shared_ptr<Tensor> mPendingQKVRaw;  // [B, D, cap] raw qkv (pre-conv) for conv-state commit
     std::shared_ptr<Tensor> mPendingK;       // [B, cap, H, d_k] prepped k
@@ -44,6 +49,7 @@ public:
     MetalLinearAttention(Backend* backend, const MNN::Op* op);
     virtual ~MetalLinearAttention() = default;
     virtual ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
+    virtual ErrorCode onBeforeExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     virtual void onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                           id<MTLComputeCommandEncoder> encoder) override;
     // Prefill encode performs per-token CPU state management (state reset
@@ -53,13 +59,14 @@ public:
     // encode whose shape it describes. A live pending block is excluded too: it may emit a flush.
     virtual bool canRecordEncode() const override {
         return mLastSeqLen == 1 && mAttentionType == "gated_delta_rule" &&
-               mStateCache->mPendingLen == 0;
+               mStateCache->mPendingLen == 0 &&
+               (mMeta == nullptr || (mMeta->spec_block == 0 && mMeta->file_flag != KVMeta::PendingWrite));
     }
     // onResize re-creates mConvOut (and may re-plan the allocator), leaving
     // dangling Tensor* in recorded bindings. Bail out of replay whenever a
-    // resize happened after the recording; the normal encode re-records.
+    // resize happened or speculative pending state became active.
     virtual bool onReplayUpdate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
-        return mRecordedGeneration == mResizeGeneration;
+        return mRecordedGeneration == mResizeGeneration && canRecordEncode();
     }
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override;
 
@@ -75,6 +82,7 @@ private:
     std::shared_ptr<MetalStateCache> mStateCache;
 
     KVMeta* mMeta = nullptr;
+    std::string mPrefixCacheDir;
 
     // Replay guards (see canRecordEncode/onReplayUpdate above)
     int mLastSeqLen = 0;

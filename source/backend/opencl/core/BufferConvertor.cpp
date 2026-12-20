@@ -458,36 +458,6 @@ bool convertBufferToBuffer(Tensor *input, Tensor *output, OpenCLRuntime *runtime
     int shape[4] = {outputShape[0], outputShape[3], outputShape[1], outputShape[2]};//N C H W
     auto srcDimensionFormat = TensorUtils::getDescribe(input)->dimensionFormat;
     auto dstDimensionFormat = TensorUtils::getDescribe(output)->dimensionFormat;
-    if (MNN_DATA_FORMAT_NC4HW4 == dstDimensionFormat && srcDimensionFormat != dstDimensionFormat && (outputShape[3] % 4) != 0){
-        int region[] = {outputShape[0], ROUND_UP(outputShape[3], 4), outputShape[1], outputShape[2]};//nchw
-        
-        auto kernelW = runtime->buildKernelWithCache("raster_buf", "buffer_set_zero", {}, backend_precison, output, output);
-        if (nullptr == kernelW) {
-            MNN_PRINT("Build kernel buffer_set_zero failed in convertBufferToBuffer\n");
-            return false;
-        }
-        auto kernel = kernelW->get();
-        uint32_t lws[2] = {8, 8};
-        uint32_t gws[2] = {(uint32_t)UP_DIV((region[2] * region[3]), 8)*8, (uint32_t)UP_DIV((region[0] * region[1]), 8)*8};
-    
-        int global_dim0 = region[2] * region[3];
-        int global_dim1 = region[0] * region[1];
-    
-        uint32_t idx   = 0;
-        cl_int res = CL_SUCCESS;
-        res |= kernel.setArg(idx++, global_dim0);
-        res |= kernel.setArg(idx++, global_dim1);
-        res |= kernel.setArg(idx++, openCLBuffer(output));
-        MNN_CHECK_CL_SUCCESS(res, "setArg buffer_set_zero");
-    
-        res = runtime->commandQueue().enqueueNDRangeKernel(kernel, cl::NullRange,
-                                                         cl::NDRange(gws[0], gws[1]),
-                                                         cl::NDRange(lws[0], lws[1]), nullptr, nullptr);
-        MNN_CHECK_CL_SUCCESS(res, "buffer_set_zero");
-        if (res != CL_SUCCESS) {
-            return false;
-        }
-    }
     if (srcDimensionFormat == dstDimensionFormat && MNN_DATA_FORMAT_NC4HW4 != dstDimensionFormat){
         int size = outputShape[0] * outputShape[1] * outputShape[2] * outputShape[3];
         uint32_t gws[2] = {static_cast<uint32_t>(UP_DIV(size, 4)), static_cast<uint32_t>(1)};

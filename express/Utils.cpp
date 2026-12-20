@@ -45,9 +45,6 @@ Expr::Inside::~Inside() {
             delete t;
         }
     }
-    if (nullptr != mHostTensor) {
-        delete mHostTensor;
-    }
 }
 
 

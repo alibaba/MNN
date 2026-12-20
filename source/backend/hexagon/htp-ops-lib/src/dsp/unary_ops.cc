@@ -1,12 +1,16 @@
 #include <AEEStdErr.h>
 #include <stdint.h>
+#include <string.h>
 #include <math.h>
 #include <hexagon_types.h>
 #include <hexagon_protos.h>
+#include <qurt/qurt_mutex.h>
 
 #include "dsp/hvx_math.h"
 #include "dsp/pwl.h"
 #include "dsp/worker_pool.h"
+#include "dsp/dma_utils.h"
+#include "dsp/vtcm_mgr.h"
 
 extern "C" {
 
@@ -33,6 +37,12 @@ typedef enum {
 #define HTP_OPS_UNARY_MT_INT32_GRAIN_ELEMS 128
 #define HTP_OPS_UNARY_L2FETCH_VECS 8
 
+// Stream large PWL unary slices DDR->VTCM via mutex-serialized DMA, then compute in parallel.
+#define HTP_OPS_UNARY_DMA_SUBCHUNK_ELEMS (384 * 1024)
+#define HTP_OPS_UNARY_DMA_MIN_ELEMS (256 * 1024)
+
+static qurt_mutex_t g_unary_dma_mutex = QURT_MUTEX_INIT;
+
 typedef struct {
   worker_synctoken_t sync_ctx;
   unsigned int task_id;
@@ -45,6 +55,8 @@ typedef struct {
   const __fp16* fp16_src;
   int32_t* int32_dst;
   const int32_t* int32_src;
+  __fp16* dma_vtcm_base;
+  int dma_subchunk_elems;
 } HtpOpsUnaryTaskState;
 
 static inline float htp_ops_unary_fast_logf(float x) {
@@ -498,11 +510,31 @@ typedef struct {
   int count;
 } HtpOpsUnaryFixedTask;
 
+static inline void htp_ops_unary_pwl_compute_vtcm(__fp16* dst, const __fp16* src, int size, int opType);
+static inline void htp_ops_unary_dma_desc_1d(dma_desc_1d_t* desc, const void* src, void* dst, uint32_t bytes);
+
 static void htp_ops_unary_fixed_worker(void* data, int worker_index) {
-  (void)worker_index;
   HtpOpsUnaryFixedTask* task = (HtpOpsUnaryFixedTask*)data;
   HtpOpsUnaryTaskState* state = task->state;
-  if (state->bytes == 2) {
+  if (state->dma_vtcm_base != NULL) {
+    // Stream the worker's slice sub-chunk by sub-chunk; compute runs outside the DMA mutex so it
+    // overlaps other workers' DMAs.
+    __fp16* vpart = state->dma_vtcm_base + (size_t)worker_index * state->dma_subchunk_elems;
+    const int sub = state->dma_subchunk_elems;
+    const int end = task->start + task->count;
+    for (int off = task->start; off < end; off += sub) {
+      const int n = (end - off) < sub ? (end - off) : sub;
+      // The desc must stay alive in this frame until dma_wait_for_idle (the engine re-reads it).
+      _Alignas(64) dma_desc_1d_t desc;
+      htp_ops_unary_dma_desc_1d(&desc, state->fp16_src + off, vpart, (uint32_t)((size_t)n * sizeof(__fp16)));
+      qurt_mutex_lock(&g_unary_dma_mutex);
+      dma_wait_for_idle();
+      dmstart(&desc);
+      dma_wait_for_idle();
+      qurt_mutex_unlock(&g_unary_dma_mutex);
+      htp_ops_unary_pwl_compute_vtcm(state->fp16_dst + off, vpart, n, state->opType);
+    }
+  } else if (state->bytes == 2) {
     htp_ops_unary_compute_fp16_chunk(state->fp16_dst + task->start, state->fp16_src + task->start,
                                      task->count, state->opType);
   } else {
@@ -572,6 +604,64 @@ static inline void htp_ops_unary_run_task(HtpOpsUnaryTaskState* state, int size)
   worker_pool_synctoken_wait(&(state->sync_ctx));
 }
 
+// PWL math over a VTCM-resident source: same as the DDR path minus l2fetch.
+static inline void htp_ops_unary_pwl_compute_vtcm(__fp16* dst, const __fp16* src, int size, int opType) {
+  const int vec_len = 128 / (int)sizeof(__fp16);
+  const int vec_end = size & -vec_len;
+  const int vec2_len = vec_len * 2;
+  const int vec2_end = vec_end & -vec2_len;
+  const __fp16* sp = src;
+  __fp16* dp = dst;
+  int i = 0;
+  for (; i < vec2_end; i += vec2_len) {
+    HVX_Vector v = vmem(sp);
+    HVX_Vector vn = vmem(sp + vec_len);
+    vmem(dp) = htp_ops_unary_pwl_fp16_vec(v, opType);
+    vmem(dp + vec_len) = htp_ops_unary_pwl_fp16_vec(vn, opType);
+    sp += vec2_len;
+    dp += vec2_len;
+  }
+  for (; i < vec_end; i += vec_len) {
+    vmem(dp) = htp_ops_unary_pwl_fp16_vec(vmem(sp), opType);
+    sp += vec_len;
+    dp += vec_len;
+  }
+  for (; i < size; ++i) {
+    dst[i] = htp_ops_unary_apply_fp16(src[i], opType);
+  }
+}
+
+static inline void htp_ops_unary_dma_desc_1d(dma_desc_1d_t* desc, const void* src, void* dst, uint32_t bytes) {
+  memset(desc, 0, sizeof(*desc));
+  desc->next = 0;
+  desc->length = bytes;
+  desc->type = DMA_DESC_TYPE_1D;
+  desc->src_bypass = 0;  // src may hold dirty L2 lines from the producing op
+  desc->dst_bypass = 1;  // dst is VTCM
+  desc->ordered = 1;
+  desc->dstate = DMA_DESC_DSTATE_PENDING;
+  desc->src = (uint32_t)(uintptr_t)src;
+  desc->dst = (uint32_t)(uintptr_t)dst;
+}
+
+// DMA-in fast path: dispatch the worker pool once; each worker streams its slice through a private
+// VTCM partition. Same PWL math, bit-identical output.
+static void htp_ops_unary_pwl_dma_in(__fp16* dst, const __fp16* src, int size, int opType) {
+  const int nWorkers = (int)g_max_num_workers;
+  uint8_t* vtcm_ptr = (uint8_t*)vtcm_manager_get_vtcm_base();
+  const size_t partBytes = (size_t)HTP_OPS_UNARY_DMA_SUBCHUNK_ELEMS * sizeof(__fp16);
+  __fp16* parts = (__fp16*)vtcm_seq_alloc(&vtcm_ptr, partBytes * (size_t)nWorkers);
+
+  HtpOpsUnaryTaskState task_state = {};
+  task_state.opType = opType;
+  task_state.bytes = 2;
+  task_state.fp16_src = src;
+  task_state.fp16_dst = dst;
+  task_state.dma_vtcm_base = parts;
+  task_state.dma_subchunk_elems = HTP_OPS_UNARY_DMA_SUBCHUNK_ELEMS;
+  htp_ops_unary_run_task(&task_state, size);
+}
+
 AEEResult htp_ops_unary(uint8_t* dst, uint8_t* src, int32_t size, int32_t opType, int32_t bytes) {
   if (bytes != 2 && bytes != 4) {
     return -1;
@@ -581,6 +671,18 @@ AEEResult htp_ops_unary(uint8_t* dst, uint8_t* src, int32_t size, int32_t opType
   }
   if (bytes == 4 && opType != HTP_OPS_UNARY_ABS && opType != HTP_OPS_UNARY_NEG) {
     return -1;
+  }
+
+  const int isPwl = (opType == HTP_OPS_UNARY_GELU || opType == HTP_OPS_UNARY_SIGMOID ||
+                     opType == HTP_OPS_UNARY_SILU || opType == HTP_OPS_UNARY_TANH);
+  if (bytes == 2 && isPwl && size >= HTP_OPS_UNARY_DMA_MIN_ELEMS && g_max_num_workers >= 2 &&
+      vtcm_manager_is_acquired()) {
+    const size_t need =
+        (size_t)HTP_OPS_UNARY_DMA_SUBCHUNK_ELEMS * sizeof(__fp16) * (size_t)g_max_num_workers + 256;
+    if (need <= (size_t)vtcm_manager_get_vtcm_size()) {
+      htp_ops_unary_pwl_dma_in((__fp16*)dst, (const __fp16*)src, size, opType);
+      return 0;
+    }
   }
 
   HtpOpsUnaryTaskState task_state = {};

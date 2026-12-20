@@ -286,6 +286,12 @@ run_one_bench() {
             STATUS="error"
             SIG=$(grep -o "App terminated due to signal [0-9]*" "$LOG_FILE" | head -1)
             echo "[MNN_BENCH_ERROR] app crashed: $SIG" >> "$LOG_FILE"
+        elif grep -q "The application failed to launch" "$LOG_FILE" 2>/dev/null; then
+            # devicectl can exit before the first poll grep runs (launch denial
+            # is instant); without this the combo misreports as a full timeout.
+            STATUS="error"
+            REASON=$(grep -o "NSLocalizedFailureReason = .*" "$LOG_FILE" | head -1 | sed 's/NSLocalizedFailureReason = //')
+            echo "[MNN_BENCH_ERROR] app failed to launch: ${REASON:-device locked or developer profile not trusted}" >> "$LOG_FILE"
         fi
     fi
 }
@@ -301,7 +307,7 @@ if [ -n "$PROMPT_DIR" ]; then
         LOG_FILE="$LOG_DIR/bench_${RUN_TAG}_file${FI}_${FNAME%.txt}.log"
         LOG_FILES="$LOG_FILES $LOG_FILE"
         echo "==> [5/5] ($((FI + 1))/$TOTAL) $FNAME ($BACKEND, max_new=$MAX_NEW)..."
-        run_one_bench "$LOG_FILE" --bench-cmd "benchfiles $BACKEND $THREADS $MAX_NEW $FI"
+        run_one_bench "$LOG_FILE" --bench-cmd "benchfiles $BACKEND $THREADS $MAX_NEW $FNAME"
         case "$STATUS" in
             done)
                 LINE=$(grep -o "\[MNN_FILE_PERF\] .*" "$LOG_FILE" | sed 's/\[MNN_FILE_PERF\] //')

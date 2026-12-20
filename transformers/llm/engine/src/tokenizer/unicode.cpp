@@ -24,11 +24,12 @@ Category get_category(int32_t cp) {
     size_t lo = 0, hi = kCategoryRangesSize;
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
-        if (ucp > kCategoryRanges[mid].end) lo = mid + 1;
-        else if (ucp < kCategoryRanges[mid].start) hi = mid;
-        else return (Category)kCategoryRanges[mid].category;
+        if (ucp > kCategoryRanges[mid].end)
+            lo = mid + 1;
+        else
+            hi = mid;
     }
-    return CAT_Cn;
+    return lo < kCategoryRangesSize ? (Category)kCategoryRanges[lo].category : CAT_Cn;
 }
 
 bool is_letter(int32_t cp) {
@@ -766,6 +767,42 @@ std::vector<std::string> regex_scanner(const std::string& text, const std::strin
         }
     }
     return result;
+}
+
+size_t legacyBpeTokenEnd(const std::string& text, size_t pos) {
+    auto letter = [](unsigned char c) { return (c | 32) >= 'a' && (c | 32) <= 'z'; };
+    auto digit = [](unsigned char c) { return c >= '0' && c <= '9'; };
+    auto space = [](unsigned char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
+    auto punct = [&](unsigned char c) { return !letter(c) && !digit(c) && !space(c); };
+    size_t n = text.size(), i = pos;
+    if (i >= n) return n;
+    if (text[i] == '\'' && i + 1 < n) {
+        const int c = text[i + 1] | 32;
+        if (c == 's' || c == 't' || c == 'm' || c == 'd') return i + 2;
+        if (i + 2 < n && (((c == 'r' || c == 'v') && (text[i + 2] | 32) == 'e') ||
+                          (c == 'l' && (text[i + 2] | 32) == 'l'))) return i + 3;
+    }
+    if (!letter(text[i]) && !digit(text[i]) && text[i] != '\r' && text[i] != '\n' &&
+        i + 1 < n && letter(text[i + 1])) ++i;
+    if (letter(text[i])) {
+        do { ++i; } while (i < n && letter(text[i]));
+        return i;
+    }
+    if (digit(text[i])) return i + 1;
+    if (text[i] == ' ' && i + 1 < n && punct(text[i + 1])) ++i;
+    if (punct(text[i])) {
+        while (i < n && punct(text[i])) ++i;
+        while (i < n && (text[i] == '\r' || text[i] == '\n')) ++i;
+        return i;
+    }
+    size_t afterNewline = pos;
+    while (i < n && space(text[i])) {
+        if (text[i] == '\r' || text[i] == '\n') afterNewline = i + 1;
+        ++i;
+    }
+    if (afterNewline != pos) return afterNewline;
+    // The negative lookahead leaves the last space for the next piece.
+    return i < n && i - pos > 1 ? i - 1 : i;
 }
 
 std::vector<std::string> regex_split(const std::string& text, const std::string& pattern,

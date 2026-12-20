@@ -58,9 +58,10 @@ public:
             auto multi = std::make_shared<VulkanMatrixMultier4x4>(backend, nullptr, ALIGN_UP4(ci) * kh * kw, co, 1, mKernel);
             return multi;
         };
-        std::vector<VkDescriptorType> im2Coltypes{
-            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
-        if (kw == 1 && kh == 1 && convOption->padX() == 0 && convOption->padY() == 0) {
+        std::vector<VkDescriptorType> im2Coltypes{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                                  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
+        if (kw == 1 && kh == 1) {
             mIm2Col =
                 backend->getPipeline("glsl_im2col1x1_comp", /* glsl_im2col1x1_comp, glsl_im2col1x1_comp_len,*/ im2Coltypes);
         } else {

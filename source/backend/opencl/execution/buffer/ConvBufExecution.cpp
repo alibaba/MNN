@@ -236,9 +236,8 @@ ConvBufExecution::ConvBufExecution(const std::vector<Tensor*>& inputs, const std
             weightSize = conv2dParams->weight()->size();
         }
         // select opt conv method
-        bool isConv1x1 =
-            (mResource->mKernelHeight == mResource->mKernelWidth && mResource->mKernelHeight == 1 &&
-             mPaddings[0] == 0 && mPaddings[1] == 0 && mResource->mStrides[0] == 1 && mResource->mStrides[1] == 1);
+        bool isConv1x1 = (mResource->mKernelHeight == mResource->mKernelWidth && mResource->mKernelHeight == 1 &&
+                          mResource->mStrides[0] == 1 && mResource->mStrides[1] == 1);
 
         mResource->mConv1x1Opt = isConv1x1;
         if (mResource->mConv1x1Opt) {
@@ -425,6 +424,27 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
         mResource->mRasterExe->onResize({}, {mResource->mFilter.get()});
     }
     mOpenCLBackend->startRecord(mRecording);
+    bool gemmBufAcquired = false;
+    bool filterAcquired = (inputs.size() > 1);
+    bool recordOpen = true;
+    struct FailGuard {
+        ConvBufExecution* self;
+        bool& gemmFlag;
+        bool& filterFlag;
+        bool& recordFlag;
+        ~FailGuard() {
+            if (gemmFlag) {
+                self->mOpenCLBackend->onReleaseBuffer(self->mConvGemmInpTensor.get(), Backend::DYNAMIC);
+                self->mOpenCLBackend->onReleaseBuffer(self->mConvGemmOutTensor.get(), Backend::DYNAMIC);
+            }
+            if (filterFlag) {
+                self->mOpenCLBackend->onReleaseBuffer(self->mResource->mFilter.get(), Backend::DYNAMIC);
+            }
+            if (recordFlag) {
+                self->mOpenCLBackend->endRecord(self->mRecording);
+            }
+        }
+    } failGuard{this, gemmBufAcquired, filterAcquired, recordOpen};
     std::vector<int> inputShape = tensorShapeFormat(input);
     std::vector<int> outputShape = tensorShapeFormat(output);
     const int batch = outputShape.at(0);
@@ -441,6 +461,10 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
     auto pad = ConvolutionCommon::convolutionPad(input, output, mResource->mConv2dCommonParams);
     mPaddings[0] = pad.second; // padY
     mPaddings[1] = pad.first;  // padX
+    auto padFull = ConvolutionCommon::convolutionPadFull(input, output, mResource->mConv2dCommonParams);
+    const bool hasPad = (0 != std::get<0>(padFull) || 0 != std::get<1>(padFull) || 0 != std::get<2>(padFull) ||
+                         0 != std::get<3>(padFull));
+    int padInfoArr[4] = {mPaddings[0], mPaddings[1], inputHeight, inputWidth};
 
     // printf("nchw %d %d %d %d, cohw %d %d %d, khw %d %d  gemm:%d \n", inputs[0]->batch(), inputs[0]->channel(),
     // inputs[0]->height(), inputs[0]->width(), outputs[0]->channel(), outputs[0]->height(), outputs[0]->width(),
@@ -486,16 +510,21 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
 
         // ReArrange input
         mConvGemmInpTensor.reset(Tensor::createDevice<float>({alignK * alignM}));
-        mOpenCLBackend->onAcquireBuffer(mConvGemmInpTensor.get(), Backend::DYNAMIC);
+        OPENCL_CHECK_ALLOC(mOpenCLBackend->onAcquireBuffer(mConvGemmInpTensor.get(), Backend::DYNAMIC));
+        gemmBufAcquired = true;
         mConvGemmOutTensor.reset(Tensor::createDevice<float>({alignN * alignM}));
-        mOpenCLBackend->onAcquireBuffer(mConvGemmOutTensor.get(), Backend::DYNAMIC);
+        OPENCL_CHECK_ALLOC(mOpenCLBackend->onAcquireBuffer(mConvGemmOutTensor.get(), Backend::DYNAMIC));
 
         {
             std::set<std::string> buildOptions;
+            if (hasPad) {
+                buildOptions.emplace("-DHAS_PAD");
+            }
 
             int m_pack = 4;
             mPreKernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("gemm_buf", "transpose_pad", buildOptions,
                                                                          mOpenCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(mPreKernel);
             uint32_t maxWorkGroupSize =
                 static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(mPreKernel));
             mPreGlobalWorkSize = {static_cast<uint32_t>(alignM / m_pack), static_cast<uint32_t>(alignK / 4)};
@@ -512,6 +541,10 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
             ret |= mPreKernel->get().setArg(idx++, static_cast<int>(area));
             ret |= mPreKernel->get().setArg(idx++, openCLBuffer(input));
             ret |= mPreKernel->get().setArg(idx++, openCLBuffer(mConvGemmInpTensor.get()));
+            if (hasPad) {
+                ret |= mPreKernel->get().setArg(idx++, sizeof(padInfoArr), padInfoArr);
+                ret |= mPreKernel->get().setArg(idx++, static_cast<int>(width));
+            }
             MNN_CHECK_CL_SUCCESS(ret, "setArg mConvgemmOptLevel==1 PreKernel");
             mPreLocalWorkSize =
                 localWS2DDefault(mPreGlobalWorkSize, maxWorkGroupSize, mOpenCLBackend->getOpenCLRuntime(),
@@ -527,10 +560,13 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
         // call gemm strassen
         {
             mStrassenComputor.reset(new StrassenMatrixComputor(backend(), 3));
-            mStrassenComputor->onEncode(alignM, alignK, alignN, alignM, alignN, alignN,
-                                        openCLBuffer(mConvGemmInpTensor.get()), openCLBuffer(mResource->mFilter.get()),
-                                        openCLBuffer(mConvGemmOutTensor.get()), false,
-                                        openCLBuffer(mResource->mBias.get()));
+            auto strassenRes = mStrassenComputor->onEncode(
+                alignM, alignK, alignN, alignM, alignN, alignN, openCLBuffer(mConvGemmInpTensor.get()),
+                openCLBuffer(mResource->mFilter.get()), openCLBuffer(mConvGemmOutTensor.get()), false,
+                openCLBuffer(mResource->mBias.get()));
+            if (NO_ERROR != strassenRes) {
+                return strassenRes;
+            }
         }
 
         // call output transpose
@@ -545,6 +581,7 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
             buildOptions.emplace("-DM_VEC=" + std::to_string(pack_m));
             mPostKernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("gemm_buf", "transpose_bias", buildOptions,
                                                                           mOpenCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(mPostKernel);
             uint32_t maxWorkGroupSize =
                 static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(mPostKernel));
 
@@ -579,8 +616,14 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
 
             mOpenCLBackend->endRecord(mRecording);
         }
+        recordOpen = false;
         mOpenCLBackend->onReleaseBuffer(mConvGemmInpTensor.get(), Backend::DYNAMIC);
         mOpenCLBackend->onReleaseBuffer(mConvGemmOutTensor.get(), Backend::DYNAMIC);
+        gemmBufAcquired = false;
+        if (filterAcquired) {
+            mOpenCLBackend->onReleaseBuffer(mResource->mFilter.get(), Backend::DYNAMIC);
+            filterAcquired = false;
+        }
 
         return NO_ERROR;
     } else if (mResource->mConv1x1Opt) {
@@ -596,8 +639,12 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
 
             std::set<std::string> buildOption = mResource->mBuildOptions;
             buildOption.emplace("-DCONV_LOCAL_SIZE=" + std::to_string(local_size));
+            if (hasPad) {
+                buildOption.emplace("-DHAS_PAD");
+            }
             mKernel[0] = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d_buf", "conv_2d_1x1_local",
                                                                          buildOption, mOpenCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(mKernel[0]);
             uint32_t idx = 0;
             cl_int ret = CL_SUCCESS;
 
@@ -612,6 +659,9 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
             ret |= mKernel[0]->get().setArg(idx++, width);
             ret |= mKernel[0]->get().setArg(idx++, UP_DIV(outChannel, 4));
             ret |= mKernel[0]->get().setArg(idx++, ROUND_UP(outChannel, mResource->mAlignN));
+            if (hasPad) {
+                ret |= mKernel[0]->get().setArg(idx++, sizeof(padInfoArr), padInfoArr);
+            }
             if (mResource->mPrelu) {
                 ret |= mKernel[0]->get().setArg(idx++, openCLBuffer(mResource->mSlope.get()));
             }
@@ -644,6 +694,8 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
             std::vector<uint32_t> globalWorkSize[total_kernel];
             std::vector<uint32_t> localWorkSize[total_kernel];
             std::pair<int, int> min_cost(INT_MAX, 0); //(min_time, min_index)
+            int firstBuilt = -1;
+            mLocalWorkSize = {0, 0};
             for (int knl_idx = 0; knl_idx < actual_kernel; knl_idx++) {
                 std::set<std::string> buildOption = mResource->mBuildOptions;
                 if (itemC[knl_idx] == 8 && outputShape.at(3) % itemC[knl_idx] > 0 &&
@@ -653,8 +705,18 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
                 if ((outputShape.at(2) % itemW[knl_idx]) != 0) {
                     buildOption.emplace("-DBLOCK_LEAVE");
                 }
+                if (hasPad) {
+                    buildOption.emplace("-DHAS_PAD");
+                }
                 kernel[knl_idx] = mOpenCLBackend->getOpenCLRuntime()->buildKernel(
                     "conv_2d_buf", kernelName[knl_idx], buildOption, mOpenCLBackend->getPrecision());
+                if (nullptr == kernel[knl_idx]) {
+                    MNN_ERROR("OpenCL tuning candidate %s build failed, skip\n", kernelName[knl_idx].c_str());
+                    continue;
+                }
+                if (firstBuilt < 0) {
+                    firstBuilt = knl_idx;
+                }
                 uint32_t maxWorkGroupSize =
                     static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(kernel[knl_idx]));
 
@@ -677,6 +739,9 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
                 ret |= kernel[knl_idx]->get().setArg(idx++, batch);
                 ret |= kernel[knl_idx]->get().setArg(idx++, UP_DIV(outChannel, 4));
                 ret |= kernel[knl_idx]->get().setArg(idx++, ROUND_UP(outChannel, mResource->mAlignN));
+                if (hasPad) {
+                    ret |= kernel[knl_idx]->get().setArg(idx++, sizeof(padInfoArr), padInfoArr);
+                }
                 if (mResource->mPrelu) {
                     ret |= kernel[knl_idx]->get().setArg(idx++, openCLBuffer(mResource->mSlope.get()));
                 }
@@ -694,7 +759,14 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
                 }
             }
 
+            if (firstBuilt < 0) {
+                MNN_ERROR("ConvBufExecution: all tuning candidates failed to build\n");
+                return NOT_SUPPORT;
+            }
             int min_index = min_cost.second;
+            if (nullptr == kernel[min_index]) {
+                min_index = firstBuilt;
+            }
             mGlobalWorkSize = {globalWorkSize[min_index][0], globalWorkSize[min_index][1]};
 
             std::set<std::string> buildOption = mResource->mBuildOptions;
@@ -705,8 +777,12 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
             if ((outputShape.at(2) % itemW[min_index]) != 0) {
                 buildOption.emplace("-DBLOCK_LEAVE");
             }
+            if (hasPad) {
+                buildOption.emplace("-DHAS_PAD");
+            }
             mKernel[0] = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d_buf", kernelName[min_index],
                                                                          buildOption, mOpenCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(mKernel[0]);
             uint32_t idx = 0;
             cl_int ret = CL_SUCCESS;
 
@@ -723,6 +799,9 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
             ret |= mKernel[0]->get().setArg(idx++, batch);
             ret |= mKernel[0]->get().setArg(idx++, UP_DIV(outChannel, 4));
             ret |= mKernel[0]->get().setArg(idx++, ROUND_UP(outChannel, mResource->mAlignN));
+            if (hasPad) {
+                ret |= mKernel[0]->get().setArg(idx++, sizeof(padInfoArr), padInfoArr);
+            }
             if (mResource->mPrelu) {
                 ret |= mKernel[0]->get().setArg(idx++, openCLBuffer(mResource->mSlope.get()));
             }
@@ -765,6 +844,8 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
         std::vector<uint32_t> globalWorkSize[total_kernel];
         std::vector<uint32_t> localWorkSize[total_kernel];
         std::pair<int, int> min_cost(INT_MAX, 0); //(min_time, min_index)
+        int firstBuilt = -1;
+        mLocalWorkSize = {0, 0};
         for (int knl_idx = 0; knl_idx < actual_kernel; knl_idx++) {
             std::set<std::string> buildOption = mResource->mBuildOptions;
             if (outputShape.at(3) % itemC[knl_idx] != 0) {
@@ -775,6 +856,13 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
             }
             kernel[knl_idx] = mOpenCLBackend->getOpenCLRuntime()->buildKernel(
                 "conv_2d_buf", kernelName[knl_idx], buildOption, mOpenCLBackend->getPrecision());
+            if (nullptr == kernel[knl_idx]) {
+                MNN_ERROR("OpenCL tuning candidate %s build failed, skip\n", kernelName[knl_idx].c_str());
+                continue;
+            }
+            if (firstBuilt < 0) {
+                firstBuilt = knl_idx;
+            }
             uint32_t maxWorkGroupSize =
                 static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(kernel[knl_idx]));
 
@@ -821,7 +909,14 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
                 mLocalWorkSize = {retTune.first[0], retTune.first[1]};
             }
         }
+        if (firstBuilt < 0) {
+            MNN_ERROR("ConvBufExecution: all tuning candidates failed to build\n");
+            return NOT_SUPPORT;
+        }
         int min_index = min_cost.second;
+        if (nullptr == kernel[min_index]) {
+            min_index = firstBuilt;
+        }
         mGlobalWorkSize = {globalWorkSize[min_index][0], globalWorkSize[min_index][1]};
 
         std::set<std::string> buildOption = mResource->mBuildOptions;
@@ -835,6 +930,7 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
         for (int kernel_idx = 0; kernel_idx < conv_block_num; kernel_idx++) {
             mKernel[kernel_idx] = mOpenCLBackend->getOpenCLRuntime()->buildKernel(
                 "conv_2d_buf", kernelName[min_index], buildOption, mOpenCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(mKernel[kernel_idx]);
 
             uint32_t idx = 0;
             cl_int ret = CL_SUCCESS;
@@ -878,6 +974,8 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
         mGlobalWorkSize[1] = ROUND_UP(mGlobalWorkSize[1], std::max((uint32_t)1, mLocalWorkSize[1]));
     }
     mOpenCLBackend->endRecord(mRecording);
+    filterAcquired = false;
+    recordOpen = false;
 #ifdef LOG_VERBOSE
     MNN_PRINT("end ConvExecution onResize !\n");
 #endif

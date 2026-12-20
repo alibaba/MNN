@@ -28,7 +28,7 @@ class OnnxBatchNormTransform : public OnnxExtraManager::Transform {
         MNN_THROW_CHECK(inputs.size() == 5, "BatchNorm should have 5 inputs");
 
         int channels  = 1;
-        float epsilon = 1e-10;
+        float epsilon = 1e-5f;
 
         auto bnOp       = expr->get();
         auto extraParam = bnOp->main_as_Extra();
@@ -137,7 +137,7 @@ class OnnxInstanceNormalTransform : public OnnxExtraManager::Transform {
         auto input = inputs[0];
 
         int channels  = 1;
-        float epsilon = 1e-10;
+        float epsilon = 1e-5f;
 
         auto bnOp       = expr->get();
         auto extraParam = bnOp->main_as_Extra();
@@ -283,8 +283,8 @@ class OnnxLayerNormTransform : public OnnxExtraManager::Transform {
                 }
             }
         }
-        if (expr->outputSize() > 1 || axis > 0) {
-            // If axis > 0, we can't determine how many axis should be norm
+        if (expr->outputSize() > 1 || axis >= 0) {
+            // Nonnegative axes need the input rank to determine the normalized suffix.
             auto axisVar = _Scalar<int>(axis);
             // Add negative protect, may decrease performance
             auto rankVar = _Rank(inputs[0]);

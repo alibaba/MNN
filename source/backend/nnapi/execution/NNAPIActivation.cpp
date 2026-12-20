@@ -22,11 +22,21 @@ ErrorCode NNAPIActivation::onResize(const std::vector<Tensor *> &inputs, const s
         case OpType_Softmax: {
             // NNAPI Softmax inputs: [input, beta, axis]
             activateType = ANEURALNETWORKS_SOFTMAX;
-            int axis = mOp->main_as_Axis()->axis();
+            auto axisParam = mOp->main_as_Axis();
+            if (axisParam == nullptr) {
+                return INVALID_VALUE;
+            }
+            auto dims = inputs[0]->shape();
+            int axis = axisParam->axis();
+            if (axis < 0) {
+                axis += static_cast<int>(dims.size());
+            }
+            if (axis < 0 || axis >= static_cast<int>(dims.size())) {
+                return INVALID_VALUE;
+            }
             float beta = 1.0;
             inputIdxs.push_back(buildScalar(beta));
             bool needAxis = false;
-            auto dims = inputs[0]->shape();
             for (int i = 0; i < dims.size(); i++) {
                 if (i != axis && dims[i] > 1) {
                     needAxis = true;

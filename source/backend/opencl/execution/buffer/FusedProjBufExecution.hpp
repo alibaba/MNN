@@ -2,14 +2,13 @@
 //  FusedProjBufExecution.hpp
 //  MNN
 //
-//  OpenCL (buffer mode) execution for the export-time fused projection op
+//  OpenCL execution for the export-time fused projection op
 //  (OpType_FusedLinear): both the gate/up flavour (act_silu_mul, 2 convs)
-//  and the QKV flavour (3-4 convs writing straight to the outputs).
+//  and the QKV flavour (2-5 convs writing straight to the outputs).
 //
 //  See FusedProjBufExecution.cpp for why this container exists.
 //
 
-#ifndef MNN_OPENCL_BUFFER_CLOSED
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 #ifndef FusedProjBufExecution_hpp
 #define FusedProjBufExecution_hpp
@@ -21,6 +20,8 @@
 
 namespace MNN {
 namespace OpenCL {
+
+struct ConvBufResource;
 
 // The synthetic member ops. Shared across clones: each clone's child
 // executions keep raw `const Op*` pointers into these buffers, and
@@ -45,9 +46,12 @@ public:
     virtual bool onClone(Backend *bn, const Op *op, Execution **dst) override;
 
 private:
-    bool _createConvs(Backend *backend);
-    bool _createRest(Backend *backend, const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs);
-    ErrorCode _resize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs);
+    bool _createWeightedChildren(Backend* backend);
+    bool _createMulSilu(Backend* backend, const std::vector<Tensor*>& outputs);
+    static bool _cloneChild(const std::shared_ptr<Execution>& src, Backend* bn,
+                            const std::shared_ptr<BufferStorage>& op, std::shared_ptr<Execution>& dst);
+    template <typename F>
+    ErrorCode _forEachChild(F run, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
     // Whether this shape can run as one GEMV dispatch over all members; collects
     // the member conv resources it would bind into mConvRes.
     bool _fusedGemvUsable(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
@@ -55,6 +59,7 @@ private:
     // Declared before the children so it outlives them: the child executions
     // hold raw `const Op*` pointers into these buffers.
     std::shared_ptr<FusedProjSubOps> mSubOps;
+    std::vector<Tensor*> mConvInput{nullptr}, mConvOutput{nullptr};
     std::vector<std::shared_ptr<Execution>> mConvs;
     // gate/up only: the SiLU-mul child and the two projection intermediates.
     std::shared_ptr<Execution> mMulSilu;
@@ -62,6 +67,7 @@ private:
     std::shared_ptr<Tensor> mUp;
     std::shared_ptr<Execution> mLn;
     std::shared_ptr<Tensor> mNormalized;
+    std::shared_ptr<Tensor> mProjected;
     const FusedLinearParam *mParam = nullptr;
     // Fused decode path: one GEMV dispatch for the whole group, reading the
     // member convs' packed weights directly (see _fusedGemvUsable).
@@ -82,4 +88,3 @@ private:
 
 #endif /* FusedProjBufExecution_hpp */
 #endif /* MNN_SUPPORT_TRANSFORMER_FUSE */
-#endif /* MNN_OPENCL_BUFFER_CLOSED */

@@ -3,6 +3,8 @@ import json
 import glob
 import warnings
 import argparse
+import tempfile
+from pathlib import Path
 
 warnings.filterwarnings("ignore")
 os.environ['TOKENIZERS_PARALLELISM'] = 'false'
@@ -11,6 +13,7 @@ os.environ['PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION'] = 'python'
 import onnx
 import torch
 
+from utils.package_writer import pack_model, register_file_region
 from utils.model import LlmModel, EmbeddingModel
 from utils.tokenizer import LlmTokenizer
 from utils.spinner import spinner_run
@@ -20,6 +23,7 @@ from utils.mnn_converter import MNNConverter
 from utils.awq_quantizer import AwqQuantizer
 from utils.smooth_quantizer import SmoothQuantizer
 from utils.omni_quantizer import OmniQuantizer
+from utils.qat import QATLoader
 from utils.torch_utils import onnx_export
 
 
@@ -30,6 +34,7 @@ class LlmExporter(torch.nn.Module):
     def __init__(self, args):
         super().__init__()
         self.init_from_args(args)
+        self.qat_loader = QATLoader(args.path, args) if getattr(args, 'qat', False) else None
         self.load_model(args.path)
 
     def init_from_args(self, args):
@@ -40,9 +45,7 @@ class LlmExporter(torch.nn.Module):
         self.dst_name = 'llm'
         self.exported_tokenizer_file = 'tokenizer.mtok'
         # load config from args
-        self.onnx_path = os.path.join(self.args.dst_path, 'onnx')
-        if self.args.tokenizer_path is None:
-            self.args.tokenizer_path = self.args.path
+        self.onnx_path = os.path.join(getattr(self.args, 'work_path', self.args.dst_path), 'onnx')
         if args.lm_quant_bit is None:
             self.args.lm_quant_bit = self.args.quant_bit
         if args.lm_quant_block is None:
@@ -75,11 +78,8 @@ class LlmExporter(torch.nn.Module):
     @spinner_run(f'load pretrained model ', True)
     def load_model(self, model_path):
         self.model = LlmModel.from_pretrained(model_path, args=self.args)
-        self.tokenizer = LlmTokenizer.from_pretrained(
-            self.args.tokenizer_path,
-            model_type=self.model.config.model_type
-        )
-        self.model.tokenizer = self.tokenizer
+        self.tokenizer = self.model.tokenizer
+        self.args.tokenizer_path = self.tokenizer.tokenizer_path
         self.config = self.model.config
         self.model_type = self.config.model_type
 
@@ -105,12 +105,14 @@ class LlmExporter(torch.nn.Module):
             'hidden_size' : self.config.hidden_size,
             'layer_nums': self.config.num_hidden_layers,
             'attention_mask': 'float', # Will be determined by model later
-            'attention_type': self.config.attention_type,
             'is_mrope': self.model.rotary.is_mrope
         }
         if self.model.rotary.is_mrope:
             self.llm_config['mrope_axes'] = self.model.rotary.mrope_axes
         self.llm_config.update(self.model.get_config())
+        if self.config.attention_type == 'sliding':
+            self.model_dynamic_axes.pop('attention_mask')
+            self.llm_config['attention_mask'] = 'none'
         max_pos = getattr(self.config, 'max_position_embeddings', None)
         if max_pos:
             self.llm_config['max_position_embeddings'] = max_pos
@@ -119,8 +121,11 @@ class LlmExporter(torch.nn.Module):
             attn = self.model.blocks[0].self_attn
             if hasattr(attn, 'attn_scaling') and attn.attn_scaling != 1.0 / (self.config.head_dim ** 0.5):
                 self.llm_config['attn_scale'] = attn.attn_scaling
-        if self.config.sliding_window > 0:
-            self.llm_config['sliding_window'] = self.config.sliding_window
+            num_kv_shared = sum(1 for b in self.model.blocks
+                                if getattr(b.self_attn, 'is_kv_shared_layer', False)
+                                and getattr(b.self_attn, 'kv_shared_layer_index', None) is not None)
+            if num_kv_shared > 0:
+                self.llm_config['num_kv_shared_layers'] = num_kv_shared
         if hasattr(self.tokenizer, 'get_chat_template'):
              chat_template = self.tokenizer.get_chat_template()
              if chat_template is not None:
@@ -165,6 +170,9 @@ class LlmExporter(torch.nn.Module):
 
         # tie word embeddings
         self.args.tie_word_embeddings = not self.args.seperate_embed and self.model.lm.lm.weight.equal(self.model.embed.embed.weight)
+        if self.qat_loader is not None:
+            self.args.tie_word_embeddings = self.qat_loader.bind_tied_embeddings(
+                self.model.lm.lm, self.model.embed.embed, self.args.tie_word_embeddings)
         # Pass properties from model to exporter
         self.visual = self.model.visual
         self.audio = self.model.audio
@@ -252,7 +260,7 @@ class LlmExporter(torch.nn.Module):
             return
         from utils.eagle import Eagle
         self.eagle = Eagle.get_eagle(self.model_type)(self.args.eagle_path, self.model)
-        eagle_onnx, eagle_fc_onnx = self.eagle.export(self.onnx_path)
+        eagle_onnx, eagle_fc_onnx = self.eagle.export(self.onnx_path, self.args.dst_path)
         if self.mnn_converter:
             MNNConverter(self, None).export(eagle_onnx)
             MNNConverter(self, None).export(eagle_fc_onnx)
@@ -319,7 +327,7 @@ class LlmExporter(torch.nn.Module):
                 if file_size > 0:
                     f.seek(file_size - 1)
                     f.write(b'\0')
-            return embedding_file
+            return register_file_region(self.args, embedding_file)
 
         if format_bit == 16:
             # BF16 format
@@ -355,11 +363,11 @@ class LlmExporter(torch.nn.Module):
         else:
             raise ValueError(f"Unsupported embedding bit precision: {format_bit}")
 
-        return embedding_file
+        return register_file_region(self.args, embedding_file)
 
     @spinner_run(f'export config to ')
     def export_config(self, mnn_config = False):
-        with open(f'{self.args.dst_path}/export_args.json', 'w', encoding='utf-8') as f:
+        with open(os.path.join(getattr(self.args, 'work_path', self.args.dst_path), 'export_args.json'), 'w', encoding='utf-8') as f:
             json.dump(self.args.__dict__, f, ensure_ascii=False, indent=4)
         config_json = f'{self.args.dst_path}/llm_config.json'
         with open(config_json, 'w', encoding='utf-8') as f:
@@ -390,6 +398,8 @@ class LlmExporter(torch.nn.Module):
                 "ngram_factor": 1.0
             }
             config['tokenizer_file'] = self.exported_tokenizer_file
+            if getattr(self.model, 'speech', None) is not None:
+                config.update(self.model.speech.get_generation_config())
             if self.args.embed_bit < 16:
                 config['embedding_file'] = f"embeddings_int{self.args.embed_bit}.bin"
             if hasattr(self, 'talker') and self.talker is not None:
@@ -458,9 +468,10 @@ class LlmExporter(torch.nn.Module):
             self.model.lm.lm = quant_dequant(self.model.lm.lm)
 
     def unload_param(self):
+        from utils.transformers import IndexedExperts, HyperConnection
         self.unloaded_ops = {}
-        self.experts = []
-        self.expert_layer_ids = []
+        fuse_experts = (getattr(self.args, 'transformer_c4', True) and
+                        getattr(self.args, 'fuse_gate_up_proj', True) and not getattr(self.args, 'lora_split', False))
         def build_faker(real, name):
             faker = FakeLinear(real.in_features, real.out_features, real.bias is not None, name)
             self.unloaded_ops[name] = real.cpu()
@@ -482,6 +493,13 @@ class LlmExporter(torch.nn.Module):
                 for name, child in self.model.blocks[i].mlp.named_children():
                     if isinstance(child, torch.nn.Linear):
                         setattr(self.model.blocks[i].mlp, name, build_faker(child, f'/layers.{i}/mlp/{name}/Linear'))
+                # Qwen4-Exp hyper-connection mix/inject projections
+                for hc_name in ('attn_hyper_connection', 'mlp_hyper_connection', 'ple'):
+                    hc = getattr(self.model.blocks[i], hc_name, None)
+                    if hc is not None:
+                        for name, child in hc.named_children():
+                            if isinstance(child, torch.nn.Linear):
+                                setattr(hc, name, build_faker(child, f'/layers.{i}/{hc_name}/{name}/Linear'))
                 # PLE per-layer Linear layers (gemma4)
                 for name in ['per_layer_input_gate', 'per_layer_projection']:
                     child = getattr(self.model.blocks[i], name, None)
@@ -494,12 +512,8 @@ class LlmExporter(torch.nn.Module):
                             setattr(self.model.blocks[i].mlp.shared_expert, name, build_faker(child, f'/layers.{i}/mlp/shared_expert/{name}/Linear'))
                 # MLP-level MoE experts
                 if is_moe and hasattr(self.model.blocks[i].mlp, 'experts') and isinstance(self.model.blocks[i].mlp.experts, torch.nn.ModuleList):
-                    self.experts.append(self.model.blocks[i].mlp.experts)
-                    self.expert_layer_ids.append(i)
-                    for j in range(len(self.model.blocks[i].mlp.experts)):
-                        for name, cchild in self.model.blocks[i].mlp.experts[j].named_children():
-                            if isinstance(cchild, torch.nn.Linear):
-                                setattr(self.model.blocks[i].mlp.experts[j], name, build_faker(cchild, f'/expert/{i}_{j}/{name}'))
+                    self.model.blocks[i].mlp.experts = IndexedExperts(
+                        self.model.blocks[i].mlp.experts, i, self.unloaded_ops, fuse_experts)
                 # gemma4 decoder-level MoE (parallel to dense MLP)
                 has_gemma4_moe = getattr(self.model.blocks[i], 'has_gemma4_moe', False)
                 if has_gemma4_moe:
@@ -508,14 +522,14 @@ class LlmExporter(torch.nn.Module):
                     child = self.model.blocks[i].moe_gate
                     if isinstance(child, torch.nn.Linear):
                         self.model.blocks[i].moe_gate = build_faker(child, f'/layers.{i}/moe_gate/Linear')
-                    # Unload experts
-                    self.experts.append(self.model.blocks[i].experts)
-                    self.expert_layer_ids.append(i)
-                    for j in range(len(self.model.blocks[i].experts)):
-                        for name, cchild in self.model.blocks[i].experts[j].named_children():
-                            if isinstance(cchild, torch.nn.Linear):
-                                setattr(self.model.blocks[i].experts[j], name, build_faker(cchild, f'/expert/{i}_{j}/{name}'))
+                    self.model.blocks[i].experts = IndexedExperts(
+                        self.model.blocks[i].experts, i, self.unloaded_ops, fuse_experts)
             self.model.lm.lm = build_faker(self.model.lm.lm, f'/lm/lm_head/Linear')
+            # Qwen4-Exp trailing mixer reduces the residual streams (acts as final norm)
+            if isinstance(self.model.final_layernorm, HyperConnection):
+                for name, child in self.model.final_layernorm.named_children():
+                    if isinstance(child, torch.nn.Linear):
+                        setattr(self.model.final_layernorm, name, build_faker(child, f'/final_layernorm/{name}/Linear'))
             # PLE model-level Linear (gemma4)
             if hasattr(self.model, 'per_layer_model_projection') and isinstance(self.model.per_layer_model_projection, torch.nn.Linear):
                 self.model.per_layer_model_projection = build_faker(self.model.per_layer_model_projection, f'/per_layer_model_projection/Linear')
@@ -530,6 +544,53 @@ class LlmExporter(torch.nn.Module):
         model = onnxslim.slim(onnx_model)
         onnx.save(model, onnx_model)
         return onnx_model
+
+    @spinner_run(f'export PLE n-gram table to ')
+    def export_ple_ngram(self):
+        """Stream the sharded Qwen4 n-gram embedding table into quantized row and alpha files.
+
+        Only one row block of one shard is resident at a time; the layout (per row: packed
+        weights, then per block a min/scale pair) matches embeddings_int4.bin.
+        """
+        from safetensors import safe_open
+        from utils.torch_utils import quant as torch_quant
+        ple = getattr(self.model, 'ple', None)
+        if ple is None or self.args.skip_weight:
+            return ''
+        quant_bit = getattr(self.args, 'ple_bit', None) or self.args.quant_bit
+        quant_block = self.args.quant_block
+        model_dir = self.args.path
+        with open(os.path.join(model_dir, 'model.safetensors.index.json'), 'r', encoding='utf-8') as f:
+            weight_map = json.load(f)['weight_map']
+        shard_tag = '.ple.ple_embedding.ngram_embedding.shard_'
+        shards = sorted((key for key in weight_map if shard_tag in key),
+                        key=lambda key: int(key.rsplit('_', 1)[1].split('.')[0]))
+        if not shards:
+            raise RuntimeError('PLE layer found but the checkpoint has no n-gram embedding shards')
+        stem = f'ple_ngram_int{quant_bit}' if quant_bit < 16 else 'ple_ngram_fp16'
+        weight_file, alpha_file = f'{stem}.bin', f'{stem}.alpha'
+        rows, dim = 0, None
+        with open(os.path.join(self.args.dst_path, weight_file), 'wb') as weight_out, \
+                open(os.path.join(self.args.dst_path, alpha_file), 'wb') as alpha_out:
+            for key in shards:
+                with safe_open(os.path.join(model_dir, weight_map[key]), framework='pt') as f:
+                    table = f.get_tensor(key)
+                dim = table.shape[1]
+                for begin in range(0, table.shape[0], 131072):
+                    block = table[begin:begin + 131072]
+                    if quant_bit == 16:
+                        weight_out.write(block.half().numpy().tobytes())
+                        continue
+                    q_weight, alpha = torch_quant(block.float(), quant_bit, quant_block, self.args.sym, False, False)
+                    weight_out.write(q_weight.numpy().tobytes())
+                    alpha_out.write(alpha.numpy().tobytes())
+                rows += table.shape[0]
+        info = self.llm_config['ple_ngram']
+        info.update(weight_file=weight_file, alpha_file=alpha_file, rows=rows, dim=dim,
+                    quant_bit=quant_bit, quant_block=quant_block, symmetric=bool(self.args.sym))
+        register_file_region(self.args, os.path.join(self.args.dst_path, weight_file))
+        register_file_region(self.args, os.path.join(self.args.dst_path, alpha_file))
+        return weight_file
 
     @spinner_run(f'export onnx model to ')
     def export_onnx(self):
@@ -580,6 +641,23 @@ class LlmExporter(torch.nn.Module):
                     'input_ids', 'attention_mask', 'position_ids', 'logits_index', 'ple_embeddings'
                 ],
                 output_names=output_names,
+                dynamic_axes=self.model_dynamic_axes)
+            return onnx_model
+
+        # Qwen4 PLE: the runtime looks up the n-gram rows and feeds the conv state back each step.
+        ple = getattr(model, 'ple', None)
+        if ple is not None:
+            ple_embeddings = torch.zeros(1, seq_len, ple.key_proj.in_features)
+            conv_state = torch.zeros(1, ple.state_len, ple.key_proj.out_features)
+            self.model_dynamic_axes['ple_embeddings'] = {1: 'seq_len'}
+            onnx_export(
+                model, (input_ids, attention_mask, position_ids, logits_index, None, ple_embeddings, conv_state),
+                onnx_model,
+                input_names=[
+                    'input_ids', 'attention_mask', 'position_ids', 'logits_index',
+                    'ple_embeddings', 'ple_conv_state'
+                ],
+                output_names=['logits', 'hidden_states', 'ple_conv_state_next'],
                 dynamic_axes=self.model_dynamic_axes)
             return onnx_model
 
@@ -693,7 +771,7 @@ class LlmExporter(torch.nn.Module):
                 converter.export(onnx_path, self.talker.quant_bit)
                 if weight_ops is not None:
                     mnn_json = os.path.join(
-                        self.args.dst_path, os.path.basename(onnx_path).replace('.onnx', '.mnn.json'))
+                        getattr(self.args, 'work_path', self.args.dst_path), os.path.basename(onnx_path).replace('.onnx', '.mnn.json'))
                     if os.path.exists(mnn_json):
                         os.remove(mnn_json)
         if self.talker.token2wav is None:
@@ -735,6 +813,7 @@ class LlmExporter(torch.nn.Module):
             with open(ple_file, 'wb') as f:
                 f.write(buffer)
             self.llm_config['ple_embed_file'] = 'ple_embeddings_bf16.bin'
+        register_file_region(self.args, ple_file)
         self.llm_config['ple_embed_scale'] = embed_scale
         self.llm_config['ple_embed_dim'] = embed.embedding_dim
 
@@ -748,6 +827,8 @@ class LlmExporter(torch.nn.Module):
             self.export_embed()
         # export PLE embedding (gemma4)
         self.export_ple_embed()
+        # export PLE n-gram table (Qwen4)
+        self.export_ple_ngram()
         # export transformer
         onnx_model = self.export_onnx()
 
@@ -774,6 +855,10 @@ class LlmExporter(torch.nn.Module):
         self.export_talker()
         self.export_vision()
         self.export_audio()
+        if self.model.speech is not None:
+            for speech_onnx in self.model.speech.export(self.onnx_path):
+                if self.mnn_converter:
+                    self.mnn_converter.export(speech_onnx, 16)
         self.export_eagle()
         self.export_dflash()
         self.export_language()
@@ -972,7 +1057,7 @@ class EmbeddingExporter(LlmExporter):
             # Fix MNN JSON: MNNConvert may swap batch and seq_len dims for input_ids,
             # producing e.g. [3, -1, 2048] instead of [1, -1, 2048]. With shapeMutable=true
             # the static dim 0 must be the batch dimension (1), not the traced seq_len (3).
-            llm_json = f'{self.args.dst_path}/llm.mnn.json'
+            llm_json = os.path.join(getattr(self.args, 'work_path', self.args.dst_path), 'llm.mnn.json')
             if os.path.exists(llm_json):
                 import json as _json
                 with open(llm_json) as f:
@@ -1004,15 +1089,18 @@ def build_args(parser):
                         help='type(`str`, *optional*):'
                         '\n\tThe pretrain llm model type.'
                         )
-    parser.add_argument('--tokenizer_path', type=str, default=None, help='tokenizer path, default is `None` mean using `--path` value.')
+    parser.add_argument('--tokenizer_path', type=str, default=None,
+                        help='tokenizer path; defaults to `--path`, or its tokenizer-compat directory for Qwen4 MNN export.')
     parser.add_argument('--eagle_path', type=str, default=None, help='eagle model path, default is `None`')
     parser.add_argument('--dflash_path', type=str, default=None, help='dflash draft model path, default is `None`')
     parser.add_argument('--lora_path', type=str, default=None, help='lora path, default is `None` mean not apply lora.')
     parser.add_argument('--gptq_path', type=str, default=None, help='gptq path, default is `None` mean not apply gptq.')
+    parser.add_argument('--dst_file', metavar='FILE', help='write an uncompressed LLM package (e.g. model.mpack) with --export mnn')
     parser.add_argument('--dst_path', type=str, default='./model', help='export onnx/mnn model to path, default is `./model`.')
     parser.add_argument('--verbose', action='store_true', help='Whether or not to print verbose.')
     parser.add_argument('--test', type=str, help='test model inference with query `TEST`.')
-    parser.add_argument('--export', type=str, default=None, help='export model to an onnx/mnn model.')
+    parser.add_argument('--export', type=str, default=None, help='export model to onnx/mnn or package a compiled torq text model.')
+    parser.add_argument('--torq_model_dir', help='compiled A210 graph directory for --export torq; deploy it together with --dst_path')
     parser.add_argument('--onnx_slim', action='store_true', help='Whether or not to use onnx-slim.')
     parser.add_argument('--quant_bit', type=int, default=4, help='mnn weight bit, 2/3/4/8/16 (16 exports FP16 weights; 2 and 3 require ARMV86 i8mm + FP16), default is 4.')
     parser.add_argument('--quant_block', type=int, default=64, help='mnn quant block, 0 mean channel-wise, default is 64.')
@@ -1031,7 +1119,7 @@ def build_args(parser):
     parser.add_argument('--disable_transformer_c4', dest='transformer_c4', action='store_false', default=True,
                         help='Disable LLM C4 graph fusion for compatibility with older runtimes. '
                         'Also turns off every fused-op export that requires MNN_SUPPORT_TRANSFORMER_FUSE '
-                        '(fuse_qkv_proj / fuse_gate_up_proj / fuse_ln_proj / fuse_linear_attn_gate).')
+                        '(fuse_qkv_proj / fuse_gate_up_proj / fuse_ln_proj / fuse_linear_attn_gate / HyperConnection).')
     parser.add_argument('--group_conv_native', action='store_true', help='Whether or not to keep native group_conv.')
     parser.add_argument('--sym', action='store_true', help='Whether or not to using symmetric quant (without zeropoint), default is False.')
     parser.add_argument('--scale_bit', type=int, default=16, choices=[16, 32], help='Bit-width for quant scale/zero-point storage. Currently supports 16 (fp16, default) and 32 (fp32); 8/4 reserved for future.')
@@ -1053,8 +1141,13 @@ def build_args(parser):
     parser.add_argument('--embed_bit', type=int, default=16, choices=[16, 8, 4], help='embedding export bit precision, choices are 16 (bf16), 8 (int8), 4 (int4), default is 16.')
     parser.add_argument('--act_sym', action='store_true', help='smooth quant act us sym or not, default asym.')
     parser.add_argument('--quant_config', type=str, default=None, help='path to the JSON file for op-wise quantization configuration.')
+    parser.add_argument('--qat', action='store_true',
+                        help='Preserve QAT scale/zero_point from qat_config.json and safetensors.')
     parser.add_argument('--generate_for_npu', action='store_true', help='Whether or not to generate model for NPU deployment, default is False.')
     parser.add_argument('--skip_weight', action='store_true', help='Whether or not to skip loading model weights, useful for testing export flow.')
+    parser.add_argument('--low_memory', action='store_true',
+                        help='Keep Qwen4 checkpoint weights memory-mapped; enabled automatically for Qwen4 MoE MNN export.')
+    parser.add_argument('--ple_bit', type=int, default=None, help='Qwen4 PLE n-gram table bits, 4/8/16 (default: `quant_bit`).')
     # omni quant
     parser.add_argument('--omni_epochs', type=int, default=20, help='OmniQuant 优化的轮数')
     parser.add_argument('--omni_lr', type=float, default=5e-3, help='OmniQuant 的学习率')
@@ -1066,20 +1159,73 @@ def export(path, **kwargs):
     args = parser.parse_args(['--path', path])
     for k, v in kwargs.items():
         setattr(args, k, v)
-    if args.generate_for_npu:
-        args.transformer_c4 = False
-    embedding_models = ['bge', 'gte', 'Qwen3-Embedding', 'Qwen3-VL-Embedding']
-    if any(model in path for model in embedding_models):
-        llm_exporter = EmbeddingExporter(args)
-    else:
-        llm_exporter = LlmExporter(args)
-    # export
-    llm_exporter.export(args.export)
+    return run_export(args)
 
-def main():
-    parser = argparse.ArgumentParser(description='llm_exporter', formatter_class=argparse.RawTextHelpFormatter)
-    build_args(parser)
-    args = parser.parse_args()
+def _publish_split_lora(bundle, output, lora, lora_output):
+    # All split exports in this directory share one adapter, even with different base filenames.
+    publishing = output.parent / '.llmexport-lora'
+    publishing.mkdir()
+    previous = publishing / 'lora.mnn'
+    try:
+        if lora_output.is_dir():
+            raise IsADirectoryError(lora_output)
+        if os.path.lexists(lora_output):
+            os.replace(lora_output, previous)
+        try:
+            os.replace(lora, lora_output)
+            os.replace(bundle, output)
+        except OSError:
+            if os.path.lexists(previous):
+                os.replace(previous, lora_output)
+            elif not lora.exists():
+                lora_output.unlink()
+            raise
+        if os.path.lexists(previous):
+            previous.unlink()
+    finally:
+        # Keep the old adapter available for recovery if restoring it also failed.
+        if not os.path.lexists(previous):
+            publishing.rmdir()
+
+def run_export(args, cli=False):
+    if args.export == 'torq':
+        from runpy import run_path
+        exporter = Path(__file__).resolve().parents[1] / "engine" / "delegates" / "torq" / "export.py"
+        return run_path(str(exporter))["export_torq"](args)
+    if args.dst_file:
+        if args.export != 'mnn' or args.generate_for_npu:
+            raise ValueError('--dst_file requires --export mnn without --generate_for_npu')
+        output = Path(args.dst_file).absolute()
+        lora_output = output.parent / 'lora.mpack'
+        split_lora = args.lora_split and args.lora_path
+        if split_lora:
+            if output.name.casefold() == lora_output.name:
+                raise ValueError('--dst_file must differ from the split LoRA output lora.mpack')
+            if output.is_dir() or lora_output.is_dir():
+                raise ValueError('Split LoRA outputs must be files')
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.llmexport-', dir=output.parent) as staging:
+            args.dst_path = os.path.join(staging, 'model')
+            args.work_path = os.path.join(staging, 'work')
+            args.file_regions = []
+            os.mkdir(args.dst_path)
+            os.mkdir(args.work_path)
+            run_exporter(args, cli)
+            if not split_lora:
+                return pack_model(args.dst_path, output, args.file_regions)
+            lora = Path(args.work_path) / 'lora.mnn'
+            if not lora.is_file() or lora.stat().st_size == 0:
+                raise ValueError('Split LoRA export did not produce a nonempty lora.mnn')
+            adapter = Path(staging) / 'adapter'
+            adapter.mkdir()
+            os.replace(lora, adapter / 'lora.mnn')
+            lora = Path(pack_model(adapter, Path(staging) / 'lora.mpack'))
+            bundle = pack_model(args.dst_path, Path(staging) / 'base.mpack', args.file_regions)
+            _publish_split_lora(bundle, output, lora, lora_output)
+            return str(output)
+    return run_exporter(args, cli)
+
+def run_exporter(args, cli):
     if args.generate_for_npu:
         args.transformer_c4 = False
 
@@ -1091,12 +1237,20 @@ def main():
     else:
         llm_exporter = LlmExporter(args)
 
-    # some actions
-    if args.test is not None:
+    if cli and args.test is not None:
         llm_exporter.response(args.test)
 
-    if args.export is not None:
-        llm_exporter.export(args.export)
+    if not cli or args.export is not None:
+        if llm_exporter.qat_loader is not None and args.export == 'mnn':
+            with llm_exporter.qat_loader.export_context():
+                llm_exporter.export(args.export)
+        else:
+            llm_exporter.export(args.export)
+
+def main():
+    parser = argparse.ArgumentParser(description='llm_exporter', formatter_class=argparse.RawTextHelpFormatter)
+    build_args(parser)
+    run_export(parser.parse_args(), cli=True)
 
 if __name__ == '__main__':
     main()

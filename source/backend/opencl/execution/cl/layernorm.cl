@@ -4,6 +4,45 @@
 
 __constant sampler_t SAMPLER = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;
 #ifdef LOCAL_SIZE
+__kernel void projection_rmsnorm(int global_dim0, int global_dim1, int global_dim2,
+                                 read_only image2d_t residual, write_only image2d_t sum,
+                                 read_only image2d_t hidden, write_only image2d_t normalized,
+                                 int width, int height, int channels,
+#ifdef GAMMA_BETA
+                                 __global const FLOAT *gamma, __global const FLOAT *beta,
+#endif
+                                 float epsilon) {
+    const int row = get_global_id(2);
+    const int lane = get_local_id(0);
+    const int blocks = (channels + 3) / 4;
+    __local float squares[LOCAL_SIZE];
+    float acc = 0.0f;
+    for (int i = lane; i < blocks; i += LOCAL_SIZE) {
+        const int2 pos = (int2)(i, row);
+        float4 x = read_imagef(residual, SAMPLER, pos) + read_imagef(hidden, SAMPLER, pos);
+        x = select((float4)0, x, i * 4 + (int4)(0, 1, 2, 3) < channels);
+        write_imagef(sum, pos, x);
+        acc += dot(x, x);
+    }
+    squares[lane] = acc;
+    for (int step = LOCAL_SIZE / 2; step > 0; step >>= 1) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lane < step) {
+            squares[lane] += squares[lane + step];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv = rsqrt(squares[0] / channels + epsilon);
+    for (int i = lane; i < blocks; i += LOCAL_SIZE) {
+        const int2 pos = (int2)(i, row);
+        float4 x = (read_imagef(residual, SAMPLER, pos) + read_imagef(hidden, SAMPLER, pos)) * inv;
+#ifdef GAMMA_BETA
+        x = mad(x, convert_float4(vload4(i, gamma)), convert_float4(vload4(i, beta)));
+#endif
+        write_imagef(normalized, pos, x);
+    }
+}
+
 __kernel void layernorm_w(__private int global_dim0, __private int global_dim1, __private int global_dim2,
                         __read_only image2d_t input,
                         __write_only image2d_t output,

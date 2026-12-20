@@ -11,7 +11,8 @@ from typing import Optional, List
 from utils.config import LlmConfig
 from utils.tokenizer import LlmTokenizer
 from utils.model_mapper import ModelMapper
-from utils.transformers import Embedding, Rotary, Decoder, Lm
+from utils.transformers import Embedding, Rotary, Decoder, Lm, HyperConnection
+from utils.qat import mark_qat_sources, filter_qat_unexpected_keys
 
 
 def remap_hunyuan_vl_state_dict(state_dict):
@@ -89,6 +90,114 @@ def load_mobilemoe(model_path, config, **load_kwargs):
     return model
 
 
+def load_qwen4_exp(model_path, config, args=None, **load_kwargs):
+    from transformers import AutoModelForImageTextToText
+    from safetensors import safe_open
+
+    origin = config.origin_config
+    text_config = origin.text_config
+    # Keep the HF experts module on eager; newer transformers auto-select grouped_mm.
+    load_kwargs.setdefault('experts_implementation', 'eager')
+    index_path = os.path.join(model_path, 'model.safetensors.index.json')
+    if os.path.exists(index_path):
+        with open(index_path, 'r', encoding='utf-8') as f:
+            weight_map = json.load(f)['weight_map']
+        shards = sorted(set(weight_map.values()))
+        keys = weight_map.keys()
+    else:
+        shards = ['model.safetensors']
+        with safe_open(os.path.join(model_path, shards[0]), framework='pt') as f:
+            keys = list(f.keys())
+    prefix = 'model.language_model.layers.'
+    dense = f'{prefix}0.mlp.gate_proj.weight' in keys
+    skip_weight = args is not None and getattr(args, 'skip_weight', False)
+    if not dense and not skip_weight:
+        return AutoModelForImageTextToText.from_pretrained(model_path, config=origin, **load_kwargs)
+
+    # Released transformers only builds the MoE MLP, while dense checkpoints store
+    # mlp.{gate,up,down}_proj. Shrink the MoE skeleton so construction stays cheap,
+    # then replace it with the dense MLP carrying the checkpoint weights.
+    load_config = copy.deepcopy(origin)
+    load_config.text_config.num_experts = 1
+    load_config.text_config.num_experts_per_tok = 1
+    load_config.text_config.moe_intermediate_size = 1
+    load_config.text_config.shared_expert_intermediate_size = 1
+    if skip_weight:
+        from accelerate import init_empty_weights
+        with init_empty_weights():
+            model = AutoModelForImageTextToText.from_config(load_config, experts_implementation='eager')
+        model.to_empty(device='cpu')
+    else:
+        model = AutoModelForImageTextToText.from_pretrained(model_path, config=load_config, **load_kwargs)
+    model.config = origin
+    if not dense:
+        # MoE checkpoint in skeleton mode: keep the shrunk MoE block as-is.
+        LlmModel._sanitize_skip_weight_tensors(model)
+        return model
+
+    modeling = importlib.import_module(f'transformers.models.{config.model_type}.modeling_{config.model_type}')
+    TextMLP = getattr(modeling, 'Qwen4ExpTextMLP' if config.model_type == 'qwen4_exp' else 'Qwen4MoeTextMLP')
+    mlp_weights = {}
+    if not skip_weight:
+        for shard in shards:
+            shard_path = shard if os.path.isabs(shard) else os.path.join(model_path, shard)
+            with safe_open(shard_path, framework='pt') as f:
+                for key in f.keys():
+                    if key.startswith(prefix) and '.mlp.' in key:
+                        mlp_weights[key] = f.get_tensor(key)
+    for layer_id, layer in enumerate(model.model.language_model.layers):
+        mlp = TextMLP(text_config)
+        if mlp_weights:
+            state = {name: mlp_weights[f'{prefix}{layer_id}.mlp.{name}'] for name in mlp.state_dict()}
+            mlp.load_state_dict(state)
+        layer.mlp = mlp.to(dtype=model.dtype, device=model.device)
+    if skip_weight:
+        LlmModel._sanitize_skip_weight_tensors(model)
+    return model
+
+
+def load_qwen4_low_memory(model_path, config):
+    """Back the Qwen4 skeleton with mmap views of the checkpoint instead of copying it into RAM.
+
+    Tensors stay file-backed, so only the pages touched by the export are resident and the
+    expert tensors are read one expert at a time during quantization.
+    """
+    from transformers import AutoModelForImageTextToText
+    from accelerate import init_empty_weights
+    from safetensors import safe_open
+
+    origin = config.origin_config
+    with init_empty_weights():
+        model = AutoModelForImageTextToText.from_config(origin, experts_implementation='eager')
+    index_path = os.path.join(model_path, 'model.safetensors.index.json')
+    if os.path.exists(index_path):
+        with open(index_path, 'r', encoding='utf-8') as f:
+            weight_map = json.load(f)['weight_map']
+    else:
+        with safe_open(os.path.join(model_path, 'model.safetensors'), framework='pt') as f:
+            weight_map = {key: 'model.safetensors' for key in f.keys()}
+    params = {}
+    for module_name, module in model.named_modules():
+        for param_name, _ in module.named_parameters(recurse=False):
+            params[f'{module_name}.{param_name}' if module_name else param_name] = (module, param_name)
+    keys_by_shard = {}
+    for key, shard in weight_map.items():
+        if key in params:
+            keys_by_shard.setdefault(shard, []).append(key)
+    for shard, keys in keys_by_shard.items():
+        with safe_open(os.path.join(model_path, shard), framework='pt') as f:
+            for key in keys:
+                module, param_name = params[key]
+                setattr(module, param_name, torch.nn.Parameter(f.get_tensor(key), requires_grad=False))
+    missing = [name for name, (module, param_name) in params.items() if getattr(module, param_name).is_meta]
+    if missing:
+        # transformers only concatenates ngram_embedding.shard_* for qwen4_exp_text, and the
+        # exporter does not emit the PLE layer yet.
+        print('[low_memory] parameters left unloaded: ' + ', '.join(missing))
+    model.config = origin
+    return model
+
+
 class LlmModel(PreTrainedModel):
     config_class = LlmConfig
 
@@ -101,9 +210,11 @@ class LlmModel(PreTrainedModel):
         self.visual = None
         self.audio = None
         self.talker = None
+        self.speech = None
         self.token2wav = None
         self.mtp = None
         self.scale_emb = None
+        self.ple = None
 
     def _init_weights(self, module):
         pass
@@ -114,11 +225,13 @@ class LlmModel(PreTrainedModel):
         def fill_tensor(name, tensor):
             if tensor is None or getattr(tensor, "is_meta", False):
                 return
-            if not tensor.is_floating_point() or tensor.dim() > 1:
+            if not tensor.is_floating_point() or (tensor.dim() > 1 and not name.endswith('conv1d.weight')):
                 return
             try:
                 with torch.no_grad():
-                    if name.endswith("weight") or name.endswith("gamma") or "scale" in name:
+                    if name.endswith('conv1d.weight'):
+                        tensor.zero_()
+                    elif name.endswith("weight") or name.endswith("gamma") or "scale" in name:
                         tensor.fill_(1.0)
                     else:
                         tensor.zero_()
@@ -132,11 +245,13 @@ class LlmModel(PreTrainedModel):
 
     def get_config(self):
         llm_config = {}
-        models = ['visual', 'audio', 'talker']
+        models = ['visual', 'audio', 'talker', 'speech']
         for m in models:
             if hasattr(self, m) and getattr(self, m) is not None:
                 m_config = getattr(self, m).get_config()
                 llm_config.update(m_config)
+        if getattr(self, 'ple', None) is not None:
+            llm_config.update(self.ple.get_config())
         return llm_config
 
     @staticmethod
@@ -158,8 +273,13 @@ class LlmModel(PreTrainedModel):
             'funaudiochat': 'AutoModelForSeq2SeqLM',
             'glm_ocr': 'GlmOcrForConditionalGeneration',
             'lfm2_vl': 'Lfm2VlForConditionalGeneration',
+            'lfm3_vl': 'AutoModelForImageTextToText',
+            'lfm3_audio': 'AutoModelForMultimodalLM',
+            'lfm3_omni': 'AutoModelForMultimodalLM',
             'gemma4': 'Gemma4ForConditionalGeneration',
             'hunyuan_vl': 'HunYuanVLForConditionalGeneration',
+            'minicpmv4_7': 'MiniCPMV4_7ForConditionalGeneration',
+            'minicpm_ocr': 'MiniCPMOcrForConditionalGeneration',
         }
         if model_type is None or model_type not in MODEL_CLASS_MAPPING:
             return AutoModelForCausalLM
@@ -176,6 +296,7 @@ class LlmModel(PreTrainedModel):
         config.export_args = args
         model_type = config.model_type
         model_class = cls.get_model_class(model_type)
+        source_names = None
 
         load_kwargs = {'trust_remote_code': True}
         if Version(importlib.metadata.version("transformers")) >= Version("4.56.0"):
@@ -189,7 +310,14 @@ class LlmModel(PreTrainedModel):
         # Check if skip_weight mode is enabled (load structure only, no weights)
         skip_weight = args is not None and hasattr(args, 'skip_weight') and args.skip_weight
 
-        if skip_weight:
+        if model_type == 'qwen4_moe' and getattr(args, 'export', None) == 'mnn' and not skip_weight:
+            # The sharded PLE table alone exceeds mobile-class host memory when concatenated.
+            args.low_memory = True
+        if model_type in ('qwen4_exp', 'qwen4_moe') and getattr(args, 'low_memory', False) and not skip_weight:
+            original_model = load_qwen4_low_memory(pretrained_model_name_or_path, config)
+        elif model_type in ('qwen4_exp', 'qwen4_moe'):
+            original_model = load_qwen4_exp(pretrained_model_name_or_path, config, args=args, **load_kwargs)
+        elif skip_weight:
             # Load model skeleton without weights using accelerate
             from accelerate import init_empty_weights
             with init_empty_weights():
@@ -223,8 +351,13 @@ class LlmModel(PreTrainedModel):
                     original_model = model_class._from_config(original_config)
                 else:
                     original_model = model_class(original_config)
-                state_dict = remap_hunyuan_vl_state_dict(load_hunyuan_vl_state_dict(pretrained_model_name_or_path))
+                state_dict = load_hunyuan_vl_state_dict(pretrained_model_name_or_path)
+                if args is not None and getattr(args, 'qat', False):
+                    source_names = remap_hunyuan_vl_state_dict({key: key for key in state_dict})
+                state_dict = remap_hunyuan_vl_state_dict(state_dict)
                 missing, unexpected = original_model.load_state_dict(state_dict, strict=False)
+                if args is not None and getattr(args, 'qat', False):
+                    unexpected = filter_qat_unexpected_keys(unexpected, state_dict, args)
                 if missing or unexpected:
                     raise RuntimeError(
                         "HunyuanVL fallback weight load mismatch: "
@@ -248,16 +381,25 @@ class LlmModel(PreTrainedModel):
             original_model = adapter.merge_and_unload(progressbar=True)
 
         original_model = original_model.eval()
+        if args is not None and getattr(args, 'qat', False):
+            mark_qat_sources(original_model, args, source_names)
         model = cls(config, args)
 
         ModelMapper.do_map(model, original_model, config.model_map['model'])
 
-        model.tokenizer = LlmTokenizer.from_pretrained(
-            pretrained_model_name_or_path,
-            model_type=model_type
-        )
+        tokenizer_path = getattr(args, 'tokenizer_path', None)
+        if tokenizer_path is None:
+            tokenizer_path = pretrained_model_name_or_path
+            if model_type in ('qwen4_exp', 'qwen4_moe') and getattr(args, 'export', None) == 'mnn':
+                compat_path = os.path.join(tokenizer_path, 'tokenizer-compat')
+                if os.path.isfile(os.path.join(compat_path, 'tokenizer.json')):
+                    # MNN consumes the supplied Jinja protocol, not the Python chat encoder.
+                    tokenizer_path = compat_path
+        model.tokenizer = LlmTokenizer.from_pretrained(tokenizer_path, model_type=model_type)
 
         # Rebuild modules
+        if args is not None and getattr(args, 'qat', False):
+            source_lm = model.lm if model.lm is not None else model.embed
         if model.lm is None:
             out_features, in_features = model.embed.weight.shape
             model.lm = torch.nn.Linear(in_features, out_features, bias=False)
@@ -267,13 +409,19 @@ class LlmModel(PreTrainedModel):
             out_features, in_features = weight.shape
             model.lm = torch.nn.Linear(in_features, out_features, bias=False)
             model.lm.weight = weight
+        if args is not None and getattr(args, 'qat', False) and model.lm is not source_lm:
+            from utils.qat import copy_qat_source
+            copy_qat_source(source_lm, model.lm)
 
         model.embed = Embedding(model.embed, config)
 
-        # gemma3/gemma3_text/gemma4: dual rotary for sliding vs full attention layers
+        if model_type in ('qwen4_exp', 'qwen4_moe'):
+            model.final_layernorm = HyperConnection(model.final_layernorm, config, use_combine=False)
+
+        # gemma3/gemma3_text/gemma4/lfm3: dual rotary for sliding vs full attention layers
         # rope_parameters has form {'sliding_attention': {'rope_theta': ...}, 'full_attention': {'rope_theta': ...}}
         _rp = getattr(config, 'rope_parameters', None)
-        _is_dual_rope = (model_type in ('gemma3', 'gemma3_text', 'gemma4')
+        _is_dual_rope = ((model_type in ('gemma3', 'gemma3_text', 'gemma4') or model_type.startswith('lfm3'))
                          and _rp is not None
                          and isinstance(_rp, dict)
                          and any(isinstance(v, dict) for v in _rp.values()))
@@ -308,7 +456,11 @@ class LlmModel(PreTrainedModel):
             })()
             model.rotary_full = Rotary(full_config)
             # Adjust rotary_dim for partial rotary factor
-            if partial_factor < 1.0:
+            if partial_factor < 1.0 and model_type.startswith('lfm3'):
+                # LFM3 rotates across the full head halves, with zero frequencies in the tail.
+                model.rotary_full.theta[int(global_head_dim * partial_factor) // 2:] = 0
+                model.rotary_full.build_rope_tables()
+            elif partial_factor < 1.0:
                 rotary_dim = int(global_head_dim * partial_factor)
                 model.rotary_full.rotary_dim = rotary_dim
                 model.rotary_full.theta = 1.0 / (full_rp.get('rope_theta', 1000000.0) ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32) / global_head_dim))
@@ -322,6 +474,7 @@ class LlmModel(PreTrainedModel):
         model.blocks = torch.nn.ModuleList([
             Decoder(block, i, config, model.rotary, config.model_map) for i, block in enumerate(model.blocks.children())
         ])
+        model.ple = next((block.ple for block in model.blocks if getattr(block, 'ple', None) is not None), None)
         # Check for final_logit_softcapping (gemma4, gemma2)
         origin_config = config.origin_config
         text_config = origin_config.text_config if hasattr(origin_config, 'text_config') else origin_config
@@ -360,6 +513,10 @@ class LlmModel(PreTrainedModel):
                 model.talker = talker_cls(model.talker, getattr(model, 'token2wav', None), model)
             else:
                 model.talker = None
+        if model_type in ('lfm3_audio', 'lfm3_omni'):
+            from utils.talker import Lfm3Speech
+            model.speech = Lfm3Speech(original_model.model, pretrained_model_name_or_path,
+                                     original_model.generation_config)
         if model_type == 'poi_qwen2_mtp':
             model.mtp = [model.mtp1, model.mtp2]
         if model.mtp is not None:
@@ -378,7 +535,7 @@ class LlmModel(PreTrainedModel):
                 audio_pad_id = self.audio.config.audio_token_id
                 audio_mask = (input_ids == audio_pad_id).squeeze()
                 if audio_mask.any():
-                    embed_scale = self.config.hidden_size ** 0.5
+                    embed_scale = self.audio.embedding_scale
                     result[audio_mask] = self.audio.audio_embeds.to(result.dtype) / embed_scale
                     self.audio.audio_embeds = None
             return result
@@ -437,7 +594,8 @@ class LlmModel(PreTrainedModel):
                 position_ids: torch.Tensor,
                 logits_index: torch.Tensor = torch.tensor([-1], dtype=torch.int32),
                 deepstack_embeds: torch.Tensor = None,
-                ple_embeddings: torch.Tensor = None
+                ple_embeddings: torch.Tensor = None,
+                ple_conv_state: torch.Tensor = None
                 ):
         hidden_states = input_ids # llm forward without embedding
 
@@ -476,6 +634,11 @@ class LlmModel(PreTrainedModel):
         if self.scale_emb is not None:
             hidden_states = hidden_states * self.scale_emb
 
+        # Qwen4-Exp carries hc_count parallel residual streams between layers.
+        hc_count = getattr(self.config, 'hc_count', 0)
+        if hc_count > 1:
+            hidden_states = hidden_states.repeat(1, 1, hc_count)
+
         spec_hidden_states = []
         eagle_layer_ids = set()
         dflash_layer_ids = set()
@@ -505,13 +668,6 @@ class LlmModel(PreTrainedModel):
             # eagle: collect hidden states BEFORE the layer (input to layer)
             if i in eagle_layer_ids:
                 spec_hidden_states.append(hidden_states)
-            # sliding or full attn mask
-            if self.config.attention_type == 'mix':
-                is_sliding = i in self.config.sliding_attn_layers
-                layer_attention_mask = attention_mask[int(is_sliding)]
-            else:
-                layer_attention_mask = attention_mask
-
             # gemma4: use different rotary for full vs sliding layers
             if rotary_pos_emb_full is not None and not (hasattr(self.config, 'sliding_attn_layers') and i in self.config.sliding_attn_layers):
                 layer_rotary = rotary_pos_emb_full
@@ -521,7 +677,10 @@ class LlmModel(PreTrainedModel):
             # Set per-layer input for PLE
             if per_layer_inputs is not None:
                 self.blocks[i]._per_layer_input = per_layer_inputs[:, :, i, :]
-            hidden_states = self.blocks[i](hidden_states, layer_rotary, layer_attention_mask)
+            if getattr(self.blocks[i], 'ple', None) is not None:
+                self.blocks[i]._ple_embeddings = ple_embeddings
+                self.blocks[i]._ple_conv_state = ple_conv_state
+            hidden_states = self.blocks[i](hidden_states, layer_rotary, attention_mask)
             if deepstack_embeds is not None and i in range(deepstack_embeds.shape[0]):
                 hidden_states += deepstack_embeds[i]
 
@@ -556,40 +715,21 @@ class LlmModel(PreTrainedModel):
         if self.args and (self.args.eagle_path is not None or (hasattr(self.args, 'dflash_target_layer_ids') and self.args.dflash_target_layer_ids)):
             final_layernorm = torch.cat(spec_hidden_states, dim=-1)
 
+        if self.ple is not None:
+            return logits, final_layernorm, talker_embeds, self.ple.conv_state_out
         return logits, final_layernorm, talker_embeds
 
     def get_attention_mask(self, seq_len: int, new_tokens: int = 0):
         if self.config.model_type == 'chatglm':
             return self.chatglm_attention_mask()
-        if self.config.attention_type == 'full':
-            return self.full_attention_mask(seq_len, new_tokens)
-        elif self.config.attention_type == 'sliding':
-            return self.sliding_attention_mask(self.config.sliding_window, seq_len, new_tokens)
-        elif self.config.attention_type == 'mix':
-            full_mask = self.full_attention_mask(seq_len, new_tokens)
-            sliding_mask = self.sliding_attention_mask(self.config.sliding_window, seq_len, new_tokens)
-            return torch.stack([full_mask, sliding_mask], dim=0)
-        return None
+        if self.config.attention_type == 'sliding':
+            return torch.zeros((), dtype=torch.float32)
+        return self.full_attention_mask(seq_len, new_tokens)
 
     def full_attention_mask(self, seq_len, new_tokens):
         if new_tokens:
             return torch.zeros([1, 1, 1, seq_len], dtype=torch.float32)
         return (1 - torch.tril(torch.ones([1, 1, seq_len, seq_len]))) * torch.finfo(torch.float32).min
-
-    def sliding_attention_mask(self, sliding_window, seq_len, new_tokens):
-        if new_tokens:
-            sliding_mask = torch.zeros([1, 1, 1, seq_len], dtype=torch.float32)
-            num_tokens_to_mask = seq_len - sliding_window
-            if num_tokens_to_mask > 0:
-                sliding_mask[..., :num_tokens_to_mask] = torch.finfo(torch.float32).min
-            return sliding_mask
-        causal_mask = torch.tril(torch.ones(seq_len, seq_len, dtype=torch.bool))
-        query_indices = torch.arange(seq_len).view(-1, 1)
-        key_indices = torch.arange(seq_len).view(1, -1)
-        window_mask = (key_indices > query_indices - sliding_window)
-        final_mask_bool = causal_mask & window_mask
-        sliding_mask = torch.where(final_mask_bool, 0.0, torch.finfo(torch.float32).min)
-        return sliding_mask.view(1, 1, seq_len, seq_len)
 
     def get_position_ids(self, seq_len, new_tokens=0, input_ids=None):
         if self.visual is not None and hasattr(self.visual, 'get_position_ids'):
@@ -645,10 +785,14 @@ class EmbeddingModel(LlmModel):
             model.is_reranker = True
             from transformers import AutoModelForSequenceClassification
             origin_model = AutoModelForSequenceClassification.from_pretrained(pretrained_model_name_or_path, config=config, trust_remote_code=True).float().eval()
+            if args is not None and getattr(args, 'qat', False):
+                mark_qat_sources(origin_model, args)
             model.classifier = origin_model.classifier
             origin_model = origin_model.new
         else:
             origin_model = AutoModel.from_pretrained(pretrained_model_name_or_path, config=config, trust_remote_code=True).float().eval()
+            if args is not None and getattr(args, 'qat', False):
+                mark_qat_sources(origin_model, args)
 
         transformer = origin_model.encoder
         model.lm = origin_model.pooler
@@ -696,11 +840,15 @@ class EmbeddingModel(LlmModel):
             model_file = os.path.join(pretrained_model_name_or_path, 'model.safetensors')
             state_dict = load_file(model_file)
             missing, unexpected = original_model.load_state_dict(state_dict, strict=False)
+            if args is not None and getattr(args, 'qat', False):
+                unexpected = filter_qat_unexpected_keys(unexpected, state_dict, args)
             if missing or unexpected:
                 raise RuntimeError(f'Failed to load qwen3_vl embedding checkpoint correctly. missing={missing[:8]}, unexpected={unexpected[:8]}')
             original_model = original_model.eval()
 
         original_model = original_model.float()
+        if args is not None and getattr(args, 'qat', False):
+            mark_qat_sources(original_model, args)
         model = cls(config, args)
         ModelMapper.do_map(model, original_model, config.model_map['model'])
 
@@ -745,7 +893,10 @@ class EmbeddingModel(LlmModel):
         embeddings = inputs_embeds + position_embeddings + self.token_type_embeddings
         hidden_states = self.embedding_layernorm(embeddings)
         for i in range(self.config.num_hidden_layers):
-            hidden_states = self.blocks[i](hidden_states, attention_mask)[0]
+            layer_out = self.blocks[i](hidden_states, attention_mask)
+            # transformers>=5.0 BertLayer returns a plain tensor; older versions
+            # return a tuple whose first element is the hidden states.
+            hidden_states = layer_out[0] if isinstance(layer_out, (tuple, list)) else layer_out
         sentence_embeddings = hidden_states[:, 0]
         sentence_embeddings = torch.nn.functional.normalize(sentence_embeddings, p=2, dim=1)
         return sentence_embeddings

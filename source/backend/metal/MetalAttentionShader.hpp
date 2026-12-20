@@ -9,7 +9,9 @@
 #if MNN_METAL_ENABLED
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
-const char* gMatMulDivMask = R"metal(
+#include "MetalShaderSource.hpp"
+
+static inline MNN_METAL_SHADER(gMatMulDivMask, R"metal(
 #ifdef USE_METAL_TENSOR_OPS
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -127,14 +129,8 @@ kernel void prefill_qk_tensor(const device ftype4* input0 [[buffer(0)]],
     int ncl = kl;// 0~3
 
 #ifdef CAUSAL_TRI
-    // Causal triangular dispatch for 32x32 tiles: mirror the trapezoid tile
-    // count in the host (useTensorCausalTri branch, MetalAttention.mm). Decode
-    // linear tile id gid.x back to (slq, slk). Same closed-form as the 16-tile
-    // variant in prefill_qk with 32 substituted for 16.
-    //   base = ceil(D, 32) + 1  is the number of k-tiles the top q-tile row
-    //     needs to cover; row lq needs min(kt, lq + base) tiles.
-    //   rows 0..r-1 form a triangle (v = lq + base, T1 = r*base + r*(r-1)/2);
-    //   rows r..qt-1 each need the full kt tiles.
+    // 32x32 variant of the causal trapezoid dispatch (see prefill_qk's 16-tile
+    // form): decode gid.x back to (slq, slk) over trapezoid tiles only.
     int slq, slk;
     {
         int D = (param.key_seq_len - param.query_seq_len) + seq_idx * param.q_seq_piece_len - kv_start;
@@ -245,10 +241,8 @@ kernel void prefill_qk_tensor(const device ftype4* input0 [[buffer(0)]],
 #endif
 
 #ifdef CAUSAL_TRI
-    // Whole-tile below the causal diagonal: mask is a no-op for every k in
-    // this tile (max_k <= min-row-causal-bound), so skip all mask reads and
-    // -FLT_MAX branches. Only diagonal-straddling tiles keep the per-element
-    // masked path. Matches the prefill_qk shader's three-zone decomposition.
+    // Whole tile under the causal diagonal: mask is a no-op, so skip the mask
+    // reads and -FLT_MAX branches (same three-zone split as prefill_qk).
     const bool tileFullValid = (kv_start + slk * 32 + 31) <=
         ((k_seq_len - q_seq_len) + seq_idx * q_seq_piece_len + slq * 32);
 #else
@@ -455,38 +449,18 @@ kernel void prefill_qk(const device ftype* input0 [[buffer(0)]],
      */
     threadgroup float sdata[256] = {0.f};
 
-// Tensor prefill uses the dedicated 32x32 kernel above. Keep this legacy
-// 16x16x8 implementation disabled because recent Tensor API versions require
-// a fixed K dimension to be a multiple of 16.
-#ifdef MNN_METAL_TENSOR_OPS_LEGACY_8X8
-
-    const int K = 8, M = 16, N = 16;
-    auto tA = tensor<threadgroup ftype, dextents<int32_t, 2>, tensor_inline>((threadgroup ftype*)sdata, dextents<int32_t, 2>(K, M));//[M, K]
-    auto tB = tensor<threadgroup ftype, dextents<int32_t, 2>, tensor_inline>((threadgroup ftype*)sdata + 128, dextents<int32_t, 2>(N, K));//[K, N]
-
-    mpp::tensor_ops::matmul2d<
-        mpp::tensor_ops::matmul2d_descriptor(M, N, K, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
-        execution_simdgroups<1>> mmOps;
-
-    auto cT = mmOps.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-#else
     simdgroup_T8x8 sga[2];
     simdgroup_T8x8 sgb[2];
     simdgroup_float8x8 sgd[4];
     for (int i = 0; i < 4; i++){
         sgd[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
     }
-#endif
-
     int kl = tiitg % 2;// 0~1
     int rcl = tiitg / 2;// 0~15
 
 #ifdef CAUSAL_TRI
-    // Causal triangular dispatch: the host launches only the trapezoid of tiles
-    // at or below the causal diagonal (grid.x = total trapezoid tile count,
-    // see the mirrored formula in MetalAttention.mm). Decode the linear tile id
-    // back to (slq, slk). Row-tile lq covers v(lq) = min(kt, lq + base) k-tiles:
-    //   rows 0..r-1 form a triangle (v = lq + base), rows >= r are full kt rows.
+    // Causal trapezoid dispatch: grid.x covers only tiles at or below the
+    // diagonal; decode the linear tile id back to (slq, slk).
     int slq, slk;
     {
         int D = (param.key_seq_len - param.query_seq_len) + seq_idx * param.q_seq_piece_len - kv_start;
@@ -551,18 +525,9 @@ kernel void prefill_qk(const device ftype* input0 [[buffer(0)]],
     int zin = hn / param.group;
 
 #if !defined(CAUSAL_TRI) && defined(DEFAULT_MASK)
-    // Causal skip: if this M16xN16 tile lies entirely above the diagonal in the
-    // causal-mask sense, the whole tile ends up as -FLT_MAX after masking anyway.
-    // Write -FLT_MAX directly and exit to save all the QK matmul work on the upper
-    // triangle (~50% of tiles in a square prefill grid).
-    // (With CAUSAL_TRI the host never launches these tiles and the CAUSAL_BOUND
-    // softmax never reads the upper region, so this check is compiled out.)
-    //
-    // DEFAULT_MASK only: its semantics (no mask input + kv-cache) really are
-    // causal. ADD_MASK / SET_MASK carry an arbitrary per-element tensor mask --
-    // a vision encoder feeds an all-visible one and is fully bidirectional --
-    // so they must fall through to the per-element masked path below, otherwise
-    // every above-diagonal tile is silently dropped.
+    // Tile entirely above the diagonal: write -FLT_MAX and skip QK (DEFAULT_MASK
+    // only; ADD_MASK/SET_MASK carry arbitrary content and must take the masked
+    // path). Compiled out under CAUSAL_TRI.
     {
         int tile_min_k_global = kv_start + slk * 16;
         int tile_max_q_absolute = (k_seq_len - q_seq_len) + seq_idx * q_seq_piece_len + slq * 16 + 15;
@@ -594,7 +559,6 @@ kernel void prefill_qk(const device ftype* input0 [[buffer(0)]],
 #endif
 
     for(int i = 0; i < head_dim; i += 8){
-        // 向量化写入 Q（4 元素一组）
         *((threadgroup ftype4*)(&((threadgroup ftype*)sdata)[rcl * 8 + kl * 4])) = *((const device ftype4*)(&A_offset[i]));
 
         ((threadgroup ftype*)sdata)[128 + (kl * 4 + 0) * 16 + rcl] = GETK(B_offset[i + 0], idx_slk * param.batch + b);
@@ -603,12 +567,6 @@ kernel void prefill_qk(const device ftype* input0 [[buffer(0)]],
         ((threadgroup ftype*)sdata)[128 + (kl * 4 + 3) * 16 + rcl] = GETK(B_offset[i + 3], idx_slk * param.batch + b);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-#ifdef MNN_METAL_TENSOR_OPS_LEGACY_8X8
-        auto sA = tA.slice(0, 0);
-        auto sB = tB.slice(0, 0);
-
-        mmOps.run(sA, sB, cT);
-#else
         simdgroup_load(sga[0], (const threadgroup ftype*)sdata, 8);
         simdgroup_load(sga[1], ((const threadgroup ftype*)sdata) + 64, 8);
 
@@ -619,30 +577,18 @@ kernel void prefill_qk(const device ftype* input0 [[buffer(0)]],
         simdgroup_multiply_accumulate(sgd[1], sga[1], sgb[0], sgd[1]);
         simdgroup_multiply_accumulate(sgd[2], sga[0], sgb[1], sgd[2]);
         simdgroup_multiply_accumulate(sgd[3], sga[1], sgb[1], sgd[3]);
-#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-#ifdef MNN_METAL_TENSOR_OPS_LEGACY_8X8
-
-    auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>((threadgroup float*)sdata, dextents<int32_t, 2>(N, M)); // [M , N]
-    cT.store(tC);
-#else
     simdgroup_store(sgd[0], (threadgroup float*)sdata, 8);
     simdgroup_store(sgd[1], (threadgroup float*)sdata + 64, 8);
     simdgroup_store(sgd[2], (threadgroup float*)sdata + 128, 8);
     simdgroup_store(sgd[3], (threadgroup float*)sdata + 192, 8);
-#endif
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-#ifdef MNN_METAL_TENSOR_OPS_LEGACY_8X8
-    // [M16, N2, N8]
-    auto sindex_base = (rcl * 2 + kl) * 8 + 0;
-#else
     // [N2, M2, M8, N8]
     auto sindex_base = (kl * 16 + rcl) * 8 + 0;
-#endif
 
     float Vscale = (float)param.scale;
 
@@ -651,11 +597,8 @@ kernel void prefill_qk(const device ftype* input0 [[buffer(0)]],
 #endif
 
 #ifdef CAUSAL_TRI
-    // Three-zone decomposition: a tile entirely at or below the causal diagonal
-    // (max k of tile <= causal bound of its min q row) is fully valid — the mask
-    // is a no-op there (DEFAULT_MASK never fires; causal ADD/SET masks are
-    // 0/pass in the valid region), so skip the per-element mask reads/branches.
-    // Only the O(T) diagonal-straddling tiles keep the masked path.
+    // Three-zone split: a tile fully at/below the causal diagonal takes the
+    // mask-free path; only diagonal-straddling tiles read the mask.
     const bool tileFullValid = (kv_start + slk * 16 + 15) <=
         ((k_seq_len - q_seq_len) + seq_idx * q_seq_piece_len + slq * 16);
 #else
@@ -853,8 +796,7 @@ kernel void prefill_qk(const device ftype* input0 [[buffer(0)]],
     const int output_offset = y * param.q_seq_piece_len * output_k_len;
     float out0 = 0.0;
 
-    // 两路流水：每次处理 8 个标量（两个 float4），减少循环开销
-    int itN = head_dim / 8; // head_dim 保证 16 对齐，因此 /8 为整数
+    int itN = head_dim / 8; // head_dim is 16-aligned, so /8 is exact
     const device ftype4* A4p = (const device ftype4*)A_offset;
 #ifdef QUANT_K
     const device char4* B4p_c = (const device char4*)B_offset;
@@ -901,7 +843,6 @@ kernel void prefill_qk(const device ftype* input0 [[buffer(0)]],
 kernel void decode_qk(const device ftype* input0 [[buffer(0)]],
     device ftype* output [[buffer(1)]],
     device ftype* past_key [[buffer(2)]],
-    // decode actually not compute in block
     constant int &seq_idx [[buffer(3)]],
     constant Param& param [[buffer(4)]],
     constant int& kv_start [[buffer(5)]],
@@ -945,29 +886,31 @@ kernel void decode_qk(const device ftype* input0 [[buffer(0)]],
     const int offset = head_num * head_dim;
     const int offset_head = kv_hn * group * head_dim;
     const int offset_head_kv = kv_hn * head_dim;
+    const long key_stride = (long)kv_head_num * head_dim;
 
     // [mBatch, mSeqLen, mNumHead, mHeadDim]
-    const device ftype* A_offset = input0 + (b * param.query_seq_len + x) * offset + offset_head;
+    const device ftype* A_offset = input0 + ((long)b * param.query_seq_len + x) * offset + offset_head;
     // [mKvSeqLen, mBatch, mKvNumHead, mHeadDim]
 #ifdef QUANT_K
-    const device char* Pastkey_offset = (const device char*)past_key + ((z * param.batch + b) * offset / group + offset_head_kv);
+    const device char* Pastkey_offset = (const device char*)past_key + ((long)z * param.batch + b) * key_stride + offset_head_kv;
 #else
-    device ftype* Pastkey_offset = past_key + (z * param.batch + b) * offset / group + offset_head_kv;
+    device ftype* Pastkey_offset = past_key + ((long)z * param.batch + b) * key_stride + offset_head_kv;
 #endif
     float Vscale = (float)param.scale;
 
 
 
-    // 保持与原 Mask 分支一致的计算路径，避免提前返回带来的数值波动
+    // Same computation path as the masked branch, so the early return cannot
+    // shift the numerics
     float out[GROUP_SIZE] = {0.0};
 #if defined(QUANT_K) && defined(DYNAMIC_QUANT_K)
-    int k_token_idx = z * param.batch + b;
+    long k_token_idx = (long)z * param.batch + b;
     float k_scale = k_scales[k_token_idx * 2];
     float k_bias = k_scales[k_token_idx * 2 + 1];
 #endif
 
 #ifdef SIMD_GROUP_REDUCE
-    {
+    if ((head_dim & 3) == 0) {
         int itN = head_dim / 8;
         for (int i = tiisg; i < itN; i+=SIMD_GROUP_WIDTH) {
 #ifdef QUANT_K
@@ -975,8 +918,8 @@ kernel void decode_qk(const device ftype* input0 [[buffer(0)]],
             float4 B0 = float4(((const device char4*)Pastkey_offset)[i * 2 + 0]) * k_scale + k_bias;
             float4 B1 = float4(((const device char4*)Pastkey_offset)[i * 2 + 1]) * k_scale + k_bias;
 #else
-            float4 B0 = GETK4(((const device char4*)Pastkey_offset)[i * 2 + 0], z * param.batch + b);
-            float4 B1 = GETK4(((const device char4*)Pastkey_offset)[i * 2 + 1], z * param.batch + b);
+            float4 B0 = GETK4(((const device char4*)Pastkey_offset)[i * 2 + 0], (long)z * param.batch + b);
+            float4 B1 = GETK4(((const device char4*)Pastkey_offset)[i * 2 + 1], (long)z * param.batch + b);
 #endif
 #else
             float4 B0 = float4(((const device ftype4*)Pastkey_offset)[i * 2 + 0]);
@@ -998,7 +941,7 @@ kernel void decode_qk(const device ftype* input0 [[buffer(0)]],
 #ifdef DYNAMIC_QUANT_K
             float4 B0 = float4(((const device char4*)Pastkey_offset)[tail_i4]) * k_scale + k_bias;
 #else
-            float4 B0 = GETK4(((const device char4*)Pastkey_offset)[tail_i4], z * param.batch + b);
+            float4 B0 = GETK4(((const device char4*)Pastkey_offset)[tail_i4], (long)z * param.batch + b);
 #endif
 #else
             float4 B0 = float4(((const device ftype4*)Pastkey_offset)[tail_i4]);
@@ -1009,13 +952,28 @@ kernel void decode_qk(const device ftype* input0 [[buffer(0)]],
                 out[j] += dot(A0, B0);
             }
         }
+    } else {
+        for (int i = int(tiisg); i < head_dim; i += SIMD_GROUP_WIDTH) {
+#ifdef QUANT_K
+#ifdef DYNAMIC_QUANT_K
+            float B0 = float(Pastkey_offset[i]) * k_scale + k_bias;
+#else
+            float B0 = float(Pastkey_offset[i]) * param.k_scale;
+#endif
+#else
+            float B0 = float(Pastkey_offset[i]);
+#endif
+            for (int j = 0; j < group; j++) {
+                out[j] += float(A_offset[head_dim * j + i]) * B0;
+            }
+        }
     }
     for(int j = 0; j < group; j++) {
         out[j] = simd_sum(out[j]);
     }
 #else
-    {
-        // 统一使用 float4 向量化点积（QUANT_K 走 GETK4）
+    if ((head_dim & 3) == 0) {
+        // float4 vectorized dot throughout (QUANT_K goes through GETK4)
         int itN = head_dim / 8;
         for (int i = 0; i < itN; ++i) {
 #ifdef QUANT_K
@@ -1023,8 +981,8 @@ kernel void decode_qk(const device ftype* input0 [[buffer(0)]],
             float4 B0 = float4(((const device char4*)Pastkey_offset)[i * 2 + 0]) * k_scale + k_bias;
             float4 B1 = float4(((const device char4*)Pastkey_offset)[i * 2 + 1]) * k_scale + k_bias;
 #else
-            float4 B0 = GETK4(((const device char4*)Pastkey_offset)[i * 2 + 0], z * param.batch + b);
-            float4 B1 = GETK4(((const device char4*)Pastkey_offset)[i * 2 + 1], z * param.batch + b);
+            float4 B0 = GETK4(((const device char4*)Pastkey_offset)[i * 2 + 0], (long)z * param.batch + b);
+            float4 B1 = GETK4(((const device char4*)Pastkey_offset)[i * 2 + 1], (long)z * param.batch + b);
 #endif
 #else
             float4 B0 = float4(((const device ftype4*)Pastkey_offset)[i * 2 + 0]);
@@ -1044,7 +1002,7 @@ kernel void decode_qk(const device ftype* input0 [[buffer(0)]],
 #ifdef DYNAMIC_QUANT_K
             float4 B0 = float4(((const device char4*)Pastkey_offset)[tail_i4]) * k_scale + k_bias;
 #else
-            float4 B0 = GETK4(((const device char4*)Pastkey_offset)[tail_i4], z * param.batch + b);
+            float4 B0 = GETK4(((const device char4*)Pastkey_offset)[tail_i4], (long)z * param.batch + b);
 #endif
 #else
             float4 B0 = float4(((const device ftype4*)Pastkey_offset)[tail_i4]);
@@ -1053,6 +1011,21 @@ kernel void decode_qk(const device ftype* input0 [[buffer(0)]],
                 const device ftype4* Ajp = (const device ftype4*)(A_offset + head_dim * j);
                 float4 A0 = float4(Ajp[tail_i4]);
                 out[j] += dot(A0, B0);
+            }
+        }
+    } else {
+        for (int i = 0; i < head_dim; ++i) {
+#ifdef QUANT_K
+#ifdef DYNAMIC_QUANT_K
+            float B0 = float(Pastkey_offset[i]) * k_scale + k_bias;
+#else
+            float B0 = float(Pastkey_offset[i]) * param.k_scale;
+#endif
+#else
+            float B0 = float(Pastkey_offset[i]);
+#endif
+            for (int j = 0; j < group; j++) {
+                out[j] += float(A_offset[head_dim * j + i]) * B0;
             }
         }
     }
@@ -1083,24 +1056,24 @@ kernel void decode_qk(const device ftype* input0 [[buffer(0)]],
             }
         }
         #endif
-        output[((y * group + j) * param.query_seq_len + x) * key_seq_len + z] = (ftype)out[j];
+        output[(((long)y * group + j) * param.query_seq_len + x) * key_seq_len + z] = (ftype)out[j];
     }
 #ifdef SIMD_GROUP_REDUCE
     }
 #endif
 }
 
-)metal";
+)metal");
 
-const char* gCopyPastKV = R"metal(
+static inline MNN_METAL_SHADER(gCopyPastKV, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 struct Param {
     int head_count;
     int kv_seq_len;
     int max_kv_len;
-    int dst_k_offset;
-    int dst_v_offset;
+    int past_kv_len;
+    int reserved;
     int batch;
     int value_c4;
     float v_scale;
@@ -1121,8 +1094,8 @@ struct Param {
 #define VOUT_TYPE ftype
 #endif
 
-static inline int value_c4_offset(int token, int channel, int seq_len) {
-    return (channel / 4) * seq_len * 4 + token * 4 + (channel % 4);
+static inline long value_c4_offset(int token, int channel, int seq_len) {
+    return (long)(channel / 4) * seq_len * 4 + (long)token * 4 + (channel % 4);
 }
 
 static inline ftype load_value(const device ftype* input, constant Param& param, int b, int y, int x) {
@@ -1130,7 +1103,7 @@ static inline ftype load_value(const device ftype* input, constant Param& param,
         int token = b * param.kv_seq_len + y;
         return input[value_c4_offset(token, x, param.kv_seq_len * param.batch)];
     }
-    return input[(b * param.kv_seq_len + y) * param.head_count + x];
+    return input[((long)b * param.kv_seq_len + y) * param.head_count + x];
 }
 
 static inline ftype4 load_value4(const device ftype* input, constant Param& param, int b, int y, int x) {
@@ -1138,7 +1111,7 @@ static inline ftype4 load_value4(const device ftype* input, constant Param& para
         int token = b * param.kv_seq_len + y;
         return ((const device ftype4*)(input + value_c4_offset(token, x, param.kv_seq_len * param.batch)))[0];
     }
-    return ((const device ftype4*)(input + (b * param.kv_seq_len + y) * param.head_count + x))[0];
+    return ((const device ftype4*)(input + ((long)b * param.kv_seq_len + y) * param.head_count + x))[0];
 }
 
 
@@ -1174,7 +1147,6 @@ kernel void copy(const device ftype* input0 [[buffer(0)]],
     float v_bias = 0.0f;
 
 #ifdef DYNAMIC_QUANT
-    // Dynamic quantization scale calculation
     {
 #ifdef KV_QUANT_K
         float min_k = 1000000.0f;
@@ -1185,9 +1157,9 @@ kernel void copy(const device ftype* input0 [[buffer(0)]],
         float max_v = -1000000.0f;
 #endif
 
-        int vector_end = (param.head_count / 4) * 4;
+        int vector_end = ((param.head_count & 3) == 0) ? param.head_count : 0;
         for (int x = int(titg) * 4; x < vector_end; x += int(tptg) * 4) {
-            const int in_idx  = (b * param.kv_seq_len + y) * param.head_count + x;
+            const long in_idx  = ((long)b * param.kv_seq_len + y) * param.head_count + x;
 #ifdef KV_QUANT_K
             float4 k4 = float4(((const device ftype4*)(input0 + in_idx))[0]);
             float k_min = metal::min(metal::min(k4.x, k4.y), metal::min(k4.z, k4.w));
@@ -1204,7 +1176,7 @@ kernel void copy(const device ftype* input0 [[buffer(0)]],
 #endif
         }
         for (int x = vector_end + int(titg); x < param.head_count; x += int(tptg)) {
-            const int in_idx  = (b * param.kv_seq_len + y) * param.head_count + x;
+            const long in_idx  = ((long)b * param.kv_seq_len + y) * param.head_count + x;
 #ifdef KV_QUANT_K
             float k = (float)input0[in_idx];
             min_k = metal::min(min_k, k);
@@ -1290,12 +1262,12 @@ kernel void copy(const device ftype* input0 [[buffer(0)]],
 
         if (titg == 0) {
 #ifdef KV_QUANT_K
-            int k_tok_idx = param.dst_k_offset / param.head_count + (y * param.batch + b);
+            long k_tok_idx = (long)(param.past_kv_len + y) * param.batch + b;
             k_scales[k_tok_idx * 2 + 0] = k_scale;
             k_scales[k_tok_idx * 2 + 1] = k_bias;
 #endif
 #ifdef KV_QUANT_V
-            int v_tok_idx = b * param.max_kv_len + (param.dst_k_offset / param.head_count + y);
+            long v_tok_idx = (long)b * param.max_kv_len + (param.past_kv_len + y);
             v_scales[v_tok_idx * 2 + 0] = v_scale;
             v_scales[v_tok_idx * 2 + 1] = v_bias;
 #endif
@@ -1304,12 +1276,12 @@ kernel void copy(const device ftype* input0 [[buffer(0)]],
 #endif // DYNAMIC_QUANT
 #endif // KV_QUANT_K || KV_QUANT_V
 
-    int vector_end = (param.head_count / 4) * 4;
+    const long dst_row = ((long)(param.past_kv_len + y) * param.batch + b) * param.head_count;
+    int vector_end = ((param.head_count & 3) == 0) ? param.head_count : 0;
     for (int x = int(titg) * 4; x < vector_end; x += int(tptg) * 4) {
-        const int in_idx  = (b * param.kv_seq_len + y) * param.head_count + x;
+        const long in_idx  = ((long)b * param.kv_seq_len + y) * param.head_count + x;
 
-        // Write K
-        int out_idx_k = param.dst_k_offset + (y * param.batch + b) * param.head_count + x;
+        long out_idx_k = dst_row + x;
 #ifdef KV_QUANT_K
         float4 k = float4(((const device ftype4*)(input0 + in_idx))[0]);
         if (k_scale == 0.0f) {
@@ -1323,8 +1295,8 @@ kernel void copy(const device ftype* input0 [[buffer(0)]],
         ((device ftype4*)(output0 + out_idx_k))[0] = ((const device ftype4*)(input0 + in_idx))[0];
 #endif
 
-        // Write V (row-major, same layout as K)
-        int out_idx_v = param.dst_v_offset + (y * param.batch + b) * param.head_count + x;
+        // V: row-major, same layout as K
+        long out_idx_v = dst_row + x;
         ftype4 v4 = load_value4(input1, param, b, y, x);
 #ifdef KV_QUANT_V
         float4 v = float4(v4);
@@ -1340,9 +1312,9 @@ kernel void copy(const device ftype* input0 [[buffer(0)]],
 #endif
     }
     for (int x = vector_end + int(titg); x < param.head_count; x += int(tptg)) {
-        const int in_idx  = (b * param.kv_seq_len + y) * param.head_count + x;
+        const long in_idx  = ((long)b * param.kv_seq_len + y) * param.head_count + x;
 
-        int out_idx_k = param.dst_k_offset + (y * param.batch + b) * param.head_count + x;
+        long out_idx_k = dst_row + x;
 #ifdef KV_QUANT_K
         float k = (float)input0[in_idx];
         if (k_scale == 0.0f) {
@@ -1357,7 +1329,7 @@ kernel void copy(const device ftype* input0 [[buffer(0)]],
         output0[out_idx_k] = input0[in_idx];
 #endif
 
-        int out_idx_v = param.dst_v_offset + (y * param.batch + b) * param.head_count + x;
+        long out_idx_v = dst_row + x;
         ftype value = load_value(input1, param, b, y, x);
 #ifdef KV_QUANT_V
         float v = (float)value;
@@ -1380,9 +1352,9 @@ kernel void copy(const device ftype* input0 [[buffer(0)]],
     if (x >= param.head_count || y >= param.kv_seq_len || b >= param.batch) {
         return;
     }
-    const int in_idx  = (b * param.kv_seq_len + y) * param.head_count + x;
+    const long in_idx  = ((long)b * param.kv_seq_len + y) * param.head_count + x;
 
-    int out_idx_k = param.dst_k_offset + (y * param.batch + b) * param.head_count + x;
+    long out_idx_k = ((long)(param.past_kv_len + y) * param.batch + b) * param.head_count + x;
 #ifdef KV_QUANT_K
     float k = (float)input0[in_idx];
     if (param.k_scale == 0.0f) {
@@ -1397,7 +1369,7 @@ kernel void copy(const device ftype* input0 [[buffer(0)]],
     output0[out_idx_k] = input0[in_idx];
 #endif
 
-    int out_idx_v = param.dst_v_offset + (y * param.batch + b) * param.head_count + x;
+    long out_idx_v = out_idx_k;
     ftype value = load_value(input1, param, b, y, x);
 #ifdef KV_QUANT_V
     float v = (float)value;
@@ -1417,9 +1389,9 @@ kernel void copy(const device ftype* input0 [[buffer(0)]],
 
 #undef KOUT_TYPE
 #undef VOUT_TYPE
-)metal";
+)metal");
 
-const char* gMatMulQKV = R"metal(
+static inline MNN_METAL_SHADER(gMatMulQKV, R"metal(
 #ifdef USE_METAL_TENSOR_OPS
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -1489,10 +1461,8 @@ kernel void prefill_qkv_tensor(const device ftype* input0 [[buffer(0)]],
     auto tB = tensor<threadgroup ftype, dextents<int32_t, 2>, tensor_inline>((threadgroup ftype*)sdata + tb_offset, dextents<int32_t, 2>(K, N));//[K, N]
 
     mpp::tensor_ops::matmul2d<
-        mpp::tensor_ops::matmul2d_descriptor(M, N, K, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        mpp::tensor_ops::matmul2d_descriptor(M, N, dynamic_extent, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroups<4>> mmOps;
-
-    auto cT = mmOps.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
 
     // QK:[32, 4]
     int ml = tiitg / 4;// 0~31
@@ -1547,80 +1517,71 @@ kernel void prefill_qkv_tensor(const device ftype* input0 [[buffer(0)]],
     int kv_head_num = head_num / group;
     int kh = hn / group;
 
-    int idx_qk_sl = sl * 32 + ml < q_seq_piece_len ? (sl * 32 + ml) : q_seq_piece_len - 1;
-
-    auto A_offset = input0 + (long)(z * q_seq_piece_len + idx_qk_sl) * align_value_len + (0 * 4 + kl) * 8 + 0;
-
-    // AV causal early-exit for the tensor-API tile (M=32, K=32). Each iteration
-    // loads 8 ftype4 = 32 scalar K, so av_k_upper_v4 must be a multiple of 8.
-    // The upper bound is picked as ceil-32(tile_max_valid), which is:
-    //   * >= tile_max_valid_len (all live rows in the tile see their full valid K)
-    //   * <= softmax's per-row pad_end for every row in the tile (softmax pads
-    //     to ceil-32(valid_len + 32); see MetalSoftmaxShader.cpp CAUSAL_BOUND
-    //     branch), so the tile never reads memory that softmax did not write.
-    // v_k_upper_v4 is 32-scalar-aligned by construction (32 / 4 = 8 v4).
-    int av_k_upper_v4 = (value_seq_len + 3) / 4;
+    // The trimmed tail is softmax padding already zeroed, so whole-K accumulation is equally valid.
+    int k_upper = align_value_len;
 #ifdef CAUSAL_BOUND
     {
         int kv_valid_offset = value_seq_len - q_seq_len;
-        // tile M=32: the tile-max q_abs (unclipped; the store-side guard at
-        // line ~1557 already handles q_abs >= q_seq_len rows).
         int tile_max_q_abs = kv_valid_offset + seq_idx * q_seq_piece_len + sl * 32 + 31;
         int tile_max_valid = tile_max_q_abs + 1;
         if (tile_max_valid < 0) tile_max_valid = 0;
-        int k_bound_scalar = ((tile_max_valid + 31) / 32) * 32;   // ceil to 32-scalar
-        if (k_bound_scalar > align_value_len) k_bound_scalar = align_value_len;
-        av_k_upper_v4 = k_bound_scalar / 4;                         // exact: 32-align / 4 = 8-align v4
+        k_upper = ((tile_max_valid + 31) / 32) * 32;
+        if (k_upper > align_value_len) k_upper = align_value_len;
     }
 #endif
-
-    for(int i = 0; i < av_k_upper_v4; i += 8){
-        // 向量化写入 P（两次 ftype4，覆盖 8 个标量）
-        *((threadgroup ftype4*)(&((threadgroup ftype*)sdata)[(ml * 4 + kl) * 8 + 0])) = *((const device ftype4*)(&A_offset[4*i + 0]));
-        *((threadgroup ftype4*)(&((threadgroup ftype*)sdata)[(ml * 4 + kl) * 8 + 4])) = *((const device ftype4*)(&A_offset[4*i + 4]));
-
-        // row-major V: thread (nl, kvl) loads 8 contiguous d of kv token i*4+nl
-        {
-            const int kv_tok = i * 4 + nl;
-            const long v_off = ((long)(kv_tok * param.batch + b) * kv_head_num + kh) * head_dim + hm * 32 + kvl * 8;
-#ifdef QUANT_V
-            const int tok_idx = b * param.max_kv_len + kv_tok;
-            char4 r0 = ((const device char4*)((const device char*)past_value + v_off))[0];
-            char4 r1 = ((const device char4*)((const device char*)past_value + v_off))[1];
-            ((threadgroup ftype4*)sdata)[256 + nl * 8 + kvl * 2 + 0] =
-                ftype4(GETV(r0.x, tok_idx), GETV(r0.y, tok_idx), GETV(r0.z, tok_idx), GETV(r0.w, tok_idx));
-            ((threadgroup ftype4*)sdata)[256 + nl * 8 + kvl * 2 + 1] =
-                ftype4(GETV(r1.x, tok_idx), GETV(r1.y, tok_idx), GETV(r1.z, tok_idx), GETV(r1.w, tok_idx));
-#else
-            ((threadgroup ftype4*)sdata)[256 + nl * 8 + kvl * 2 + 0] = ((const device ftype4*)(past_value + v_off))[0];
-            ((threadgroup ftype4*)sdata)[256 + nl * 8 + kvl * 2 + 1] = ((const device ftype4*)(past_value + v_off))[1];
-#endif
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        auto sA = tA.slice(0, 0);
-        auto sB = tB.slice(0, 0);
-
-        mmOps.run(sA, sB, cT);
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
 
     auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>((threadgroup float*)sdata, dextents<int32_t, 2>(N, M)); // [M , N]
-    cT.store(tC);
+#ifdef QUANT_V
+    {
+        auto cT = mmOps.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+        int idx_qk_sl = sl * 32 + ml < q_seq_piece_len ? (sl * 32 + ml) : q_seq_piece_len - 1;
+        auto A_offset = input0 + (long)(z * q_seq_piece_len + idx_qk_sl) * align_value_len + (0 * 4 + kl) * 8 + 0;
+        const int av_k_upper_v4 = k_upper / 4;
+        for(int i = 0; i < av_k_upper_v4; i += 8){
+            *((threadgroup ftype4*)(&((threadgroup ftype*)sdata)[(ml * 4 + kl) * 8 + 0])) = *((const device ftype4*)(&A_offset[4*i + 0]));
+            *((threadgroup ftype4*)(&((threadgroup ftype*)sdata)[(ml * 4 + kl) * 8 + 4])) = *((const device ftype4*)(&A_offset[4*i + 4]));
+            {
+                const int kv_tok = i * 4 + nl;
+                const long v_off = ((long)(kv_tok * param.batch + b) * kv_head_num + kh) * head_dim + hm * 32 + kvl * 8;
+                const int tok_idx = b * param.max_kv_len + kv_tok;
+                char4 r0 = ((const device char4*)((const device char*)past_value + v_off))[0];
+                char4 r1 = ((const device char4*)((const device char*)past_value + v_off))[1];
+                ((threadgroup ftype4*)sdata)[256 + nl * 8 + kvl * 2 + 0] =
+                    ftype4(GETV(r0.x, tok_idx), GETV(r0.y, tok_idx), GETV(r0.z, tok_idx), GETV(r0.w, tok_idx));
+                ((threadgroup ftype4*)sdata)[256 + nl * 8 + kvl * 2 + 1] =
+                    ftype4(GETV(r1.x, tok_idx), GETV(r1.y, tok_idx), GETV(r1.z, tok_idx), GETV(r1.w, tok_idx));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto sA = tA.slice(0, 0);
+            auto sB = tB.slice(0, 0);
+            mmOps.run(sA, sB, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        cT.store(tC);
+    }
+#else
+    if (k_upper > 0) {
+        const int kv_row_stride = param.batch * kv_head_num * head_dim;
+        auto aT = tensor<device ftype, dextents<int32_t, 2>, tensor_inline>(
+            (device ftype*)(input0 + (long)z * q_seq_piece_len * align_value_len),
+            dextents<int32_t, 2>(k_upper, q_seq_piece_len), array<int, 2>{1, align_value_len});
+        auto bT = tensor<device ftype, dextents<int32_t, 2>, tensor_inline>(
+            (device ftype*)(past_value + ((long)b * kv_head_num + kh) * head_dim),
+            dextents<int32_t, 2>(head_dim, k_upper), array<int, 2>{1, kv_row_stride});
+        auto cT = mmOps.get_destination_cooperative_tensor<decltype(aT), decltype(bT), float>();
+        auto sA = aT.slice(0, sl * 32);
+        auto sB = bT.slice(hm * 32, 0);
+        mmOps.run(sA, sB, cT);
+        cT.store(tC);
+    }
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // [M32, N4, N2, n4]
     auto sindex_base = (mcl * 4 + ncl) * 2 + 0;
 
-    // Output layout write. Two paths depending on the exported model:
-    //   * default: [mBatch, mSeqLen, mNumHead, mHeadDim] as ftype4* stride 1
-    //     (each ftype4 packs 4 consecutive d-lane values).
-    //   * ATTENTION_C4: [mNumHead * (mHeadDim/4), mBatch * mSeqLen, 4]
-    //     — this matches Qwen3 c4-head exports; without this branch the
-    //     tensor-API kernel wrote to the default layout while the rest of
-    //     the graph assumed C4, producing garbage tokens.
+    // Output layout: default [B, S, H, D] (ftype4 stride 1) or ATTENTION_C4
+    // [H*(D/4), B*S, 4] for c4-head exports.
     int d_group0 = (hm * 4 + ncl) * 2 + 0;
     int d_group1 = (hm * 4 + ncl) * 2 + 1;
     int q_abs = seq_idx * q_seq_piece_len + sl * 32 + mcl;
@@ -1678,27 +1639,12 @@ kernel void prefill_qkv(const device ftype* input0 [[buffer(0)]],
 
     threadgroup float sdata[256] = {0.f};
 
-// Tensor prefill uses prefill_qkv_tensor (32x32x32). Do not instantiate the
-// legacy 16x16x8 path when compiling that pipeline.
-#ifdef MNN_METAL_TENSOR_OPS_LEGACY_8X8
-
-    const int K = 8, M = 16, N = 16;
-    auto tA = tensor<threadgroup ftype, dextents<int32_t, 2>, tensor_inline>((threadgroup ftype*)sdata, dextents<int32_t, 2>(K, M));//[M, K]
-    auto tB = tensor<threadgroup ftype, dextents<int32_t, 2>, tensor_inline>((threadgroup ftype*)sdata + 128, dextents<int32_t, 2>(N, K));//[K, N]
-
-    mpp::tensor_ops::matmul2d<
-        mpp::tensor_ops::matmul2d_descriptor(M, N, K, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
-        execution_simdgroups<1>> mmOps;
-
-    auto cT = mmOps.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-#else
     simdgroup_T8x8 sga[2];
     simdgroup_T8x8 sgb[2];
     simdgroup_float8x8 sgd[4];
     for (int i = 0; i < 4; i++){
         sgd[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
     }
-#endif
 
     int rcl = tiitg / 2;// 0~15
     int kl = tiitg % 2;// 0~1
@@ -1747,11 +1693,8 @@ kernel void prefill_qkv(const device ftype* input0 [[buffer(0)]],
 
     auto A_offset = input0 + (long)(z * q_seq_piece_len + idx_qk_sl) * align_value_len + (0 * 2 + kl) * 4 + 0;
 
-    // Causal skip for AV matmul: because softmax output beyond causal k_max is 0
-    // (thanks to -FLT_MAX in QK+softmax), we can stop accumulating early.  Each
-    // M16 q-tile has a maximum allowed k = kv_valid_offset + tile_max_q_absolute.
-    // Round up to K=8 alignment.  For a square prefill this halves K iterations
-    // on average, and skips the most work for early-q tiles.
+    // AV causal early-exit: softmax is 0 beyond k_max, so stop accumulating
+    // at kv_valid_offset + tile_max_q_absolute (rounded to K=8).
     int av_k_upper = align_value_len;
 #if defined(DEFAULT_MASK) || defined(ADD_MASK) || defined(SET_MASK) || defined(CAUSAL_BOUND)
     {
@@ -1786,12 +1729,6 @@ kernel void prefill_qkv(const device ftype* input0 [[buffer(0)]],
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-#ifdef MNN_METAL_TENSOR_OPS_LEGACY_8X8
-        auto sA = tA.slice(0, 0);
-        auto sB = tB.slice(0, 0);
-
-        mmOps.run(sA, sB, cT);
-#else
         simdgroup_load(sga[0], (const threadgroup ftype*)sdata, 8);
         simdgroup_load(sga[1], ((const threadgroup ftype*)sdata) + 64, 8);
 
@@ -1802,30 +1739,18 @@ kernel void prefill_qkv(const device ftype* input0 [[buffer(0)]],
         simdgroup_multiply_accumulate(sgd[1], sga[1], sgb[0], sgd[1]);
         simdgroup_multiply_accumulate(sgd[2], sga[0], sgb[1], sgd[2]);
         simdgroup_multiply_accumulate(sgd[3], sga[1], sgb[1], sgd[3]);
-#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-#ifdef MNN_METAL_TENSOR_OPS_LEGACY_8X8
-
-    auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>((threadgroup float*)sdata, dextents<int32_t, 2>(N, M)); // [M , N]
-    cT.store(tC);
-#else
     simdgroup_store(sgd[0], (threadgroup float*)sdata, 8);
     simdgroup_store(sgd[1], (threadgroup float*)sdata + 64, 8);
     simdgroup_store(sgd[2], (threadgroup float*)sdata + 128, 8);
     simdgroup_store(sgd[3], (threadgroup float*)sdata + 192, 8);
-#endif
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-#ifdef MNN_METAL_TENSOR_OPS_LEGACY_8X8
-    // [M16, N2, N8]
-    auto sindex_base = (rcl * 2 + kl) * 8 + 0;
-#else
     // [N2, M2, M8, N8]
     auto sindex_base = (kl * 16 + rcl) * 8 + 0;
-#endif
 
     // [N2, M2, M8, N8]
 #ifdef ATTENTION_C4
@@ -1944,7 +1869,6 @@ kernel void prefill_qkv(const device ftype* input0 [[buffer(0)]],
 kernel void decode_qkv(const device ftype* input0 [[buffer(0)]],
     device ftype* output [[buffer(1)]],
     device ftype* past_value [[buffer(2)]],
-    // docode actually not compute in block
     constant int &seq_idx [[buffer(3)]],
     constant Param& param [[buffer(4)]],
     device ftype* k_scales [[buffer(8)]],
@@ -1975,15 +1899,15 @@ kernel void decode_qkv(const device ftype* input0 [[buffer(0)]],
     int value_seq_len = param.key_seq_len;
     int align_value_len = ((value_seq_len + param.kv_align_len - 1) / param.kv_align_len) * param.kv_align_len;
 
-    device const ftype *A_offset = input0 + (y * q_seq_len + x) * align_value_len;
+    device const ftype *A_offset = input0 + ((long)y * q_seq_len + x) * align_value_len;
     float out = 0;
 
     // row-major V: per-token strided scalar read (d = z fixed)
 #ifdef SIMD_GROUP_REDUCE
-    for(int i = tiisg; i < align_value_len; i += SIMD_GROUP_WIDTH){
+    for(int i = tiisg; i < value_seq_len; i += SIMD_GROUP_WIDTH){
 #ifdef QUANT_V
         ftype B = GETV(((const device char*)past_value)[((long)i * param.batch + b) * kv_head_num * head_dim + kh * head_dim + z],
-                       b * param.max_kv_len + i);
+                       (long)b * param.max_kv_len + i);
 #else
         ftype B = past_value[((long)i * param.batch + b) * kv_head_num * head_dim + kh * head_dim + z];
 #endif
@@ -2005,10 +1929,10 @@ kernel void decode_qkv(const device ftype* input0 [[buffer(0)]],
 #endif
     }
 #else
-    for(int i = 0; i < align_value_len; ++i){
+    for(int i = 0; i < value_seq_len; ++i){
 #ifdef QUANT_V
         ftype B = GETV(((const device char*)past_value)[((long)i * param.batch + b) * kv_head_num * head_dim + kh * head_dim + z],
-                       b * param.max_kv_len + i);
+                       (long)b * param.max_kv_len + i);
 #else
         ftype B = past_value[((long)i * param.batch + b) * kv_head_num * head_dim + kh * head_dim + z];
 #endif
@@ -2056,30 +1980,32 @@ kernel void decode_qkv_c2(const device ftype* input0 [[buffer(0)]],
     int value_seq_len = param.key_seq_len;
     int align_value_len = ((value_seq_len + param.kv_align_len - 1) / param.kv_align_len) * param.kv_align_len;
 
-    device const ftype *A_offset = input0 + (y * q_seq_len + x) * align_value_len;
+    device const ftype *A_offset = input0 + ((long)y * q_seq_len + x) * align_value_len;
 
     // row-major V: per-token read of the adjacent d pair (z, z+1), contiguous in-row
+    const bool has_z1 = (z + 1 < head_dim);
     float out0 = 0;
     float out1 = 0;
-    for(int i = tiisg; i < align_value_len; i += SIMD_GROUP_WIDTH){
+    for(int i = tiisg; i < value_seq_len; i += SIMD_GROUP_WIDTH){
         float A = float(A_offset[i]);
         const long v_off = ((long)i * param.batch + b) * kv_head_num * head_dim + kh * head_dim + z;
 #ifdef QUANT_V
+        const device char* vp = (const device char*)past_value + v_off;
+        float v0 = float(vp[0]);
+        float v1 = has_z1 ? float(vp[1]) : 0.0f;
 #ifdef DYNAMIC_QUANT_V
-        int tok_idx = b * param.max_kv_len + i;
+        long tok_idx = (long)b * param.max_kv_len + i;
         float vs = float(v_scales[tok_idx * 2]);
         float vb = float(v_scales[tok_idx * 2 + 1]);
-        char2 raw = ((const device char2*)((const device char*)past_value + v_off))[0];
-        out0 += A * (float(raw.x) * vs + vb);
-        out1 += A * (float(raw.y) * vs + vb);
+        out0 += A * (v0 * vs + vb);
+        if (has_z1) out1 += A * (v1 * vs + vb);
 #else
-        char2 raw = ((const device char2*)((const device char*)past_value + v_off))[0];
-        out0 += A * (float(raw.x) * param.v_scale);
-        out1 += A * (float(raw.y) * param.v_scale);
+        out0 += A * (v0 * param.v_scale);
+        if (has_z1) out1 += A * (v1 * param.v_scale);
 #endif
 #else
         out0 += A * float(past_value[v_off]);
-        out1 += A * float(past_value[v_off + 1]);
+        if (has_z1) out1 += A * float(past_value[v_off + 1]);
 #endif
     }
     float r0 = out0;
@@ -2100,9 +2026,9 @@ kernel void decode_qkv_c2(const device ftype* input0 [[buffer(0)]],
     }
 }
 
-)metal";
+)metal");
 
-const char* gDecodeQkSoftmax = R"metal(
+static inline MNN_METAL_SHADER(gDecodeQkSoftmax, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -2139,20 +2065,13 @@ struct Param {
 #define DECODE_QK_SOFTMAX_MAX_KV 512
 #endif
 
-// GROUP_SIZE == 2 specialization: keep the hard-coded implementation.
-// The generic loop-over-GROUP_SIZE version (below) puts scores/reduce state in
-// arrays indexed by g, which stops Metal's compiler from fully lifting them into
-// registers. The hard-coded pair of scalars gives the compiler two independent
-// instruction streams (s0/s1, local_max0/local_max1, etc.) which interleave
-// cleanly.
+// GROUP_SIZE == 2 specialization: scalar pair instead of the generic
+// g-indexed arrays, which the Metal compiler would otherwise fail to lift
+// into registers.
 #if GROUP_SIZE == 2
 #ifdef QK_QSPLIT
-// Q-head-split variant (host auto gate: group_size==2, non-tensor-API device,
-// kv>=512): each
-// threadgroup handles ONE query head — gid.z selects the head within the kv
-// group. Doubles threadgroup count for occupancy, at
-// the cost of reading K once per q-head (2x K traffic) and a single dot
-// stream per thread (vs the s0/s1 ILP pair below).
+// Q-head-split variant: one threadgroup per query head (gid.z picks the head
+// within the kv group). Trades extra K traffic for more threadgroups.
 kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
     device ftype* output [[buffer(1)]],
     device ftype* past_key [[buffer(2)]],
@@ -2191,25 +2110,25 @@ kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
     }
 
     const int head0 = kv_hn * GROUP_SIZE + int(gid.z);
-    const int query_offset = (b * param.query_seq_len + q_idx) * param.head_num * head_dim;
-    const device ftype* query0 = input0 + query_offset + head0 * head_dim;
+    const long query_offset = ((long)b * param.query_seq_len + q_idx) * param.head_num * head_dim;
+    const device ftype* query0 = input0 + query_offset + (long)head0 * head_dim;
     const int key_head_offset = kv_hn * head_dim;
-    const int key_stride = kv_head_num * head_dim;
+    const long key_stride = (long)kv_head_num * head_dim;
 
     float local_max0 = -FLT_MAX;
     const int kv_valid_limit = max(key_seq_len - param.query_seq_len, 0) + q_idx;
     for (int k = int(tid); k < key_seq_len; k += tptg) {
 #ifdef QUANT_K
-        const device char* key = (const device char*)past_key + (k * param.batch + b) * key_stride + key_head_offset;
+        const device char* key = (const device char*)past_key + ((long)k * param.batch + b) * key_stride + key_head_offset;
 #else
-        const device ftype* key = past_key + (k * param.batch + b) * key_stride + key_head_offset;
+        const device ftype* key = past_key + ((long)k * param.batch + b) * key_stride + key_head_offset;
 #endif
         float s0 = 0.0f;
         const device ftype4* q04 = (const device ftype4*)query0;
 #ifdef QUANT_K
         const device char4* k4 = (const device char4*)key;
 #ifdef DYNAMIC_QUANT_K
-        const int k_token_idx = k * param.batch + b;
+        const long k_token_idx = (long)k * param.batch + b;
         const float k_scale = float(k_scales[k_token_idx * 2]);
         const float k_bias = float(k_scales[k_token_idx * 2 + 1]);
 #endif
@@ -2327,20 +2246,20 @@ kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
 
     const int head0 = kv_hn * GROUP_SIZE;
     const int head1 = head0 + 1;
-    const int query_offset = (b * param.query_seq_len + q_idx) * param.head_num * head_dim;
-    const device ftype* query0 = input0 + query_offset + head0 * head_dim;
-    const device ftype* query1 = input0 + query_offset + head1 * head_dim;
+    const long query_offset = ((long)b * param.query_seq_len + q_idx) * param.head_num * head_dim;
+    const device ftype* query0 = input0 + query_offset + (long)head0 * head_dim;
+    const device ftype* query1 = input0 + query_offset + (long)head1 * head_dim;
     const int key_head_offset = kv_hn * head_dim;
-    const int key_stride = kv_head_num * head_dim;
+    const long key_stride = (long)kv_head_num * head_dim;
 
     float local_max0 = -FLT_MAX;
     float local_max1 = -FLT_MAX;
     const int kv_valid_limit = max(key_seq_len - param.query_seq_len, 0) + q_idx;
     for (int k = int(tid); k < key_seq_len; k += tptg) {
 #ifdef QUANT_K
-        const device char* key = (const device char*)past_key + (k * param.batch + b) * key_stride + key_head_offset;
+        const device char* key = (const device char*)past_key + ((long)k * param.batch + b) * key_stride + key_head_offset;
 #else
-        const device ftype* key = past_key + (k * param.batch + b) * key_stride + key_head_offset;
+        const device ftype* key = past_key + ((long)k * param.batch + b) * key_stride + key_head_offset;
 #endif
         float s0 = 0.0f;
         float s1 = 0.0f;
@@ -2349,7 +2268,7 @@ kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
 #ifdef QUANT_K
         const device char4* k4 = (const device char4*)key;
 #ifdef DYNAMIC_QUANT_K
-        const int k_token_idx = k * param.batch + b;
+        const long k_token_idx = (long)k * param.batch + b;
         const float k_scale = float(k_scales[k_token_idx * 2]);
         const float k_bias = float(k_scales[k_token_idx * 2 + 1]);
 #endif
@@ -2489,14 +2408,13 @@ kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
     }
 
     const int head_base = kv_hn * GROUP_SIZE;
-    const int query_offset = (b * param.query_seq_len + q_idx) * param.head_num * head_dim;
+    const long query_offset = ((long)b * param.query_seq_len + q_idx) * param.head_num * head_dim;
     const int key_head_offset = kv_hn * head_dim;
-    const int key_stride = kv_head_num * head_dim;
+    const long key_stride = (long)kv_head_num * head_dim;
 
-    // Pre-compute query pointers for all heads in the group
     const device ftype4* q4_ptrs[GROUP_SIZE];
     for (int g = 0; g < GROUP_SIZE; g++) {
-        q4_ptrs[g] = (const device ftype4*)(input0 + query_offset + (head_base + g) * head_dim);
+        q4_ptrs[g] = (const device ftype4*)(input0 + query_offset + (long)(head_base + g) * head_dim);
     }
 
     float local_max[GROUP_SIZE];
@@ -2506,21 +2424,19 @@ kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
 
     const int kv_valid_limit = max(key_seq_len - param.query_seq_len, 0) + q_idx;
     for (int k = int(tid); k < key_seq_len; k += tptg) {
-        // Read key data once, shared across all heads in the group
 #ifdef QUANT_K
-        const device char* key = (const device char*)past_key + (k * param.batch + b) * key_stride + key_head_offset;
+        const device char* key = (const device char*)past_key + ((long)k * param.batch + b) * key_stride + key_head_offset;
         const device char4* k4 = (const device char4*)key;
 #ifdef DYNAMIC_QUANT_K
-        const int k_token_idx = k * param.batch + b;
+        const long k_token_idx = (long)k * param.batch + b;
         const float k_scale = float(k_scales[k_token_idx * 2]);
         const float k_bias = float(k_scales[k_token_idx * 2 + 1]);
 #endif
 #else
-        const device ftype* key = past_key + (k * param.batch + b) * key_stride + key_head_offset;
+        const device ftype* key = past_key + ((long)k * param.batch + b) * key_stride + key_head_offset;
         const device ftype4* k4 = (const device ftype4*)key;
 #endif
 
-        // Compute dot products for all heads in the group
         float s[GROUP_SIZE];
         for (int g = 0; g < GROUP_SIZE; g++) {
             s[g] = 0.0f;
@@ -2552,7 +2468,6 @@ kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
         }
     }
 
-    // Max reduction across simdgroups
     for (int g = 0; g < GROUP_SIZE; g++) {
         local_max[g] = simd_max(local_max[g]);
         if (tiisg == 0) {
@@ -2576,7 +2491,6 @@ kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
         max_val[g] = final_max[g];
     }
 
-    // Exp and sum
     float local_sum[GROUP_SIZE];
     for (int g = 0; g < GROUP_SIZE; g++) {
         local_sum[g] = 0.0f;
@@ -2589,7 +2503,6 @@ kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
         }
     }
 
-    // Sum reduction across simdgroups
     for (int g = 0; g < GROUP_SIZE; g++) {
         local_sum[g] = simd_sum(local_sum[g]);
         if (tiisg == 0) {
@@ -2608,7 +2521,6 @@ kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Normalize and write output
     float inv_sum[GROUP_SIZE];
     for (int g = 0; g < GROUP_SIZE; g++) {
         inv_sum[g] = 1.0f / reduce_buf[g * 32];
@@ -2626,19 +2538,13 @@ kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
     }
 }
 #endif // GROUP_SIZE == 2
-)metal";
+)metal");
 
-// Decode attention as per-token interleaved streaming
-// (simdgroup s handles kv tokens s, s+NSG, ...), each lane owns a HEAD_DIM/32
-// slice of q/k/v/o kept in registers, and online softmax updates O directly
-// from the token's V row -- no score staging, no separate AV phase.
-// Compile-time: ftype, GROUP_SIZE, HEAD_DIM, SPLITKV_NSG (+ optional
-// ATTENTION_C4, QUANT_K/QUANT_V with per-token DYNAMIC scales).
-// Layouts:
-//   query : [batch, 1, head_num, head_dim]
-//   K     : [max_kv, batch, kv_head_num, head_dim]
-//   V     : [max_kv, batch, kv_head_num, head_dim]   (row-major, same as K)
-const char* gDecodeSplitKV = R"metal(
+// Decode attention as per-token interleaved streaming (simdgroup s handles
+// tokens s, s+NSG, ...); each lane owns a HEAD_DIM/32 slice of q/k/v/o in
+// registers and online softmax updates O directly from the V row.
+// Macros: ftype, GROUP_SIZE, HEAD_DIM, SPLITKV_NSG, ATTENTION_C4, QUANT_K/V.
+static inline MNN_METAL_SHADER(gDecodeSplitKV, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -2665,14 +2571,16 @@ struct Param {
 #define SPLITKV_NSG 4
 #endif
 #define DPT (HEAD_DIM / SIMD_GROUP_WIDTH)   // d-values owned per lane
-// q heads per threadgroup, all sharing one kv head. SDPA_QH_PER_TG=1 is the
-// one-TG-per-q-head form (grid.y = batch*head_num). SDPA_QH_PER_TG>1
-// (must divide GROUP_SIZE) makes the TG own SDPA_QH_PER_TG consecutive q heads so each
-// K/V row is fetched once for all of them instead of once per q head -- at
-// GROUP_SIZE=4 the ungrouped form issues 4x the KV read requests, which caps
-// achieved DRAM bandwidth well below peak on long contexts.
-#ifndef SDPA_QH_PER_TG
-#define SDPA_QH_PER_TG 1
+// q heads per threadgroup sharing one kv head. SDPA_QHEADS_PER_TG>1 (must divide
+// GROUP_SIZE) folds that many q heads into one TG so each K/V row is fetched
+// once instead of per q head.
+#ifndef SDPA_QHEADS_PER_TG
+#define SDPA_QHEADS_PER_TG 1
+#endif
+// kv tokens per stream-loop iteration. SDPA_KV_TOKENS_PER_ITER>1 overlaps the per-token
+// QK/simd_sum chains and folds their scores into one online-softmax update.
+#ifndef SDPA_KV_TOKENS_PER_ITER
+#define SDPA_KV_TOKENS_PER_ITER 1
 #endif
 
 kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
@@ -2680,21 +2588,19 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
     const device ftype* past_key [[buffer(2)]],
     const device ftype* past_value [[buffer(3)]],
     constant Param& param [[buffer(4)]],
-    constant int& ntg [[buffer(5)]],
-#ifdef SPLIT_KV_PARTIAL
-    device float* partial_out [[buffer(6)]],
-    device float* partial_sm [[buffer(7)]],
-#endif
     device ftype* k_scales [[buffer(8)]],
     device ftype* v_scales [[buffer(9)]],
+#ifdef SPLITKV_PARTIAL
+    device float* partials [[buffer(10)]],
+#endif
     uint3 gid [[threadgroup_position_in_grid]],
     uint tiisg [[thread_index_in_simdgroup]],
     uint sgitg [[simdgroup_index_in_threadgroup]]) {
 
     const int kv_head_num = param.head_num / GROUP_SIZE;
-    const int head_groups = param.head_num / SDPA_QH_PER_TG;      // TGs per batch item
+    const int head_groups = param.head_num / SDPA_QHEADS_PER_TG;      // TGs per batch item
     const int b     = int(gid.y) / head_groups;
-    const int q_head_base = (int(gid.y) % head_groups) * SDPA_QH_PER_TG; // first q head of this TG
+    const int q_head_base = (int(gid.y) % head_groups) * SDPA_QHEADS_PER_TG; // first q head of this TG
     const int kv_hn = q_head_base / GROUP_SIZE;
     const int key_seq_len = param.key_seq_len;
     const int key_stride   = kv_head_num * HEAD_DIM;          // K row: [batch, kv_head_num, HEAD_DIM]
@@ -2703,23 +2609,41 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
     // Query slices for this lane, kept in registers. scale*log2e is
     // folded in so the online softmax can use fast::exp2 throughout
     // (FA_SG technique): exp2(score*log2e - M*log2e) == exp(score - M).
-    thread float q[SDPA_QH_PER_TG][DPT];
+    thread float q[SDPA_QHEADS_PER_TG][DPT];
     {
         const float q_scale = param.scale * 1.4426950408889634f;
-        for (int g = 0; g < SDPA_QH_PER_TG; ++g) {
+        for (int g = 0; g < SDPA_QHEADS_PER_TG; ++g) {
             const device ftype* q_base = input0 + (b * param.head_num + q_head_base + g) * HEAD_DIM + int(tiisg) * DPT;
             for (int d = 0; d < DPT; ++d) {
                 q[g][d] = float(q_base[d]) * q_scale;
             }
         }
     }
+#if defined(QUANT_K) && defined(DYNAMIC_QUANT_K)
+    // Deferred K bias term: sum_d q[g][d] * k_bias = q_sum[g] * k_bias,
+    // hoisted out of the KV loop so K dequant costs 1 FMA per head after simd_sum.
+    float q_sum[SDPA_QHEADS_PER_TG];
+    for (int g = 0; g < SDPA_QHEADS_PER_TG; ++g) {
+        float qs = 0.0f;
+        for (int d = 0; d < DPT; ++d) {
+            qs += q[g][d];
+        }
+        q_sum[g] = simd_sum(qs);
+    }
+#endif
 
-    float S[SDPA_QH_PER_TG];
-    float M[SDPA_QH_PER_TG];
-    float O[SDPA_QH_PER_TG][DPT];
-    for (int g = 0; g < SDPA_QH_PER_TG; ++g) {
+    float S[SDPA_QHEADS_PER_TG];
+    float M[SDPA_QHEADS_PER_TG];
+    float O[SDPA_QHEADS_PER_TG][DPT];
+#if defined(QUANT_V) && defined(DYNAMIC_QUANT_V)
+    float O_bias[SDPA_QHEADS_PER_TG];
+#endif
+    for (int g = 0; g < SDPA_QHEADS_PER_TG; ++g) {
         S[g] = 0.0f;
         M[g] = -FLT_MAX / 2;
+#if defined(QUANT_V) && defined(DYNAMIC_QUANT_V)
+        O_bias[g] = 0.0f;
+#endif
         for (int d = 0; d < DPT; ++d) {
             O[g][d] = 0.0f;
         }
@@ -2728,7 +2652,7 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
     // Cross-simdgroup reduce scratch, filled after the stream loop:
     // (S, M) per simdgroup + transposed O partials. Deliberately independent
     // of HEAD_DIM so threadgroup memory stays small at NSG=32.
-    threadgroup float s_sm[SPLITKV_NSG][SDPA_QH_PER_TG][2];
+    threadgroup float s_sm[SPLITKV_NSG][SDPA_QHEADS_PER_TG][2];
     threadgroup float s_out[SPLITKV_NSG * SIMD_GROUP_WIDTH];
 
 #ifdef QUANT_K
@@ -2742,43 +2666,251 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
     const device ftype* v_cache = past_value;
 #endif
 
-    // Per-token interleaved streaming: simdgroup s handles tokens
-    // s, s+NSG, s+2*NSG, ... (i = simd_gid; i < N; i += BN).
-    // fast::exp2 with scale*log2e folded into q (FA_SG technique); the V row
-    // load is issued before the QK reduction (it is score-independent) so its
-    // latency overlaps the simd_sum shuffle chain.
-    // With ntg > 1 the sweep is interleaved across threadgroups too: threadgroup w's
-    // simdgroup s starts at w*NSG + s and strides by NSG*ntg. grid.x == 1 makes
-    // this the single-pass form again.
-    const int step = SPLITKV_NSG * ntg;
-    int i = int(gid.x) * SPLITKV_NSG + int(sgitg);
-    for (; i < key_seq_len; i += step) {
+    // Per-token interleaved streaming over kv (simdgroup s steps by NSG).
+    // V row is loaded before the QK reduction so its latency overlaps the
+    // simd_sum shuffle chain; scale*log2e is folded into q for fast::exp2.
+    const int step = SPLITKV_NSG;
+#ifdef SPLITKV_PARTIAL
+    const int kv_begin = int(gid.x) * SPLITKV_BLK;
+    const int kv_end = min(kv_begin + SPLITKV_BLK, key_seq_len);
+#else
+    constexpr int kv_begin = 0;
+    const int kv_end = key_seq_len;
+#endif
+    using ftype2_t = vec<ftype, 2>;
+    int i = kv_begin + int(sgitg);
+#if SDPA_KV_TOKENS_PER_ITER > 1
+    // Multi-token overlap: take SDPA_KV_TOKENS_PER_ITER tokens of the simdgroup's stripe so
+    // their dot/shuffle chains overlap and their scores share one softmax
+    // update. Tail tokens fall through to the single-token loop.
+    for (; i + (SDPA_KV_TOKENS_PER_ITER - 1) * SPLITKV_NSG < kv_end; i += step * SDPA_KV_TOKENS_PER_ITER) {
+#ifdef QUANT_K
+        char k_raw[SDPA_KV_TOKENS_PER_ITER][DPT];
+        float k_scale[SDPA_KV_TOKENS_PER_ITER];
+#ifdef DYNAMIC_QUANT_K
+        float k_bias[SDPA_KV_TOKENS_PER_ITER];
+#endif
+#else
+        ftype k_raw[SDPA_KV_TOKENS_PER_ITER][DPT];
+#endif
+#ifdef QUANT_V
+        char v_raw[SDPA_KV_TOKENS_PER_ITER][DPT];
+        float v_sc[SDPA_KV_TOKENS_PER_ITER];
+#ifdef DYNAMIC_QUANT_V
+        float v_bi[SDPA_KV_TOKENS_PER_ITER];
+#endif
+#else
+        ftype v_raw[SDPA_KV_TOKENS_PER_ITER][DPT];
+#endif
+        float score[SDPA_KV_TOKENS_PER_ITER][SDPA_QHEADS_PER_TG];
+        for (int kk = 0; kk < SDPA_KV_TOKENS_PER_ITER; ++kk) {
+            const int it = i + kk * SPLITKV_NSG;
+#ifdef QUANT_K
+            const device char* kp = k_cache + ((long)it * param.batch + b) * key_stride + kv_hn * HEAD_DIM + int(tiisg) * DPT;
+#ifdef DYNAMIC_QUANT_K
+            const long ks_off = ((long)it * param.batch + b) * 2;
+            k_scale[kk] = float(k_scales[ks_off + 0]);
+            k_bias[kk]  = float(k_scales[ks_off + 1]);
+#else
+            k_scale[kk] = param.k_scale;
+#endif
+            if constexpr ((DPT % 4) == 0) {
+                for (int d = 0; d < DPT; d += 4) {
+                    char4 kv4 = *(const device char4*)(kp + d);
+                    k_raw[kk][d + 0] = kv4[0]; k_raw[kk][d + 1] = kv4[1];
+                    k_raw[kk][d + 2] = kv4[2]; k_raw[kk][d + 3] = kv4[3];
+                }
+            } else if constexpr ((DPT % 2) == 0) {
+                for (int d = 0; d < DPT; d += 2) {
+                    char2 kv2 = *(const device char2*)(kp + d);
+                    k_raw[kk][d + 0] = kv2[0]; k_raw[kk][d + 1] = kv2[1];
+                }
+            } else {
+                for (int d = 0; d < DPT; ++d) {
+                    k_raw[kk][d] = kp[d];
+                }
+            }
+#else
+            const device ftype* kp = k_cache + ((long)it * param.batch + b) * key_stride + kv_hn * HEAD_DIM + int(tiisg) * DPT;
+            if constexpr ((DPT % 4) == 0) {
+                for (int d = 0; d < DPT; d += 4) {
+                    ftype4 kv4 = *(const device ftype4*)(kp + d);
+                    k_raw[kk][d + 0] = kv4[0]; k_raw[kk][d + 1] = kv4[1];
+                    k_raw[kk][d + 2] = kv4[2]; k_raw[kk][d + 3] = kv4[3];
+                }
+            } else if constexpr ((DPT % 2) == 0) {
+                for (int d = 0; d < DPT; d += 2) {
+                    ftype2_t kv2 = *(const device ftype2_t*)(kp + d);
+                    k_raw[kk][d + 0] = kv2[0]; k_raw[kk][d + 1] = kv2[1];
+                }
+            } else {
+                for (int d = 0; d < DPT; ++d) {
+                    k_raw[kk][d] = kp[d];
+                }
+            }
+#endif
+        }
+        for (int kk = 0; kk < SDPA_KV_TOKENS_PER_ITER; ++kk) {
+            for (int g = 0; g < SDPA_QHEADS_PER_TG; ++g) {
+                float acc = 0.0f;
+                for (int d = 0; d < DPT; ++d) {
+                    acc += q[g][d] * float(k_raw[kk][d]);
+                }
+                score[kk][g] = acc;
+            }
+        }
+        // V row loads issued before the reduce: score-independent, their
+        // latency overlaps the shuffle chains.
+        for (int kk = 0; kk < SDPA_KV_TOKENS_PER_ITER; ++kk) {
+            const int it = i + kk * SPLITKV_NSG;
+#ifdef QUANT_V
+            const device char* vp = v_cache + (long)it * v_seq_stride + (b * kv_head_num + kv_hn) * HEAD_DIM + int(tiisg) * DPT;
+#ifdef DYNAMIC_QUANT_V
+            const long vs_off = ((long)b * param.max_kv_len + it) * 2;
+            v_sc[kk] = float(v_scales[vs_off + 0]);
+            v_bi[kk] = float(v_scales[vs_off + 1]);
+#else
+            v_sc[kk] = param.v_scale;
+#endif
+            if constexpr ((DPT % 4) == 0) {
+                for (int d = 0; d < DPT; d += 4) {
+                    char4 vv4 = *(const device char4*)(vp + d);
+                    v_raw[kk][d + 0] = vv4[0]; v_raw[kk][d + 1] = vv4[1];
+                    v_raw[kk][d + 2] = vv4[2]; v_raw[kk][d + 3] = vv4[3];
+                }
+            } else if constexpr ((DPT % 2) == 0) {
+                for (int d = 0; d < DPT; d += 2) {
+                    char2 vv2 = *(const device char2*)(vp + d);
+                    v_raw[kk][d + 0] = vv2[0]; v_raw[kk][d + 1] = vv2[1];
+                }
+            } else {
+                for (int d = 0; d < DPT; ++d) {
+                    v_raw[kk][d] = vp[d];
+                }
+            }
+#else
+            const device ftype* vp = v_cache + (long)it * v_seq_stride + (b * kv_head_num + kv_hn) * HEAD_DIM + int(tiisg) * DPT;
+            if constexpr ((DPT % 4) == 0) {
+                for (int d = 0; d < DPT; d += 4) {
+                    ftype4 vv4 = *(const device ftype4*)(vp + d);
+                    v_raw[kk][d + 0] = vv4[0]; v_raw[kk][d + 1] = vv4[1];
+                    v_raw[kk][d + 2] = vv4[2]; v_raw[kk][d + 3] = vv4[3];
+                }
+            } else if constexpr ((DPT % 2) == 0) {
+                for (int d = 0; d < DPT; d += 2) {
+                    ftype2_t vv2 = *(const device ftype2_t*)(vp + d);
+                    v_raw[kk][d + 0] = vv2[0]; v_raw[kk][d + 1] = vv2[1];
+                }
+            } else {
+                for (int d = 0; d < DPT; ++d) {
+                    v_raw[kk][d] = vp[d];
+                }
+            }
+#endif
+        }
+        for (int kk = 0; kk < SDPA_KV_TOKENS_PER_ITER; ++kk) {
+            for (int g = 0; g < SDPA_QHEADS_PER_TG; ++g) {
+                float s = simd_sum(score[kk][g]);
+#ifdef QUANT_K
+#ifdef DYNAMIC_QUANT_K
+                s = s * k_scale[kk] + q_sum[g] * k_bias[kk];
+#else
+                s *= k_scale[kk];
+#endif
+#endif
+                score[kk][g] = s;
+            }
+        }
+        for (int g = 0; g < SDPA_QHEADS_PER_TG; ++g) {
+            const float m_prev = M[g];
+            float m_new = m_prev;
+            for (int kk = 0; kk < SDPA_KV_TOKENS_PER_ITER; ++kk) {
+                m_new = max(m_new, score[kk][g]);
+            }
+            const float ms = fast::exp2(m_prev - m_new);
+            float vs[SDPA_KV_TOKENS_PER_ITER];
+            float s_add = 0.0f;
+            for (int kk = 0; kk < SDPA_KV_TOKENS_PER_ITER; ++kk) {
+                vs[kk] = fast::exp2(score[kk][g] - m_new);
+                s_add += vs[kk];
+            }
+            M[g] = m_new;
+            S[g] = S[g] * ms + s_add;
+#ifdef QUANT_V
+#ifdef DYNAMIC_QUANT_V
+            float vb_add = 0.0f;
+            for (int kk = 0; kk < SDPA_KV_TOKENS_PER_ITER; ++kk) {
+                vb_add += vs[kk] * v_bi[kk];
+            }
+            O_bias[g] = O_bias[g] * ms + vb_add;
+#endif
+            for (int kk = 0; kk < SDPA_KV_TOKENS_PER_ITER; ++kk) {
+                vs[kk] *= v_sc[kk];
+            }
+#endif
+            for (int d = 0; d < DPT; ++d) {
+                float o = O[g][d] * ms;
+                for (int kk = 0; kk < SDPA_KV_TOKENS_PER_ITER; ++kk) {
+                    o += vs[kk] * float(v_raw[kk][d]);
+                }
+                O[g][d] = o;
+            }
+        }
+    }
+#endif
+    for (; i < kv_end; i += step) {
         // ---- QK: lane <-> head_dim slice of kv token i ----
 #ifdef QUANT_K
         const device char* kp = k_cache + ((long)i * param.batch + b) * key_stride + kv_hn * HEAD_DIM + int(tiisg) * DPT;
 #ifdef DYNAMIC_QUANT_K
-        const float k_scale = float(k_scales[(i * param.batch + b) * 2 + 0]);
-        const float k_bias  = float(k_scales[(i * param.batch + b) * 2 + 1]);
+        const long ks_off = ((long)i * param.batch + b) * 2;
+        const float k_scale = float(k_scales[ks_off + 0]);
+        const float k_bias  = float(k_scales[ks_off + 1]);
 #else
         const float k_scale = param.k_scale;
-        const float k_bias  = 0.0f;
 #endif
+        char k_raw[DPT];
+        if constexpr ((DPT % 4) == 0) {
+            for (int d = 0; d < DPT; d += 4) {
+                char4 kv4 = *(const device char4*)(kp + d);
+                k_raw[d + 0] = kv4[0]; k_raw[d + 1] = kv4[1];
+                k_raw[d + 2] = kv4[2]; k_raw[d + 3] = kv4[3];
+            }
+        } else if constexpr ((DPT % 2) == 0) {
+            for (int d = 0; d < DPT; d += 2) {
+                char2 kv2 = *(const device char2*)(kp + d);
+                k_raw[d + 0] = kv2[0]; k_raw[d + 1] = kv2[1];
+            }
+        } else {
+            for (int d = 0; d < DPT; ++d) {
+                k_raw[d] = kp[d];
+            }
+        }
 #else
         const device ftype* kp = k_cache + ((long)i * param.batch + b) * key_stride + kv_hn * HEAD_DIM + int(tiisg) * DPT;
-#endif
-        float k_row[DPT];
-        for (int d = 0; d < DPT; ++d) {
-#ifdef QUANT_K
-            k_row[d] = float(kp[d]) * k_scale + k_bias;
-#else
-            k_row[d] = float(kp[d]);
-#endif
+        ftype k_raw[DPT];
+        if constexpr ((DPT % 4) == 0) {
+            for (int d = 0; d < DPT; d += 4) {
+                ftype4 kv4 = *(const device ftype4*)(kp + d);
+                k_raw[d + 0] = kv4[0]; k_raw[d + 1] = kv4[1];
+                k_raw[d + 2] = kv4[2]; k_raw[d + 3] = kv4[3];
+            }
+        } else if constexpr ((DPT % 2) == 0) {
+            for (int d = 0; d < DPT; d += 2) {
+                ftype2_t kv2 = *(const device ftype2_t*)(kp + d);
+                k_raw[d + 0] = kv2[0]; k_raw[d + 1] = kv2[1];
+            }
+        } else {
+            for (int d = 0; d < DPT; ++d) {
+                k_raw[d] = kp[d];
+            }
         }
-        float score[SDPA_QH_PER_TG];
-        for (int g = 0; g < SDPA_QH_PER_TG; ++g) {
+#endif
+        float score[SDPA_QHEADS_PER_TG];
+        for (int g = 0; g < SDPA_QHEADS_PER_TG; ++g) {
             float acc = 0.0f;
             for (int d = 0; d < DPT; ++d) {
-                acc += q[g][d] * k_row[d];
+                acc += q[g][d] * float(k_raw[d]);
             }
             score[g] = acc;
         }
@@ -2786,47 +2918,92 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
 #ifdef QUANT_V
         const device char* vp = v_cache + (long)i * v_seq_stride + (b * kv_head_num + kv_hn) * HEAD_DIM + int(tiisg) * DPT;
 #ifdef DYNAMIC_QUANT_V
-        const float v_sc = float(v_scales[(b * param.max_kv_len + i) * 2 + 0]);
-        const float v_bi = float(v_scales[(b * param.max_kv_len + i) * 2 + 1]);
+        const long vs_off = ((long)b * param.max_kv_len + i) * 2;
+        const float v_sc = float(v_scales[vs_off + 0]);
+        const float v_bi = float(v_scales[vs_off + 1]);
 #else
         const float v_sc = param.v_scale;
-        const float v_bi = 0.0f;
 #endif
-        float v_row[DPT];
-        for (int d = 0; d < DPT; ++d) {
-            v_row[d] = float(vp[d]) * v_sc + v_bi;
+        char v_raw[DPT];
+        if constexpr ((DPT % 4) == 0) {
+            for (int d = 0; d < DPT; d += 4) {
+                char4 vv4 = *(const device char4*)(vp + d);
+                v_raw[d + 0] = vv4[0]; v_raw[d + 1] = vv4[1];
+                v_raw[d + 2] = vv4[2]; v_raw[d + 3] = vv4[3];
+            }
+        } else if constexpr ((DPT % 2) == 0) {
+            for (int d = 0; d < DPT; d += 2) {
+                char2 vv2 = *(const device char2*)(vp + d);
+                v_raw[d + 0] = vv2[0]; v_raw[d + 1] = vv2[1];
+            }
+        } else {
+            for (int d = 0; d < DPT; ++d) {
+                v_raw[d] = vp[d];
+            }
         }
 #else
         const device ftype* vp = v_cache + (long)i * v_seq_stride + (b * kv_head_num + kv_hn) * HEAD_DIM + int(tiisg) * DPT;
-        float v_row[DPT];
-        for (int d = 0; d < DPT; ++d) {
-            v_row[d] = float(vp[d]);
+        ftype v_raw[DPT];
+        if constexpr ((DPT % 4) == 0) {
+            for (int d = 0; d < DPT; d += 4) {
+                ftype4 vv4 = *(const device ftype4*)(vp + d);
+                v_raw[d + 0] = vv4[0]; v_raw[d + 1] = vv4[1];
+                v_raw[d + 2] = vv4[2]; v_raw[d + 3] = vv4[3];
+            }
+        } else if constexpr ((DPT % 2) == 0) {
+            for (int d = 0; d < DPT; d += 2) {
+                ftype2_t vv2 = *(const device ftype2_t*)(vp + d);
+                v_raw[d + 0] = vv2[0]; v_raw[d + 1] = vv2[1];
+            }
+        } else {
+            for (int d = 0; d < DPT; ++d) {
+                v_raw[d] = vp[d];
+            }
         }
 #endif
-        for (int g = 0; g < SDPA_QH_PER_TG; ++g) {
-            score[g] = simd_sum(score[g]);
+        for (int g = 0; g < SDPA_QHEADS_PER_TG; ++g) {
+            float s = simd_sum(score[g]);
+#ifdef QUANT_K
+#ifdef DYNAMIC_QUANT_K
+            s = s * k_scale + q_sum[g] * k_bias;
+#else
+            s *= k_scale;
+#endif
+#endif
+            score[g] = s;
         }
 
-        // ---- online softmax + immediate AV from the loaded V row ----
-        for (int g = 0; g < SDPA_QH_PER_TG; ++g) {
+        for (int g = 0; g < SDPA_QHEADS_PER_TG; ++g) {
             const float m_prev = M[g];
             M[g] = max(m_prev, score[g]);
             const float ms = fast::exp2(m_prev - M[g]);
             const float vs = fast::exp2(score[g] - M[g]);
             S[g] = S[g] * ms + vs;
+#ifdef QUANT_V
+#ifdef DYNAMIC_QUANT_V
+            O_bias[g] = O_bias[g] * ms + vs * v_bi;
+#endif
+            const float vs_eff = vs * v_sc;
+#else
+            const float vs_eff = vs;
+#endif
             for (int d = 0; d < DPT; ++d) {
-                O[g][d] = O[g][d] * ms + vs * v_row[d];
+                O[g][d] = O[g][d] * ms + vs_eff * float(v_raw[d]);
             }
         }
     }
-    // ---- cross-simdgroup reduce inside the threadgroup ----
-    // Transposed reduce: (S, M) are combined by one
-    // simd_max/simd_sum over lanes indexing simdgroups; O is combined one
-    // 32-component group at a time through the shared s_out scratch, so the
-    // barrier count is 2 per component group instead of log2(NSG) full-HEAD_DIM
-    // sweeps and threadgroup memory stays HEAD_DIM-independent.
+#if defined(QUANT_V) && defined(DYNAMIC_QUANT_V)
+    for (int g = 0; g < SDPA_QHEADS_PER_TG; ++g) {
+        for (int d = 0; d < DPT; ++d) {
+            O[g][d] += O_bias[g];
+        }
+    }
+#endif
+    // Transposed reduce: (S, M) via one simd_max/simd_sum over lanes indexing
+    // simdgroups; O combined 32 components at a time through s_out, so
+    // threadgroup memory stays HEAD_DIM-independent.
     if (tiisg == 0) {
-        for (int g = 0; g < SDPA_QH_PER_TG; ++g) {
+        for (int g = 0; g < SDPA_QHEADS_PER_TG; ++g) {
             s_sm[sgitg][g][0] = S[g];
             s_sm[sgitg][g][1] = M[g];
         }
@@ -2835,7 +3012,7 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
 
     const int row_base = b * param.head_num + q_head_base;
     const bool lane_is_sg = (int(tiisg) < SPLITKV_NSG);
-    for (int g = 0; g < SDPA_QH_PER_TG; ++g) {
+    for (int g = 0; g < SDPA_QHEADS_PER_TG; ++g) {
         // lane t holds simdgroup t's (S, M); reduce across lanes
         const float Mi = lane_is_sg ? s_sm[tiisg][g][1] : (-FLT_MAX / 2);
         const float m  = simd_max(Mi);
@@ -2845,18 +3022,6 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
 
         const float inv_s = (S_tot == 0.0f) ? 0.0f : (1.0f / S_tot);
         const int hn = q_head_base + g;
-#ifdef SPLIT_KV_PARTIAL
-        // Pass 1 of 2: publish (S_tot, m) and the unnormalized O of this
-        // threadgroup's kv slice; both are already rescaled to this threadgroup's
-        // own max m, so pass 2 only needs one more exp2 per threadgroup.
-        // An idle threadgroup leaves m = -FLT_MAX/2, S_tot = 0, acc = 0, which
-        // pass 2 folds in as a zero-weight term.
-        const int part_row = (row_base + g) * ntg + int(gid.x);
-        if (sgitg == 0 && tiisg == 0) {
-            partial_sm[part_row * 2 + 0] = S_tot;
-            partial_sm[part_row * 2 + 1] = m;
-        }
-#endif
 
         for (int dd = 0; dd < DPT; ++dd) {
             // transpose partials: component-lane major so one simdgroup can gather
@@ -2870,8 +3035,9 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
                 if (tiisg == 0) {
                     // Lane mapping: lane lp owns components lp*DPT .. lp*DPT+DPT-1
                     const int d = lp * DPT + dd;
-#ifdef SPLIT_KV_PARTIAL
-                    partial_out[part_row * HEAD_DIM + d] = acc;
+#ifdef SPLITKV_PARTIAL
+                    // [blk][b][hn][hd+2]: fp32 O partial, then S and M.
+                    partials[((long)gid.x * param.batch * param.head_num + row_base + g) * (HEAD_DIM + 2) + d] = acc;
 #elif defined(ATTENTION_C4)
                     // [mNumHead * (mHeadDim / 4), mBatch * mSeqLen(=1), 4]
                     const int c  = hn * HEAD_DIM + d;
@@ -2884,62 +3050,548 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-    }
-}
-
-#ifdef SPLIT_KV_PARTIAL
-// Pass 2 of 2: combine the ntg per-threadgroup partials of one (batch, q head)
-// row. One simdgroup per row; lane t owns components t*DPT .. t*DPT+DPT-1,
-// matching pass 1's write mapping. ntg is small (<= 32), so every lane loops
-// over the threadgroups redundantly instead of paying a cross-lane reduce.
-kernel void decode_splitkv_reduce(
-    device ftype* out_final [[buffer(1)]],
-    constant Param& param [[buffer(4)]],
-    constant int& ntg [[buffer(5)]],
-    const device float* partial_out [[buffer(6)]],
-    const device float* partial_sm [[buffer(7)]],
-    uint3 gid [[threadgroup_position_in_grid]],
-    uint tiisg [[thread_index_in_simdgroup]]) {
-
-    const int row = int(gid.y);
-    const int b   = row / param.head_num;
-    const int hn  = row % param.head_num;
-    const device float* sm = partial_sm + (long)row * ntg * 2;
-
-    float m = -FLT_MAX / 2;
-    for (int w = 0; w < ntg; ++w) {
-        m = max(m, sm[w * 2 + 1]);
-    }
-
-    float S = 0.0f;
-    float acc[DPT];
-    for (int d = 0; d < DPT; ++d) {
-        acc[d] = 0.0f;
-    }
-    for (int w = 0; w < ntg; ++w) {
-        // M is in log2 units (scale*log2e folded into q in pass 1).
-        const float f = fast::exp2(sm[w * 2 + 1] - m);
-        S += sm[w * 2 + 0] * f;
-        const device float* po = partial_out + ((long)row * ntg + w) * HEAD_DIM + int(tiisg) * DPT;
-        for (int d = 0; d < DPT; ++d) {
-            acc[d] += po[d] * f;
+#ifdef SPLITKV_PARTIAL
+        if (int(tiisg) == 0 && int(sgitg) == 0) {
+            const long pbase = ((long)gid.x * param.batch * param.head_num + row_base + g) * (HEAD_DIM + 2);
+            partials[pbase + HEAD_DIM] = S_tot;
+            partials[pbase + HEAD_DIM + 1] = m;
         }
-    }
-    const float inv_s = (S == 0.0f) ? 0.0f : (1.0f / S);
-    for (int d = 0; d < DPT; ++d) {
-        const int dg = int(tiisg) * DPT + d;
-#ifdef ATTENTION_C4
-        const int c = hn * HEAD_DIM + dg;
-        out_final[b * 4 + (c % 4) + (c / 4) * param.batch * 4] = ftype(acc[d] * inv_s);
-#else
-        out_final[(long)row * HEAD_DIM + dg] = ftype(acc[d] * inv_s);
 #endif
     }
 }
-#endif // SPLIT_KV_PARTIAL
-)metal";
 
-// softmax sg reduce source moved to MetalSoftmaxShader.cpp
+// Partials carry log2-domain maxima, so the merge must rescale with exp2, not exp.
+kernel void decode_splitkv_reduce(device ftype* out_final [[buffer(1)]],
+                                  const device float* partials [[buffer(10)]],
+                                  constant Param& param [[buffer(4)]],
+                                  constant int& nblocks [[buffer(11)]],
+                                  uint3 gid [[threadgroup_position_in_grid]],
+                                  uint tix [[thread_index_in_threadgroup]]) {
+    const int hd = param.head_dim;
+    const int hn_total = param.batch * param.head_num;
+    const int hn = int(gid.x);
+    const int stride_hd = hd + 2;
+    float mg = -FLT_MAX / 2;
+    for (int blk = int(tix); blk < nblocks; blk += SIMD_GROUP_WIDTH) {
+        mg = max(mg, partials[((long)blk * hn_total + hn) * stride_hd + hd + 1]);
+    }
+    mg = simd_max(mg);
+    float acc[DPT];
+    for (int j = 0; j < DPT; ++j) {
+        acc[j] = 0.0f;
+    }
+    float s_tot = 0.0f;
+    for (int blk = 0; blk < nblocks; ++blk) {
+        const long off = ((long)blk * hn_total + hn) * stride_hd;
+        const float f = fast::exp2(partials[off + hd + 1] - mg);
+        s_tot += partials[off + hd] * f;
+        for (int j = 0; j < DPT; ++j) {
+            acc[j] += partials[off + int(tix) + j * SIMD_GROUP_WIDTH] * f;
+        }
+    }
+    const float inv_s = (s_tot == 0.0f) ? 0.0f : (1.0f / s_tot);
+#ifdef ATTENTION_C4
+    // hn spans batch*head_num, so the channel index must drop the batch part.
+    const int b = hn / param.head_num;
+    const int h = hn % param.head_num;
+#endif
+    for (int j = 0; j < DPT; ++j) {
+        const int d = int(tix) + j * SIMD_GROUP_WIDTH;
+#ifdef ATTENTION_C4
+        const int c = h * hd + d;
+        out_final[b * 4 + (c % 4) + (c / 4) * param.batch * 4] = ftype(acc[j] * inv_s);
+#else
+        out_final[(long)hn * hd + d] = ftype(acc[j] * inv_s);
+#endif
+    }
+}
+)metal");
+
+
+static inline MNN_METAL_SHADER(gSparseAttention, R"metal(
+#include <metal_stdlib>
+using namespace metal;
+
+struct SparseParams {
+    int length, heads, headDim, kvHeads;
+    int retained, total, stride;
+    int queryOffset, queryCount;
+    int maskStride, maskGap, maskMode;
+    int splitCount;
+    int keepStride;
+    int rowStride;
+    int inlineKeep;
+};
+
+inline int sparseVisibleCount(constant SparseParams& params, int query) {
+    return params.maskMode == 1 ? params.retained + params.queryOffset + query + 1 : params.total;
+}
+
+kernel void sparse_append(const device ftype* key [[buffer(0)]], const device ftype* value [[buffer(1)]],
+                       device ftype* cache [[buffer(2)]], constant SparseParams& params [[buffer(3)]],
+                       uint element [[thread_position_in_grid]]) {
+    const int kvDim = params.kvHeads * params.headDim;
+    if ((kvDim & 3) == 0) {
+        const int stride4 = params.stride / 4;
+        if (element >= uint(params.length * stride4)) {
+            return;
+        }
+        const int token = element / stride4;
+        const int channel = element % stride4;
+        const int dim4 = kvDim / 4;
+        const device ftype4* source = (const device ftype4*)(channel < dim4 ? key : value);
+        const int srcChannel = channel < dim4 ? channel : channel - dim4;
+        device ftype4* destination = (device ftype4*)cache;
+        destination[size_t(params.retained) * stride4 + element] = source[size_t(token) * dim4 + srcChannel];
+        return;
+    }
+    if (element >= uint(params.length * params.stride)) {
+        return;
+    }
+    const int token = element / params.stride;
+    const int channel = element % params.stride;
+    const ftype result = channel < kvDim ? key[token * kvDim + channel] : value[token * kvDim + channel - kvDim];
+    cache[size_t(params.retained) * params.stride + element] = result;
+}
+
+// Split-KV flash decode with GQA reuse and vectorized ftype4 loads when headDim % 4 == 0.
+kernel void sparse_attention_partial(const device ftype* cache [[buffer(0)]], const device ftype* queryData [[buffer(1)]],
+                                  const device int* visible [[buffer(2)]], const device int* counts [[buffer(3)]],
+                                  const device int* sparseIndices [[buffer(4)]], device float* partialMax [[buffer(5)]],
+                                  device float* partialDenom [[buffer(6)]], device float* partialAcc [[buffer(7)]],
+                                  constant SparseParams& params [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    const int kvHead = group.x / params.splitCount;
+    const int split = group.x % params.splitCount;
+    const int query = group.y;
+    const int qAbs = params.queryOffset + query;
+    const int qHeadBase = kvHead * QH_PER_TG;
+    const device int* selRow = sparseIndices + size_t(qAbs) * params.rowStride;
+    const int selCount = selRow[0];
+    const bool useDense = selCount < 0;
+    const int tokens = useDense
+        ? (params.maskMode != 0 ? sparseVisibleCount(params, query) : counts[query])
+        : min(selCount, params.rowStride - 1);
+    const int splitSize = max(1, (tokens + params.splitCount - 1) / params.splitCount);
+    const int begin = split * splitSize;
+    const int end = min(begin + splitSize, tokens);
+    const int partialBase = (query * params.heads + qHeadBase) * params.splitCount + split;
+    if (begin >= end) {
+        for (int g = 0; g < QH_PER_TG; ++g) {
+            if (lane == 0) {
+                partialMax[partialBase + g * params.splitCount] = -INFINITY;
+                partialDenom[partialBase + g * params.splitCount] = 0.0f;
+            }
+            for (int round = 0; round < HEAD_ROUNDS; ++round) {
+                const int channel = lane + round * 32;
+                if (channel < params.headDim) {
+                    partialAcc[size_t(partialBase + g * params.splitCount) * params.headDim + channel] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+    const int kvOffset = kvHead * params.headDim;
+    const float qScale = rsqrt(float(params.headDim)) * 1.4426950408889634f;
+#if HEAD_VEC4
+    const int dim4 = params.headDim >> 2;
+    ftype4 q4[QH_PER_TG][HEAD_ROUNDS4];
+    float4 acc4[QH_PER_TG][HEAD_ROUNDS4];
+    float maximum[QH_PER_TG];
+    float denominator[QH_PER_TG];
+    for (int g = 0; g < QH_PER_TG; ++g) {
+        const device ftype4* qp = (const device ftype4*)(queryData + (size_t(qAbs) * params.heads + qHeadBase + g) * params.headDim);
+        for (int r = 0; r < HEAD_ROUNDS4; ++r) {
+            const int c4 = int(lane) + r * 32;
+            q4[g][r] = c4 < dim4 ? ftype4(float4(qp[c4]) * qScale) : ftype4(0.0f);
+            acc4[g][r] = float4(0.0f);
+        }
+        maximum[g] = -INFINITY;
+        denominator[g] = 0.0f;
+    }
+    for (int slot = begin; slot < end; ++slot) {
+        const int token = useDense
+            ? (params.maskMode != 0 ? slot : visible[size_t(query) * params.total + slot])
+            : selRow[1 + slot];
+        if (token < 0 || token >= params.total) {
+            continue;
+        }
+        const device ftype* key = cache + size_t(token) * params.stride + kvOffset;
+        const device ftype* value = key + params.kvHeads * params.headDim;
+        const device ftype4* k4p = (const device ftype4*)key;
+        const device ftype4* v4p = (const device ftype4*)value;
+        ftype4 kRow[HEAD_ROUNDS4];
+        ftype4 vRow[HEAD_ROUNDS4];
+        for (int r = 0; r < HEAD_ROUNDS4; ++r) {
+            const int c4 = int(lane) + r * 32;
+            kRow[r] = c4 < dim4 ? k4p[c4] : ftype4(0.0f);
+            vRow[r] = c4 < dim4 ? v4p[c4] : ftype4(0.0f);
+        }
+        for (int g = 0; g < QH_PER_TG; ++g) {
+            float d = 0.0f;
+            for (int r = 0; r < HEAD_ROUNDS4; ++r) {
+                d += dot(float4(q4[g][r]), float4(kRow[r]));
+            }
+            d = simd_sum(d);
+            const float nextMaximum = max(maximum[g], d);
+            float correction = 0.0f, weight = 0.0f;
+            if (lane == 0) {
+                correction = exp2(maximum[g] - nextMaximum);
+                weight = exp2(d - nextMaximum);
+            }
+            correction = simd_broadcast(correction, 0);
+            weight = simd_broadcast(weight, 0);
+            denominator[g] = denominator[g] * correction + weight;
+            for (int r = 0; r < HEAD_ROUNDS4; ++r) {
+                acc4[g][r] = acc4[g][r] * correction + weight * float4(vRow[r]);
+            }
+            maximum[g] = nextMaximum;
+        }
+    }
+    for (int g = 0; g < QH_PER_TG; ++g) {
+        const int partialIdx = partialBase + g * params.splitCount;
+        if (lane == 0) {
+            partialMax[partialIdx] = maximum[g];
+            partialDenom[partialIdx] = denominator[g];
+        }
+        device float4* out4 = (device float4*)(partialAcc + size_t(partialIdx) * params.headDim);
+        for (int r = 0; r < HEAD_ROUNDS4; ++r) {
+            const int c4 = int(lane) + r * 32;
+            if (c4 < dim4) {
+                out4[c4] = acc4[g][r];
+            }
+        }
+    }
+#else
+    ftype q[QH_PER_TG][HEAD_ROUNDS];
+    float acc[QH_PER_TG][HEAD_ROUNDS];
+    float maximum[QH_PER_TG];
+    float denominator[QH_PER_TG];
+    for (int g = 0; g < QH_PER_TG; ++g) {
+        const size_t qOffset = (size_t(qAbs) * params.heads + qHeadBase + g) * params.headDim;
+        for (int round = 0; round < HEAD_ROUNDS; ++round) {
+            const int channel = lane + round * 32;
+            q[g][round] = channel < params.headDim ? ftype(float(queryData[qOffset + channel]) * qScale) : ftype(0.0f);
+            acc[g][round] = 0.0f;
+        }
+        maximum[g] = -INFINITY;
+        denominator[g] = 0.0f;
+    }
+    for (int slot = begin; slot < end; ++slot) {
+        const int token = useDense
+            ? (params.maskMode != 0 ? slot : visible[size_t(query) * params.total + slot])
+            : selRow[1 + slot];
+        if (token < 0 || token >= params.total) {
+            continue;
+        }
+        const device ftype* key = cache + size_t(token) * params.stride + kvOffset;
+        const device ftype* value = key + params.kvHeads * params.headDim;
+        ftype kRow[HEAD_ROUNDS];
+        ftype vRow[HEAD_ROUNDS];
+        for (int round = 0; round < HEAD_ROUNDS; ++round) {
+            const int channel = lane + round * 32;
+            kRow[round] = channel < params.headDim ? key[channel] : ftype(0.0f);
+            vRow[round] = channel < params.headDim ? value[channel] : ftype(0.0f);
+        }
+        for (int g = 0; g < QH_PER_TG; ++g) {
+            float dot = 0.0f;
+            for (int round = 0; round < HEAD_ROUNDS; ++round) {
+                dot += float(q[g][round]) * float(kRow[round]);
+            }
+            dot = simd_sum(dot);
+            const float nextMaximum = max(maximum[g], dot);
+            float correction = 0.0f, weight = 0.0f;
+            if (lane == 0) {
+                correction = exp2(maximum[g] - nextMaximum);
+                weight = exp2(dot - nextMaximum);
+            }
+            correction = simd_broadcast(correction, 0);
+            weight = simd_broadcast(weight, 0);
+            denominator[g] = denominator[g] * correction + weight;
+            for (int round = 0; round < HEAD_ROUNDS; ++round) {
+                acc[g][round] = acc[g][round] * correction + weight * float(vRow[round]);
+            }
+            maximum[g] = nextMaximum;
+        }
+    }
+    for (int g = 0; g < QH_PER_TG; ++g) {
+        const int partialIdx = partialBase + g * params.splitCount;
+        if (lane == 0) {
+            partialMax[partialIdx] = maximum[g];
+            partialDenom[partialIdx] = denominator[g];
+        }
+        for (int round = 0; round < HEAD_ROUNDS; ++round) {
+            const int channel = lane + round * 32;
+            if (channel < params.headDim) {
+                partialAcc[size_t(partialIdx) * params.headDim + channel] = acc[g][round];
+            }
+        }
+    }
+#endif
+}
+
+kernel void sparse_attention_reduce(const device float* partialMax [[buffer(0)]], const device float* partialDenom [[buffer(1)]],
+                                 const device float* partialAcc [[buffer(2)]], device ftype* output [[buffer(3)]],
+                                 constant SparseParams& params [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    const int head = group.x;
+    const int query = group.y;
+    const int base = (query * params.heads + head) * params.splitCount;
+    float globalMax = -INFINITY;
+    for (int split = 0; split < params.splitCount; ++split) {
+        globalMax = max(globalMax, partialMax[base + split]);
+    }
+    float denominator = 0.0f;
+    float accumulator[HEAD_ROUNDS];
+    for (int round = 0; round < HEAD_ROUNDS; ++round) accumulator[round] = 0.0f;
+    const bool emptyRow = globalMax == -INFINITY;
+    for (int split = 0; split < params.splitCount; ++split) {
+        const float weight = emptyRow ? 0.0f : exp2(partialMax[base + split] - globalMax);
+        denominator += partialDenom[base + split] * weight;
+        for (int round = 0; round < HEAD_ROUNDS; ++round) {
+            const int channel = lane + round * 32;
+            if (channel < params.headDim) {
+                accumulator[round] += partialAcc[size_t(base + split) * params.headDim + channel] * weight;
+            }
+        }
+    }
+    const size_t outputOffset = (size_t(params.queryOffset + query) * params.heads + head) * params.headDim;
+    const float invDenominator = denominator > 0.0f ? 1.0f / denominator : 0.0f;
+    for (int round = 0; round < HEAD_ROUNDS; ++round) {
+        const int channel = lane + round * 32;
+        if (channel < params.headDim) {
+            output[outputOffset + channel] = ftype(accumulator[round] * invDenominator);
+        }
+    }
+}
+
+#if SPARSE_FA
+#define QFA_BQ   8
+#define QFA_BK   16
+#define QFA_LD   (HEAD_DIM + 8)
+#define QFA_NK   (QFA_BK / 8)
+#define QFA_ND   (HEAD_DIM / 8)
+#define QFA_VB   4
+
+static inline short2 qfaFragCoord(ushort lane) {
+    const short qid = short(lane / 4);
+    const short fm = (qid & 4) + short((lane / 2) % 4);
+    const short fn = (qid & 2) * 2 + short(lane % 2) * 2;
+    return short2(fn, fm);
+}
+static inline thread float2& qfaElems(thread simdgroup_float8x8& m) {
+    return reinterpret_cast<thread float2&>(m.thread_elements());
+}
+static inline thread half2& qfaElemsH(thread simdgroup_half8x8& m) {
+    return reinterpret_cast<thread half2&>(m.thread_elements());
+}
+
+kernel void sparse_keep(const device int* sparseIndices [[buffer(0)]], device uint* keep [[buffer(1)]],
+                     constant SparseParams& params [[buffer(2)]],
+                     uint query [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const int qAbs = params.queryOffset + int(query);
+    const device int* selRow = sparseIndices + size_t(qAbs) * params.rowStride;
+    const int selCount = selRow[0];
+    if (selCount <= 0) {
+        return;
+    }
+    device uint* row = keep + size_t(query) * params.keepStride;
+    for (int i = int(lane); i < params.keepStride; i += 32) row[i] = 0u;
+    threadgroup_barrier(mem_flags::mem_device);
+    const int count = min(selCount, params.rowStride - 1);
+    for (int slot = int(lane); slot < count; slot += 32) {
+        const int token = selRow[1 + slot];
+        if (token >= 0 && token < params.total) {
+            device atomic_uint* word = (device atomic_uint*)(row + (token >> 5));
+            atomic_fetch_or_explicit(word, 1u << uint(token & 31), memory_order_relaxed);
+        }
+    }
+}
+
+kernel void sparse_prefill_fa(const device ftype* queryData [[buffer(0)]], const device ftype* cache [[buffer(1)]],
+                           const device uint* keep [[buffer(2)]], const device int* sparseIndices [[buffer(3)]],
+                           device ftype* output [[buffer(4)]], constant SparseParams& params [[buffer(5)]],
+                           uint2 tgpig [[threadgroup_position_in_grid]],
+                           ushort tiisg [[thread_index_in_simdgroup]],
+                           ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const int qTile = int(tgpig.x);
+    const int kvHead = int(tgpig.y);
+    const int head = kvHead * QH_PER_TG + int(sgitg);
+    const int localRow = qTile * QFA_BQ + int(qfaFragCoord(tiisg).y);
+    const int qAbs = params.queryOffset + localRow;
+    const int fn = int(qfaFragCoord(tiisg).x);
+    const int tid = int(sgitg) * 32 + int(tiisg);
+    const int validRow = min(localRow, params.queryCount - 1);
+    const int qAbsValid = params.queryOffset + validRow;
+    const int visibleCount = sparseVisibleCount(params, validRow);
+    const device int* selRow = sparseIndices + size_t(qAbsValid) * params.rowStride;
+    const int selCount = selRow[0];
+    const int kvOffset = kvHead * HEAD_DIM;
+    const int vOffset = kvOffset + params.kvHeads * HEAD_DIM;
+    const bool hasIndices = simd_any(qAbs < params.length && selCount > 0);
+    const int kvHi = params.maskMode == 1 && !hasIndices
+        ? min(params.total - 1, params.retained + params.queryOffset + qTile * QFA_BQ + QFA_BQ - 1)
+        : params.total - 1;
+
+    threadgroup half Ks[QFA_BK * QFA_LD];
+    threadgroup half Vs[QFA_BK * QFA_LD];
+
+    const float qScale = rsqrt(float(HEAD_DIM)) * 1.4426950408889634f;
+    simdgroup_half8x8 mQ[QFA_ND];
+#pragma clang loop unroll(full)
+    for (int dd = 0; dd < QFA_ND; ++dd) {
+        half2 v = half2(0.0h);
+        if (qAbs < params.length) {
+            const device ftype* qr = queryData + (size_t(qAbs) * params.heads + head) * HEAD_DIM + dd * 8 + fn;
+            v = half2(float2(float(qr[0]), float(qr[1])) * qScale);
+        }
+        qfaElemsH(mQ[dd]) = v;
+    }
+    simdgroup_float8x8 mO[QFA_ND];
+#pragma clang loop unroll(full)
+    for (int dd = 0; dd < QFA_ND; ++dd) {
+        mO[dd] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+    float M = -INFINITY;
+    float S = 0.0f;
+    const device uint* keepRow = params.inlineKeep ? nullptr : (keep + size_t(validRow) * params.keepStride);
+    const bool tileAllDense = simd_all(qAbs >= params.length || selCount < 0);
+
+    for (int kv0 = 0; kv0 <= kvHi; kv0 += QFA_BK) {
+        uint rowBits = 0u;
+        if (!tileAllDense) {
+            bool rowNeeds = false;
+            if (qAbs < params.length) {
+                if (selCount < 0) {
+                    rowNeeds = kv0 < visibleCount;
+                } else if (selCount > 0) {
+                    if (params.inlineKeep) {
+                        const int count = min(selCount, params.rowStride - 1);
+                        for (int slot = 0; slot < count; ++slot) {
+                            const int token = selRow[slot + 1];
+                            if (token >= kv0 && token - kv0 < QFA_BK) {
+                                rowBits |= 1u << uint(token - kv0);
+                            }
+                        }
+                    } else {
+                        rowBits = (keepRow[kv0 >> 5] >> uint(kv0 & 16)) & 0xFFFFu;
+                    }
+                    rowNeeds = rowBits != 0u;
+                }
+            }
+            if (!simd_any(rowNeeds)) {
+                continue;
+            }
+        }
+        for (int i = tid; i < QFA_BK * (HEAD_DIM / 4); i += QH_PER_TG * 32) {
+            const int kvLocal = i / (HEAD_DIM / 4);
+            const int d = (i % (HEAD_DIM / 4)) * 4;
+            const int token = kv0 + kvLocal;
+            half4 k4 = half4(0.0h), v4 = half4(0.0h);
+            if (token < params.total) {
+                const device ftype* row = cache + size_t(token) * params.stride;
+                k4 = half4(*(const device ftype4*)(row + kvOffset + d));
+                v4 = half4(*(const device ftype4*)(row + vOffset + d));
+            }
+            *((threadgroup half4*)&Ks[kvLocal * QFA_LD + d]) = k4;
+            *((threadgroup half4*)&Vs[kvLocal * QFA_LD + d]) = v4;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 mS[QFA_NK];
+#pragma clang loop unroll(full)
+        for (int kf = 0; kf < QFA_NK; ++kf) {
+            mS[kf] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+#pragma clang loop unroll(full)
+        for (int dd = 0; dd < QFA_ND; ++dd) {
+            simdgroup_half8x8 mK[QFA_NK];
+#pragma clang loop unroll(full)
+            for (int kf = 0; kf < QFA_NK; ++kf) {
+                simdgroup_load(mK[kf], Ks + kf * 8 * QFA_LD + dd * 8, QFA_LD, ulong2(0, 0), true);
+            }
+#pragma clang loop unroll(full)
+            for (int kf = 0; kf < QFA_NK; ++kf) {
+                simdgroup_multiply_accumulate(mS[kf], mQ[dd], mK[kf], mS[kf]);
+            }
+        }
+
+        simdgroup_half8x8 mP[QFA_NK];
+        float ev[QFA_NK][2];
+        float rmax = M;
+#pragma clang loop unroll(full)
+        for (int kf = 0; kf < QFA_NK; ++kf) {
+            const float2 sp = qfaElems(mS[kf]);
+            ev[kf][0] = sp.x;
+            ev[kf][1] = sp.y;
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 2; ++j) {
+                const int kvCol = kv0 + kf * 8 + fn + j;
+                bool ok = false;
+                if (qAbs < params.length) {
+                    if (selCount < 0) {
+                        ok = kvCol < visibleCount;
+                    } else if (selCount > 0 && kvCol < params.total) {
+                        ok = ((rowBits >> uint(kvCol - kv0)) & 1u) != 0u;
+                    }
+                }
+                if (!ok) {
+                    ev[kf][j] = -INFINITY;
+                }
+            }
+            rmax = fmax(rmax, fmax(ev[kf][0], ev[kf][1]));
+        }
+        rmax = fmax(rmax, simd_shuffle_xor(rmax, 1));
+        rmax = fmax(rmax, simd_shuffle_xor(rmax, 8));
+        const float factor = (M == -INFINITY) ? 0.0f : fast::exp2(M - rmax);
+        M = rmax;
+#pragma clang loop unroll(full)
+        for (int dd = 0; dd < QFA_ND; ++dd) {
+            qfaElems(mO[dd]) *= factor;
+        }
+        float rsum = 0.0f;
+#pragma clang loop unroll(full)
+        for (int kf = 0; kf < QFA_NK; ++kf) {
+            const float vx = (ev[kf][0] == -INFINITY) ? 0.0f : fast::exp2(ev[kf][0] - rmax);
+            const float vy = (ev[kf][1] == -INFINITY) ? 0.0f : fast::exp2(ev[kf][1] - rmax);
+            rsum += vx + vy;
+            qfaElemsH(mP[kf]) = half2(half(vx), half(vy));
+        }
+        rsum += simd_shuffle_xor(rsum, 1);
+        rsum += simd_shuffle_xor(rsum, 8);
+        S = S * factor + rsum;
+
+#pragma clang loop unroll(full)
+        for (int kf = 0; kf < QFA_NK; ++kf) {
+#pragma clang loop unroll(full)
+            for (int d0 = 0; d0 < QFA_ND; d0 += QFA_VB) {
+                simdgroup_half8x8 mV[QFA_VB];
+#pragma clang loop unroll(full)
+                for (int j = 0; j < QFA_VB; ++j) {
+                    simdgroup_load(mV[j], Vs + kf * 8 * QFA_LD + (d0 + j) * 8, QFA_LD);
+                }
+#pragma clang loop unroll(full)
+                for (int j = 0; j < QFA_VB; ++j) {
+                    simdgroup_multiply_accumulate(mO[d0 + j], mP[kf], mV[j], mO[d0 + j]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (qAbs >= params.length) {
+        return;
+    }
+    const float invS = (S > 0.0f) ? (1.0f / S) : 0.0f;
+#pragma clang loop unroll(full)
+    for (int dd = 0; dd < QFA_ND; ++dd) {
+        const float2 op = qfaElems(mO[dd]);
+        const size_t o = (size_t(qAbs) * params.heads + head) * HEAD_DIM + dd * 8 + fn;
+        output[o] = ftype(op.x * invS);
+        output[o + 1] = ftype(op.y * invS);
+    }
+}
+#endif
+)metal");
 
 #endif /* MNN_SUPPORT_TRANSFORMER_FUSE */
 #endif

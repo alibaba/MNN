@@ -62,8 +62,9 @@ private:
     std::shared_ptr<Resource> mResource;
     bool mShapeInferSeperate = false;
     std::vector<MNN::Express::VARP> mOutputVars;
+    std::vector<std::shared_ptr<Tensor>> mOutputHostTensors;
     std::shared_ptr<MNN::Express::Executor::RuntimeManager> mRuntimeManager;
 };
-}
+} // namespace Express
 }
 #endif

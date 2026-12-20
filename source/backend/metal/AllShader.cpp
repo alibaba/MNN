@@ -1,5 +1,6 @@
 #include "AllShader.hpp"
-const char* shader_MetalReLU6_metal = 
+#include "backend/metal/MetalShaderSource.hpp"
+MNN_METAL_SHADER(shader_MetalReLU6_metal,
 "struct Param {\n"
 " float minV;\n"
 " float maxV;\n"
@@ -23,8 +24,8 @@ const char* shader_MetalReLU6_metal =
 " out[int(gid.x)]=fmax(V,(M4)0)+fmin(V,(M4)0)*M4(p.minV);\n"
 " }\n"
 "}\n"
-;
-const char* shader_MetalROIAlign_metal = 
+);
+MNN_METAL_SHADER(shader_MetalROIAlign_metal,
 "struct roi_align_shape {\n"
 " int input_width;\n"
 " int input_height;\n"
@@ -206,8 +207,8 @@ const char* shader_MetalROIAlign_metal =
 " int out_idx=(int)gid.z*s.output_size+ph*s.output_width+pw;\n"
 " out[out_idx]=M4(max_val);\n"
 "}\n"
-;
-const char* shader_MetalConvolutionDepthwise_metal = 
+);
+MNN_METAL_SHADER(shader_MetalConvolutionDepthwise_metal,
 "struct conv_dw_cst {\n"
 " int input_width;\n"
 " int input_height;\n"
@@ -259,8 +260,8 @@ const char* shader_MetalConvolutionDepthwise_metal =
 " }\n"
 " *z_out=activate((M4)result,cst.activation);\n"
 "}\n"
-;
-const char* shader_MetalConvolutionActivation_metal = 
+);
+MNN_METAL_SHADER(shader_MetalConvolutionActivation_metal,
 "typedef enum : int {\n"
 " None=0,\n"
 " ReLU=1,\n"
@@ -276,8 +277,8 @@ const char* shader_MetalConvolutionActivation_metal =
 " return V;\n"
 " }\n"
 "}\n"
-;
-const char* shader_MetalConvolution_metal = 
+);
+MNN_METAL_SHADER(shader_MetalConvolution_metal,
 "#define CONV_UNROLL (4)\n"
 "#define CONV_MUL_PACK_W2(x,y) "
 " x += FLOAT4(in00*k00);"
@@ -648,8 +649,8 @@ const char* shader_MetalConvolution_metal =
 " /* true */ *z_out=activate(M4(result0+FLOAT4(biasTerms[uz[0]])),cst.activation);\n"
 " if (valids) { z_out += cst.output_size*cst.batch; *z_out=activate(M4(result1+FLOAT4(biasTerms[uz[1]])),cst.activation); }\n"
 "}\n"
-;
-const char* shader_MetalSoftmax_metal = 
+);
+MNN_METAL_SHADER(shader_MetalSoftmax_metal,
 "struct softmax_shape {\n"
 " int inside_size;\n"
 " int axis_length;\n"
@@ -743,8 +744,8 @@ const char* shader_MetalSoftmax_metal =
 " axis_out[i*s.inside_size]=M4(exp(float4(axis_in[i*s.inside_size]-max4))/sum4);\n"
 " }\n"
 "}\n"
-;
-const char* shader_MetalLayerNorm_metal = 
+);
+MNN_METAL_SHADER(shader_MetalLayerNorm_metal,
 "struct layernorm_constants {\n"
 " int inside;\n"
 " int outside;\n"
@@ -883,8 +884,8 @@ const char* shader_MetalLayerNorm_metal =
 " out_data[gid.x]=(M4)(norm);\n"
 " }\n"
 "}\n"
-;
-const char* shader_MetalConvolutionWinograd_metal = 
+);
+MNN_METAL_SHADER(shader_MetalConvolutionWinograd_metal,
 "struct winograd_constants {\n"
 " int4 input_shape;\n"
 " int4 output_shape;\n"
@@ -1240,8 +1241,8 @@ const char* shader_MetalConvolutionWinograd_metal =
 " }\n"
 " }\n"
 "}\n"
-;
-const char* shader_MetalMatMul_metal = 
+);
+MNN_METAL_SHADER(shader_MetalMatMul_metal,
 "struct matmul_shape {\n"
 " int4 mat_size;\n"
 " int4 in_stride;\n"
@@ -1277,8 +1278,8 @@ const char* shader_MetalMatMul_metal =
 " out[int(gid.y)*s.mat_size.x+int(gid.x)]=M(V)+biasValue[(int)(gid.x)];\n"
 " }\n"
 "}\n"
-;
-const char* shader_MetalDeconvolution_metal = 
+);
+MNN_METAL_SHADER(shader_MetalDeconvolution_metal,
 "struct deconv_constants {\n"
 " int input_width;\n"
 " int input_height;\n"
@@ -1381,8 +1382,8 @@ const char* shader_MetalDeconvolution_metal =
 " }\n"
 " out[(int)gid.z*cst.output_size+(int)gid.y*cst.output_width+(int)gid.x]=activate(M4(result),cst.activation);\n"
 "}\n"
-;
-const char* shader_MetalPooling_metal = 
+);
+MNN_METAL_SHADER(shader_MetalPooling_metal,
 "struct pooling_sizes {\n"
 " int input_width;\n"
 " int input_height;\n"
@@ -1395,6 +1396,7 @@ const char* shader_MetalPooling_metal =
 " int stride_height;\n"
 " int pad_width;\n"
 " int pad_height;\n"
+" int count_include_padding;\n"
 "};\n"
 "kernel void pooling_max(const device M4 *in [[buffer(0)]],\n"
 " device M4 *out [[buffer(1)]],\n"
@@ -1440,11 +1442,17 @@ const char* shader_MetalPooling_metal =
 " }\n"
 " }\n"
 " int count=(ey-sy)*(ex-sx);\n"
+" if (s.count_include_padding != 0) {\n"
+" // Padded lanes add nothing to the sum but still count,as CPUPool INCLUDE_PADDING does.\n"
+" int cy=min(off_y+s.kernel_height,s.input_height+s.pad_height)-off_y;\n"
+" int cx=min(off_x+s.kernel_width,s.input_width+s.pad_width)-off_x;\n"
+" count=cy*cx;\n"
+" }\n"
 " FLOAT4 div=count>0 ? 1.f/count : 1;\n"
 " out[(int)gid.z*s.output_width*s.output_height+(int)gid.y*s.output_width+(int)gid.x]=M4(result*div);\n"
 "}\n"
-;
-const char* shader_MetalROIPooling_metal = 
+);
+MNN_METAL_SHADER(shader_MetalROIPooling_metal,
 "struct ROI_shape {\n"
 " int input_width;\n"
 " int input_height;\n"
@@ -1494,8 +1502,8 @@ const char* shader_MetalROIPooling_metal =
 " }\n"
 " out[int(gid.z)*s.output_size+int(gid.y)*s.output_width+int(gid.x)]=max4;\n"
 "}\n"
-;
-const char* shader_MetalConvolution1x1_metal = 
+);
+MNN_METAL_SHADER(shader_MetalConvolution1x1_metal,
 "#define CONV_UNROLL (4)\n"
 "#define CONV_UNROLL_L (8)\n"
 "struct conv1x1_constants {\n"
@@ -1862,8 +1870,8 @@ const char* shader_MetalConvolution1x1_metal =
 " if (widthSize>3) {xy_out[cst.outputSize*cst.batch +3]=activate(M4(result7),cst.activation); }\n"
 " }\n"
 "}\n"
-;
-const char* shader_MetalConvolutionGEMM_metal = 
+);
+MNN_METAL_SHADER(shader_MetalConvolutionGEMM_metal,
 "struct matmul4x4_const {\n"
 " int output_width;\n"
 " int output_height;\n"
@@ -1905,8 +1913,8 @@ const char* shader_MetalConvolutionGEMM_metal =
 " uint3 gid [[thread_position_in_grid]]) {\n"
 " matmul4x4_template<M4x4,M4>(in,out,kt,cst,gid);\n"
 "}\n"
-;
-const char* shader_MetalResize_metal = 
+);
+MNN_METAL_SHADER(shader_MetalResize_metal,
 "struct resize_shape {\n"
 " int input_width;\n"
 " int input_height;\n"
@@ -1960,11 +1968,17 @@ const char* shader_MetalResize_metal =
 " out[int(gid.z)*c.output_size+int(gid.y)*c.output_width+int(gid.x)]=M4(tl+tr+bl+br);\n"
 "}\n"
 "static inline float4 resize_cubic_interpolation(float4 A,float4 B,float4 C,float4 D,float factor) {\n"
-" float4 a=(B-C)+0.5f*(B-A)+(D-C)*0.5f;\n"
-" float4 b=C-((B-A)+(B-C))-(B+D)*0.5f;\n"
-" float4 c=(C-A)*0.5f;\n"
-" float4 d=B;\n"
-" return ((a*factor+b)*factor+c)*factor+d;\n"
+" // Must stay term-for-term with CubicInterpolation2 in ResizeFunction.cpp (F=-0.75);\n"
+" // the F=-0.5 polynomial form picks different weights and overshoots further.\n"
+" float t=factor;\n"
+" float u=1.0f-t;\n"
+" float ta=1.0f+t;\n"
+" float td=2.0f-t;\n"
+" float b0=1.0f-2.25f*t*t+1.25f*t*t*t;\n"
+" float c0=1.0f-2.25f*u*u+1.25f*u*u*u;\n"
+" float a0=3.0f-6.0f*ta+3.75f*ta*ta-0.75f*ta*ta*ta;\n"
+" float d0=3.0f-6.0f*td+3.75f*td*td-0.75f*td*td*td;\n"
+" return A*a0+B*b0+C*c0+D*d0;\n"
 "}\n"
 "kernel void resize_cubic(const device M4 *in [[buffer(0)]],\n"
 " device M4 *out [[buffer(1)]],\n"
@@ -1997,8 +2011,8 @@ const char* shader_MetalResize_metal =
 " auto val=M4(resize_cubic_interpolation(ABCD[0],ABCD[1],ABCD[2],ABCD[3],y_factor));\n"
 " out[int(gid.z)*c.output_size+int(gid.y)*c.output_width+int(gid.x)]=val;\n"
 "}\n"
-;
-const char* shader_MetalPReLU_metal = 
+);
+MNN_METAL_SHADER(shader_MetalPReLU_metal,
 "struct prelu_shape {\n"
 " int size;\n"
 " int slice;\n"
@@ -2022,8 +2036,8 @@ const char* shader_MetalPReLU_metal =
 " auto v4=in[z*s.size+int(gid.x)];\n"
 " out[z*s.size+int(gid.x)]=select(v4,M4(slope[int(gid.y)])*v4,signbit(v4));\n"
 "}\n"
-;
-const char* shader_MetalDefine_metal = 
+);
+MNN_METAL_SHADER(shader_MetalDefine_metal,
 "using namespace metal;\n"
 "// –––––––––––––––––––––––––––––––––––––––––––––––––––\n"
 "// Macro\n"
@@ -2169,7 +2183,7 @@ const char* shader_MetalDefine_metal =
 " v[0]=a; v[1]=b; v[2]=c; v[3]=d;\n"
 " }\n"
 " \n"
-" inline thread short4& operator[] (const int index) {\n"
+" inline thread short4& operator[] (const int index) thread {\n"
 " return v[index];\n"
 " }\n"
 " inline device short4& operator[] (const int index) device {\n"
@@ -2179,7 +2193,7 @@ const char* shader_MetalDefine_metal =
 " return v[index];\n"
 " }\n"
 " \n"
-" inline const thread short4& operator[] (const int index) const {\n"
+" inline const thread short4& operator[] (const int index) const thread {\n"
 " return v[index];\n"
 " }\n"
 " inline const device short4& operator[] (const int index) const device {\n"
@@ -2221,7 +2235,7 @@ const char* shader_MetalDefine_metal =
 " v[0]=a; v[1]=b; v[2]=c; v[3]=d;\n"
 " }\n"
 " \n"
-" inline thread char4& operator[] (const int index) {\n"
+" inline thread char4& operator[] (const int index) thread {\n"
 " return v[index];\n"
 " }\n"
 " inline device char4& operator[] (const int index) device {\n"
@@ -2231,7 +2245,7 @@ const char* shader_MetalDefine_metal =
 " return v[index];\n"
 " }\n"
 " \n"
-" inline const thread char4& operator[] (const int index) const {\n"
+" inline const thread char4& operator[] (const int index) const thread {\n"
 " return v[index];\n"
 " }\n"
 " inline const device char4& operator[] (const int index) const device {\n"
@@ -2272,7 +2286,7 @@ const char* shader_MetalDefine_metal =
 " v[0]=a; v[1]=b; v[2]=c; v[3]=d;\n"
 " }\n"
 " \n"
-" inline thread char2& operator[] (const int index) {\n"
+" inline thread char2& operator[] (const int index) thread {\n"
 " return v[index];\n"
 " }\n"
 " inline device char2& operator[] (const int index) device {\n"
@@ -2282,7 +2296,7 @@ const char* shader_MetalDefine_metal =
 " return v[index];\n"
 " }\n"
 " \n"
-" inline const thread char2& operator[] (const int index) const {\n"
+" inline const thread char2& operator[] (const int index) const thread {\n"
 " return v[index];\n"
 " }\n"
 " inline const device char2& operator[] (const int index) const device {\n"
@@ -2323,7 +2337,7 @@ const char* shader_MetalDefine_metal =
 " v[0]=a; v[1]=b; v[2]=c; v[3]=d;\n"
 " }\n"
 " \n"
-" inline thread uchar2& operator[] (const int index) {\n"
+" inline thread uchar2& operator[] (const int index) thread {\n"
 " return v[index];\n"
 " }\n"
 " inline device uchar2& operator[] (const int index) device {\n"
@@ -2333,7 +2347,7 @@ const char* shader_MetalDefine_metal =
 " return v[index];\n"
 " }\n"
 " \n"
-" inline const thread uchar2& operator[] (const int index) const {\n"
+" inline const thread uchar2& operator[] (const int index) const thread {\n"
 " return v[index];\n"
 " }\n"
 " inline const device uchar2& operator[] (const int index) const device {\n"
@@ -2364,8 +2378,8 @@ const char* shader_MetalDefine_metal =
 " }\n"
 " } uchar4x2;\n"
 "}\n"
-;
-const char* shader_MetalEltwise_metal = 
+);
+MNN_METAL_SHADER(shader_MetalEltwise_metal,
 "kernel void eltwise_prod(device const M *in0 [[buffer(0)]],\n"
 " device const M *in1 [[buffer(1)]],\n"
 " device M *out [[buffer(2)]],\n"
@@ -2393,4 +2407,4 @@ const char* shader_MetalEltwise_metal =
 " out[(int)gid]=in0[(int)gid]+in1[(int)gid];\n"
 " }\n"
 "}\n"
-;
+);

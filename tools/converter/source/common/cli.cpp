@@ -177,17 +177,13 @@ bool Cli::initializeMNNConvertArgs(modelConfig &modelPath, int argc, char **argv
                                 "bits, default: 0, which means no weight quant",
                                 cxxopts::value<int>())(
         "weightQuantAsymmetric",
-        "the default weight-quant uses SYMMETRIC quant method, which is compatible with old MNN versions. "
-        "you can try set --weightQuantAsymmetric to use asymmetric quant method to improve accuracy of the "
-        "weight-quant model in some cases, "
-        "but asymmetric quant model cannot run on old MNN versions. You will need to upgrade MNN to new version to "
-        "solve this problem. default: false",
+        "use asymmetric weight quantization, default: true; set to 0/false for symmetric quantization",
         cxxopts::value<bool>())(
         "weightQuantBlock",
         "using block-wise weight quant, set block size, defaut: -1, which means channel-wise weight quant",
         cxxopts::value<int>())(
         "hqq",
-        "using hqq quant method to improve accuracy, default: false, if use hqq, weightQuantAsymmetric is set as true")(
+        "use HQQ weight quantization; requires weightQuantAsymmetric=true, default: false")(
         "weightQuantScaleBit",
         "bit-width for quant scale/zero-point storage. 32=fp32 (default), 16=fp16; 8/4 reserved for future",
         cxxopts::value<int>())("compressionParamsFile",
@@ -684,12 +680,15 @@ bool Cli::convertModel(modelConfig& modelPath) {
     if (1 == modelPath.optimizeLevel && modelPath.model == modelConfig::MNN) {
         expectedPass = {
             "TranslateJsonOp",
-            "FuseDupOp",
             "RemoveInvalidCast",
+            "FuseDupOp",
+            "FuseDecomposedRoPE",
             "RemoveDeadShapeOp",
         };
         if (modelPath.transformerFuseC4) {
-            expectedPass.insert(expectedPass.begin() + 1, "FuseTransformerC4");
+            expectedPass.insert(expectedPass.begin() + 4, "FuseTransformerC4");
+            expectedPass.insert(expectedPass.begin() + 5, "FuseMoeRouteSoftmax");
+            expectedPass.insert(expectedPass.begin() + 6, "FuseMoeRouteSigmoid");
         }
     }
     if (modelPath.splitQuantBlock) {
@@ -1127,27 +1126,29 @@ bool Cli::mnn2json(const char* modelFile, const char* jsonFile, int flag) {
             for (int i=0; i<netT->subgraphs.size(); ++i) {
                 auto& g = netT->subgraphs[i];
                 flatbuffers::FlatBufferBuilder newBuilder(1024);
+                newBuilder.ForceDefaults(true);
                 auto root = MNN::SubGraphProto::Pack(newBuilder, g.get());
                 newBuilder.Finish(root);
                 auto content = newBuilder.GetBufferPointer();
                 std::string subGraphName = std::string(jsonFile) + "_" + std::to_string(i);
                 printf("Dump subgraph %s to %s\n", g->name.c_str(), subGraphName.c_str());
                 std::ofstream tempOutput(subGraphName);
-                auto s       = flatbuffers::FlatBufferToString((const uint8_t*)content, MNN::SubGraphProtoTypeTable());
+                auto s = Json2Flatbuffer::writeFlatbufferToJson((const uint8_t*)content, MNN::SubGraphProtoTypeTable());
                 tempOutput << s;
             }
             netT->subgraphs.clear();
         }
         flatbuffers::FlatBufferBuilder newBuilder(1024);
+        newBuilder.ForceDefaults(true);
         auto root = MNN::Net::Pack(newBuilder, netT.get());
         MNN::FinishNetBuffer(newBuilder, root);
         {
             auto content = newBuilder.GetBufferPointer();
-            auto s       = flatbuffers::FlatBufferToString((const uint8_t*)content, MNN::NetTypeTable());
+            auto s       = Json2Flatbuffer::writeFlatbufferToJson((const uint8_t*)content, MNN::NetTypeTable());
             output << s;
         }
     } else {
-        auto s = flatbuffers::FlatBufferToString((const uint8_t*)buffer, MNN::NetTypeTable());
+        auto s = Json2Flatbuffer::writeFlatbufferToJson((const uint8_t*)buffer, MNN::NetTypeTable());
         output << s;
     }
 

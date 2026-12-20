@@ -31,6 +31,7 @@ ErrorCode SelectExecution::onEncode(const std::vector<Tensor*>& inputs, const st
         buildOptions.emplace("-DINSIZE2_EUQAL_1");
     unit.kernel = runtime->buildKernel("select", "select_img", buildOptions, openCLBackend->getPrecision(), inputs[1],
                                        outputs[0]);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
 
     std::vector<int> outputShape = tensorShapeFormat(outputs[0]);

@@ -58,6 +58,7 @@
 #include "core/Macro.h"
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
+#include <strings.h>
 #endif
 
 #if __APPLE__
@@ -186,7 +187,7 @@ cpu_mask_t MNNGetCPUMask(const std::vector<int>& cpuIds) {
 
 // cpuinfo
 // Reference from: https://github.com/pytorch/cpuinfo
-#if (defined(ENABLE_ARMV82) && defined(__arm__)) || (defined(__ANDROID__) && defined(__aarch64__))
+#if defined(__ANDROID__) && defined(__aarch64__)
 
 /* As per include/sys/system_properties.h in Android NDK */
 #define CPUINFO_HARDWARE_VALUE_MAX 64
@@ -1404,36 +1405,67 @@ static void _getInfoApple(MNNCPUInfo* cpuinfo_isa) {
 #endif
 
 #if defined(__linux__) && defined(__aarch64__)
+// SMIDR_EL1.NSMC[59:56] is the number of SMCUs behind one shared affinity ID minus one, so a
+// single ID can stand for several units. 0b1111 is reserved and falls back to a single unit.
+static int _sharedSmcuUnits(uint64_t smidr) {
+    const uint32_t nsmc = static_cast<uint32_t>((smidr >> 56) & 0xF);
+    return nsmc > 14 ? 1 : static_cast<int>(nsmc) + 1;
+}
+
 static int _countSME2Cores(const std::vector<uint64_t>& smidrs) {
+    struct SharedGroup {
+        uint32_t affinity;
+        int units;
+    };
     int privateCount = 0;
-    std::vector<uint32_t> sharedIds;
+    std::vector<SharedGroup> sharedGroups;
     for (const auto smidr : smidrs) {
         const uint32_t sharing = static_cast<uint32_t>((smidr >> 13) & 0x3);
         // SMIDR_EL1.Affinity2[51:32] and Affinity[11:0] form one 32-bit ID.
         const uint32_t affinity =
             static_cast<uint32_t>((smidr & UINT64_C(0xFFF)) | ((smidr >> 20) & UINT64_C(0xFFFFF000)));
+        bool isShared = false;
         switch (sharing) {
             case 0x2: // The PE has a private SMCU.
                 ++privateCount;
                 break;
-            case 0x3: // PEs with the same affinity share an SMCU.
-                if (std::find(sharedIds.begin(), sharedIds.end(), affinity) == sharedIds.end()) {
-                    sharedIds.emplace_back(affinity);
-                }
+            case 0x3: // PEs with the same affinity share SMCUs.
+                isShared = true;
                 break;
             case 0x0:
                 // Legacy/ambiguous encoding: affinity 0 means private, otherwise shared.
                 if (affinity == 0) {
                     ++privateCount;
-                } else if (std::find(sharedIds.begin(), sharedIds.end(), affinity) == sharedIds.end()) {
-                    sharedIds.emplace_back(affinity);
+                } else {
+                    isShared = true;
                 }
                 break;
             default: // 0x1 is reserved.
                 break;
         }
+        if (!isShared) {
+            continue;
+        }
+        auto known = sharedGroups.begin();
+        for (; known != sharedGroups.end(); ++known) {
+            if (known->affinity == affinity) {
+                break;
+            }
+        }
+        const int units = _sharedSmcuUnits(smidr);
+        if (known == sharedGroups.end()) {
+            sharedGroups.push_back({affinity, units});
+        } else if (units < known->units) {
+            // PEs of one group should report the same NSMC; if not, keep the smaller count so a
+            // shared SMCU is never oversubscribed.
+            known->units = units;
+        }
     }
-    return privateCount + static_cast<int>(sharedIds.size());
+    int sharedCount = 0;
+    for (const auto& group : sharedGroups) {
+        sharedCount += group.units;
+    }
+    return privateCount + sharedCount;
 }
 
 static int _getLinuxSME2CoreNumber() {
@@ -1491,6 +1523,23 @@ static int _getSME2CoreNumber() {
 }
 
 #if defined(__linux__) && defined(__aarch64__)
+#if defined(__ANDROID__) && defined(MNN_SME2_SAFE)
+static bool _isMediaTekSoc() {
+    char value[PROP_VALUE_MAX] = {};
+    if (cpuinfo_android_property_get("ro.soc.manufacturer", value) > 0 && strcasecmp(value, "unknown") != 0) {
+        return strcasecmp(value, "MediaTek") == 0 || strcasecmp(value, "MTK") == 0;
+    }
+    // Older Android builds may only expose the MTxxxx platform identifier.
+    for (const char* key : {"ro.soc.model", "ro.board.platform", "ro.mediatek.platform"}) {
+        if (cpuinfo_android_property_get(key, value) >= 6 && strncasecmp(value, "mt", 2) == 0 &&
+            strspn(value + 2, "0123456789") == 4) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
 static void _getInfoAux(MNNCPUInfo* cpuinfo_isa) {
     // Use AUX to get info for linux-aarch64
     uint32_t isa_features = 0;
@@ -1518,8 +1567,14 @@ static void _getInfoAux(MNNCPUInfo* cpuinfo_isa) {
         cpuinfo_isa->sve2 = true;
     }
     if (isa_features2 & CPUINFO_ARM_LINUX_FEATURE2_SME2) {
+        const int units = _getSME2CoreNumber();
+#if defined(__ANDROID__) && defined(MNN_SME2_SAFE)
+        if (units != 2 || !_isMediaTekSoc()) {
+            return;
+        }
+#endif
         cpuinfo_isa->sme2 = true;
-        cpuinfo_isa->smeCoreNumber = _getSME2CoreNumber();
+        cpuinfo_isa->smeCoreNumber = units;
     }
 }
 #endif
@@ -1733,7 +1788,7 @@ static void _fillInfo(MNNCPUInfo* cpuinfo_isa) {
 #endif
 
 
-#if (defined(ENABLE_ARMV82) && defined(__arm__)) || (defined(__ANDROID__) && defined(__aarch64__))
+#if defined(__ANDROID__) && defined(__aarch64__)
     _getInfoArm(cpuinfo_isa);
 #endif // #ifdef arm / arm64
 #endif // #ifdef __linux__
@@ -1748,7 +1803,5 @@ static void _fillInfo(MNNCPUInfo* cpuinfo_isa) {
     cpuinfo_isa->dot = true;
 #endif
 
-    MNN_PRINT("The device supports: i8sdot:%d, fp16:%d, i8mm: %d, sve2: %d, sme2: %d, perfCores: %d\n",
-            cpuinfo_isa->dot, cpuinfo_isa->fp16arith, cpuinfo_isa->i8mm, cpuinfo_isa->sve2, cpuinfo_isa->sme2, cpuinfo_isa->perfCoreNumber);
     return;
 }

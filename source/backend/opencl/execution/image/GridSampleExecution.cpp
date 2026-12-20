@@ -49,9 +49,10 @@ ErrorCode GridSampleExecution::onEncode(const std::vector<Tensor *> &inputs, con
         }
         else {
             mKernelName = "nearest5d";
-            unit.kernel = runtime->buildKernel("grid_sample", mKernelName, buildOptions, mOpenCLBackend->getPrecision());
-            
+            unit.kernel =
+                runtime->buildKernel("grid_sample", mKernelName, buildOptions, mOpenCLBackend->getPrecision());
         }
+        OPENCL_CHECK_KERNEL(unit.kernel);
         mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
         mGlobalWorkSize = {
             static_cast<uint32_t>(channelC4 * outD),
@@ -103,10 +104,11 @@ ErrorCode GridSampleExecution::onEncode(const std::vector<Tensor *> &inputs, con
         }
         else {
             mKernelName = "nearest";
-            unit.kernel = runtime->buildKernel("grid_sample", mKernelName, buildOptions, mOpenCLBackend->getPrecision());
-            
+            unit.kernel =
+                runtime->buildKernel("grid_sample", mKernelName, buildOptions, mOpenCLBackend->getPrecision());
         }
-        
+        OPENCL_CHECK_KERNEL(unit.kernel);
+
         mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
         mGlobalWorkSize = {
             static_cast<uint32_t>(channelC4),
