@@ -68,6 +68,11 @@ void ArGeneration::generate(GenerationParams& param) {
 #ifdef DUMP_PROFILE_INFO
         MNN::Timer _t_sample;
 #endif
+        if (param.outputs.empty()) {
+            MNN_ERROR("[LLM] Missing logits for autoregressive decoding\n");
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            break;
+        }
         mContext->current_token = mLlm->sample(param.outputs[0], param.validLogitStart, param.validLogitSize);
 #ifdef DUMP_PROFILE_INFO
         ar_sample_us += _t_sample.durationInUs();

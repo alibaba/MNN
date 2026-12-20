@@ -192,8 +192,9 @@ bool SizeComputer::computeOutputSize(const MNN::Op* op, const std::vector<Tensor
 #endif
         return true;
     }
-    // Not Support
-    MNN_PRINT("Can't compute size for %d, name=%s\n", op->type(), op->name() ? op->name()->c_str() : "");
+    if (nullptr != op) {
+        MNN_PRINT("Can't compute size for %d, name=%s\n", op->type(), op->name() ? op->name()->c_str() : "");
+    }
 
     return false;
 }
