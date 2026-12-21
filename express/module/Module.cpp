@@ -78,7 +78,11 @@ Module* Module::createEmpty(const std::vector<Express::VARP>& parameters) {
 }
 
 Express::VARP Module::forward(Express::VARP input) {
-    return this->onForward({input})[0];
+    auto outputs = this->onForward({input});
+    if (outputs.empty()) {
+        return nullptr;
+    }
+    return outputs[0];
 }
 std::vector<Express::VARP> Module::parameters() const {
     std::vector<Express::VARP> result;
@@ -257,7 +261,9 @@ public:
             }
             for (auto& v : outputs) {
                 auto t = Utils::getTensor(v);
-                t->wait(Tensor::MAP_TENSOR_READ, true);
+                if (nullptr != t) {
+                    t->wait(Tensor::MAP_TENSOR_READ, true);
+                }
             }
             auto metrics = mLogInfo;
             metrics.emplace("Time", std::to_string((float)_time.durationInUs() / 1000.0f));

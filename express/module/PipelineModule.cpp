@@ -211,8 +211,18 @@ std::vector<VARP> PipelineModule::onForward(const std::vector<VARP>& inputs) {
     if (mSeperate && inputs.empty()) {
         for (int index = 0; index < mSubModules.size(); ++index) {
             auto& m = mSubModules[index];
+            if (nullptr == std::get<0>(m).get()) {
+                MNN_ERROR("PipelineModule::onForward: submodule %d is null\n", index);
+                return {};
+            }
             std::get<0>(m)->onForward(inputs);
         }
+        return {};
+    }
+    if (mStackSize < 0 || mInputSize < 0 || inputs.size() < static_cast<size_t>(mInputSize) ||
+        static_cast<size_t>(mInputSize) + mInitVars.size() > static_cast<size_t>(mStackSize)) {
+        MNN_ERROR("PipelineModule::onForward: invalid stack/input size (stack=%d, expectedInputs=%d, got=%zu, init=%zu)\n",
+                  mStackSize, mInputSize, inputs.size(), mInitVars.size());
         return {};
     }
     std::vector<VARP> mStack(mStackSize);
@@ -225,9 +235,17 @@ std::vector<VARP> PipelineModule::onForward(const std::vector<VARP>& inputs) {
     }
     for (int index = 0; index < mSubModules.size(); ++index) {
         auto& m = mSubModules[index];
+        if (nullptr == std::get<0>(m).get()) {
+            MNN_ERROR("PipelineModule::onForward: submodule %d is null\n", index);
+            return {};
+        }
         std::vector<VARP> tempInputs(std::get<1>(m).size());
         for (int i = 0; i < tempInputs.size(); ++i) {
             auto stackInput = std::get<1>(m)[i];
+            if (stackInput < 0 || stackInput >= mStackSize) {
+                MNN_ERROR("PipelineModule::onForward: input stack index %d out of range [0, %d)\n", stackInput, mStackSize);
+                return {};
+            }
             tempInputs[i] = mStack[stackInput];
             MNN_ASSERT(nullptr != tempInputs[i]);
         }
@@ -237,13 +255,23 @@ std::vector<VARP> PipelineModule::onForward(const std::vector<VARP>& inputs) {
             return {};
         }
         for (int i = 0; i < tempOutputs.size(); ++i) {
-            mStack[std::get<2>(m)[i]] = tempOutputs[i];
+            auto stackOutput = std::get<2>(m)[i];
+            if (stackOutput < 0 || stackOutput >= mStackSize) {
+                MNN_ERROR("PipelineModule::onForward: output stack index %d out of range [0, %d)\n", stackOutput, mStackSize);
+                return {};
+            }
+            mStack[stackOutput] = tempOutputs[i];
             MNN_ASSERT(nullptr != tempOutputs[i]);
         }
     }
     std::vector<VARP> outputs(mOutputIndex.size());
     for (int i = 0; i < mOutputIndex.size(); ++i) {
-        outputs[i] = mStack[mOutputIndex[i]];
+        auto outIndex = mOutputIndex[i];
+        if (outIndex < 0 || outIndex >= mStackSize) {
+            MNN_ERROR("PipelineModule::onForward: output index %d out of range [0, %d)\n", outIndex, mStackSize);
+            return {};
+        }
+        outputs[i] = mStack[outIndex];
     }
     return outputs;
 }
@@ -251,10 +279,10 @@ void PipelineModule::onClearCache() {
     // Do nothing
 }
 
-void PipelineModule::_createSubGraph(const MNN::Net* net, std::shared_ptr<MNN::Express::Executor::RuntimeManager> rtMgr, const Module::Config* config, std::map<std::string, SubGraph>& subGraphMap) {
+bool PipelineModule::_createSubGraph(const MNN::Net* net, std::shared_ptr<MNN::Express::Executor::RuntimeManager> rtMgr, const Module::Config* config, std::map<std::string, SubGraph>& subGraphMap) {
     auto subGraphs = net->subgraphs();
     if (nullptr == subGraphs) {
-        return;
+        return true;
     }
     for (int i=0; i<subGraphs->size(); ++i) {
         auto graph = subGraphs->GetAs<SubGraphProto>(i);
@@ -290,9 +318,18 @@ void PipelineModule::_createSubGraph(const MNN::Net* net, std::shared_ptr<MNN::E
             std::shared_ptr<BufferStorage> bufferStorage(new BufferStorage);
             bufferStorage->storage = builder.ReleaseRaw(bufferStorage->allocated_size, bufferStorage->offset);
             submodule.reset(PipelineModule::load(subInputs, subOutputs, bufferStorage, rtMgr, config, subGraphMap));
+            if (nullptr == submodule) {
+                MNN_ERROR("PipelineModule::_createSubGraph: failed to load subgraph %s\n",
+                          graph->name() != nullptr ? graph->name()->c_str() : "(unnamed)");
+                return false;
+            }
             if (graph->name() != nullptr) {
                 submodule->setName(graph->name()->str());
             }
+        }
+        if (nullptr == graph->name()) {
+            MNN_ERROR("PipelineModule::_createSubGraph: subgraph %d has null name\n", i);
+            return false;
         }
         auto key = graph->name()->str();
         SubGraph subgraph;
@@ -301,7 +338,7 @@ void PipelineModule::_createSubGraph(const MNN::Net* net, std::shared_ptr<MNN::E
         subgraph.m = submodule;
         subGraphMap.insert(std::make_pair(key, subgraph));
     }
-    return;
+    return true;
 }
 
 struct SubModuleInfo {
@@ -706,7 +743,9 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
         }
     }
     std::map<std::string, SubGraph> subGraphMap;
-    _createSubGraph(net, rtMgr, config, subGraphMap);
+    if (!_createSubGraph(net, rtMgr, config, subGraphMap)) {
+        return nullptr;
+    }
     std::shared_ptr<BufferStorage> bufferStorage(new BufferStorage);
     bufferStorage->storage = new uint8_t[length];
     ::memcpy(bufferStorage->storage, buffer, length);
@@ -815,6 +854,10 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
     std::vector<std::shared_ptr<Module>> subModules(subModulesInfo.size());
     for (int i=0; i<subModulesInfo.size(); ++i) {
         subModules[i].reset(_createSubModule(bufferStorage, subModulesInfo[i], subGraphMap, sharedConst, *config, modRuntime));
+        if (nullptr == subModules[i].get()) {
+            MNN_ERROR("PipelineModule::load: failed to create submodule %d\n", i);
+            return nullptr;
+        }
     }
     bool needReplaceBackend = false;
     if (preReplaceConstTensor) {
@@ -896,12 +939,22 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
     result->mOutputIndex.resize(outputs.size());
     for (int i=0; i<outputs.size(); ++i) {
         auto index = outputIndexesMap[outputs[i]];
-        MNN_ASSERT(stackMap.find(index) != stackMap.end());
-        auto stackI = stackMap[index];
-        result->mOutputIndex[i] = stackI;
+        auto iter = stackMap.find(index);
+        MNN_ASSERT(iter != stackMap.end());
+        if (iter == stackMap.end()) {
+            MNN_ERROR("PipelineModule::load: output %s (index %d) not found in stack map\n", outputs[i].c_str(), index);
+            delete result;
+            return nullptr;
+        }
+        result->mOutputIndex[i] = iter->second;
     }
     result->mStackSize = stackIndex;
     MNN_ASSERT(result->mStackSize > 0);
+    if (result->mStackSize <= 0 && !outputs.empty()) {
+        MNN_ERROR("PipelineModule::load: invalid stack size %d for %zu outputs\n", result->mStackSize, outputs.size());
+        delete result;
+        return nullptr;
+    }
     for (int i=0; i<subModulesInfo.size(); ++i) {
         auto& info = subModulesInfo[i];
         // Reindex stack index

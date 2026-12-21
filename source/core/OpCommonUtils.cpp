@@ -74,10 +74,16 @@ Tensor::DimensionType OpCommonUtils::convertDimType(MNN_DATA_FORMAT dimensionFor
 }
 
 bool OpCommonUtils::loadBlobData(FileLoader* loader, const Op* op, char* ptr, int size) {
-    if (OpParameter_Blob != op->main_type()) {
+    if (nullptr == op || OpParameter_Blob != op->main_type()) {
         return false;
     }
-    auto b       = op->main_as_Blob();
+    auto b = op->main_as_Blob();
+    if (nullptr == b || nullptr == ptr || size < 0) {
+        return false;
+    }
+    if (0 == size) {
+        return true;
+    }
     if (USE_EXTERNAL_DATA(b)) {
         if (op->externalPath() != nullptr) {
             loader = new FileLoader(op->externalPath()->c_str());
@@ -88,27 +94,48 @@ bool OpCommonUtils::loadBlobData(FileLoader* loader, const Op* op, char* ptr, in
         }
         return loaded;
     }
-    void* result = nullptr;
+    const void* result = nullptr;
+    size_t availableBytes = 0;
     switch (b->dataType()) {
         case DataType_DT_FLOAT:
-            result = (void*)b->float32s()->Data();
+            if (nullptr != b->float32s()) {
+                result = b->float32s()->Data();
+                availableBytes = static_cast<size_t>(b->float32s()->size()) * sizeof(float);
+            }
             break;
         case DataType_DT_BFLOAT16:
-            result = (void*)b->uint8s()->Data();
+            if (nullptr != b->uint8s()) {
+                result = b->uint8s()->Data();
+                availableBytes = static_cast<size_t>(b->uint8s()->size());
+            }
             break;
         case DataType_DT_INT32:
-            result = (void*)b->int32s()->Data();
+            if (nullptr != b->int32s()) {
+                result = b->int32s()->Data();
+                availableBytes = static_cast<size_t>(b->int32s()->size()) * sizeof(int32_t);
+            }
             break;
         case DataType_DT_QUINT8:
         case DataType_DT_UINT8:
-            result = (void*)b->uint8s()->Data();
+            if (nullptr != b->uint8s()) {
+                result = b->uint8s()->Data();
+                availableBytes = static_cast<size_t>(b->uint8s()->size());
+            }
             break;
         case DataType_DT_INT8:
-            result = (void*)b->int8s()->Data();
+            if (nullptr != b->int8s()) {
+                result = b->int8s()->Data();
+                availableBytes = static_cast<size_t>(b->int8s()->size());
+            }
             break;
         default:
             MNN_ASSERT(false);
             break;
+    }
+    if (nullptr == result || availableBytes < static_cast<size_t>(size)) {
+        MNN_ERROR("OpCommonUtils::loadBlobData: invalid or truncated blob data (type=%d, need=%d, available=%zu)\n",
+                  b->dataType(), size, availableBytes);
+        return false;
     }
     ::memcpy(ptr, result, size);
     return true;

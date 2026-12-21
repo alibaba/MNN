@@ -1004,6 +1004,7 @@ void Pipeline::_clearBufferViews() {
             description->storageRoot = nullptr;
         }
     }
+    mViewCommands.clear();
     mViewDescriptions.clear();
 }
 
@@ -1078,6 +1079,7 @@ void Pipeline::_planBufferViews() {
                     TensorUtils::setLinearLayout(output);
                     dst->storageRoot = root;
                     src->storageRoot = root;
+                    mViewCommands.emplace_back(cmd.get());
                     mViewDescriptions.emplace_back(TensorUtils::getDescribeOrigin(output)->mContent);
                     mViewDescriptions.emplace_back(TensorUtils::getDescribeOrigin(root)->mContent);
                 }
@@ -1111,23 +1113,18 @@ static bool _validBufferView(const Command& cmd) {
 }
 
 ErrorCode Pipeline::_bindBufferViews() const {
-    for (auto& info : mInfo.second) {
-        if (info.type == Schedule::CONSTANT) {
+    for (auto cmd : mViewCommands) {
+        if (!cmd || (cmd->workOutputs.size() == 1 && !cmd->workOutputs[0])) {
+            return INVALID_VALUE;
+        }
+        auto root = _viewRoot(*cmd);
+        if (root == nullptr) {
             continue;
         }
-        for (auto& cmd : info.executeBuffer.command) {
-            if (!cmd || (cmd->workOutputs.size() == 1 && !cmd->workOutputs[0])) {
-                return INVALID_VALUE;
-            }
-            auto root = _viewRoot(*cmd);
-            if (root == nullptr) {
-                continue;
-            }
-            if (!_validBufferView(*cmd)) {
-                return INVALID_VALUE;
-            }
-            _bindBufferView(cmd->workOutputs[0], root);
+        if (!_validBufferView(*cmd)) {
+            return INVALID_VALUE;
         }
+        _bindBufferView(cmd->workOutputs[0], root);
     }
     return NO_ERROR;
 }
@@ -1342,6 +1339,7 @@ ErrorCode Pipeline::allocMemory(bool firstMalloc, bool forbidReplace) {
     mBackend->onClearBuffer();
     mBackupBackend->onClearBuffer();
     _SetTensorBackend(mInfo, mAllocInput);
+    _clearBufferViews();
     // Insert Wrap If needed
     {
         // Reset memory allocator for backend
