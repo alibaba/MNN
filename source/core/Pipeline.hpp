@@ -73,6 +73,7 @@ private:
     void _planBufferViews();
     void _clearBufferViews();
     ErrorCode _bindBufferViews() const;
+    std::vector<const Command*> mViewCommands;
     std::vector<std::weak_ptr<Tensor::InsideDescribe::NativeInsideDescribe>> mViewDescriptions;
     Schedule::PipelineInfo mInfo;
     bool mAllocInput;
