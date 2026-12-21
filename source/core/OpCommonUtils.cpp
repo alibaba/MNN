@@ -12,6 +12,32 @@
 #include "Macro.h"
 
 namespace MNN {
+int OpCommonUtils::layerNormWeightCount(const LayerNorm* param, bool useExternal) {
+    if (!param) {
+        return -1;
+    }
+    // Both backends allocate byte tensors whose extents must fit in an int.
+    if (USE_EXTERNAL_DATA(param)) {
+        auto ext = param->external();
+        if (!useExternal || ext->size() < 3 || ext->Get(0) < 0) {
+            return -1;
+        }
+        auto bytes = ext->Get(1);
+        if (bytes < 0 || bytes > INT32_MAX || bytes % sizeof(float) != 0 || bytes != ext->Get(2)) {
+            return -1;
+        }
+        return static_cast<int>(bytes / sizeof(float));
+    }
+    if (!param->gamma() || !param->beta()) {
+        return 0;
+    }
+    auto count = param->gamma()->size();
+    if (count != param->beta()->size() || count > INT32_MAX / sizeof(float)) {
+        return -1;
+    }
+    return static_cast<int>(count);
+}
+
 bool OpCommonUtils::checkNet(const void* buffer, size_t length) {
     // For mnn build mini, skip check buffer, it will reduce 100k size
 #ifndef MNN_SKIPBUILD_GEOMETRY
@@ -585,11 +611,14 @@ static bool _RebuildExternalOp(FileLoader* external, const MNN::Op* origin, flat
         case OpParameter_LayerNorm:
         {
             auto layer_norm_param = origin->main_as_LayerNorm();
+            int count = OpCommonUtils::layerNormWeightCount(layer_norm_param, true);
+            if (count < 0) {
+                loaded = false;
+                break;
+            }
             auto externalInfo = layer_norm_param->external()->data();
-            auto externalSize = layer_norm_param->external()->size();
-            int32_t size = static_cast<int32_t>(externalInfo[1]);
-            std::vector<float> gamma(size / sizeof(float));
-            std::vector<float> beta(size / sizeof(float));
+            std::vector<float> gamma(count);
+            std::vector<float> beta(count);
             loaded = loaded && external->offset(externalInfo[0]) == 0;
             loaded = loaded && external->read((char*)gamma.data(), externalInfo[1]);
             loaded = loaded && external->read((char*)beta.data(), externalInfo[2]);

@@ -1112,7 +1112,13 @@ static bool _validBufferView(const Command& cmd) {
 
 ErrorCode Pipeline::_bindBufferViews() const {
     for (auto& info : mInfo.second) {
+        if (info.type == Schedule::CONSTANT) {
+            continue;
+        }
         for (auto& cmd : info.executeBuffer.command) {
+            if (!cmd || (cmd->workOutputs.size() == 1 && !cmd->workOutputs[0])) {
+                return INVALID_VALUE;
+            }
             auto root = _viewRoot(*cmd);
             if (root == nullptr) {
                 continue;

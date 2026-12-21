@@ -12,6 +12,7 @@
 #import "LayerNormSimdGroupShader.hpp"
 #import "backend/metal/MetalEnv.hpp"
 #import "core/TensorUtils.hpp"
+#import "core/OpCommonUtils.hpp"
 
 #if MNN_METAL_ENABLED
 namespace MNN {
@@ -34,6 +35,11 @@ bool MetalLayerNorm::onClone(Backend* bn, const Op* op, Execution** dst) {
 }
 
 std::shared_ptr<MetalLayerNorm::Resource> MetalLayerNorm::makeResource(Backend *backend, const LayerNorm *layernorm) {
+    const bool useCache = backend->getRuntime()->hint().useCachedMmap > 1;
+    const int gamma_size = OpCommonUtils::layerNormWeightCount(layernorm, useCache);
+    if (gamma_size < 0) {
+        return nullptr;
+    }
     std::shared_ptr<MetalLayerNorm::Resource> res(new Resource);
     res->mGroup = layernorm->group();
     res->mEps = layernorm->epsilon();
@@ -43,15 +49,6 @@ std::shared_ptr<MetalLayerNorm::Resource> MetalLayerNorm::makeResource(Backend *
         axis_size = layernorm->axis()->size();
     }
     res->mAxisSize = axis_size;
-    int gamma_size = 0;
-    if (layernorm->gamma() && layernorm->beta()) {
-        gamma_size = layernorm->gamma()->size();
-    }
-    if (layernorm->external() != nullptr && layernorm->external()->size() >= 2) {
-        auto externalInfo = layernorm->external()->data();
-        auto externalSize = layernorm->external()->size();
-        gamma_size = static_cast<int32_t>(externalInfo[1]) / sizeof(float);
-    }
     res->mGammaSize = gamma_size;
     if (gamma_size > 0) {
         res->mHasGammaBeta = true;
@@ -64,15 +61,10 @@ std::shared_ptr<MetalLayerNorm::Resource> MetalLayerNorm::makeResource(Backend *
             return nullptr;
         }
     }
-    auto useCache = backend->getRuntime()->hint().useCachedMmap > 1;
-    if (layernorm->gamma() && layernorm->beta() && (!useCache)) {
+    if (gamma_size > 0 && !useCache) {
         const float* gamma_data = layernorm->gamma()->data();
         auto gammaPtr = MetalBackend::getBuffer(res->mGammaBuffer.get());
         memcpy((uint8_t*)gammaPtr.first.contents + gammaPtr.second, (const void *)gamma_data, gamma_size * sizeof(float));
-
-        if (layernorm->beta()->size() != gamma_size) {
-            MNN_ERROR("Size of gamma and beta are not match in MetalLayerNorm.\n");
-        }
 
         const float* beta_data = layernorm->beta()->data();
         auto betaPtr = MetalBackend::getBuffer(res->mBetaBuffer.get());
