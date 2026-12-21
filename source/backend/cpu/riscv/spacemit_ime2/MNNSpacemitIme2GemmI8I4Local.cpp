@@ -441,7 +441,7 @@ static void MNNSpacemitIme2GemmI8I4M1(size_t blk_len, const uint8_t* quant_a_ptr
 
                 :
                 : [BCK] "r"(cnt), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(QuantBDataPtr), [pC] "r"(CPtr)
-                : "cc", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
+                : "cc", "memory", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
 #else
             __asm__ volatile(
 
@@ -531,7 +531,7 @@ static void MNNSpacemitIme2GemmI8I4M1(size_t blk_len, const uint8_t* quant_a_ptr
 
                 :
                 : [BCK] "r"(cnt), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(QuantBDataPtr), [pC] "r"(CPtr)
-                : "cc", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
+                : "cc", "memory", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
 
 #endif
         }
@@ -660,7 +660,7 @@ static void MNNSpacemitIme2GemmI8I4M1(size_t blk_len, const uint8_t* quant_a_ptr
 
                 :
                 : [BCK] "r"(cnt), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(QuantBDataPtr), [pC] "r"(CPtr)
-                : "cc", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
+                : "cc", "memory", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
 #else
             __asm__ volatile(
 
@@ -761,7 +761,7 @@ static void MNNSpacemitIme2GemmI8I4M1(size_t blk_len, const uint8_t* quant_a_ptr
 
                 :
                 : [BCK] "r"(cnt), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(QuantBDataPtr), [pC] "r"(CPtr)
-                : "cc", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
+                : "cc", "memory", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
 #endif
         }
     }
