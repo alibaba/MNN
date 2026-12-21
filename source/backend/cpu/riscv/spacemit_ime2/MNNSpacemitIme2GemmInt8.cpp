@@ -829,7 +829,7 @@ struct MNNSpacemitIme2PairBarrier {
             round.store(current + 1, std::memory_order_release);
             return;
         }
-        while (round.load(std::memory_order_relaxed) == current) {
+        while (round.load(std::memory_order_acquire) == current) {
             MNNSpacemitIme2Relax();
         }
     }
