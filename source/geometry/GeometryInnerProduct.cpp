@@ -89,7 +89,7 @@ public:
             auto weightTensor = context.allocConst(op, {outputCount, srcCount}, halide_type_of<float>());
             ::memcpy(weightTensor.get()->host<float>(), parameter->weight()->data(), parameter->weight()->size()*sizeof(float));
             weight = weightTensor.get();
-            auto biasTensor = context.allocConst(op, {batch, outputCount}, halide_type_of<float>());
+            auto biasTensor = context.allocConst(op, {outputCount}, halide_type_of<float>());
             ::memcpy(biasTensor.get()->host<float>(), parameter->bias()->data(), parameter->bias()->size()*sizeof(float));
             bias = biasTensor.get();
         }
@@ -106,13 +106,44 @@ public:
             res.command.emplace_back(std::move(cmd));
         }
 
+        // The cached bias holds one row, so it is read with a zero batch stride and stays valid after a resize.
+        std::shared_ptr<Tensor> biasRows(new Tensor);
+        {
+            biasRows->buffer().type = halide_type_of<float>();
+            biasRows->buffer().dimensions = 2;
+            biasRows->setLength(0, batch);
+            biasRows->setLength(1, outputCount);
+            auto des = TensorUtils::getDescribe(biasRows.get());
+            des->memoryType = Tensor::InsideDescribe::MEMORY_VIRTUAL;
+            des->dimensionFormat = MNN_DATA_FORMAT_NCHW;
+            des->regions.clear();
+            des->regions.reserve(1);
+
+            Tensor::InsideDescribe::Region region;
+            region.origin = bias;
+            region.size[0] = 1;
+            region.size[1] = batch;
+            region.size[2] = outputCount;
+            region.src.offset = 0;
+            region.dst.offset = 0;
+            region.src.stride[0] = 0;
+            region.dst.stride[0] = 0;
+            region.src.stride[1] = 0;
+            region.dst.stride[1] = outputCount;
+            region.src.stride[2] = 1;
+            region.dst.stride[2] = 1;
+            des->regions.emplace_back(std::move(region));
+            res.extras.emplace_back(biasRows);
+        }
+
         {
             tmpOutput->buffer().type = halide_type_of<float>();
             tmpOutput->buffer().dimensions = 2;
             tmpOutput->setLength(0, batch);
             tmpOutput->setLength(1, outputCount);
-            
-            auto cmd = GeometryComputerUtils::makeBinary(BinaryOpOperation_ADD, C.get(), bias, tmpOutput.get());
+
+            auto cmd =
+                GeometryComputerUtils::makeBinary(BinaryOpOperation_ADD, C.get(), biasRows.get(), tmpOutput.get());
             res.extras.emplace_back(tmpOutput);
             res.command.emplace_back(std::move(cmd));
         }
