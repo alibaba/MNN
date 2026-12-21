@@ -256,7 +256,7 @@ ErrorCode GeometryComputerUtils::shapeComputeAndGeometryTransform(
                     res = geo->onCompute(info.op, info.inputs, info.outputs, geoContext, tempBuffer);
                 }
                 if (!res) {
-                    MNN_ERROR("Const Folder Error in geometry for %s\n", info.op->name()->c_str());
+                    MNN_ERROR("Const Folder Error in geometry for %s\n", info.op->name() ? info.op->name()->c_str() : "");
                     return NOT_SUPPORT;
                 }
             }
