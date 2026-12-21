@@ -53,6 +53,34 @@ protected:
     void encode(const std::string&, std::vector<int>&) override {}
 };
 
+static bool testLegacyVisionTemplate() {
+    struct TestLlm : Llm {
+        TestLlm() : Llm(std::make_shared<LlmConfig>()) {
+            mConfig->config_ = ujson::json::object();
+            mTokenizer.reset(new PostProcessorTestTokenizer);
+        }
+    } llm;
+    llm.set_config(R"({"is_visual":true,"system_prompt":"Look."})");
+    const std::string image = "<img>image_0</img>";
+    if (llm.has_chat_template() || llm.apply_chat_template(image) != "Look." + image) {
+        return false;
+    }
+    llm.set_config(R"({
+        "system_prompt_template":"<|im_start|>system\n%s<|im_end|>\n",
+        "user_prompt_template":"<|im_start|>user\n%s<|im_end|>\n",
+        "assistant_prompt_template":"<|im_start|>assistant\n%s<|im_end|>\n"
+    })");
+    const std::string expected =
+        "<|im_start|>system\nLook.<|im_end|>\n"
+        "<|im_start|>user\n<img>image_0</img><|im_end|>\n"
+        "<|im_start|>assistant\n";
+    if (!llm.has_chat_template() || llm.apply_chat_template(image) != expected) {
+        return false;
+    }
+    llm.set_config(R"({"jinja":{"chat_template":"{{ messages[1].content }}"}})");
+    return llm.apply_chat_template(image) == image;
+}
+
 static bool checkPositions(const std::vector<int>& actual, const std::vector<int>& expected, const char* axis) {
     if (actual == expected) {
         return true;
@@ -375,6 +403,10 @@ static TestResult test_model(const std::string& models_path, const std::string& 
 }
 
 int main(int argc, char* argv[]) {
+    if (!testLegacyVisionTemplate()) {
+        std::cerr << "Legacy vision chat template regression" << std::endl;
+        return 1;
+    }
     if (!testPostProcessorMropePositions()) {
         return 1;
     }
