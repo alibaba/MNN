@@ -1405,7 +1405,7 @@ Tile2LoopCheck:
     mov x23, x21
     cbz x27, LoopDz_TILE_2
     REVERT_INPUT_DEQUANT_BIAS x27, x19, x26, x25
-    bge LoopDz_TILE_2
+    b LoopDz_TILE_2
 
 
 LoopDz4_TILE_2:
@@ -1494,6 +1494,7 @@ L4_Tile2Quan:
     smax v19.8b, v30.8b, v19.8b
     smin v19.8b, v31.8b, v19.8b
     st1 {v19.8b}, [x6], x4  // dst += dz * dst_step
+    b TILE2_INT8_END
 
 TILE2_FLOAT_END:
     add x0, x0, #32 // float
@@ -1704,7 +1705,7 @@ L4_Tile1Quan:
 
     Tile1QuanUseInt8_L4:
     ld1 {v16.4s}, [x20] // bias
-    fadd v27.4s, v27.4s, v16.4s
+    fadd v27.4s, v25.4s, v16.4s
     fcvtas v27.4s, v27.4s
     sqxtn v6.4h, v27.4s
     sqxtn v6.8b, v6.8h
