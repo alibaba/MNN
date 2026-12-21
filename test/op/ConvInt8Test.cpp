@@ -6,6 +6,7 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 
+#include <cstring>
 #include <math.h>
 #include <random>
 #include <MNN/expr/ExprCreator.hpp>
@@ -17,6 +18,10 @@
 #include "core/WinogradInt8Attr.hpp"
 #include "math/WingoradGenerater.hpp"
 #include <MNN/AutoTime.hpp>
+#if defined(__aarch64__)
+#include "backend/cpu/compute/CommonOptFunction.h"
+#include "backend/cpu/compute/Int8FunctionsOpt.h"
+#endif
 
 using namespace MNN::Express;
 using namespace MNN;
@@ -788,7 +793,105 @@ public:
         return true;
     }
 };
+class ConvInt8TailChannelTest : public ConvInt8TestCommon {
+public:
+    virtual bool run(int precision) {
+        // Cover odd C4 output channel tails (OC % 8 in 1..4) and spatial counts that hit
+        // TILE_1 (e % 10 in {1, 3, 5, 7, 9}) and TILE_2 -> TILE_1 (e % 10 in {3, 7}) on ARM64 i8mm.
+        const std::vector<int> spatials = {1, 2, 3, 4, 5, 7, 9, 10, 11, 13, 17};
+        const std::vector<int> outChannels = {1, 2, 3, 4, 5, 8, 9, 10, 12, 13, 16, 17};
+        for (int e : spatials) {
+            for (int oc : outChannels) {
+                auto res = testKernel({e, 1}, {1, 1}, {8, oc}, {0, 0}, {1, 1}, {1, 1}, 8, false, 1, 1,
+                                      MNN::SparseAlgo_RANDOM, 1, false);
+                if (!res) {
+                    MNN_ERROR("ConvInt8TailChannelTest failed for e=%d, ic=8, oc=%d\n", e, oc);
+                    return false;
+                }
+            }
+        }
+#if defined(__aarch64__)
+        auto core = MNN::MNNGetCoreFunctions();
+        if (core && core->supportI8mm && core->int8MatmulRelatedFunctions.Int8GemmKernel) {
+            auto kernel = core->int8MatmulRelatedFunctions.Int8GemmKernel;
+            int unit = 0, srcUnit = 0, dstXUnit = 0;
+            core->int8MatmulRelatedFunctions.MNNGetGemmUnit(&unit, &srcUnit, &dstXUnit);
+            if (unit == 8 && srcUnit == 8 && dstXUnit == 10) {
+                // 1. Direct regression for Tile1QuanUseInt8_L4 reading stale v27 instead of v25.
+                const int8_t factor[4] = {1, -1, 2, -2};
+                const float bias[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+                const float scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                alignas(16) int8_t packed[128] = {};
+                for (int c = 0; c < 4; ++c) {
+                    std::memset(packed + c * 8, factor[c], 8);
+                }
+                std::memcpy(packed + 64, scale, sizeof(scale));
+                alignas(16) int8_t input[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+                float inputSum = 8.0f;
+                QuanPostTreatParameters params;
+                params.biasFloat = bias;
+                params.maxValue = 127;
+                params.minValue = -128;
+                params.useInt8 = 1;
+                params.srcKernelSum = &inputSum;
+                params.weightKernelSum = nullptr;
+                params.fp32minmax = nullptr;
+                params.blockNum = 1;
+                const int8_t expected[4] = {9, -6, 19, -12};
+                for (int trial = 0; trial < 2; ++trial) {
+                    alignas(16) int8_t output[16] = {};
+                    if (trial == 0) {
+                        asm volatile("movi v27.4s, #0\n" : : : "v27");
+                    } else {
+                        asm volatile("fmov v27.4s, #8.0\n" : : : "v27");
+                    }
+                    kernel(output, input, packed, 1, 4, 1, &params, 1);
+                    for (int c = 0; c < 4; ++c) {
+                        if (output[c] != expected[c]) {
+                            MNN_ERROR("ARM64 i8mm Tile1QuanUseInt8_L4 mismatch (trial=%d, c=%d): got %d, expected %d\n",
+                                      trial, c, (int)output[c], (int)expected[c]);
+                            return false;
+                        }
+                    }
+                }
+
+                // 2. Direct regression for Tile2QuanUseInt8_L4 fallthrough into TILE2_FLOAT_END
+                // (e in {3, 7}, odd dst_depth_quad, inputScale == nullptr).
+                for (int e : {3, 7}) {
+                    std::vector<int8_t> src(e * 8, 1);
+                    std::vector<float> srcSum(e, 8.0f);
+                    params.srcKernelSum = srcSum.data();
+                    size_t dstStep = static_cast<size_t>(e) * 4;
+                    std::vector<uint8_t> outBuf(dstStep + 64, 0x5A);
+                    kernel(reinterpret_cast<int8_t*>(outBuf.data()), src.data(), packed, 1, dstStep, 1, &params, e);
+                    for (int ei = 0; ei < e; ++ei) {
+                        for (int c = 0; c < 4; ++c) {
+                            int8_t got = reinterpret_cast<int8_t*>(outBuf.data())[ei * 4 + c];
+                            if (got != expected[c]) {
+                                MNN_ERROR(
+                                    "ARM64 i8mm Tile2QuanUseInt8_L4 mismatch (e=%d, ei=%d, c=%d): got %d, expected "
+                                    "%d\n",
+                                    e, ei, c, (int)got, (int)expected[c]);
+                                return false;
+                            }
+                        }
+                    }
+                    for (size_t i = dstStep; i < outBuf.size(); ++i) {
+                        if (outBuf[i] != 0x5A) {
+                            MNN_ERROR("ARM64 i8mm Tile2QuanUseInt8_L4 OOB write at offset %zu (e=%d)\n", i, e);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+#endif
+        return true;
+    }
+};
+
 MNNTestSuiteRegister(ConvInt8Im2colGemmTest, "op/ConvInt8/im2col_gemm");
+MNNTestSuiteRegister(ConvInt8TailChannelTest, "op/ConvInt8/tail_channel");
 #if defined(__arm__) || defined(__aarch64__) // arm32 or arm64
 MNNTestSuiteRegister(SparseConvInt8Im2colGemmTest, "op/ConvInt8/im2col_spmm");
 #endif
