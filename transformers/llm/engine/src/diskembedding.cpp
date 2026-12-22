@@ -73,6 +73,26 @@ void DiskEmbedding::seek_read(uint8_t* dst, size_t size, size_t offset) {
     mFile->read((char*)dst, size);
 }
 
+const float* DiskEmbedding::readAlpha(size_t token) {
+    auto alpha = mAlpha.get();
+    if (mAlphaFp16) {
+        const size_t rowBytes = mAlphaRowElems * sizeof(uint16_t);
+        seek_read(reinterpret_cast<uint8_t*>(mAlphaHalf.data()), rowBytes, mAlphaOffset + token * rowBytes);
+        for (size_t i = 0; i < mAlphaRowElems; ++i) {
+            alpha[i] = float(reinterpret_cast<const half_float::half*>(mAlphaHalf.data())[i]);
+        }
+    } else {
+        const size_t rowBytes = mAlphaRowElems * sizeof(float);
+        seek_read(reinterpret_cast<uint8_t*>(alpha), rowBytes, mAlphaOffset + token * rowBytes);
+    }
+    if (mAsymc) {
+        for (int64_t n = 0; n < mBlockNum; ++n) {
+            alpha[2 * n] = alpha[2 * n] + alpha[2 * n + 1] * mOffset;
+        }
+    }
+    return alpha;
+}
+
 DiskEmbedding::DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::string fileName, int hiddenSize, std::vector<int64_t> quant_info) {
     auto open = [&](const std::string& path) {
         mSource = config->resource(path);
@@ -92,7 +112,6 @@ DiskEmbedding::DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::stri
         mWeightOffset = info.weight_offset;
         mQuantBit = info.quant_bit;
         mQuantBlock = info.quant_block;
-        const bool alphaIsFp16 = info.alpha_fp16;
         if (mWeightOffset == 0) {
             // embedding_int8/4.bin
             if (fileName.empty()) {
@@ -124,36 +143,22 @@ DiskEmbedding::DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::stri
             } else {
                 mDequantFunc = q21_dequant_ref;
             }
-            auto a_offset = info.alpha_offset;
-            auto alpha_size_disk = info.alpha_size;
-            size_t oc = (a_offset - mWeightOffset) * 8 / mQuantBit / mHiddenSize;
-
-            // Always store alpha internally as fp32; if disk format is fp16, decode on load.
-            const size_t alphaElemBytes = alphaIsFp16 ? sizeof(uint16_t) : sizeof(float);
-            const size_t alphaElems = alpha_size_disk / alphaElemBytes;
-            const size_t alphaSizeFp32 = alphaElems * sizeof(float);
-            mAlpha.reset(new uint8_t[alphaSizeFp32]);
-            if (alphaIsFp16) {
-                std::vector<uint16_t> tmp(alphaElems);
-                seek_read(reinterpret_cast<uint8_t*>(tmp.data()), alpha_size_disk, a_offset);
-                auto src = reinterpret_cast<half_float::half*>(tmp.data());
-                auto dst = reinterpret_cast<float*>(mAlpha.get());
-                for (size_t i = 0; i < alphaElems; ++i) {
-                    dst[i] = float(src[i]);
-                }
-            } else {
-                seek_read(mAlpha.get(), alpha_size_disk, a_offset);
-            }
+            mAlphaOffset = info.alpha_offset;
+            mAlphaFp16 = info.alpha_fp16;
+            size_t oc = (mAlphaOffset - mWeightOffset) * 8 / mQuantBit / mHiddenSize;
+            const size_t alphaElems = info.alpha_size / (mAlphaFp16 ? sizeof(uint16_t) : sizeof(float));
             mOffset = -(1 << (mQuantBit - 1));
-            if (alphaSizeFp32 == sizeof(float) * mBlockNum * oc) {
+            if (alphaElems == mBlockNum * oc) {
                 mAsymc = false;
             } else {
-                MNN_ASSERT(alphaSizeFp32 == 2 * sizeof(float) * mBlockNum * oc);
+                MNN_ASSERT(alphaElems == 2 * mBlockNum * oc);
                 mAsymc = true;
-                auto alphaPtr = (float*)mAlpha.get();
-                for (int i=0; i<mBlockNum * oc; ++i) {
-                    alphaPtr[2*i] = alphaPtr[2*i] + alphaPtr[2*i+1] * mOffset;
-                }
+            }
+            // Only one token's scales are kept; readAlpha loads them next to the weight row.
+            mAlphaRowElems = mBlockNum * (mAsymc ? 2 : 1);
+            mAlpha.reset(new float[mAlphaRowElems]);
+            if (mAlphaFp16) {
+                mAlphaHalf.resize(mAlphaRowElems);
             }
         }
     } else {
@@ -188,7 +193,7 @@ void DiskEmbedding::embedding(const std::vector<int>& input_ids, float* dst) {
                 TRY_CACHE_TOKEN;
                 seek_read(mWeight.get(), mTokenSize, mWeightOffset + token * mTokenSize);
                 auto dptr      = dst + i * mHiddenSize;
-                auto alpha_ptr = reinterpret_cast<float*>(mAlpha.get()) + token * mBlockNum * 2;
+                auto alpha_ptr = readAlpha(token);
                 for (int n = 0; n < mBlockNum; n++) {
                     auto dst_ptr     = dptr + n * mQuantBlock;
                     uint8_t* src_ptr = mWeight.get() + n * (mQuantBlock * mQuantBit / 8);
@@ -203,7 +208,7 @@ void DiskEmbedding::embedding(const std::vector<int>& input_ids, float* dst) {
                 TRY_CACHE_TOKEN;
                 seek_read(mWeight.get(), mTokenSize, mWeightOffset + token * mTokenSize);
                 auto dptr      = dst + i * mHiddenSize;
-                auto alpha_ptr = reinterpret_cast<float*>(mAlpha.get()) + token * mBlockNum;
+                auto alpha_ptr = readAlpha(token);
                 for (int n = 0; n < mBlockNum; n++) {
                     auto dst_ptr     = dptr + n * mQuantBlock;
                     uint8_t* src_ptr = mWeight.get() + n * (mQuantBlock * mQuantBit / 8);

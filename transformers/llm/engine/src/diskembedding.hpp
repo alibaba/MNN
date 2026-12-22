@@ -28,7 +28,12 @@ public:
 
 private:
     void seek_read(uint8_t* dst, size_t size, size_t offset);
-    std::unique_ptr<uint8_t[]> mAlpha  = nullptr;
+    const float* readAlpha(size_t token);
+    std::unique_ptr<float[]> mAlpha = nullptr;
+    std::vector<uint16_t> mAlphaHalf;
+    size_t mAlphaRowElems = 0;
+    int64_t mAlphaOffset = 0;
+    bool mAlphaFp16 = false;
     std::unique_ptr<uint8_t[]> mWeight = nullptr;
     std::unique_ptr<FileLoader> mFile;
     LlmResources::Resource mSource;
