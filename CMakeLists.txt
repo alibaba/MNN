@@ -850,6 +850,7 @@ endif()
 if (MNN_INTERNAL AND NOT OHOS) # TODO: support OHOS logging
     target_compile_options(MNNCore PRIVATE -DMNN_INTERNAL_ENABLED)
     target_compile_options(MNN_Express PRIVATE -DMNN_INTERNAL_ENABLED)
+    target_compile_options(MNNCPU PRIVATE -DMNN_INTERNAL_ENABLED)
     include(${CMAKE_CURRENT_LIST_DIR}/source/internal/logging/CMakeLists.txt)
     if(CMAKE_SYSTEM_NAME MATCHES "^Linux")
         list(APPEND MNN_EXTRA_DEPENDS "-lcurl -lssl -lcrypto")
