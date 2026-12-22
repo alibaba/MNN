@@ -102,12 +102,12 @@ Interpreter* Interpreter::createFromFile(const char* file) {
     return createFromBufferInternal(net, true);
 }
 Interpreter* Interpreter::createFromBuffer(const void* buffer, size_t size) {
-    if (nullptr == buffer || 0 == size) {
-        MNN_PRINT("Buffer is null for create interpreter\n");
+    if (nullptr == buffer || 0 == size || size > static_cast<size_t>(INT_MAX)) {
+        MNN_PRINT("Buffer is invalid for create interpreter\n");
         return nullptr;
     }
     auto net = new Content;
-    net->buffer.reset((int)size);
+    net->buffer.reset(static_cast<int>(size));
     if (nullptr == net->buffer.get()) {
         MNN_ERROR("Memory not enough!\n");
         delete net;

@@ -415,6 +415,9 @@ public:
         if (Runtime::Compiler_Origin == compType) {
             return &mDefault;
         }
+        if (type < 0 || static_cast<size_t>(type) >= mTable.size()) {
+            return &mDefault;
+        }
         if (Runtime::Compiler_Loop == compType) {
             auto iter = mLoopTable[type].get();
             if (iter != nullptr) {

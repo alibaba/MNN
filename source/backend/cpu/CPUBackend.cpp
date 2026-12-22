@@ -756,15 +756,32 @@ size_t CPUBackend::getTensorSize(const Tensor* tensor, bool multiBytes) const {
     auto core = mCoreFunctions;
     size_t dataSize = 1;
     auto des = TensorUtils::getDescribe(tensor);
-    for (int i = 0; i < tensor->dimensions(); i++) {
-        size_t currentDimSize = tensor->length(i);
+    const int dims = tensor->dimensions();
+    if (dims < 0 || dims > MNN_MAX_TENSOR_DIM) {
+        return 0;
+    }
+    for (int i = 0; i < dims; i++) {
+        const int dim = tensor->length(i);
+        if (dim <= 0) {
+            return 0;
+        }
+        size_t currentDimSize = static_cast<size_t>(dim);
         if (des->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 && 1 == i) {
+            if (currentDimSize > SIZE_MAX - static_cast<size_t>(core->pack)) {
+                return 0;
+            }
             currentDimSize = UP_DIV(currentDimSize, core->pack) * core->pack;
+        }
+        if (dataSize > SIZE_MAX / currentDimSize) {
+            return 0;
         }
         dataSize *= currentDimSize;
     }
     if (multiBytes) {
         size_t bytes = getBytes(this, tensor);
+        if (bytes == 0 || dataSize > SIZE_MAX / bytes) {
+            return 0;
+        }
         return dataSize * bytes;
     }
     return dataSize;
