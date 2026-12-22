@@ -2156,13 +2156,11 @@ Backend* MetalRuntime::onCreate(const BackendConfig* config, Backend* origin) co
         // forward_type, precision_type, memory_type, power_type
         std::string prefix = "1_0_0_0_";
         std::string posfix = "metal.weight";
-        auto syncPath = prefix + "sync." + posfix;
         bool autoRemove = true;
         bool syncValid = false;
         if (hint().useCachedMmap) {
             autoRemove = false;
-            std::string fileName = MNNFilePathConcat(hint().weightMemoryPath, syncPath);
-            syncValid = MNNFileExist(fileName.c_str());
+            syncValid = BufferAllocator::Allocator::validateMmapSync(hint().weightMemoryPath.c_str(), prefix.c_str(), posfix.c_str());
             const_cast<RuntimeHint&>(hint()).useCachedMmap += syncValid;
         }
         auto ctx = (__bridge MNNMetalContext *)mContext;

@@ -259,13 +259,22 @@ Session* Interpreter::createMultiPathSession(const std::vector<ScheduleConfig>& 
 }
 
 Session* Interpreter::createMultiPathSession(const std::vector<ScheduleConfig>& configs, const RuntimeInfo& runtime) {
+    bool backupIsPrimary = false;
     for (auto& iter : runtime.first) {
         iter.second->setRuntimeHint(mNet->modes.runtimeHint);
+        if (iter.second.get() == runtime.second.get()) {
+            backupIsPrimary = true;
+        }
         if (!mNet->cacheFile.empty()) {
             iter.second->onSetCachePath(mNet->cacheFile.c_str(), 0);
         }
     }
-    runtime.second->setRuntimeHint(mNet->modes.runtimeHint);
+    if (!backupIsPrimary) {
+        RuntimeHint backupHint = mNet->modes.runtimeHint;
+        backupHint.useCachedMmap = 0;
+        backupHint.weightMemoryPath.clear();
+        runtime.second->setRuntimeHint(backupHint);
+    }
 
     if (nullptr == mNet->buffer.get()) {
         MNN_ERROR("The model buffer has been released. Can't create session\n");
