@@ -299,8 +299,7 @@ Backend* CPURuntime::onCreate(const BackendConfig* config, Backend* origin) cons
             bool syncValid = false;
             if (hint().useCachedMmap) {
                 autoRemove = false;
-                std::string fileName = MNNFilePathConcat(hint().weightMemoryPath, prefix + "sync.static");
-                syncValid = MNNFileExist(fileName.c_str());
+                syncValid = BufferAllocator::Allocator::validateMmapSync(hint().weightMemoryPath.c_str(), prefix.c_str(), "static");
                 const_cast<RuntimeHint&>(hint()).useCachedMmap += syncValid;
             }
             mStaticAllocatorRaw = mStaticAllocator;

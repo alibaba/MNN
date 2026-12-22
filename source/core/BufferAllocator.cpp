@@ -166,19 +166,20 @@ public:
         mCache.erase(iter);
     }
     virtual void sync() override {
-        if (mSynced) {
+        if (mSynced || mCache.empty()) {
             return;
         }
         if (!mRemove) {
-            if (mNewMmap) {
+            if (mNewMmap || !mSyncValid) {
                 for (auto& iter : mCache) {
                     MNNMmapSync(iter.first, std::get<1>(iter.second));
                 }
-            }
-            if (mNewMmap || !mSyncValid) {
                 std::string cacheName = mPrefix + "sync." + mPosfix;
                 std::string fileName = MNNFilePathConcat(mFileName, cacheName);
-                MNNCreateFile(fileName.c_str());
+                file_t file = MNNCreateFile(fileName.c_str());
+                if (INVALID_FILE != file) {
+                    MNNCloseFile(file);
+                }
                 mSynced = true;
             }
         }
@@ -211,6 +212,31 @@ std::shared_ptr<BufferAllocator::Allocator> BufferAllocator::Allocator::createMm
     std::shared_ptr<BufferAllocator::Allocator> _res;
     _res.reset(new MmapAllocator(dirName, prefix, posfix, autoRemove, syncValid));
     return _res;
+}
+
+bool BufferAllocator::Allocator::validateMmapSync(const char* dirName, const char* prefix, const char* posfix) {
+    if (nullptr == dirName || nullptr == prefix || nullptr == posfix) {
+        return false;
+    }
+    std::string syncPath = MNNFilePathConcat(dirName, std::string(prefix) + "sync." + posfix);
+    if (!MNNFileExist(syncPath.c_str())) {
+        return false;
+    }
+    std::string dataPath = MNNFilePathConcat(dirName, std::string(prefix) + "0." + posfix);
+    bool hasData = false;
+    if (MNNFileExist(dataPath.c_str())) {
+        file_t dataFile = MNNOpenFile(dataPath.c_str(), MNN_FILE_READ);
+        if (INVALID_FILE != dataFile) {
+            size_t dataSize = MNNGetFileSize(dataFile);
+            hasData = (INVALID_SIZE != dataSize && dataSize > 0);
+            MNNCloseFile(dataFile);
+        }
+    }
+    if (!hasData) {
+        MNNRemoveFile(syncPath.c_str());
+        return false;
+    }
+    return true;
 }
 
 std::shared_ptr<BufferAllocator::Allocator> BufferAllocator::Allocator::createRecurse(BufferAllocator* parent) {

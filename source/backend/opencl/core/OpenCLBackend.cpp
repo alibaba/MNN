@@ -251,9 +251,14 @@ Backend* CLRuntime::onCreate(const BackendConfig* config, Backend* origin) const
                     MNNUnmapFile(ptr, fileSize);
                 }
                 MNNCloseFile(file);
-                if (oldMmapSize != mmapSize) {
-                    // invalid sync file
-                    MNN_ERROR("Invalid file size %d, now need file size %d\n", oldMmapSize, mmapSize);
+                bool syncValid = (oldMmapSize == mmapSize) &&
+                                 BufferAllocator::Allocator::validateMmapSync(hint().weightMemoryPath.c_str(),
+                                                                              prefix.c_str(), posfix.c_str());
+                if (!syncValid) {
+                    // invalid sync file or missing/empty data file
+                    if (oldMmapSize != mmapSize) {
+                        MNN_ERROR("Invalid file size %d, now need file size %d\n", oldMmapSize, mmapSize);
+                    }
                     MNNRemoveFile(fileName.c_str());
                     int allocTimes = 0;
                     std::string name = prefix + std::to_string(allocTimes) + "." + posfix;
@@ -265,7 +270,7 @@ Backend* CLRuntime::onCreate(const BackendConfig* config, Backend* origin) const
                         AllocfileName = MNNFilePathConcat(hint().weightMemoryPath, name);
                     }
                 } else {
-                    const_cast<RuntimeHint&>(hint()).useCachedMmap += MNNFileExist(fileName.c_str());
+                    const_cast<RuntimeHint&>(hint()).useCachedMmap += 1;
                 }
             }
         }

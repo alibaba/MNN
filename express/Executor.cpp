@@ -244,21 +244,33 @@ void Executor::RuntimeManager::destroy(RuntimeManager* rtmgr) {
 void Executor::RuntimeManager::setMode(Interpreter::SessionMode mode) {
     mInside->mContent->modes.setMode(mode);
 }
+static void syncRuntimeHintToExecutor(const std::shared_ptr<Executor>& current,
+                                      const RuntimeInfo& mgrRuntime,
+                                      const RuntimeHint& hint) {
+    for (auto& iter : mgrRuntime.first) {
+        iter.second->setRuntimeHint(hint);
+    }
+    auto rt = current->getRuntime();
+    const bool mgrHasCpu = mgrRuntime.first.find(MNN_FORWARD_CPU) != mgrRuntime.first.end();
+    for (auto& iter : rt.first) {
+        if (iter.first == MNN_FORWARD_CPU && !mgrHasCpu) {
+            RuntimeHint backupHint = hint;
+            const auto& curHint = iter.second->hint();
+            backupHint.useCachedMmap = curHint.useCachedMmap;
+            backupHint.weightMemoryPath = curHint.weightMemoryPath;
+            iter.second->setRuntimeHint(backupHint);
+        } else {
+            iter.second->setRuntimeHint(hint);
+        }
+    }
+}
 void Executor::RuntimeManager::setHint(Interpreter::HintMode mode, int value) {
     mInside->mContent->modes.setHint(mode, value);
-    auto current = ExecutorScope::Current();
-    auto rt = current->getRuntime();
-    for (auto& iter : rt.first) {
-        iter.second->setRuntimeHint(mInside->mContent->modes.runtimeHint);
-    }
+    syncRuntimeHintToExecutor(ExecutorScope::Current(), mInside->mRuntime, mInside->mContent->modes.runtimeHint);
 }
 void Executor::RuntimeManager::setHint(Interpreter::HintMode mode, int* value, size_t size) {
     mInside->mContent->modes.setHint(mode, value, size);
-    auto current = ExecutorScope::Current();
-    auto rt = current->getRuntime();
-    for (auto& iter : rt.first) {
-        iter.second->setRuntimeHint(mInside->mContent->modes.runtimeHint);
-    }
+    syncRuntimeHintToExecutor(ExecutorScope::Current(), mInside->mRuntime, mInside->mContent->modes.runtimeHint);
 }
 void Executor::RuntimeManager::setExternalPath(std::string path, int type) {
     if (type == MNN::Interpreter::EXTERNAL_NPU_FILE_DIR) {
