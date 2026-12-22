@@ -64,6 +64,8 @@ public:
         }
     }
     std::string onAlloc(size_t size);
+    char* dataPtr(const std::string& fileName, size_t offset, size_t size);
+    void dropPages(const std::string& fileName, size_t offset, size_t size);
     void read(const std::string &fileName, size_t offset, size_t size, void* buffer);
     void write(const std::string &fileName, size_t offset, size_t size, void* buffer);
     void sync();

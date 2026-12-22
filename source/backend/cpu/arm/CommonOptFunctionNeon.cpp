@@ -39,6 +39,85 @@ static inline float vmaxvq_f32_compat(float32x4_t v) {
     #endif
     }
 
+#ifdef __aarch64__
+void MNNFp16ToFp32(const int16_t* srcint, float* dst, size_t size) {
+    auto src = reinterpret_cast<const float16_t*>(srcint);
+    size_t sizeDiv4 = size / 4;
+    size_t remain = size - sizeDiv4 * 4;
+    for (size_t i = 0; i < sizeDiv4; ++i) {
+        auto S = vld1_f16(src);
+        auto D = vcvt_f32_f16(S);
+        vst1q_f32(dst, D);
+        dst += 4;
+        src += 4;
+    }
+    if (remain > 0) {
+        float16_t tempSrc[4];
+        float tempDst[4];
+        ::memcpy(tempSrc, src, remain * sizeof(int16_t));
+        auto S = vld1_f16(tempSrc);
+        auto D = vcvt_f32_f16(S);
+        vst1q_f32(tempDst, D);
+        ::memcpy(dst, tempDst, remain * sizeof(float));
+    }
+}
+
+using MNNAes128CtrFunc = decltype(MNN::CoreFunctions::MNNAes128CtrXor);
+#if !defined(__AARCH64EB__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__clang__))
+#ifndef __ARM_FEATURE_CRYPTO
+__attribute__((target("crypto")))
+#endif
+static void _MNNAes128CtrArm64(uint8_t* data, size_t size, const uint8_t* roundKeysBytes, uint64_t offset, uint64_t domain) {
+    uint8x16_t roundKeys[11];
+    for (int i = 0; i < 11; ++i) {
+        roundKeys[i] = vld1q_u8(roundKeysBytes + 16 * i);
+    }
+    while (size) {
+        if (offset % 16 == 0 && size >= 128) {
+            uint8x16_t values[8];
+            for (int i = 0; i < 8; ++i) {
+                values[i] = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(offset / 16 + i), vcreate_u64(domain)));
+            }
+            for (int round = 0; round < 9; ++round) {
+                for (int i = 0; i < 8; ++i) {
+                    values[i] = vaesmcq_u8(vaeseq_u8(values[i], roundKeys[round]));
+                }
+            }
+            for (int i = 0; i < 8; ++i) {
+                const auto mask = veorq_u8(vaeseq_u8(values[i], roundKeys[9]), roundKeys[10]);
+                vst1q_u8(data + 16 * i, veorq_u8(vld1q_u8(data + 16 * i), mask));
+            }
+            data += 128;
+            offset += 128;
+            size -= 128;
+            continue;
+        }
+        uint8x16_t value = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(offset / 16), vcreate_u64(domain)));
+        for (int round = 0; round < 9; ++round) {
+            value = vaesmcq_u8(vaeseq_u8(value, roundKeys[round]));
+        }
+        uint8_t mask[16];
+        vst1q_u8(mask, veorq_u8(vaeseq_u8(value, roundKeys[9]), roundKeys[10]));
+        const size_t within = static_cast<size_t>(offset % 16);
+        const size_t count = size < (16 - within) ? size : (16 - within);
+        for (size_t i = 0; i < count; ++i) {
+            data[i] ^= mask[within + i];
+        }
+        data += count;
+        offset += count;
+        size -= count;
+    }
+}
+MNNAes128CtrFunc MNNGetAes128CtrArm64() {
+    return _MNNAes128CtrArm64;
+}
+#else
+MNNAes128CtrFunc MNNGetAes128CtrArm64() {
+    return nullptr;
+}
+#endif
+#endif
+
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 #ifdef __aarch64__
 void MNNQuantAttentionKey(int8_t* dst, const float* source, float* sumKeyPtr, float* maxKeyPtr, int32_t* params) {

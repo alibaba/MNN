@@ -250,6 +250,7 @@ Backend* CLRuntime::onCreate(const BackendConfig* config, Backend* origin) const
                     }
                     MNNUnmapFile(ptr, fileSize);
                 }
+                MNNCloseFile(file);
                 if (oldMmapSize != mmapSize) {
                     // invalid sync file
                     MNN_ERROR("Invalid file size %d, now need file size %d\n", oldMmapSize, mmapSize);

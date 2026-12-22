@@ -34,9 +34,13 @@ private:
     LlmResources::Resource mSource;
     DequantFunction mDequantFunc;
     size_t mHiddenSize, mTokenSize;
+    size_t mAlphaTokenBytes = 0;
     float mOffset = 0.0f;
     bool mAsymc = true;
+    bool mHasQuantAlpha = false;
+    bool mAlphaIsFp16 = false;
     int64_t mWeightOffset = 0;
+    int64_t mAlphaOffset = 0;
     int64_t mBlockNum = 0, mQuantBlock = 0, mQuantBit = 0;
 };
 

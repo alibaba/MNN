@@ -895,11 +895,7 @@ const float* ConvolutionCommon::Int8Common::getAlphaFloat() {
     }
     if (alphaHalf.get() != nullptr) {
         alpha.reset(alphaSize);
-        auto src = reinterpret_cast<const half_float::half*>(alphaHalf.get());
-        auto dst = alpha.get();
-        for (int i = 0; i < alphaSize; ++i) {
-            dst[i] = float(src[i]);
-        }
+        MNNFp16ToFp32(alphaHalf.get(), alpha.get(), static_cast<size_t>(alphaSize));
         return alpha.get();
     }
     return nullptr;
