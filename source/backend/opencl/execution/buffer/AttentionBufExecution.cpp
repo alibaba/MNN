@@ -982,13 +982,32 @@ ErrorCode AttentionBufExecution::longPrefillResize(const std::vector<Tensor*>& i
 
             auto MaxLocalSize =
                 std::min(std::min(runtime->getMaxWorkItemSizes()[0], mMaxWorkGroupSize), static_cast<uint32_t>(256));
-            int localSize = 64;
-
-            std::set<std::string> buildOption;
-            buildOption.emplace("-DSOFTMAX_LOCAL_SIZE=" + std::to_string(localSize));
-
-            mKernel_softmax_vec[seq_idx] = runtime->buildKernel("self_attention_buf", "softmax_inside", buildOption,
-                                                                mOpenCLBackend->getPrecision(), inputs[0], outputs[0]);
+            auto floorPow2 = [](int v) {
+                int p = 1;
+                while ((p << 1) <= v) {
+                    p <<= 1;
+                }
+                return p;
+            };
+            int localSize = floorPow2(std::min(64, static_cast<int>(MaxLocalSize)));
+            auto buildSoftmaxKernel = [&](int ls) {
+                std::set<std::string> buildOption;
+                buildOption.emplace("-DSOFTMAX_LOCAL_SIZE=" + std::to_string(ls));
+                return runtime->buildKernel("self_attention_buf", "softmax_inside", buildOption,
+                                            mOpenCLBackend->getPrecision(), inputs[0], outputs[0]);
+            };
+            mKernel_softmax_vec[seq_idx] = buildSoftmaxKernel(localSize);
+            while (mKernel_softmax_vec[seq_idx] != nullptr && localSize > 1) {
+                const uint32_t kernelMaxWg =
+                    static_cast<uint32_t>(runtime->getMaxWorkGroupSize(mKernel_softmax_vec[seq_idx]));
+                if (kernelMaxWg == 0 || static_cast<uint32_t>(localSize) <= kernelMaxWg) {
+                    break;
+                }
+                mMaxWorkGroupSize = std::min(mMaxWorkGroupSize, kernelMaxWg);
+                localSize = std::max(1, std::min(localSize >> 1, floorPow2(static_cast<int>(kernelMaxWg))));
+                mKernel_softmax_vec[seq_idx] = buildSoftmaxKernel(localSize);
+            }
+            OPENCL_CHECK_KERNEL(mKernel_softmax_vec[seq_idx]);
             mGwsSoftMaxVec[seq_idx] = {static_cast<uint32_t>(localSize), static_cast<uint32_t>(softmaxShape[1]),
                                        static_cast<uint32_t>(softmaxShape[0])};
 
@@ -1585,32 +1604,54 @@ ErrorCode AttentionBufExecution::flashDecodeResize(const std::vector<Tensor*>& i
     // itself, in the one workgroup that reads it. See the comment there for why that is safe.
     {
         // split-kv partial pass
-        std::set<std::string> buildOption;
-        buildOption.emplace("-DNUMHEAD_GROUP_SIZE=" + std::to_string(group_size));
-        buildOption.emplace("-DFD_HEAD_DIM=" + std::to_string(headDim));
-        buildOption.emplace("-DFD_WG_SIZE=" + std::to_string(mFdWgSize));
-        buildOption.emplace("-DFD_CHUNK=" + std::to_string(mFdChunk));
+        std::set<std::string> baseBuildOption;
+        baseBuildOption.emplace("-DNUMHEAD_GROUP_SIZE=" + std::to_string(group_size));
+        baseBuildOption.emplace("-DFD_HEAD_DIM=" + std::to_string(headDim));
+        baseBuildOption.emplace("-DFD_CHUNK=" + std::to_string(mFdChunk));
         if (mHasSinks) {
-            buildOption.emplace("-DATTENTION_SINKS");
+            baseBuildOption.emplace("-DATTENTION_SINKS");
         }
         if (runtime->getGpuType() == MALI) {
-            buildOption.emplace("-DFD_QK_PAIR=1");
+            baseBuildOption.emplace("-DFD_QK_PAIR=1");
         }
         // The single-chunk path writes the output directly, so partial needs the same layout switch
         // reduce has.
         if (mOutputC4) {
-            buildOption.emplace("-DATTENTION_C4");
+            baseBuildOption.emplace("-DATTENTION_C4");
         }
         if (mIsKVShared) {
-            buildOption.emplace("-DFD_SKIP_KV_WRITE");
+            baseBuildOption.emplace("-DFD_SKIP_KV_WRITE");
         }
         // Causal decode needs no mask, but a sliding window hides old keys.
         const bool addMask = mHasMask && mIsAddMask;
         if (addMask) {
-            buildOption.emplace("-DFD_ADD_MASK");
+            baseBuildOption.emplace("-DFD_ADD_MASK");
         }
-        mKernel_fdPartial = runtime->buildKernel("attention_flash_decode_partial_buf", "flash_decode_partial",
-                                                 buildOption, mOpenCLBackend->getPrecision(), inputs[0], outputs[0]);
+        auto floorPow2 = [](int v) {
+            int p = 1;
+            while ((p << 1) <= v) {
+                p <<= 1;
+            }
+            return p;
+        };
+        mFdWgSize = floorPow2(std::max(1, mFdWgSize));
+        auto buildFdPartialKernel = [&](int wgSize) {
+            auto opts = baseBuildOption;
+            opts.emplace("-DFD_WG_SIZE=" + std::to_string(wgSize));
+            return runtime->buildKernel("attention_flash_decode_partial_buf", "flash_decode_partial", opts,
+                                        mOpenCLBackend->getPrecision(), inputs[0], outputs[0]);
+        };
+        mKernel_fdPartial = buildFdPartialKernel(mFdWgSize);
+        while (mKernel_fdPartial != nullptr && mFdWgSize > 1) {
+            const uint32_t kernelMaxWg = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(mKernel_fdPartial));
+            if (kernelMaxWg == 0 || static_cast<uint32_t>(mFdWgSize) <= kernelMaxWg) {
+                break;
+            }
+            mMaxWorkGroupSize = std::min(mMaxWorkGroupSize, kernelMaxWg);
+            mFdWgSize = std::max(1, std::min(mFdWgSize >> 1, floorPow2(static_cast<int>(kernelMaxWg))));
+            mKernel_fdPartial = buildFdPartialKernel(mFdWgSize);
+        }
+        OPENCL_CHECK_KERNEL(mKernel_fdPartial);
         mGwsFdPartial = {static_cast<uint32_t>(mFdWgSize * mFdNumChunk), static_cast<uint32_t>(numHead)};
         mLwsFdPartial = {static_cast<uint32_t>(mFdWgSize), 1};
         uint32_t index = 0;
@@ -2035,10 +2076,7 @@ AttentionBufExecution::AttentionBufExecution(const MNN::Op* op, Backend* backend
     mKVCacheCLManager.reset(new KVCacheCLManager(backend, nullptr != mMeta));
     mOpenCLBackend = static_cast<OpenCLBackend*>(backend);
     mKVCacheCLManager->setPrefixCacheDir(mOpenCLBackend->getRuntime()->hint().prefixcacheDirPath);
-    auto kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel(
-        "softmax_buf", "softmax_buf", {"-DSOFTMAX_LOCAL_SIZE=512"}, mOpenCLBackend->getPrecision());
-    OPENCL_CHECK_KERNEL_CTOR(kernel);
-    mMaxWorkGroupSize = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(kernel));
+    mMaxWorkGroupSize = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->MaxWorkGroupSize());
 }
 
 AttentionBufExecution::AttentionBufExecution(std::shared_ptr<KVCacheCLManager> manager, const MNN::Op* op,
@@ -2051,10 +2089,7 @@ AttentionBufExecution::AttentionBufExecution(std::shared_ptr<KVCacheCLManager> m
     // Only reached through onClone, which hands over the owning layer's cache manager.
     mIsKVShared = nullptr != param && param->kv_shared_layer_index() >= 0;
     mKVCache = param->kv_cache();
-    auto kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel(
-        "softmax_buf", "softmax_buf", {"-DSOFTMAX_LOCAL_SIZE=512"}, mOpenCLBackend->getPrecision());
-    OPENCL_CHECK_KERNEL_CTOR(kernel);
-    mMaxWorkGroupSize = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(kernel));
+    mMaxWorkGroupSize = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->MaxWorkGroupSize());
 }
 
 void AttentionBufExecution::prebuildOpenCLPrograms(const std::vector<Tensor*>& inputs,

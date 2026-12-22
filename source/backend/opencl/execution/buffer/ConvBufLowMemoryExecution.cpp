@@ -7,6 +7,7 @@
 #ifndef MNN_OPENCL_BUFFER_CLOSED
 #include "ConvBufLowMemoryExecution.hpp"
 #include "SharedGatherBufExecution.hpp"
+#include "backend/opencl/core/OpenCLWeightRepack.hpp"
 #include "backend/opencl/core/runtime/OpenCLRuntime.hpp"
 // #define LOG_VERBOSE
 namespace MNN {
@@ -78,7 +79,7 @@ static FPWeightGemmShape getFPWeightGemmShape(const std::vector<int>& inputShape
 }
 
 // set mDequantScale mDequantOffset mNumQuantBit mFilterDataPtr from mConv2dParams
-void ConvBufLowMemoryExecution::getInfoFromOpLowMemory(void* weight_ptr) {
+std::shared_ptr<ConvolutionCommon::Int8Common> ConvBufLowMemoryExecution::getInfoFromOpLowMemory(void* weight_ptr) {
     auto quanCommon = ConvolutionCommon::load(mOp, this->backend(), false, true, weight_ptr);
     if (quanCommon == nullptr) {
         mValid = false;
@@ -86,7 +87,7 @@ void ConvBufLowMemoryExecution::getInfoFromOpLowMemory(void* weight_ptr) {
         if (mOpenCLBackend->getRuntime()->hint().useCachedMmap && staticMapAlloc != nullptr) {
             staticMapAlloc->setRemove(true);
         }
-        return;
+        return nullptr;
     }
     // set mResource->mNumQuantBit
     if (quanCommon->canUseInt2) {
@@ -121,26 +122,29 @@ void ConvBufLowMemoryExecution::getInfoFromOpLowMemory(void* weight_ptr) {
     int buffer_size = mResource->mBlockSize * numAlphaPack * fpBytes * soSize + sizeof(float);
 
     auto staticMapAlloc = mOpenCLBackend->getStaticAllocatorMMap();
-    if (mOpenCLBackend->getRuntime()->hint().useCachedMmap && staticMapAlloc != nullptr) {
-        mResource->mDequantScaleOffsetBuffer = staticMapAlloc.get()->allocBuffer(buffer_size);
-    } else {
-        mResource->mDequantScaleOffsetBuffer.reset(new cl::Buffer(
-            mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, buffer_size));
-    }
-    OPENCL_CHECK_PTR_CTOR(mResource->mDequantScaleOffsetBuffer);
-    // transfer data from src in cpu to dst in gpu
-    cl_int resBias, resScaleOffset;
-    float coef = 1.0;
+    const bool useMmapPool = mOpenCLBackend->getRuntime()->hint().useCachedMmap && staticMapAlloc != nullptr;
+    cl_int resScaleOffset = CL_SUCCESS;
+    float coef = 1.0f;
 
-    void* dequantScaleOffsetBufferMap = mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
-        *mResource->mDequantScaleOffsetBuffer.get(), true, CL_MAP_WRITE, 0, buffer_size, nullptr, nullptr,
-        &resScaleOffset);
-    if (dequantScaleOffsetBufferMap == nullptr || resScaleOffset != CL_SUCCESS) {
-        MNN_ERROR("Map error dequantScaleOffsetBufferMap == nullptr \n");
-        mValid = false;
-        return;
-    }
     if (mOpenCLBackend->getRuntime()->hint().useCachedMmap > 1) {
+        if (useMmapPool) {
+            mResource->mDequantScaleOffsetBuffer = staticMapAlloc.get()->allocBuffer(buffer_size);
+        } else {
+            mResource->mDequantScaleOffsetBuffer.reset(new cl::Buffer(
+                mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, buffer_size));
+        }
+        if (nullptr == mResource->mDequantScaleOffsetBuffer) {
+            mValid = false;
+            return nullptr;
+        }
+        void* dequantScaleOffsetBufferMap = mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
+            *mResource->mDequantScaleOffsetBuffer.get(), true, CL_MAP_READ, 0, buffer_size, nullptr, nullptr,
+            &resScaleOffset);
+        if (dequantScaleOffsetBufferMap == nullptr || resScaleOffset != CL_SUCCESS) {
+            MNN_ERROR("Map error dequantScaleOffsetBufferMap == nullptr \n");
+            mValid = false;
+            return nullptr;
+        }
         if (fpBytes == 2) {
             float* coefMapPtr = (float*)(((half_float::half*)dequantScaleOffsetBufferMap) +
                                          (numAlphaPack * mResource->mBlockSize * soSize));
@@ -148,104 +152,76 @@ void ConvBufLowMemoryExecution::getInfoFromOpLowMemory(void* weight_ptr) {
         } else {
             coef = ((float*)dequantScaleOffsetBufferMap)[(numAlphaPack * mResource->mBlockSize * soSize)];
         }
+        mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(
+            *mResource->mDequantScaleOffsetBuffer.get(), dequantScaleOffsetBufferMap);
     } else {
+        if (nullptr == dequantAlpha) {
+            dequantAlpha = const_cast<float*>(quanCommon->getAlphaFloat());
+        }
+        if (nullptr == dequantAlpha) {
+            MNN_ERROR("getInfoFromOpLowMemory: null dequantAlpha\n");
+            mValid = false;
+            return nullptr;
+        }
+        std::vector<uint8_t> alphaHost(static_cast<size_t>(buffer_size));
+        uint8_t* dstPtr = alphaHost.data();
         if (fpBytes == 2) {
-            float max_data = 0.0f;
+            coef = packDequantScaleOffsetFp16(dstPtr, dequantAlpha, numAlpha, numAlphaPack, mResource->mBlockSize,
+                                              quanCommon->asymmetric, mResource->mNumQuantBit);
+        } else {
+            auto* dst32 = reinterpret_cast<float*>(dstPtr);
             if (quanCommon->asymmetric) {
                 for (int i = 0; i < numAlpha; ++i) {
                     auto srcZ = dequantAlpha + i * mResource->mBlockSize * 2;
                     for (int j = 0; j < mResource->mBlockSize; ++j) {
-                        float s = fabsf(srcZ[2 * j + 0]);
-                        float b = fabsf(srcZ[2 * j + 1]);
-                        float temp = ALIMAX(s, b);
-                        if (temp > max_data) {
-                            max_data = temp;
+                        float o = srcZ[2 * j + 0];
+                        float s = srcZ[2 * j + 1];
+                        // For int4, absorb -8 bias into offset: offset_new = offset - 8 * scale
+                        if (mResource->mNumQuantBit == 4) {
+                            o = o - 8.0f * s;
                         }
+                        dst32[(j * numAlphaPack + i) * 2] = s * coef;
+                        dst32[(j * numAlphaPack + i) * 2 + 1] = o * coef;
                     }
                 }
             } else {
                 for (int i = 0; i < numAlpha; ++i) {
                     auto srcZ = dequantAlpha + i * mResource->mBlockSize;
                     for (int j = 0; j < mResource->mBlockSize; ++j) {
-                        float s = fabsf(srcZ[j]);
-                        if (s > max_data) {
-                            max_data = s;
-                        }
+                        dst32[j * numAlphaPack + i] = srcZ[j] * coef;
                     }
                 }
             }
-            if (abs(max_data) >= 0.000001f) {
-                coef = 1000.0f / max_data;
+            dst32[numAlphaPack * mResource->mBlockSize * soSize] = coef;
+        }
+        if (useMmapPool) {
+            mResource->mDequantScaleOffsetBuffer = staticMapAlloc.get()->allocBuffer(buffer_size);
+            if (nullptr == mResource->mDequantScaleOffsetBuffer) {
+                mValid = false;
+                return nullptr;
             }
-            if (dequantScaleOffsetBufferMap != nullptr && resScaleOffset == CL_SUCCESS) {
-                if (quanCommon->asymmetric) {
-                    for (int i = 0; i < numAlpha; ++i) {
-                        auto srcZ = dequantAlpha + i * mResource->mBlockSize * 2;
-                        for (int j = 0; j < mResource->mBlockSize; ++j) {
-                            float o = srcZ[2 * j + 0];
-                            float s = srcZ[2 * j + 1];
-                            // For int4, absorb -8 bias into offset: offset_new = offset - 8 * scale
-                            if (mResource->mNumQuantBit == 4) {
-                                o = o - 8.0f * s;
-                            }
-                            ((half_float::half*)dequantScaleOffsetBufferMap)[(j * numAlphaPack + i) * 2] =
-                                (half_float::half)(s * coef);
-                            ((half_float::half*)dequantScaleOffsetBufferMap)[(j * numAlphaPack + i) * 2 + 1] =
-                                (half_float::half)(o * coef);
-                        }
-                    }
-                } else {
-                    for (int i = 0; i < numAlpha; ++i) {
-                        auto srcZ = dequantAlpha + i * mResource->mBlockSize;
-                        for (int j = 0; j < mResource->mBlockSize; ++j) {
-                            ((half_float::half*)dequantScaleOffsetBufferMap)[(j * numAlphaPack + i)] =
-                                (half_float::half)(srcZ[j] * coef);
-                        }
-                    }
-                }
-                float* coefMapPtr = (float*)(((half_float::half*)dequantScaleOffsetBufferMap) +
-                                             (numAlphaPack * mResource->mBlockSize * soSize));
-                coefMapPtr[0] = coef;
-            } else {
-                MNN_ERROR("Map error dequantBufferMap == nullptr \n");
-                MNN_ASSERT(false);
+            resScaleOffset = mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueWriteBuffer(
+                *mResource->mDequantScaleOffsetBuffer.get(), CL_TRUE, 0, static_cast<size_t>(buffer_size), dstPtr);
+            if (resScaleOffset != CL_SUCCESS) {
+                MNN_ERROR("Write error dequantScaleOffsetBuffer %d\n", resScaleOffset);
+                mValid = false;
+                return nullptr;
             }
         } else {
-            if (dequantScaleOffsetBufferMap != nullptr && resScaleOffset == CL_SUCCESS) {
-                if (quanCommon->asymmetric) {
-                    for (int i = 0; i < numAlpha; ++i) {
-                        auto srcZ = dequantAlpha + i * mResource->mBlockSize * 2;
-                        for (int j = 0; j < mResource->mBlockSize; ++j) {
-                            float o = srcZ[2 * j + 0];
-                            float s = srcZ[2 * j + 1];
-                            // For int4, absorb -8 bias into offset: offset_new = offset - 8 * scale
-                            if (mResource->mNumQuantBit == 4) {
-                                o = o - 8.0f * s;
-                            }
-                            ((float*)dequantScaleOffsetBufferMap)[(j * numAlphaPack + i) * 2] = s * coef;
-                            ((float*)dequantScaleOffsetBufferMap)[(j * numAlphaPack + i) * 2 + 1] = o * coef;
-                        }
-                    }
-                } else {
-                    for (int i = 0; i < numAlpha; ++i) {
-                        auto srcZ = dequantAlpha + i * mResource->mBlockSize;
-                        for (int j = 0; j < mResource->mBlockSize; ++j) {
-                            ((float*)dequantScaleOffsetBufferMap)[(j * numAlphaPack + i)] = srcZ[j] * coef;
-                        }
-                    }
-                }
-                ((float*)dequantScaleOffsetBufferMap)[(numAlphaPack * mResource->mBlockSize * soSize)] = coef;
-            } else {
-                MNN_ERROR("Map error dequantBufferMap == nullptr \n");
-                MNN_ASSERT(false);
+            mResource->mDequantScaleOffsetBuffer.reset(
+                new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+                               static_cast<size_t>(buffer_size), static_cast<void*>(dstPtr), &resScaleOffset));
+            if (mResource->mDequantScaleOffsetBuffer == nullptr || resScaleOffset != CL_SUCCESS) {
+                MNN_ERROR("Alloc error dequantScaleOffsetBuffer %d\n", resScaleOffset);
+                mValid = false;
+                return nullptr;
             }
         }
     }
     mResource->mCoef = coef;
-    mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(
-        *mResource->mDequantScaleOffsetBuffer.get(), dequantScaleOffsetBufferMap);
     // set mFilterDataPtr
     mFilterDataPtr = (void*)quanCommon->weight.get();
+    return quanCommon;
 }
 
 static std::set<std::string> quantWeightBuildOptions(int quantBit) {
@@ -323,9 +299,33 @@ bool ConvBufLowMemoryExecution::convertToQuantWeight1x1Buffer(cl::Buffer input) 
     return true;
 }
 
+static void computeQuant1x1Sizes(int quantBit, size_t origBytes, int oc, int ic, size_t& stagingSize,
+                                 size_t& outputSize, size_t& cpySize, int& actualPackCin) {
+    stagingSize = origBytes;
+    outputSize = origBytes;
+    cpySize = static_cast<size_t>(oc) * static_cast<size_t>(ic);
+    actualPackCin = PACK_CIN;
+    if (quantBit == 4) {
+        stagingSize /= 2;
+        outputSize /= 2;
+        cpySize = UP_DIV(cpySize, 2);
+    } else if (quantBit == 3) {
+        // int3 case: 3/8 byte per weight in packed output, staging is 1B per weight
+        outputSize = (outputSize * 3) / 8;
+        actualPackCin = PACK_CIN * 2; // 8, forces image off for w3 (vload12 hard on image)
+    } else if (quantBit == 2) {
+        // int2 case: 1/4 byte per weight in packed output, staging is 1B per weight
+        outputSize /= 4;
+        actualPackCin = PACK_CIN * 2; // 8
+    } else if (quantBit == 8) {
+        actualPackCin /= 2;
+    }
+}
+
 // set mKernelBuffer for the 1x1 kernels
 void ConvBufLowMemoryExecution::set1x1WeightLowMemory() {
     bool preAllocGpuMem = mResource->mInputChannel != 0 && mResource->mConv2dParams->quanParameter();
+    std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon;
     if (preAllocGpuMem) {
         mResource->mNumQuantBit = mResource->mConv2dParams->quanParameter()->aMaxOrBits();
         if (mResource->mNumQuantBit == 0) {
@@ -334,57 +334,269 @@ void ConvBufLowMemoryExecution::set1x1WeightLowMemory() {
         }
         mResource->mNumQuantBit = storageBits(mResource->mNumQuantBit);
     } else {
-        getInfoFromOpLowMemory(nullptr);
+        quanCommon = getInfoFromOpLowMemory(nullptr);
         if (mValid == false) {
             return;
         }
     }
-    mOpenCLBackend->getOpenCLRuntime()->submitPrebuild("buffer_convert_quant",
-                                                       quantWeightBuildOptions(mResource->mNumQuantBit),
-                                                       mOpenCLBackend->getPrecision(), nullptr, nullptr, true, true);
+    const int plannedQuantBit = mResource->mNumQuantBit;
+    const bool stNeon = isOpenCLQuantCpuRepackEnabled() && (plannedQuantBit == 4 || plannedQuantBit == 8) &&
+                        (mResource->mInputChannel % 4 == 0) && mResource->mOutputChannel > 0 &&
+                        mResource->mInputChannel > 0;
+    if (!stNeon) {
+        mOpenCLBackend->getOpenCLRuntime()->submitPrebuild(
+            "buffer_convert_quant", quantWeightBuildOptions(mResource->mNumQuantBit), mOpenCLBackend->getPrecision(),
+            nullptr, nullptr, true, true);
+    }
     cl_int res = CL_SUCCESS;
     std::shared_ptr<Tensor> filterBuffer(Tensor::createDevice<float>(
         {ROUND_UP(mResource->mOutputChannel, PACK_COUT), ROUND_UP(mResource->mInputChannel, PACK_CIN), 1, 1}));
     const size_t orig_bytes = filterBuffer->usize() / sizeof(float); // OC_align * IC_align bytes (1B per weight)
-    size_t staging_size = orig_bytes;
-    size_t output_size = orig_bytes;
-    size_t cpy_size = mResource->mOutputChannel * mResource->mInputChannel;
+    size_t staging_size = 0;
+    size_t output_size = 0;
+    size_t cpy_size = 0;
     int actual_packCin = PACK_CIN;
-    // shared part for all cases
-    if (mResource->mNumQuantBit == 4) {
-        // int4 case
-        staging_size /= 2;
-        output_size /= 2;
-        cpy_size = UP_DIV(cpy_size, 2);
-    } else if (mResource->mNumQuantBit == 3) {
-        // int3 case: 3/8 byte per weight in packed output, staging is 1B per weight
-        output_size = (output_size * 3) / 8;
-        actual_packCin = PACK_CIN * 2; // 8, forces image off for w3 (vload12 hard on image)
-    } else if (mResource->mNumQuantBit == 2) {
-        // int2 case: 1/4 byte per weight in packed output, staging is 1B per weight
-        output_size /= 4;
-        actual_packCin = PACK_CIN * 2; // 8
-    } else if (mResource->mNumQuantBit == 8) {
-        actual_packCin /= 2;
-    } else { /* More types to be supported. */
-    }
+    computeQuant1x1Sizes(mResource->mNumQuantBit, orig_bytes, mResource->mOutputChannel, mResource->mInputChannel,
+                         staging_size, output_size, cpy_size, actual_packCin);
     if (mOpenCLBackend->getRuntime()->hint().useCachedMmap <= 1) {
+        if (stNeon) {
+            if (quanCommon == nullptr && preAllocGpuMem) {
+                quanCommon = getInfoFromOpLowMemory(nullptr);
+                if (!mValid) {
+                    return;
+                }
+            }
+            if (mFilterDataPtr == nullptr) {
+                MNN_ERROR("set1x1WeightLowMemory: null mFilterDataPtr\n");
+                mValid = false;
+                return;
+            }
+            const int quantBit = mResource->mNumQuantBit;
+            if (quantBit != plannedQuantBit) {
+                computeQuant1x1Sizes(quantBit, orig_bytes, mResource->mOutputChannel, mResource->mInputChannel,
+                                     staging_size, output_size, cpy_size, actual_packCin);
+            }
+            if (quantBit == 4 || quantBit == 8) {
+                const size_t needBytes = (quantBit == 4) ? static_cast<size_t>(mResource->mOutputChannel) *
+                                                               static_cast<size_t>(mResource->mInputChannel / 2)
+                                                         : static_cast<size_t>(mResource->mOutputChannel) *
+                                                               static_cast<size_t>(mResource->mInputChannel);
+                if (quanCommon != nullptr && static_cast<size_t>(quanCommon->weight.size()) < needBytes) {
+                    MNN_ERROR("set1x1WeightLowMemory: weight size %zu < required %zu\n",
+                              static_cast<size_t>(quanCommon->weight.size()), needBytes);
+                    mValid = false;
+                    return;
+                }
+                if (UP_DIV(mResource->mInputChannel, actual_packCin) <= 16384 &&
+                    ROUND_UP(mResource->mOutputChannel, PACK_COUT) <= 16384) {
+                    mResource->mUseImage = true;
+                }
+                auto staticMapAlloc = mOpenCLBackend->getStaticAllocatorMMap();
+                const bool useMmapPool =
+                    mOpenCLBackend->getRuntime()->hint().useCachedMmap && staticMapAlloc != nullptr;
+                auto& queue = mOpenCLBackend->getOpenCLRuntime()->commandQueue();
+                const uint8_t* srcBytes = reinterpret_cast<const uint8_t*>(mFilterDataPtr);
+                const size_t srcRowBytes = (quantBit == 4) ? static_cast<size_t>(mResource->mInputChannel / 2)
+                                                           : static_cast<size_t>(mResource->mInputChannel);
+                auto repackWeight = [&](uint8_t* dstPtr, const uint8_t* stripSrc, int stripOc, size_t rowPitch) {
+                    if (quantBit == 4) {
+                        repackRowMajorInt4ToOpenCL(dstPtr, stripSrc, stripOc, mResource->mInputChannel, rowPitch);
+                    } else {
+                        repackRowMajorInt8ToOpenCL(dstPtr, stripSrc, stripOc, mResource->mInputChannel, rowPitch);
+                    }
+                };
+#ifdef CL_MAP_WRITE_INVALIDATE_REGION
+                const cl_map_flags mapFlags = CL_MAP_WRITE_INVALIDATE_REGION;
+#else
+                const cl_map_flags mapFlags = CL_MAP_WRITE;
+#endif
+                // Cap temporary staging for non-mmap DMA upload to 4 MiB so large layers (e.g.
+                // lm_head) do not spike peak RSS, while keeping pure device-only CL_MEM_READ_WRITE
+                // targets without Adreno DMA-BUF RssFile pinning.
+                constexpr size_t kMaxChunkBytes = 4 * 1024 * 1024;
+                if (mResource->mUseImage) {
+                    const size_t w = UP_DIV(mResource->mInputChannel, actual_packCin);
+                    const size_t h = UP_DIV(mResource->mOutputChannel, PACK_COUT);
+                    if (useMmapPool) {
+                        std::shared_ptr<cl::Image> img = staticMapAlloc.get()->allocImage(w, h, CL_SIGNED_INT32);
+                        if (img != nullptr) {
+                            size_t rowPitch = 0, slicePitch = 0;
+                            cl_int mapErr = CL_SUCCESS;
+                            void* dstPtr = queue.enqueueMapImage(*img.get(), CL_TRUE, mapFlags, {0, 0, 0}, {w, h, 1},
+                                                                 &rowPitch, &slicePitch, nullptr, nullptr, &mapErr);
+                            if (dstPtr != nullptr && mapErr == CL_SUCCESS) {
+                                repackWeight(reinterpret_cast<uint8_t*>(dstPtr), srcBytes, mResource->mOutputChannel,
+                                             rowPitch);
+                                queue.enqueueUnmapMemObject(*img.get(), dstPtr);
+                                mResource->mKernelImage = std::move(img);
+                                return;
+                            }
+                            staticMapAlloc->recycle(img.get(), true);
+                        }
+                        // MmapPool::allocImage already advanced the mmap file offset; do not fall
+                        // back to allocBuffer or a second GPU allocation, which would desync warm reload.
+                        MNN_ERROR("set1x1WeightLowMemory: mmap Image2D alloc/map failed\n");
+                        staticMapAlloc->setRemove(true);
+                        mValid = false;
+                        return;
+                    } else {
+                        // Non-mmap path: keep a pure device-only CL_MEM_READ_WRITE Image2D and never
+                        // call enqueueMapImage/enqueueWriteImage on it (Adreno libCB pins DMA-BUF
+                        // pages into RssFile for the lifetime of the Image2D on host access). Instead,
+                        // repack into a <=4 MiB temporary staging Buffer and DMA-copy via CopyBufferToImage.
+                        auto& ctx = mOpenCLBackend->getOpenCLRuntime()->context();
+                        cl_int imgErr = CL_SUCCESS;
+                        std::shared_ptr<cl::Image> img(new cl::Image2D(ctx, CL_MEM_READ_WRITE,
+                                                                       cl::ImageFormat(CL_RGBA, CL_SIGNED_INT32), w, h,
+                                                                       0, nullptr, &imgErr));
+                        if (imgErr == CL_SUCCESS && img != nullptr) {
+                            const size_t rowBytes = w * 16;
+                            const size_t maxChunkH =
+                                std::max<size_t>(1, std::min<size_t>(h, kMaxChunkBytes / rowBytes));
+                            const size_t maxChunkBytes = maxChunkH * rowBytes;
+                            cl_int stgErr = CL_SUCCESS;
+                            cl::Buffer stagingBuf(ctx,
+                                                  static_cast<cl_mem_flags>(CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR),
+                                                  static_cast<cl::size_type>(maxChunkBytes), nullptr, &stgErr);
+                            if (stgErr == CL_SUCCESS) {
+                                bool uploadOk = true;
+                                for (size_t y0 = 0; y0 < h; y0 += maxChunkH) {
+                                    const size_t chunkH = std::min<size_t>(maxChunkH, h - y0);
+                                    const size_t chunkBytes = chunkH * rowBytes;
+                                    const int ocStart = static_cast<int>(y0 * PACK_COUT);
+                                    const int chunkOc = std::min<int>(static_cast<int>(chunkH * PACK_COUT),
+                                                                      mResource->mOutputChannel - ocStart);
+                                    cl_int mapErr = CL_SUCCESS;
+                                    void* stgPtr = queue.enqueueMapBuffer(stagingBuf, CL_TRUE, mapFlags, 0, chunkBytes,
+                                                                          nullptr, nullptr, &mapErr);
+                                    if (stgPtr == nullptr || mapErr != CL_SUCCESS) {
+                                        uploadOk = false;
+                                        break;
+                                    }
+                                    repackWeight(reinterpret_cast<uint8_t*>(stgPtr),
+                                                 srcBytes + static_cast<size_t>(ocStart) * srcRowBytes, chunkOc,
+                                                 rowBytes);
+                                    queue.enqueueUnmapMemObject(stagingBuf, stgPtr);
+                                    cl::Event copyEvent;
+                                    cl_int copyErr = queue.enqueueCopyBufferToImage(
+                                        stagingBuf, *img.get(), 0, {0, y0, 0}, {w, chunkH, 1}, nullptr, &copyEvent);
+                                    if (copyErr != CL_SUCCESS) {
+                                        uploadOk = false;
+                                        break;
+                                    }
+                                    copyEvent.wait();
+                                }
+                                if (uploadOk) {
+                                    mResource->mKernelImage = std::move(img);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if (useMmapPool) {
+                        std::shared_ptr<cl::Buffer> buf = staticMapAlloc.get()->allocBuffer(output_size);
+                        if (buf != nullptr) {
+                            cl_int mapErr = CL_SUCCESS;
+                            void* dstPtr = queue.enqueueMapBuffer(*buf.get(), CL_TRUE, mapFlags, 0, output_size,
+                                                                  nullptr, nullptr, &mapErr);
+                            if (dstPtr != nullptr && mapErr == CL_SUCCESS) {
+                                repackWeight(reinterpret_cast<uint8_t*>(dstPtr), srcBytes, mResource->mOutputChannel,
+                                             0);
+                                queue.enqueueUnmapMemObject(*buf.get(), dstPtr);
+                                mResource->mKernelBuffer = std::move(buf);
+                                return;
+                            }
+                            staticMapAlloc->recycle(buf.get(), true);
+                        }
+                        MNN_ERROR("set1x1WeightLowMemory: mmap Buffer alloc/map failed\n");
+                        staticMapAlloc->setRemove(true);
+                        mValid = false;
+                        return;
+                    } else {
+                        auto& ctx = mOpenCLBackend->getOpenCLRuntime()->context();
+                        cl_int bufErr = CL_SUCCESS;
+                        std::shared_ptr<cl::Buffer> buf(new cl::Buffer(
+                            ctx, CL_MEM_READ_WRITE, static_cast<cl::size_type>(output_size), nullptr, &bufErr));
+                        if (bufErr == CL_SUCCESS && buf != nullptr) {
+                            const size_t h = UP_DIV(mResource->mOutputChannel, PACK_COUT);
+                            const size_t rowBytes = output_size / h;
+                            const size_t maxChunkH =
+                                std::max<size_t>(1, std::min<size_t>(h, kMaxChunkBytes / rowBytes));
+                            const size_t maxChunkBytes = maxChunkH * rowBytes;
+                            cl_int stgErr = CL_SUCCESS;
+                            cl::Buffer stagingBuf(ctx,
+                                                  static_cast<cl_mem_flags>(CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR),
+                                                  static_cast<cl::size_type>(maxChunkBytes), nullptr, &stgErr);
+                            if (stgErr == CL_SUCCESS) {
+                                bool uploadOk = true;
+                                for (size_t y0 = 0; y0 < h; y0 += maxChunkH) {
+                                    const size_t chunkH = std::min<size_t>(maxChunkH, h - y0);
+                                    const size_t chunkBytes = chunkH * rowBytes;
+                                    const int ocStart = static_cast<int>(y0 * PACK_COUT);
+                                    const int chunkOc = std::min<int>(static_cast<int>(chunkH * PACK_COUT),
+                                                                      mResource->mOutputChannel - ocStart);
+                                    cl_int mapErr = CL_SUCCESS;
+                                    void* stgPtr = queue.enqueueMapBuffer(stagingBuf, CL_TRUE, mapFlags, 0, chunkBytes,
+                                                                          nullptr, nullptr, &mapErr);
+                                    if (stgPtr == nullptr || mapErr != CL_SUCCESS) {
+                                        uploadOk = false;
+                                        break;
+                                    }
+                                    repackWeight(reinterpret_cast<uint8_t*>(stgPtr),
+                                                 srcBytes + static_cast<size_t>(ocStart) * srcRowBytes, chunkOc,
+                                                 rowBytes);
+                                    queue.enqueueUnmapMemObject(stagingBuf, stgPtr);
+                                    cl::Event copyEvent;
+                                    cl_int copyErr = queue.enqueueCopyBuffer(stagingBuf, *buf.get(), 0, y0 * rowBytes,
+                                                                             chunkBytes, nullptr, &copyEvent);
+                                    if (copyErr != CL_SUCCESS) {
+                                        uploadOk = false;
+                                        break;
+                                    }
+                                    copyEvent.wait();
+                                }
+                                if (uploadOk) {
+                                    mResource->mKernelBuffer = std::move(buf);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                mResource->mUseImage = false;
+            }
+        }
         cl::Buffer filterBufferCL(mOpenCLBackend->getOpenCLRuntime()->context(),
                                   CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, staging_size);
         void* mapPtr = mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
             filterBufferCL, true, CL_MAP_WRITE, 0, staging_size, nullptr, nullptr, &res);
         if (mapPtr != nullptr && res == CL_SUCCESS) {
-            if (preAllocGpuMem) {
-                getInfoFromOpLowMemory(mapPtr);
+            if (preAllocGpuMem && quanCommon == nullptr) {
+                quanCommon = getInfoFromOpLowMemory(mapPtr);
                 if (mValid == false) {
+                    mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(filterBufferCL, mapPtr);
                     return;
                 }
                 // For 2/3bit forceQuant, ConvolutionCommon::load keeps the blob in a separate
                 // allocation (mFilterDataPtr) instead of writing into mapPtr. Copy it now.
                 if (mResource->mNumQuantBit == 2 || mResource->mNumQuantBit == 3) {
+                    if (mFilterDataPtr == nullptr) {
+                        mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(filterBufferCL,
+                                                                                                 mapPtr);
+                        mValid = false;
+                        return;
+                    }
                     ::memcpy(mapPtr, mFilterDataPtr, cpy_size);
                 }
             } else {
+                if (mFilterDataPtr == nullptr ||
+                    (quanCommon != nullptr && static_cast<size_t>(quanCommon->weight.size()) < cpy_size)) {
+                    MNN_ERROR("set1x1WeightLowMemory: invalid fallback weight ptr/size\n");
+                    mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(filterBufferCL, mapPtr);
+                    mValid = false;
+                    return;
+                }
                 ::memcpy(mapPtr, mFilterDataPtr, cpy_size);
             }
         } else {
@@ -470,6 +682,7 @@ void ConvBufLowMemoryExecution::set1x1WeightLowMemory() {
 // set mFilter for the general kernels
 void ConvBufLowMemoryExecution::setGeneralWeightLowMemory() {
     bool preAllocGpuMem = mResource->mInputChannel != 0 && mResource->mConv2dParams->quanParameter();
+    std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon;
     if (preAllocGpuMem) {
         mResource->mNumQuantBit = mResource->mConv2dParams->quanParameter()->aMaxOrBits();
         if (mResource->mNumQuantBit == 0) {
@@ -478,7 +691,7 @@ void ConvBufLowMemoryExecution::setGeneralWeightLowMemory() {
         }
         mResource->mNumQuantBit = storageBits(mResource->mNumQuantBit);
     } else {
-        getInfoFromOpLowMemory(nullptr);
+        quanCommon = getInfoFromOpLowMemory(nullptr);
         if (mValid == false) {
             return;
         }
