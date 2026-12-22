@@ -105,6 +105,9 @@ public:
         std::map<std::string, Tensor*> inputTensors;
         /** output tensors map */
         std::map<std::string, Tensor*> outputTensor;
+        /** Default and replace Runtimes for const backends (outlive allTensors and backends) */
+        std::shared_ptr<Runtime> defaultRuntime;
+        std::shared_ptr<Runtime> constReplaceRuntime;
         /** all tensors */
         std::vector<std::shared_ptr<Tensor>> allTensors;
         /** input valid for resize*/

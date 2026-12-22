@@ -672,6 +672,8 @@ static Module* _createSubModule(std::shared_ptr<BufferStorage> bufferStorage, co
     }
     Schedule::ScheduleInfo scheduleInfo;
     scheduleInfo.externalWeightPath = runtimeConfig.externalFile;
+    scheduleInfo.defaultRuntime = sharedConst->defaultRuntime;
+    scheduleInfo.constReplaceRuntime = sharedConst->constReplaceRuntime;
     scheduleInfo.defaultBackend = sharedConst->defaultBackend;
     scheduleInfo.constReplaceBackend = sharedConst->constReplaceBackend;
     scheduleInfo.allTensors = sharedConst->allTensors;
@@ -794,6 +796,8 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
     }
     auto& rt = modRuntime.rt->getInside()->mRuntime;
     auto firstRt = rt.first.find(modRuntime.compute.type)->second;
+    sharedConst->defaultRuntime = rt.second;
+    sharedConst->constReplaceRuntime = firstRt;
     sharedConst->constReplaceBackend.reset(firstRt->onCreate(modRuntime.userConfig));
     ErrorCode code = NO_ERROR;
     std::set<int> noneedComputeIndexes;
@@ -901,8 +905,12 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
         auto constVar = Variable::create(Expr::create(tensor, true));
         auto back = TensorUtils::getDescribeOrigin(tensor)->getBackend();
         auto x =sharedConst->constReplaceBackend.get();
-        if (needReplaceBackend && TensorUtils::getDescribeOrigin(tensor)->getBackend() == sharedConst->constReplaceBackend.get()) {
+        if (needReplaceBackend && back == sharedConst->constReplaceBackend.get()) {
+            constVar->expr().first->inside()->mHoldRuntime = sharedConst->constReplaceRuntime;
             constVar->expr().first->inside()->mHoldBackend = sharedConst->constReplaceBackend;
+        } else if (back == sharedConst->defaultBackend.get()) {
+            constVar->expr().first->inside()->mHoldRuntime = sharedConst->defaultRuntime;
+            constVar->expr().first->inside()->mHoldBackend = sharedConst->defaultBackend;
         }
         initVars.insert(std::make_pair(index, constVar));
     }

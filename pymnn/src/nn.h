@@ -6,6 +6,94 @@
 #include "internal/verify_service.h"
 #endif
 
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+#include <atomic>
+#include <list>
+// Modules loaded with the same manager share its CPU arena. Keep the lock
+// alive with the executor even if Python releases the manager first.
+struct PyMNNExecutor {
+    std::shared_ptr<Executor> executor;
+    std::recursive_mutex mutex;
+    std::atomic<bool> canEvictDynamic{true};
+    // Cloned modules share static weight buffers from the root source executor's
+    // CPURuntime::mStaticAllocator; keep it alive and lock it during dealloc.
+    std::shared_ptr<PyMNNExecutor> sourceExecutor;
+};
+
+// Bound resident CPURuntime::mDynamic arenas to match the 5-worker MRTThread
+// pool ceiling while keeping the hottest models allocation-free per forward.
+struct PyMNNDynamicPoolLru {
+    static constexpr size_t kMaxResidentDynamicPools = 5;
+    std::mutex mutex;
+    std::list<std::weak_ptr<PyMNNExecutor>> lru;
+};
+
+static PyMNNDynamicPoolLru& getPyMNNDynamicPoolLru() {
+    static PyMNNDynamicPoolLru* instance = new PyMNNDynamicPoolLru();
+    return *instance;
+}
+
+static void touchPyMNNDynamicPoolLru(const std::shared_ptr<PyMNNExecutor>& state) {
+    if (!state || !state->canEvictDynamic.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::vector<std::shared_ptr<PyMNNExecutor>> toEvict;
+    {
+        auto& pool = getPyMNNDynamicPoolLru();
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        for (auto it = pool.lru.begin(); it != pool.lru.end(); ) {
+            auto sp = it->lock();
+            if (!sp || sp.get() == state.get()) {
+                it = pool.lru.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        pool.lru.push_front(state);
+        while (pool.lru.size() > PyMNNDynamicPoolLru::kMaxResidentDynamicPools) {
+            auto victim = pool.lru.back().lock();
+            pool.lru.pop_back();
+            if (victim && victim.get() != state.get()) {
+                toEvict.push_back(std::move(victim));
+            }
+        }
+    }
+    for (auto& victim : toEvict) {
+        if (!victim->canEvictDynamic.load(std::memory_order_acquire)) {
+            continue;
+        }
+        std::unique_lock<std::recursive_mutex> lock(victim->mutex, std::try_to_lock);
+        if (lock.owns_lock() && victim->executor && victim->canEvictDynamic.load(std::memory_order_acquire)) {
+            victim->executor->gc(Executor::FULL);
+        }
+    }
+}
+
+class ScopedPyMNNExecutor {
+public:
+    explicit ScopedPyMNNExecutor(const std::shared_ptr<PyMNNExecutor>& state, bool touchLruOnExit = false)
+        : mState(touchLruOnExit ? state : nullptr) {
+        if (state) {
+            mLock = std::unique_lock<std::recursive_mutex>(state->mutex);
+            mScope.reset(new ExecutorScope(state->executor));
+        }
+    }
+    ~ScopedPyMNNExecutor() {
+        mScope.reset();
+        if (mLock.owns_lock()) {
+            mLock.unlock();
+        }
+        if (mState) {
+            touchPyMNNDynamicPoolLru(mState);
+        }
+    }
+private:
+    std::shared_ptr<PyMNNExecutor> mState;
+    std::unique_lock<std::recursive_mutex> mLock;
+    std::unique_ptr<ExecutorScope> mScope;
+};
+#endif
+
 // NN Module Start
 def_class_smart_start(_Module, Module)
 def_class_getset(
@@ -41,6 +129,24 @@ def_class_without_getset(RuntimeManager)
 def_class_smart_end(RuntimeManager, Executor::RuntimeManager)
 class_basic_call_impl(RuntimeManager)
 
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+// Give each AliNNPython RuntimeManager / standalone Module its own Executor
+// (and therefore its own CPURuntime + mDynamic pool) so models created on the
+// same worker thread never share a dynamic arena when scheduled concurrently
+// across MRTThread workers.
+static std::shared_ptr<PyMNNExecutor> createIsolatedPyMNNExecutor(int numberThread) {
+    BackendConfig bnConfig;
+    auto exe = Executor::newExecutor(MNN_FORWARD_CPU, bnConfig, numberThread);
+    if (!exe) {
+        return nullptr;
+    }
+    exe->lazyEval = false;
+    auto state = std::make_shared<PyMNNExecutor>();
+    state->executor = std::move(exe);
+    return state;
+}
+#endif
+
 static PyObject* load_module(PyObject *runtime_manager, PyObject *inputs, PyObject *outputs,
                              MNNForwardType backend, MemoryMode memory_mode, PowerMode power_mode, PrecisionMode precision_mode,
                              const char* file_name, int dynamic,
@@ -63,9 +169,32 @@ static PyObject* load_module(PyObject *runtime_manager, PyObject *inputs, PyObje
 
     auto converted_file_name = convertBytesEncodeIfNeed(file_name);
     std::shared_ptr<Executor::RuntimeManager> rt_mgr(nullptr);
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    std::shared_ptr<PyMNNExecutor> module_executor;
+    const int threads = thread_num > 0 ? thread_num : getPyMNNDefaultThreadNum();
+    if (Py_TYPE(runtime_manager) == PyType_FindTLSType(&PyMNNRuntimeManagerType)) {
+        rt_mgr = *(toRuntimeManager(runtime_manager));
+        auto py_rt = reinterpret_cast<PyMNNRuntimeManager*>(runtime_manager);
+        if (py_rt->executor) {
+            module_executor = *(py_rt->executor);
+        }
+    } else {
+        module_executor = createIsolatedPyMNNExecutor(threads);
+    }
+    ScopedPyMNNExecutor _scope(module_executor);
+    if (!rt_mgr && module_executor && backend == MNN_FORWARD_CPU) {
+        // Module::load with an explicit backend otherwise resets the CPU runtime
+        // to ScheduleConfig's default thread count.
+        ScheduleConfig schedule;
+        schedule.backendConfig = &backend_config;
+        schedule.numThread = threads;
+        rt_mgr.reset(Executor::RuntimeManager::createRuntimeManager(schedule));
+    }
+#else
     if(Py_TYPE(runtime_manager) == PyType_FindTLSType(&PyMNNRuntimeManagerType)) {
         rt_mgr = *(toRuntimeManager(runtime_manager));
     }
+#endif
 
     Module* m_ptr = Module::load(toStrings(inputs), toStrings(outputs), converted_file_name.data(), rt_mgr, &config);
     if (m_ptr == nullptr) {
@@ -75,19 +204,34 @@ static PyObject* load_module(PyObject *runtime_manager, PyObject *inputs, PyObje
         Py_RETURN_NONE;
     }
 
-    return toPyObj(m_ptr);
+    PyObject* res = toPyObj(m_ptr);
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    if (res && module_executor) {
+        auto py_mod = reinterpret_cast<PyMNN_Module*>(res);
+        if (py_mod->executor) {
+            *(py_mod->executor) = module_executor;
+        }
+    }
+#endif
+    return res;
 }
 
 class_basic_init_impl(_Module)
 static PyObject* PyMNN_Module_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
     PyMNN_Module *self = (PyMNN_Module *)type->tp_alloc(type, 0);
     self->ptr = new std::shared_ptr<Module>(Module::createEmpty({}));
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    self->executor = new std::shared_ptr<PyMNNExecutor>();
+#endif
     return (PyObject*)self;
 }
 
 static PyObject* PyMNNRuntimeManager_new(PyTypeObject *type, PyObject *args, PyObject *kwds) {
     PyMNNRuntimeManager *self = (PyMNNRuntimeManager *)type->tp_alloc(type, 0);
     self->ptr = new std::shared_ptr<Executor::RuntimeManager>(nullptr);
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    self->executor = new std::shared_ptr<PyMNNExecutor>();
+#endif
     return (PyObject*)self;
 }
 
@@ -116,6 +260,9 @@ static PyObject* PyMNN_Module_forward(PyMNN_Module *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "O", &input)) {
         Py_RETURN_NONE;
     }
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    ScopedPyMNNExecutor _scope(self->executor ? *(self->executor) : nullptr, true);
+#endif
     if (isVars(input)) {
 #ifdef PYMNN_INTERNAL_SERVING
         int status = 0;
@@ -185,6 +332,9 @@ static PyObject* PyMNN_Module_onForward(PyMNN_Module *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "O", &inputs)) {
         Py_RETURN_NONE;
     }
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    ScopedPyMNNExecutor _scope(self->executor ? *(self->executor) : nullptr, true);
+#endif
 #ifdef PYMNN_INTERNAL_SERVING
     int status = 0;
     Timer timer;
@@ -229,6 +379,9 @@ static PyObject* PyMNN_Module_load_parameters(PyMNN_Module *self, PyObject *args
     return toPyObj((*(self->ptr))->loadParameters(toVars(parameters)));
 }
 static PyObject* PyMNN_Module_clear_cache(PyMNN_Module *self, PyObject *args) {
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    ScopedPyMNNExecutor _scope(self->executor ? *(self->executor) : nullptr);
+#endif
     (*(self->ptr))->clearCache();
     Py_RETURN_NONE;
 }
@@ -251,7 +404,36 @@ static PyObject* PyMNN_Module__add_parameter(PyMNN_Module *self, PyObject *args)
     return toPyObj((*(self->ptr))->addParameter(toVar(parameter)));
 }
 static PyObject* PyMNN_Module_clone(PyMNN_Module *self, PyObject *args) {
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    // Cloned modules are intended for concurrent multi-thread inference, so
+    // bind a fresh Executor so NetModule::clone creates an isolated CPURuntime.
+    auto src = self->executor ? *(self->executor) : nullptr;
+    auto root = (src && src->sourceExecutor) ? src->sourceExecutor : src;
+    // Lock root before src to match def_class_smart_dealloc lock order.
+    std::unique_lock<std::recursive_mutex> rootLock;
+    if (root && root.get() != src.get()) {
+        rootLock = std::unique_lock<std::recursive_mutex>(root->mutex);
+    }
+    ScopedPyMNNExecutor sourceScope(src);
+    auto clone_exe = createIsolatedPyMNNExecutor(getPyMNNDefaultThreadNum());
+    if (clone_exe && root) {
+        clone_exe->sourceExecutor = root;
+        if (!src->canEvictDynamic.load(std::memory_order_acquire)) {
+            clone_exe->canEvictDynamic.store(false, std::memory_order_release);
+        }
+    }
+    ScopedPyMNNExecutor _scope(clone_exe);
+    PyObject* res = toPyObj((*(self->ptr))->clone((*(self->ptr)).get()));
+    if (res && clone_exe) {
+        auto py_mod = reinterpret_cast<PyMNN_Module*>(res);
+        if (py_mod->executor) {
+            *(py_mod->executor) = clone_exe;
+        }
+    }
+    return res;
+#else
     return toPyObj((*(self->ptr))->clone((*(self->ptr)).get()));
+#endif
 }
 // NN methods
 static PyObject* PyMNNNN_load_module(PyObject *self, PyObject *args) {
@@ -261,12 +443,25 @@ static PyObject* PyMNNNN_load_module(PyObject *self, PyObject *args) {
         printf("PyArg_ParseTuple Error\n");
         return NULL;
     }
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    auto module_executor = createIsolatedPyMNNExecutor(getPyMNNDefaultThreadNum());
+    ScopedPyMNNExecutor _scope(module_executor);
+#endif
 #ifdef PYMNN_TRAIN_API
     auto m = NN::extract(toVars(inputs), toVars(outputs), fortrain);
 #else
     auto m = Module::extract(toVars(inputs), toVars(outputs), fortrain);
 #endif
-    return toPyObj(m);
+    PyObject* res = toPyObj(m);
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    if (res && module_executor) {
+        auto py_mod = reinterpret_cast<PyMNN_Module*>(res);
+        if (py_mod->executor) {
+            *(py_mod->executor) = module_executor;
+        }
+    }
+#endif
+    return res;
 }
 static PyObject* PyMNNNN_load_module_from_file(PyObject *self, PyObject *args) {
 #ifdef PYMNN_INTERNAL_SERVING
@@ -307,8 +502,12 @@ static PyObject* PyMNNRuntimeManager_set_cache(PyMNNRuntimeManager *self, PyObje
         return NULL;
     }
     Py_BEGIN_ALLOW_THREADS
-    std::string cachePath = path;
-    (*(self->ptr))->setCache(cachePath);
+    {
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+        ScopedPyMNNExecutor scope(self->executor ? *(self->executor) : nullptr);
+#endif
+        (*(self->ptr))->setCache(path);
+    }
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
@@ -320,12 +519,19 @@ static PyObject* PyMNNRuntimeManager_set_external(PyMNNRuntimeManager *self, PyO
         return NULL;
     }
     Py_BEGIN_ALLOW_THREADS
-    std::string externalPath = path;
-    (*(self->ptr))->setExternalFile(externalPath);
+    {
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+        ScopedPyMNNExecutor scope(self->executor ? *(self->executor) : nullptr);
+#endif
+        (*(self->ptr))->setExternalFile(path);
+    }
     Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
 static PyObject* PyMNNRuntimeManager_update_cache(PyMNNRuntimeManager *self, PyObject *args) {
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    ScopedPyMNNExecutor scope(self->executor ? *(self->executor) : nullptr);
+#endif
     (*(self->ptr))->updateCache();
     Py_RETURN_NONE;
 }
@@ -340,10 +546,20 @@ static PyObject* PyMNNRuntimeManager_set_mode(PyMNNRuntimeManager *self, PyObjec
 
     auto mode = (MNN::Interpreter::SessionMode)session_val;
 
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    auto state = self->executor ? *(self->executor) : nullptr;
+    ScopedPyMNNExecutor scope(state);
+    if (state && mode == MNN::Interpreter::Session_Output_Inside) {
+        state->canEvictDynamic.store(false, std::memory_order_release);
+    }
+#endif
     (*(self->ptr))->setMode(mode);
     Py_RETURN_NONE;
 }
 static PyObject* PyMNNRuntimeManager_set_hint(PyMNNRuntimeManager *self, PyObject *args) {
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    ScopedPyMNNExecutor _scope(self->executor ? *(self->executor) : nullptr);
+#endif
     int type_val = 0;
     PyObject* num_val = nullptr;
     if (!PyArg_ParseTuple(args, "iO", &type_val, &num_val)) {
@@ -410,6 +626,10 @@ static PyObject* PyMNNNN_create_runtime_manager(PyObject *self, PyObject *args) 
         }
         configs.push_back(config[i]);
     }
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    auto rt_executor = createIsolatedPyMNNExecutor(configs.empty() ? 1 : configs[0].numThread);
+    ScopedPyMNNExecutor _scope(rt_executor);
+#endif
     Executor::RuntimeManager* m_ptr;
     if(configs.size() == 1) {
         m_ptr = Executor::RuntimeManager::createRuntimeManager(configs[0]);
@@ -424,6 +644,14 @@ static PyObject* PyMNNNN_create_runtime_manager(PyObject *self, PyObject *args) 
     }
 
     auto res = toPyObj(m_ptr);
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    if (res && rt_executor) {
+        auto py_rt = reinterpret_cast<PyMNNRuntimeManager*>(res);
+        if (py_rt->executor) {
+            *(py_rt->executor) = rt_executor;
+        }
+    }
+#endif
     return res;
 }
 
@@ -441,7 +669,7 @@ static PyObject* PyMNNNN_load_module_from_file_with_token(PyObject *self, PyObje
     char *token = NULL;
     char *scene = NULL;
     char *app_key = NULL;
-    int thread_num = 1;
+    int thread_num = 0;
     if (!PyArg_ParseTuple(args, "OOssss|iiiOOOOi", &inputs, &outputs, &file_name, &token, &scene, &app_key, &dynamic,
                           &shape_mutable, &rearrange, &backend, &memory_mode, &power_mode, &precision_mode,
                           &thread_num)) {

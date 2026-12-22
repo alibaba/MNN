@@ -866,14 +866,29 @@ std::vector<Express::VARP> StaticModule::onForward(const std::vector<Express::VA
         } else if (nullptr != mOutputHostTensors[i] && mOutputHostTensors[i].use_count() == 1) {
             mOutputHostTensors[i].reset();
         }
+        auto& runtime = mSession->getRuntime();
         auto backend = TensorUtils::getDescribeOrigin(tensor)->getBackend();
         if (backend == pipelineInfo.first.cache.first.get()) {
+            auto iter = runtime.first.find(pipelineInfo.first.info.type);
+            if (iter != runtime.first.end()) {
+                inside->mHoldRuntime = iter->second;
+            }
             inside->mHoldBackend = pipelineInfo.first.cache.first;
         } else if (backend == pipelineInfo.first.cache.second.get()) {
+            inside->mHoldRuntime = runtime.second;
             inside->mHoldBackend = pipelineInfo.first.cache.second;
         } else if (backend == mResource->mSharedConst->defaultBackend.get()) {
+            inside->mHoldRuntime = mResource->mSharedConst->defaultRuntime ? mResource->mSharedConst->defaultRuntime : runtime.second;
             inside->mHoldBackend = mResource->mSharedConst->defaultBackend;
         } else if (backend == mResource->mSharedConst->constReplaceBackend.get()) {
+            if (mResource->mSharedConst->constReplaceRuntime) {
+                inside->mHoldRuntime = mResource->mSharedConst->constReplaceRuntime;
+            } else {
+                auto iter = runtime.first.find(mResource->mSharedConst->constReplaceBackend->type());
+                if (iter != runtime.first.end()) {
+                    inside->mHoldRuntime = iter->second;
+                }
+            }
             inside->mHoldBackend = mResource->mSharedConst->constReplaceBackend;
         }
     }

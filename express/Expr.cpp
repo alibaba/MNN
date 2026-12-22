@@ -97,10 +97,16 @@ bool VARP::fix(VARP::InputType type) const {
     auto tensor = Tensor::clone(inputTensor);
     VARP newVARP = Express::Variable::create(Express::Expr::create(tensor, true));
     newVARP->expr().first->mType = type;
+    auto& runtime = inside->mCache->getSession()->getRuntime();
     auto& pipelineInfo = inside->mCache->getSession()->getPipelineInfo(0);
     if (TensorUtils::getDescribeOrigin(tensor)->getBackend() == pipelineInfo.first.cache.first.get()) {
+        auto iter = runtime.first.find(pipelineInfo.first.info.type);
+        if (iter != runtime.first.end()) {
+            newVARP->expr().first->inside()->mHoldRuntime = iter->second;
+        }
         newVARP->expr().first->inside()->mHoldBackend = pipelineInfo.first.cache.first;
     } else if (TensorUtils::getDescribeOrigin(tensor)->getBackend() == pipelineInfo.first.cache.second.get()) {
+        newVARP->expr().first->inside()->mHoldRuntime = runtime.second;
         newVARP->expr().first->inside()->mHoldBackend = pipelineInfo.first.cache.second;
     }
     Variable::replace(VARP(mContent), newVARP);

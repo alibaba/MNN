@@ -1019,7 +1019,10 @@ static PyObject* PyMNNExpr_set_thread_number(PyObject *self, PyObject *args) {
     if (numberThread > 8) {
         numberThread = 8;
     }
-    auto exe = Executor::getGlobalExecutor();
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    setPyMNNDefaultThreadNum(numberThread);
+#endif
+    auto exe = ExecutorScope::Current();
     BackendConfig config;
     exe->setGlobalExecutorConfig(MNN_FORWARD_CPU, config, numberThread);
     Py_RETURN_NONE;
@@ -1106,6 +1109,11 @@ static PyObject* PyMNNExpr_set_global_executor_config(PyObject *self, PyObject *
         Py_RETURN_NONE;
     }
 
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    if (numberThread > 0) {
+        setPyMNNDefaultThreadNum(numberThread);
+    }
+#endif
     auto exe = ExecutorScope::Current();
     BackendConfig config;
     config.precision = (BackendConfig::PrecisionMode)precisionType;
