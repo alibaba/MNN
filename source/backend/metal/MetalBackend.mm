@@ -529,6 +529,13 @@ bool MetalBackend::onClearBuffer() {
         mRuntime->mStaticAllocator->sync();
         mRuntime->mStaticAllocator = mRuntime->mStaticAllocatorRaw;
         mRuntime->mStaticAllocatorRaw = nullptr;
+        // The weight-mmap pool is sealed from here on: STATIC buffers acquired
+        // later come from the raw allocator and are not backed by the cache
+        // files, so executions created later (e.g. cloned FusedProj LN or resize
+        // re-creations) must load their weights instead of trusting the cache.
+        if (mRuntime->hint().useCachedMmap > 1) {
+            const_cast<RuntimeHint&>(mRuntime->hint()).useCachedMmap = 1;
+        }
     }
     return true;
 }
@@ -2151,13 +2158,15 @@ Backend* MetalRuntime::onCreate(const BackendConfig* config, Backend* origin) co
         std::string posfix = "metal.weight";
         auto syncPath = prefix + "sync." + posfix;
         bool autoRemove = true;
+        bool syncValid = false;
         if (hint().useCachedMmap) {
             autoRemove = false;
             std::string fileName = MNNFilePathConcat(hint().weightMemoryPath, syncPath);
-            const_cast<RuntimeHint&>(hint()).useCachedMmap += MNNFileExist(fileName.c_str());
+            syncValid = MNNFileExist(fileName.c_str());
+            const_cast<RuntimeHint&>(hint()).useCachedMmap += syncValid;
         }
         auto ctx = (__bridge MNNMetalContext *)mContext;
-        auto mmap = BufferAllocator::Allocator::createMmap(hint().weightMemoryPath.c_str(), prefix.c_str(), posfix.c_str(), autoRemove);
+        auto mmap = BufferAllocator::Allocator::createMmap(hint().weightMemoryPath.c_str(), prefix.c_str(), posfix.c_str(), autoRemove, syncValid);
         std::shared_ptr<BufferAllocator::Allocator> mmapMem(new MetalWrapAllocator(mmap, [ctx device]));
         mStaticAllocator.reset(new EagerBufferAllocator(mmapMem, 64, 1024 * 1024 * 1024));
         mStaticAllocatorMMap = mStaticAllocator;

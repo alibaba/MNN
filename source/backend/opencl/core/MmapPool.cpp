@@ -7,6 +7,10 @@
 //
 
 #include "backend/opencl/core/MmapPool.hpp"
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 namespace MNN {
 namespace OpenCL {
 // only support static memory
@@ -52,6 +56,37 @@ std::string OpenCLMmapAllocator::onAlloc(size_t size) {
     mAllocTimes++;
     return fileName;
 }
+char* OpenCLMmapAllocator::dataPtr(const std::string& fileName, size_t offset, size_t size) {
+    auto iter = mCache.find(fileName);
+    if (iter == mCache.end()) {
+        return nullptr;
+    }
+    const size_t total = std::get<1>(iter->second);
+    if (offset > total || size > total - offset) {
+        return nullptr;
+    }
+    return std::get<2>(iter->second) + offset;
+}
+void OpenCLMmapAllocator::dropPages(const std::string& fileName, size_t offset, size_t size) {
+#if !defined(_WIN32) && defined(MADV_DONTNEED)
+    auto iter = mCache.find(fileName);
+    static const size_t pageSize = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    if (iter == mCache.end() || pageSize == 0 || size < pageSize) {
+        return;
+    }
+    auto ptr = std::get<2>(iter->second);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(ptr + offset);
+    const uintptr_t start = (base + pageSize - 1) & ~(pageSize - 1);
+    const uintptr_t end = (base + size) & ~(pageSize - 1);
+    if (end > start) {
+        ::madvise(reinterpret_cast<void*>(start), end - start, MADV_DONTNEED);
+    }
+#else
+    (void)fileName;
+    (void)offset;
+    (void)size;
+#endif
+}
 void OpenCLMmapAllocator::read(const std::string &fileName, size_t offset, size_t size, void* buffer){
     auto iter = mCache.find(fileName);
     if (iter == mCache.end()) {
@@ -61,6 +96,7 @@ void OpenCLMmapAllocator::read(const std::string &fileName, size_t offset, size_
     }
     auto ptr = std::get<2>(iter->second);
     ::memcpy(buffer, ptr + offset, size);
+    dropPages(fileName, offset, size);
 }
 void OpenCLMmapAllocator::write(const std::string &fileName, size_t offset, size_t size, void* buffer){
     auto iter = mCache.find(fileName);
@@ -86,11 +122,13 @@ void OpenCLMmapAllocator::sync() {
             auto code = MNNSetFileSize(file, sizeof(size_t));
             if (NO_ERROR != code) {
                 MNN_ERROR("Set File size %lu error= %d\n", sizeof(size_t), code);
+                MNNCloseFile(file);
                 return;
             }
             std::vector<size_t> buffer = {size};
             MNNWriteFile(file, buffer.data(), sizeof(size_t));
         }
+        MNNCloseFile(file);
     }
 }
 
@@ -124,9 +162,18 @@ std::shared_ptr<cl::Buffer> MmapPool::allocBuffer(size_t size, bool separate) {
     mTotalSize += size;
     node->fileName = fileName;
     node->size = size;
-    node->buffer.reset(new cl::Buffer(mContext, mFlag, size, NULL, &ret));
     node->offset = mFileInfo[fileName];
     mFileInfo[fileName] += size;
+    char* srcPtr = (mUseCachedMmap > 1) ? mOrigin->dataPtr(fileName, node->offset, size) : nullptr;
+    if (srcPtr != nullptr) {
+        node->buffer.reset(new cl::Buffer(mContext, mFlag | CL_MEM_COPY_HOST_PTR, size, srcPtr, &ret));
+        if (nullptr != node->buffer.get() && ret == CL_SUCCESS) {
+            mOrigin->dropPages(fileName, node->offset, size);
+            mAllBuffer.insert(std::make_pair(node->buffer.get(), node));
+            return node->buffer;
+        }
+    }
+    node->buffer.reset(new cl::Buffer(mContext, mFlag, size, NULL, &ret));
     if (nullptr == node->buffer.get() || ret != CL_SUCCESS) {
         MNN_ERROR("Alloc Buffer %lu error, code:%d \n", size, ret);
         return nullptr;
@@ -270,7 +317,7 @@ void MmapPool::sync() {
     if(mUseCachedMmap == 1){
         for(auto iter : mAllBuffer){
             auto node = iter.second;
-            auto CLptr = mCommand.enqueueMapBuffer(*node->buffer.get(), CL_TRUE, CL_MAP_WRITE, 0, node->size);
+            auto CLptr = mCommand.enqueueMapBuffer(*node->buffer.get(), CL_TRUE, CL_MAP_READ, 0, node->size);
             if(CLptr == nullptr){
                 MNN_ERROR("map buffer %d error\n", node->size);
                 continue;
@@ -283,7 +330,11 @@ void MmapPool::sync() {
             size_t row_pitch, slice_pitch;
             size_t w = node->w;
             size_t h = node->h;
-            auto CLptr = mCommand.enqueueMapImage(*node->image.get(), CL_TRUE, CL_MAP_WRITE, {0, 0, 0}, {w, h, 1}, &row_pitch, &slice_pitch);
+            auto CLptr = mCommand.enqueueMapImage(*node->image.get(), CL_TRUE, CL_MAP_READ, {0, 0, 0}, {w, h, 1}, &row_pitch, &slice_pitch);
+            if (CLptr == nullptr) {
+                MNN_ERROR("map image %zu error\n", node->size);
+                continue;
+            }
             mOrigin->write(node->fileName, node->offset, node->size, CLptr);
             mCommand.enqueueUnmapMemObject(*node->image.get(), CLptr);
         }

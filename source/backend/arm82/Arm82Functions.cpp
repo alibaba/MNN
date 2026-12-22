@@ -3811,7 +3811,11 @@ bool Arm82Functions::init() {
     }
 
     FUNC_PTR_ASSIGN(gInstance->MNNFp32ToLowp, MNNQuantizeFP16);
+#if defined(MNN_USE_NEON) && defined(__aarch64__)
+    FUNC_PTR_ASSIGN(gInstance->MNNLowpToFp32, MNNFp16ToFp32);
+#else
     FUNC_PTR_ASSIGN(gInstance->MNNLowpToFp32, MNNDequantizeFP16);
+#endif
     gInstance->bytes = 2;
 
     // Packed

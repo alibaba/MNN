@@ -203,6 +203,7 @@ void MNNAxByClampBroadcastUnit(float* C, const float* A, const float* B, size_t 
 // dim: 4-element, sizeDW, sizeDH, strideSW, strideDH
 void MNNTranspose32Bit(int32_t* dstO, const int32_t* srcO, int32_t* dim); // not C4
 void MNNTranspose16Bit(int16_t* dstO, const int16_t* srcO, int32_t* dim); // not C4
+void MNNFp16ToFp32(const int16_t* src, float* dst, size_t size);
 
 void MNNVectorTop1Float(float* input, float* maxValue, int32_t* maxIndex, size_t inputCountUnit);
 void MNNVectorTop1Int32(int32_t* input, int32_t* maxValue, int32_t* maxIndex, size_t inputCountUnit);
@@ -612,6 +613,8 @@ struct CoreFunctions {
 
     MatmulRelatedFunctions int8MatmulRelatedFunctions;
     MatmulRelatedFunctions arm82MatmulRelatedFunctions;
+    void (*MNNAes128CtrXor)(uint8_t* data, size_t size, const uint8_t* roundKeys, uint64_t offset,
+                            uint64_t domain) = nullptr;
     bool kvUpdateConcurrent = false;
     uint32_t isaMask = 0; // ARM dispatch features enabled by this build and runtime.
     const CPUExtension* extension = nullptr;

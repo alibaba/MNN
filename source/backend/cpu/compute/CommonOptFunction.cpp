@@ -28,6 +28,9 @@
 #define FLOAT float
 using Vec = MNN::Math::Vec<float, 4>;
 #include "../GridSampler.hpp"
+#if !(defined(MNN_USE_NEON) && defined(__aarch64__))
+#include "half.hpp"
+#endif
 #ifdef MNN_LOW_MEMORY
 #ifdef __aarch64__
 #include "backend/cpu/arm/arm64/low_memory/MNNDynamicQuantFunctions.hpp"
@@ -5222,6 +5225,19 @@ static void MNNRoPECompute(void* dst, const void* src, const void* cosEven, cons
 }
 #endif
 
+#if !(defined(MNN_USE_NEON) && defined(__aarch64__))
+void MNNFp16ToFp32(const int16_t* srcint, float* dst, size_t size) {
+    auto src = reinterpret_cast<const half_float::half*>(srcint);
+    for (size_t i = 0; i < size; ++i) {
+        dst[i] = float(src[i]);
+    }
+}
+#endif
+
+#if defined(MNN_USE_NEON) && defined(__aarch64__)
+extern decltype(MNN::CoreFunctions::MNNAes128CtrXor) MNNGetAes128CtrArm64();
+#endif
+
 namespace MNN {
 
 static CoreFunctions* gCoreFunction = nullptr;
@@ -5509,6 +5525,11 @@ void MNNCoreFunctionInit() {
     gCoreFunction->MNNReorderWeightInt4 = MNNReorderWeightInt4;
     gCoreFunction->MNNSumWeightInt8 = MNNSumWeightInt8;
 #ifdef __aarch64__
+#ifdef MNN_USE_NEON
+    if (gCPUInfo.aes) {
+        gCoreFunction->MNNAes128CtrXor = MNNGetAes128CtrArm64();
+    }
+#endif
     if (gCoreFunction->supportSDot) {
         gCoreFunction->MNNReorderWeightInt4 = MNNReorderWeightInt4Arm82;
         gCoreFunction->MNNSumWeightInt8 = MNNSumWeightInt8Arm82;
