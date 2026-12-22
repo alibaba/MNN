@@ -487,7 +487,7 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
   { "conv_2d_c16_subgroup_buf", "81f9027f323b6890d08d49dab10a15e4" },
   { "conv_2d_c1_subgroup_buf", "04a28a410c79fa6917827d16e189f322" },
   { "conv_2d_int", "b8572aab896fe18b701d8ae1c0cc6ff8" },
-  { "conv_2d_int_buf", "07508b89eac7049163d7589a2ecc45c9" },
+  { "conv_2d_int_buf", "19d9742a97c4442f5054ffc222f69805" },
   { "copy_buffer_to_image2d", "a72ed287711f9bb78a2cfa9726a1fa92" },
   { "deconv_2d", "287f563ddb48cfa1f282f50ce1bb34c2" },
   { "depthwise_conv2d", "a23dd590e0bdcdd60987e8bab5ed529f" },
