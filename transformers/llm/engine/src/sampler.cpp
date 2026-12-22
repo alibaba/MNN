@@ -21,20 +21,113 @@
 namespace MNN {
 namespace Transformer {
 
+static inline bool greaterFiniteFirst(float a, float b) {
+    const bool aNan = std::isnan(a);
+    const bool bNan = std::isnan(b);
+    if (aNan != bNan) {
+        return !aNan;
+    }
+    if (aNan) {
+        return false;
+    }
+    return a > b;
+}
+
+static inline bool lessFiniteFirst(float a, float b) {
+    const bool aNan = std::isnan(a);
+    const bool bNan = std::isnan(b);
+    if (aNan != bNan) {
+        return !aNan;
+    }
+    if (aNan) {
+        return false;
+    }
+    return a < b;
+}
+
 // SamplerState methods
 void SamplerState::ensureProbs(float temperature) {
-    if (!probs.empty()) return;
+    if (!probs.empty() || logits.empty()) {
+        return;
+    }
+    const size_t n = logits.size();
+    probs.assign(n, 0.0f);
+
+    bool hasFinite = false;
+    bool hasPosInf = false;
+    float maxLogit = -std::numeric_limits<float>::infinity();
+    size_t bestIdx = 0;
+    for (size_t i = 0; i < n; ++i) {
+        float v = logits[i];
+        if (std::isnan(v)) {
+            continue;
+        }
+        if (std::isinf(v)) {
+            if (v > 0.0f && !hasPosInf) {
+                hasPosInf = true;
+                bestIdx = i;
+            }
+            continue;
+        }
+        if (!hasFinite || v > maxLogit) {
+            maxLogit = v;
+            if (!hasPosInf) {
+                bestIdx = i;
+            }
+            hasFinite = true;
+        }
+    }
+
+    // Degenerate temperature (<= 0 or NaN): fall back to one-hot on best token
+    // to avoid 1/0 = +Inf producing 0 * Inf = NaN.
+    if (!(temperature > 0.0f)) {
+        probs[bestIdx] = 1.0f;
+        return;
+    }
+    if (std::isinf(temperature) || (!hasFinite && !hasPosInf)) {
+        const float uniform = 1.0f / static_cast<float>(n);
+        probs.assign(n, uniform);
+        return;
+    }
+    if (hasPosInf) {
+        size_t posInfCount = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::isinf(logits[i]) && logits[i] > 0.0f) {
+                probs[i] = 1.0f;
+                ++posInfCount;
+            }
+        }
+        const float invCount = 1.0f / static_cast<float>(posInfCount);
+        for (auto& p : probs) {
+            p *= invCount;
+        }
+        return;
+    }
+
     float invTemp = 1.0f / temperature;
-    // find max for numerical stability
-    float maxLogit = *std::max_element(logits.begin(), logits.end());
-    probs.resize(logits.size());
     float sum = 0.0f;
-    for (size_t i = 0; i < logits.size(); ++i) {
-        probs[i] = std::exp((logits[i] - maxLogit) * invTemp);
-        sum += probs[i];
+    for (size_t i = 0; i < n; ++i) {
+        float v = logits[i];
+        if (std::isnan(v) || (std::isinf(v) && v < 0.0f)) {
+            probs[i] = 0.0f;
+            continue;
+        }
+        float p = std::exp((v - maxLogit) * invTemp);
+        if (!std::isfinite(p) || p < 0.0f) {
+            p = 0.0f;
+        }
+        probs[i] = p;
+        sum += p;
+    }
+    if (!(sum > 0.0f) || !std::isfinite(sum)) {
+        const float uniform = 1.0f / static_cast<float>(n);
+        probs.assign(n, uniform);
+        return;
     }
     float invSum = 1.0f / sum;
-    for (auto& p : probs) p *= invSum;
+    for (auto& p : probs) {
+        p *= invSum;
+    }
 }
 
 void SamplerState::invalidateProbs() {
@@ -659,13 +752,15 @@ void Sampler::stepPenalty(SamplerState& state) {
 void Sampler::stepTopK(SamplerState& state) {
     int K = mConfig.topK;
     int size = (int)state.logits.size();
-    if (K >= size) return;
+    if (K <= 0 || K >= size) {
+        return;
+    }
 
     // Use nth_element for O(n) average
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     std::nth_element(idx.begin(), idx.begin() + K, idx.end(),
-        [&](int a, int b) { return state.logits[a] > state.logits[b]; });
+        [&](int a, int b) { return greaterFiniteFirst(state.logits[a], state.logits[b]); });
 
     std::vector<int> newIndices(K);
     std::vector<float> newLogits(K);
@@ -683,12 +778,15 @@ void Sampler::stepTopP(SamplerState& state) {
     float p = mConfig.topP;
     state.ensureProbs(mConfig.temperature);
     int size = (int)state.probs.size();
+    if (size == 0) {
+        return;
+    }
 
     // sort by prob descending
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     std::sort(idx.begin(), idx.end(),
-        [&](int a, int b) { return state.probs[a] > state.probs[b]; });
+        [&](int a, int b) { return greaterFiniteFirst(state.probs[a], state.probs[b]); });
 
     std::vector<int> newIndices;
     std::vector<float> newLogits;
@@ -710,12 +808,15 @@ void Sampler::stepMinP(SamplerState& state) {
     float p = mConfig.minP;
     state.ensureProbs(mConfig.temperature);
     int size = (int)state.probs.size();
+    if (size == 0) {
+        return;
+    }
 
     // sort by prob descending
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     std::sort(idx.begin(), idx.end(),
-        [&](int a, int b) { return state.probs[a] > state.probs[b]; });
+        [&](int a, int b) { return greaterFiniteFirst(state.probs[a], state.probs[b]); });
 
     std::vector<int> newIndices;
     std::vector<float> newLogits;
@@ -745,7 +846,7 @@ void Sampler::stepTfs(SamplerState& state) {
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     std::sort(idx.begin(), idx.end(),
-        [&](int a, int b) { return state.probs[a] > state.probs[b]; });
+        [&](int a, int b) { return greaterFiniteFirst(state.probs[a], state.probs[b]); });
 
     // second derivatives
     std::vector<float> derivatives(size - 2);
@@ -786,8 +887,15 @@ void Sampler::stepTfs(SamplerState& state) {
 
 void Sampler::stepTypical(SamplerState& state) {
     float p = mConfig.typical;
+    // p >= 1 means no trimming.
+    if (p >= 1.0f) {
+        return;
+    }
     state.ensureProbs(mConfig.temperature);
     int size = (int)state.probs.size();
+    if (size <= 1) {
+        return;
+    }
 
     // entropy
     float entropy = 0.0f;
@@ -800,13 +908,18 @@ void Sampler::stepTypical(SamplerState& state) {
     // distance from entropy for each token
     std::vector<float> distances(size);
     for (int i = 0; i < size; ++i) {
-        distances[i] = std::fabs(entropy + std::log(state.probs[i]));
+        float prob = state.probs[i];
+        if (prob > 0.0f) {
+            distances[i] = std::fabs(entropy + std::log(prob));
+        } else {
+            distances[i] = std::numeric_limits<float>::infinity();
+        }
     }
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     // sort by distance ascending (closest to entropy first)
     std::sort(idx.begin(), idx.end(), [&](int a, int b) {
-        return distances[a] < distances[b];
+        return lessFiniteFirst(distances[a], distances[b]);
     });
 
     std::vector<int> newIndices;
@@ -867,12 +980,16 @@ void Sampler::stepBannedTokens(SamplerState& state) {
 }
 
 void Sampler::stepSelect(SamplerState& state) {
+    if (state.logits.empty()) {
+        state.selected_token = -1;
+        return;
+    }
     if (mConfig.select_type == "greedy") {
         // argmax
         int bestIdx = 0;
         float bestScore = state.logits[0];
         for (int i = 1; i < (int)state.logits.size(); ++i) {
-            if (state.logits[i] > bestScore) {
+            if (greaterFiniteFirst(state.logits[i], bestScore)) {
                 bestScore = state.logits[i];
                 bestIdx = i;
             }
