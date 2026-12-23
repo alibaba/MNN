@@ -15,7 +15,6 @@ import kotlin.concurrent.Volatile
 import android.util.Pair
 import com.alibaba.mnnllm.android.utils.MmapUtils
 import android.content.Context
-import android.app.ActivityManager
 import com.alibaba.mnnllm.android.modelsettings.Jinja
 import com.alibaba.mnnllm.android.modelsettings.JinjaContext
 import com.alibaba.mnnllm.android.modelsettings.ModelConfig.Companion.loadConfig
@@ -81,7 +80,7 @@ class LlmSession (
             val llmConfig = (if (useCustomConfig) ModelConfig.loadMergedConfig(configPath, getExtraConfigFile(modelId))
             else ModelConfig.loadDefaultConfig(configPath)) ?: error("Failed to load model config: $configPath")
             val cacheDir = if (llmConfig.useMmap == true) MmapUtils.getMmapDir(modelId).also { File(it).mkdirs() } else ""
-            val configMap = hashMapOf<String, Any>("is_r1" to ModelTypeUtils.isR1Model(modelId), "mmap_dir" to cacheDir, "keep_history" to keepHistory)
+            val configMap = hashMapOf<String, Any>("mmap_dir" to cacheDir, "keep_history" to keepHistory)
             contextSummary?.takeIf { it.isNotEmpty() }?.let { configMap["context_summary"] = it }
             if (backendType != null) llmConfig.backendType = backendType
             if (llmConfig.backendType.equals("hexagon", ignoreCase = true)) {
@@ -98,36 +97,14 @@ class LlmSession (
 
     fun isModelLoaded(): Boolean = lifecycle.isLoaded
     
-    /**
-     * Check and merge split files for the current model
-     */
     private fun checkAndMergeSplitFiles() {
         try {
-            val configFile = File(configPath)
-            val modelDir = configFile.parentFile
-            
-            if (modelDir != null && modelDir.exists()) {
-                Log.d(TAG, "Checking for split files in model directory: ${modelDir.absolutePath}")
-                
-                if (FileSplitter.needsMerging(modelDir)) {
-                    Log.d(TAG, "Found split files that need merging in ${modelDir.absolutePath}")
-                    val success = FileSplitter.mergeAllSplitFiles(modelDir)
-                    if (success) {
-                        Log.d(TAG, "Successfully merged split files for model: $modelId")
-                    } else {
-                        Log.w(TAG, "Failed to merge some split files for model: $modelId")
-                    }
-                } else {
-                    Log.d(TAG, "No split files found for model: $modelId")
-                }
-            } else {
-                Log.w(TAG, "Model directory not found: ${modelDir?.absolutePath}")
+            val modelDir = File(configPath).parentFile ?: return
+            if (modelDir.exists() && FileSplitter.needsMerging(modelDir)) {
+                if (!FileSplitter.mergeAllSplitFiles(modelDir)) Log.w(TAG, "Failed to merge some split files for model: $modelId")
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Error checking/merging split files for model: $modelId", e)
-        }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { Log.e(TAG, "Error checking/merging split files for model: $modelId", e) }
     }
 
     fun getConfig(): ModelConfig? {
@@ -278,8 +255,6 @@ class LlmSession (
 
     private external fun updateSystemPromptNative(llmPtr: Long, systemPrompt: String)
 
-    private external fun updateAssistantPromptNative(llmPtr: Long, assistantPrompt: String)
-
     private external fun updateConfigNative(llmPtr: Long, configJson: String)
 
     private external fun prepareContextNative(llmPtr: Long, prompt: String): IntArray?
@@ -356,26 +331,6 @@ class LlmSession (
 
     fun dumpConfig(): String {
         return withNative("{}") { dumpConfigNative(it) }
-    }
-
-    // Helper function to get current memory usage in MB
-    private fun getCurrentMemoryUsageMB(context: Context): Long {
-        val runtime = Runtime.getRuntime()
-        val usedMemoryBytes = runtime.totalMemory() - runtime.freeMemory()
-        return usedMemoryBytes / (1024 * 1024) // Convert to MB
-    }
-    
-    // Helper function to get total memory info
-    private fun getMemoryInfo(context: Context): Pair<Long, Long> {
-        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val memoryInfo = ActivityManager.MemoryInfo()
-        activityManager.getMemoryInfo(memoryInfo)
-        
-        val runtime = Runtime.getRuntime()
-        val usedMemoryMB = (runtime.totalMemory() - runtime.freeMemory()) / (1024 * 1024)
-        val availMemoryMB = memoryInfo.availMem / (1024 * 1024)
-        
-        return Pair(usedMemoryMB, availMemoryMB)
     }
 
     // Official benchmark functionality following llm_bench.cpp approach

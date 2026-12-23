@@ -102,7 +102,8 @@ object CrashUtil : Thread.UncaughtExceptionHandler {
             "${ctx.packageName}.fileprovider",
             latest
         )
-        ClipboardUtils.copyToClipboard(ctx, latest.readText())
+        val text = latest.readText()
+        ClipboardUtils.copyToClipboard(ctx, if (text.length > 65536) text.takeLast(65536) else text)
         UiUtils.showToast(ctx, "Crash report copied to clipboard")
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"

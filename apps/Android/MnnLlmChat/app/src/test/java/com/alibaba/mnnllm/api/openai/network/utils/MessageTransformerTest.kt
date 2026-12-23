@@ -11,8 +11,7 @@ class MessageTransformerTest {
             "",
             buildApiSystemPrompt(
                 sessionPrompt = "You are a helpful assistant.",
-                rawSystemPrompt = "",
-                isR1Model = false
+                rawSystemPrompt = ""
             )
         )
     }
@@ -23,8 +22,7 @@ class MessageTransformerTest {
             "Reply in JSON only.",
             buildApiSystemPrompt(
                 sessionPrompt = "You are a helpful assistant.",
-                rawSystemPrompt = "Reply in JSON only.",
-                isR1Model = false
+                rawSystemPrompt = "Reply in JSON only."
             )
         )
     }

@@ -132,8 +132,9 @@ JNIEXPORT jlong JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_initNativ
         auto session = std::make_unique<mls::LlmSession>(model, parseObjectOrEmpty(merged, "merged config"),
                                                          parseObjectOrEmpty(extra, "extra config"), std::move(history));
         if (!session->Load() || !session->isModelReady()) {
-            MNN_ERROR("Model load failed: %s", session->getLastLoadError().c_str());
-            throwException(env, "java/lang/IllegalStateException", "Model load failed; see logcat for the native error");
+            const std::string& err = session->getLastLoadError();
+            MNN_ERROR("Model load failed: %s", err.c_str());
+            throwException(env, "java/lang/IllegalStateException", err.empty() ? "Model load failed" : err.c_str());
             return 0;
         }
         return env->ExceptionCheck() ? 0 : reinterpret_cast<jlong>(session.release());
@@ -310,9 +311,6 @@ JNIEXPORT void JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_updateMaxN
 }
 JNIEXPORT void JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_updateSystemPromptNative(JNIEnv* env, jobject, jlong ptr, jstring p) {
     guarded(env, [&] { auto* s = reinterpret_cast<mls::LlmSession*>(ptr); auto t = toStdString(env, p); if (s && !env->ExceptionCheck()) s->setSystemPrompt(t); });
-}
-JNIEXPORT void JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_updateAssistantPromptNative(JNIEnv* env, jobject, jlong ptr, jstring p) {
-    guarded(env, [&] { auto* s = reinterpret_cast<mls::LlmSession*>(ptr); auto t = toStdString(env, p); if (s && !env->ExceptionCheck()) s->SetAssistantPrompt(t); });
 }
 JNIEXPORT void JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_updateConfigNative(JNIEnv* env, jobject, jlong ptr, jstring c) {
     guarded(env, [&] { auto* s = reinterpret_cast<mls::LlmSession*>(ptr); auto t = toStdString(env, c); if (s && !env->ExceptionCheck()) s->updateConfig(t); });

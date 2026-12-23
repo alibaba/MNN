@@ -3,6 +3,7 @@ package com.alibaba.mnnllm.android.chat
 import com.alibaba.mnnllm.android.chat.chatlist.ChatViewHolders
 import com.alibaba.mnnllm.android.chat.model.*
 import com.alibaba.mnnllm.android.llm.*
+import com.alibaba.mnnllm.android.modelsettings.ModelConfig
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.*
@@ -114,5 +115,17 @@ class ChatContextManagerTest {
         }
         l.onContextRejected(item(ChatViewHolders.USER, -1))
         assertEquals(true, finished?.get("error")); assertEquals(ChatPresenter.CONTEXT_TOO_LONG, finished?.get("message"))
+    }
+
+    @Test
+    fun tokenCountsAndContextLimitChoices() {
+        assertEquals("0", ContextUsageFormat.tokens(-3)); assertEquals("950", ContextUsageFormat.tokens(950))
+        assertEquals("1.2K", ContextUsageFormat.tokens(1234)); assertEquals("4K", ContextUsageFormat.tokens(4096))
+        assertEquals("32K", ContextUsageFormat.tokens(32768)); assertEquals("117K", ContextUsageFormat.tokens(120000))
+        assertEquals(listOf(1024, 2048, 4096, 8192), ModelConfig.contextLimitChoices(8192, 4096))
+        assertEquals(ModelConfig.CONTEXT_TOKEN_LIMIT_CHOICES, ModelConfig.contextLimitChoices(0, 4096))
+        assertEquals(listOf(1024, 2048, 3000), ModelConfig.contextLimitChoices(3000, 3000))
+        assertEquals(listOf(512), ModelConfig.contextLimitChoices(512, 512))
+        assertEquals(listOf(ModelConfig.DEFAULT_CONTEXT_TOKEN_LIMIT), ModelConfig.contextLimitChoices(512, 0))
     }
 }

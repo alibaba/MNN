@@ -41,14 +41,16 @@ class AssistantMarkdownTableRenderTest {
         shadowOf(Looper.getMainLooper()).idle()
 
         val chatText = itemView.findViewById<MarkdownMessageView>(R.id.tv_chat_text)
-        val rendered = (chatText.getChildAt(0) as TextView).text as Spanned
-        val spanNames = rendered.getSpans(0, rendered.length, Any::class.java)
-            .map { it.javaClass.simpleName }
-
-        assertTrue(
-            "Expected table-related spans for rendered markdown table, actual=$spanNames text=${rendered}",
-            spanNames.any { it.contains("Table", ignoreCase = true) }
-        )
+        val tableScroll = chatText.getChildAt(0) as HorizontalScrollView
+        val tableView = tableScroll.getChildAt(0) as android.widget.LinearLayout
+        val cells = (0 until tableView.childCount).flatMap { rowIdx ->
+            val row = tableView.getChildAt(rowIdx) as android.widget.LinearLayout
+            (0 until row.childCount).map { colIdx -> (row.getChildAt(colIdx) as TextView).text.toString() }
+        }
+        assertTrue("Expected 3 rows, got ${tableView.childCount}", tableView.childCount == 3)
+        listOf("Model", "Params", "Qwen3 30B-A3B", "30B", "GPT-OSS 20B", "20B").forEach { expected ->
+            assertTrue("Missing cell '$expected' in $cells", cells.any { it.contains(expected) })
+        }
     }
 
     @Test

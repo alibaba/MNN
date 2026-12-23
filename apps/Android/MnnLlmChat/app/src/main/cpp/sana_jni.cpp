@@ -63,8 +63,9 @@ JNIEXPORT jobject JNICALL Java_com_alibaba_mnnllm_android_llm_SanaSession_genera
         result.putLong("total_timeus", duration);
         result.putBool("success", success);
         if (!success) {
+            const std::string& err = session->lastError();
             result.putBool("error", true);
-            result.putString("message", "Native generation failed. Check logcat for MNN_ERROR messages.");
+            result.putString("message", err.empty() ? "Sana generation failed" : err);
             result.putBool("session_invalid", true);
         }
         return result.release();

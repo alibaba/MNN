@@ -8,10 +8,8 @@
 #include <utility>
 #include <vector>
 #include "context_budget.hpp"
-
 namespace mls {
 namespace jni {
-
 template <typename T>
 class LocalRef {
 public:
@@ -24,13 +22,11 @@ public:
 private:
     JNIEnv* env_; T value_;
 };
-
 inline void throwException(JNIEnv* env, const char* type, const char* message) {
     if (env->ExceptionCheck()) return;
     LocalRef<jclass> cls(env, env->FindClass(type));
     if (cls.get() && !env->ExceptionCheck()) env->ThrowNew(cls.get(), message);
 }
-
 template <typename F>
 auto guarded(JNIEnv* env, F&& op) -> decltype(op()) {
     using Result = decltype(op());
@@ -41,14 +37,12 @@ auto guarded(JNIEnv* env, F&& op) -> decltype(op()) {
     catch (...) { throwException(env, "java/lang/IllegalStateException", "Unknown native failure"); }
     return Result();
 }
-
 inline int parseIntSafe(const std::string& text, int fallback = 0) {
     if (text.empty()) return fallback;
     char* end = nullptr; errno = 0;
     const long v = std::strtol(text.c_str(), &end, 10);
     return (errno || end == text.c_str() || *end || v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) ? fallback : static_cast<int>(v);
 }
-
 template <typename Json>
 inline int readMemoryMode(const Json& cfg) {
     if (!cfg.is_object()) return 0;
@@ -56,13 +50,11 @@ inline int readMemoryMode(const Json& cfg) {
     if (it == cfg.end()) return 0;
     return it->is_number_integer() ? it->template get<int>() : (it->is_string() ? parseIntSafe(it->template get<std::string>()) : 0);
 }
-
 inline jstring newJString(JNIEnv* env, const std::string& utf8) {
     if (env->ExceptionCheck()) return nullptr;
     const std::u16string utf16 = context::utf8ToUtf16(utf8);
     return env->NewString(reinterpret_cast<const jchar*>(utf16.data()), static_cast<jsize>(utf16.size()));
 }
-
 inline std::string toStdString(JNIEnv* env, jstring value) {
     if (!value || env->ExceptionCheck()) return {};
     const jsize length = env->GetStringLength(value);
@@ -71,7 +63,6 @@ inline std::string toStdString(JNIEnv* env, jstring value) {
     struct Guard { JNIEnv* e; jstring v; const jchar* c; ~Guard() { e->ReleaseStringChars(v, c); } } g{env, value, chars};
     return context::utf16ToUtf8(reinterpret_cast<const char16_t*>(chars), static_cast<size_t>(length));
 }
-
 inline bool readStringList(JNIEnv* env, jobject list, std::vector<std::string>& out) {
     if (!list) return true;
     LocalRef<jclass> cls(env, env->GetObjectClass(list));
@@ -89,7 +80,6 @@ inline bool readStringList(JNIEnv* env, jobject list, std::vector<std::string>& 
     }
     return true;
 }
-
 class JavaMap {
 public:
     explicit JavaMap(JNIEnv* env) : env_(env) {
@@ -122,14 +112,12 @@ private:
     }
     JNIEnv* env_; jobject map_ = nullptr; jmethodID put_ = nullptr;
 };
-
 inline jobject errorMap(JNIEnv* env, const std::string& message, bool invalid = true) {
     if (env->ExceptionCheck()) return nullptr;
     JavaMap r(env); r.putBool("error", true); r.putString("message", message);
     if (invalid) r.putBool("session_invalid", true);
     return r.release();
 }
-
 class ProgressListener {
 public:
     ProgressListener(JNIEnv* env, jobject listener) : env_(env), listener_(listener) {
@@ -147,6 +135,5 @@ public:
 private:
     JNIEnv* env_; jobject listener_; jmethodID method_ = nullptr;
 };
-
 } // namespace jni
 } // namespace mls

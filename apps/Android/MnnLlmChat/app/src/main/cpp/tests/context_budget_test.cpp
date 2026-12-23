@@ -2,20 +2,17 @@
 #include "context_budget.hpp"
 #include <cstdio>
 #include <cstdlib>
-
 using namespace mls::context;
 namespace {
 int g_failures = 0;
 #define EXPECT_TRUE(c) do { if (!(c)) { std::fprintf(stderr, "%s:%d: EXPECT_TRUE(%s)\n", __FILE__, __LINE__, #c); ++g_failures; } } while (0)
 #define EXPECT_EQ(a, b) EXPECT_TRUE((a) == (b))
-
 std::vector<Message> conv(int turns) {
     std::vector<Message> h{{"system", "sys"}};
     for (int i = 0; i < turns; ++i) { h.emplace_back("user", "u" + std::to_string(i)); h.emplace_back("assistant", "a" + std::to_string(i)); }
     return h;
 }
 int cost10(const Message&) { return 10; }
-
 void testBudgetAndMedia() {
     EXPECT_EQ(clampLimit(0, 0), kDefaultContextLimit); EXPECT_EQ(clampLimit(8192, 4096), 4096);
     EXPECT_EQ(clampLimit(100, 0), kMinContextLimit); EXPECT_EQ(clampLimit(100, 128), 128);
@@ -28,25 +25,21 @@ void testBudgetAndMedia() {
     EXPECT_EQ(replaceMediaTags("broken <img>/no/close"), std::string("broken [image]"));
     EXPECT_EQ(replaceMediaTags("plain"), std::string("plain"));
 }
-
 void testTrimAndKeep() {
     auto h = conv(3); h.emplace_back("user", "pending");
     EXPECT_EQ(trimOldest(h, 60, cost10), 2); EXPECT_EQ(h.size(), 6u); EXPECT_EQ(h[1].second, "u1"); EXPECT_TRUE(isUser(h[1]));
     EXPECT_EQ(trimOldest(h, 0, cost10), 4); EXPECT_EQ(h.size(), 2u); EXPECT_EQ(h[0].first, "system"); EXPECT_EQ(h[1].second, "pending");
-
     std::vector<Message> orphan{{"system", "s"}, {"user", "orphan"}, {"user", "pending"}};
     trimOldest(orphan, 0, cost10); EXPECT_EQ(orphan.size(), 2u); EXPECT_EQ(orphan[1].second, "pending");
     std::vector<Message> leadAsst{{"system", "s"}, {"assistant", "x"}, {"user", "u"}, {"assistant", "a"}, {"user", "pending"}};
     trimOldest(leadAsst, 30, cost10); EXPECT_TRUE(isUser(leadAsst[1])); EXPECT_EQ(leadAsst.back().second, "pending");
     auto fits = conv(2); fits.emplace_back("user", "p"); EXPECT_EQ(trimOldest(fits, 1000, cost10), 0); EXPECT_EQ(fits.size(), 6u);
-
     auto h4 = conv(4);
     EXPECT_EQ(keepStartIndex(h4, 2), 5u); EXPECT_EQ(keepStartIndex(h4, 4), 1u);
     EXPECT_EQ(keepStartIndex(h4, 5), 1u); EXPECT_EQ(keepStartIndex(conv(0), 2), 1u);
     EXPECT_EQ(keepStartWithinBudget(h4, 2, 40, cost10), 5u); EXPECT_EQ(keepStartWithinBudget(h4, 2, 25, cost10), 7u);
     EXPECT_EQ(keepStartWithinBudget(h4, 2, 5, cost10), 9u); EXPECT_EQ(keepStartWithinBudget(conv(1), 2, 100, cost10), 1u);
 }
-
 void testSummaryAndText() {
     auto h4 = conv(4);
     EXPECT_EQ(summaryWindowStart(h4, 9, 1000, cost10), 1u); EXPECT_EQ(summaryWindowStart(h4, 9, 40, cost10), 5u);
@@ -56,7 +49,6 @@ void testSummaryAndText() {
     EXPECT_EQ(b.size(), 3u); EXPECT_EQ(b[0], 3u); EXPECT_EQ(b[1], 5u); EXPECT_EQ(b[2], 7u);
     for (size_t end : b) EXPECT_TRUE(end == 7u || isUser(h4[end]));
     EXPECT_TRUE(turnBoundaries(h4, 5, 5).empty());
-
     std::vector<Message> media{{"system", "s"}, {"user", "<img>p</img>what"}, {"assistant", "a"}};
     EXPECT_EQ(buildTranscript(media, 1, 3), std::string("User: [image]what\nAssistant: a\n"));
     EXPECT_EQ(buildTranscript(conv(1), 1, 3), std::string("User: u0\nAssistant: a0\n"));
@@ -69,7 +61,6 @@ void testSummaryAndText() {
     EXPECT_EQ(trimWhitespace("  \n x y \n"), std::string("x y")); EXPECT_EQ(trimWhitespace(" \n "), std::string(""));
     EXPECT_EQ(removeAll("a<eop>b<eop>", "<eop>"), std::string("ab"));
 }
-
 void testUtf8AndUtf16() {
     const std::string han = "\xE4\xB8\xAD", emoji = "\xF0\x9F\x98\x80";
     uint32_t cp = 0;
@@ -87,7 +78,6 @@ void testUtf8AndUtf16() {
     EXPECT_EQ(utf16ToUtf8(r16.data(), r16.size()), round);
 }
 } // namespace
-
 int main() {
     testBudgetAndMedia(); testTrimAndKeep(); testSummaryAndText(); testUtf8AndUtf16();
     if (g_failures != 0) { std::fprintf(stderr, "%d failure(s)\n", g_failures); return EXIT_FAILURE; }

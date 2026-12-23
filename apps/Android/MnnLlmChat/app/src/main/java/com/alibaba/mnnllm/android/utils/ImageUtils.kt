@@ -91,43 +91,24 @@ object ImageUtils {
             ?: return false
 
         return try {
-            // For file:// URI, use FileInputStream for better compatibility
-            if (imageUri.scheme == "file") {
-                val filePath = imageUri.path
-                if (filePath != null) {
-                    File(filePath).inputStream().use { inputStream ->
-                        resolver.openOutputStream(galleryUri)?.use { outputStream ->
-                            inputStream.copyTo(outputStream)
-                        }
-                    }
-                } else {
-                    return false
-                }
+            val input = if (imageUri.scheme == "file") {
+                val filePath = imageUri.path ?: return false
+                File(filePath).inputStream()
             } else {
-                // For content:// and other URIs, use ContentResolver
-                resolver.openInputStream(imageUri)?.use { inputStream ->
-                    resolver.openOutputStream(galleryUri)?.use { outputStream ->
-                        inputStream.copyTo(outputStream)
-                    }
-                }
+                resolver.openInputStream(imageUri)
+            } ?: return false
+            input.use { inputStream ->
+                resolver.openOutputStream(galleryUri)?.use { inputStream.copyTo(it) } ?: return false
             }
-
-            // Mark as not pending if on Android Q+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 contentValues.clear()
                 contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 resolver.update(galleryUri, contentValues, null, null)
             }
-
             true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to save image to gallery", e)
-            // Delete the failed entry
-            try {
-                resolver.delete(galleryUri, null, null)
-            } catch (deleteException: Exception) {
-                Log.e(TAG, "Failed to delete partial image", deleteException)
-            }
+            try { resolver.delete(galleryUri, null, null) } catch (_: Exception) {}
             false
         }
     }
