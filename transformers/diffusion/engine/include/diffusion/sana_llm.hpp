@@ -7,6 +7,7 @@
 #include <memory>
 #include <iostream>
 #include <algorithm>
+#include <cstring>
 #if defined(__APPLE__) && defined(__MACH__)
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE || TARGET_IPHONE_SIMULATOR
@@ -302,14 +303,34 @@ public:
         // output matches [Batch, TotalLen, HiddenSize] (if it is hidden states)
         // We want [Batch, 256, HiddenSize], corresponding to the queries.
         // Queries are at the end. [TotalLen-NumQueries .. TotalLen]
-        auto splits = _Split(output, {total_len - num_queries, num_queries}, 1); 
-        // splits[0] is text part, splits[1] is query part.
-        
-#if FREE_LLM_INSTANCE
-        ((MNN::Tensor*)(splits[1]->getTensor()))->wait(Tensor::MAP_TENSOR_READ, true);
+        auto splits = _Split(output, {total_len - num_queries, num_queries}, 1);
+        if (splits.size() < 2 || !splits[1].get()) {
+            return nullptr;
+        }
+        VARP query_out = splits[1];
+        const auto* info = query_out->getInfo();
+        const void* src = info ? query_out->readMap<void>() : nullptr;
+        if (!info || !src || info->size <= 0 || info->type.bytes() == 0) {
+            if (src) {
+                query_out->unMap();
+            }
+            return nullptr;
+        }
+        VARP standalone = _Input(info->dim, info->order, info->type);
+        void* dst = standalone.get() ? standalone->writeMap<void>() : nullptr;
+        if (!dst) {
+            query_out->unMap();
+            return nullptr;
+        }
+        std::memcpy(dst, src, static_cast<size_t>(info->size) * info->type.bytes());
+        query_out->unMap();
+        standalone->unMap();
+        standalone.fix(VARP::CONSTANT);
+        outputs.clear();
+        splits.clear();
+        query_out = nullptr;
         mLlm.reset();
-#endif
-        return splits[1];
+        return standalone;
     }
 
 private:
