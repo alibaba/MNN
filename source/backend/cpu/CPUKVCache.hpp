@@ -51,6 +51,8 @@ private:
     bool expandKVCacheInMem(int oldMaxLength);
     bool expandKVCacheInDisk(size_t oldMaxLength, size_t oldKeySize, size_t oldValueSize, size_t keySize,
                              size_t valueSize, file_t specKeyFile = INVALID_FILE, file_t specValueFile = INVALID_FILE);
+    void copyQuantValueScaleBias(int8_t* valueBase, size_t headStride, int oldMaxLength);
+    void rollbackQuantValue(int newPastLength);
     template <typename T> void ProcessKey(const Tensor* key, int seq_len, int kv_h);
     template <typename T> void ProcessValue(const Tensor* value, int seq_len, int kv_h);
     void writeKV(const Tensor* key, const Tensor* value, int add);
