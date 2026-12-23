@@ -18,6 +18,29 @@ if(POLICY CMP0091)
   cmake_policy(SET CMP0091 NEW)
 endif()
 project(MNN VERSION ${MNN_VERSION} LANGUAGES C CXX ASM)
+
+# Legacy build locations disable Xcode's separate indexing workspace.
+# Set a per-user default only for standalone macOS projects.
+if(CMAKE_GENERATOR STREQUAL "Xcode" AND CMAKE_SYSTEM_NAME STREQUAL "Darwin"
+   AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    execute_process(COMMAND /usr/bin/id -un OUTPUT_VARIABLE mnn_xcode_user OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(mnn_xcode_user)
+        set(mnn_workspace "${PROJECT_BINARY_DIR}/${PROJECT_NAME}.xcodeproj/project.xcworkspace")
+        set(mnn_user_dir "${mnn_workspace}/xcuserdata/${mnn_xcode_user}.xcuserdatad")
+        set(mnn_settings "${mnn_user_dir}/WorkspaceSettings.xcsettings")
+        execute_process(COMMAND /usr/libexec/PlistBuddy -c "Print :BuildLocationStyle" "${mnn_settings}"
+                        RESULT_VARIABLE mnn_read_result OUTPUT_QUIET ERROR_QUIET)
+        if(NOT mnn_read_result EQUAL 0)
+            file(MAKE_DIRECTORY "${mnn_user_dir}")
+            execute_process(COMMAND /usr/libexec/PlistBuddy -c "Add :BuildLocationStyle string UniqueDerivedDataSubfolder"
+                            "${mnn_settings}" RESULT_VARIABLE mnn_add_result OUTPUT_QUIET)
+            if(NOT mnn_add_result EQUAL 0)
+                message(WARNING "Could not set the Xcode build location in ${mnn_settings}")
+            endif()
+        endif()
+    endif()
+endif()
+
 # complier options
 set(CMAKE_C_STANDARD 99)
 IF (NOT (CMAKE_CXX_STANDARD EQUAL 17))
