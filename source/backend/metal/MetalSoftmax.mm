@@ -8,6 +8,7 @@
 
 #import "backend/metal/MNNMetalContext.h"
 #import "backend/metal/MetalSoftmax.hpp"
+#import "backend/metal/MetalSoftmaxShader.hpp"
 #import "core/Macro.h"
 #import "backend/metal/MetalBackend.hpp"
 #import "core/TensorUtils.hpp"
@@ -27,6 +28,9 @@ ErrorCode MetalSoftmax::onResize(const std::vector<Tensor *> &inputs, const std:
     auto input = inputs[0], output = outputs[0];
     auto dimensions    = input->buffer().dimensions;
     auto realAxis      = mAxis < 0 ? dimensions + mAxis : mAxis;
+    if (realAxis < 0 || realAxis >= dimensions) {
+        return INVALID_VALUE;
+    }
     auto c4 = TensorUtils::getDescribe(input)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4; // even dims != 4
     auto reorder       = realAxis == 1 && c4;
     // shape
@@ -58,8 +62,26 @@ ErrorCode MetalSoftmax::onResize(const std::vector<Tensor *> &inputs, const std:
     ((int *)mShapeBuffer.contents)[3] = flat;
     
     // encode
-    auto plane     = !(TensorUtils::getDescribe(input)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4);
-    auto kernel = plane ? @"softmax_plane" : reorder ? @"softmax_on_reorder" : @"softmax_off_reorder";
+    auto runtime = backend->runtime();
+    if (!c4 && axis >= 16 && runtime->supportSimdGroupReduce()) {
+        const bool useThreadgroup = axis > 512;
+        const char* kernelName = useThreadgroup ? "softmax_plane_sg_tg" : "softmax_plane_sg";
+        const char* typeName = backend->useFp16InsteadFp32() ? "half" : "float";
+        std::vector<std::string> keys = {kernelName, typeName};
+        mPipeline = runtime->findPipeline(keys);
+        if (nil == mPipeline) {
+            MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
+            options.preprocessorMacros = @{@"T" : @(typeName)};
+            const char* src = useThreadgroup ? gSoftmaxPlaneSgTG() : gSoftmaxPlaneSgSrc();
+            mPipeline = backend->makeComputePipelineWithSourceOption(src, kernelName, options, true);
+            runtime->insertPipeline(keys, mPipeline);
+        }
+        if (mPipeline != nil) {
+            mThreads = std::make_pair(MTLSizeMake(inside, outside, 1), MTLSizeMake(useThreadgroup ? 128 : 32, 1, 1));
+            return NO_ERROR;
+        }
+    }
+    auto kernel = !c4 ? @"softmax_plane" : reorder ? @"softmax_on_reorder" : @"softmax_off_reorder";
     mPipeline = [context pipelineWithName:kernel fp16:backend->useFp16InsteadFp32()];
     
     mThreads = [context computeBestGroupAndLocal:mPipeline threads:MTLSizeMake((NSUInteger)inside, (NSUInteger)outside, 1)];
@@ -81,6 +103,9 @@ class MetalSoftmaxCreator : public MetalBackend::Creator {
 public:
     virtual Execution *onCreate(const std::vector<Tensor *> &inputs, const MNN::Op *op, Backend *backend, const std::vector<Tensor *> &outputs) const {
         auto softmax = op->main_as_Axis();
+        if (softmax == nullptr) {
+            return nullptr;
+        }
         return new MetalSoftmax(backend, softmax->axis());
     }
 };

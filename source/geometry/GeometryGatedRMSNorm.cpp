@@ -92,6 +92,8 @@ public:
         const bool openCLWhole = context.forwardType() == MNN_FORWARD_OPENCL &&
                                  0 != (context.gpuMode() & MNN_GPU_MEMORY_BUFFER) &&
                                  OpCommonUtils::gatedRMSNormOpenCLOk(op, inputs, outputs);
+        const bool cudaWhole = context.forwardType() == MNN_FORWARD_CUDA &&
+                               OpCommonUtils::gatedRMSNormOpenCLOk(op, inputs, outputs, nullptr, nullptr, nullptr, true);
 #ifdef MNN_HEXAGON_ENABLED
         // Same shape/alignment predicate as HexagonGatedRMSNorm::supported, except externalGammaOk. The
         // geometry runs before the loader inlines gamma/beta, so they are still external here and refusing
@@ -118,7 +120,7 @@ public:
 #else
         const bool rvvWhole = false;
 #endif
-        if (openCLWhole || hexagonWhole || rvvWhole ||
+        if (openCLWhole || cudaWhole || hexagonWhole || rvvWhole ||
             (context.forwardType() == MNN_FORWARD_METAL &&
              OpCommonUtils::gatedRMSNormFusable(op, inputs, outputs,
                                                 0 != context.runtimeStatus(STATUS_SUPPORT_SIMD_GROUP_REDUCE)))) {

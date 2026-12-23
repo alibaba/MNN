@@ -12,6 +12,11 @@
 #include "../llmconfig.hpp"
 #include "../kvmeta.hpp"
 
+// Source integrations without CMake keep the full set of decoding strategies.
+#ifndef MNN_LLM_SUPPORT_SPECULATIVE_DECODING
+#define MNN_LLM_SUPPORT_SPECULATIVE_DECODING 1
+#endif
+
 //#define DUMP_PROFILE_INFO
 
 namespace MNN {
@@ -48,7 +53,14 @@ public:
         // do nothing
     };
 protected:
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
+    Express::VARP draftEmbedding(const std::vector<int>& ids);
+    Express::VARPS forwardDraft(const std::vector<int>& ids);
+    void commitDraft(int verified, int accepted);
+    std::vector<int> mPleTokens;
+    std::vector<float> mPleFrames;
     int draftVerify(MNN::Express::VARP logits, const std::vector<int>& drafts, bool& stop);
+#endif
     std::shared_ptr<LlmContext> mContext;
     Llm* mLlm;
 };

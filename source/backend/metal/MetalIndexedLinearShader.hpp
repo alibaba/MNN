@@ -12,7 +12,8 @@
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
 #if MNN_METAL_ENABLED
-static const char* gIndexedLinear = R"metal(
+#include "MetalShaderSource.hpp"
+static inline MNN_METAL_SHADER(gIndexedLinear, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -845,9 +846,9 @@ kernel void indexed_linear_permute_a(
         }
     }
 }
-)metal";
+)metal");
 
-static const char* gIndexedLinearTensor = R"metal(
+static inline MNN_METAL_SHADER(gIndexedLinearTensor, R"metal(
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
@@ -1210,7 +1211,7 @@ kernel void indexed_linear_grouped_tensor(
 #endif
 }
 
-)metal";
+)metal");
 
 #endif
 #endif // MNN_SUPPORT_TRANSFORMER_FUSE

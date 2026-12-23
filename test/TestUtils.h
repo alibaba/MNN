@@ -50,9 +50,13 @@ bool checkScalarWithTolerance(T result, T reference, double threshold) {
  */
 template <typename T>
 bool checkVector(const T* result, const T* rightData, size_t size, T threshold){
-    MNN_ASSERT(result != nullptr);
-    MNN_ASSERT(rightData != nullptr);
-    MNN_ASSERT(size >= 0);
+    // MNN_ASSERT is a no-op in release builds; a null result means the backend refused the
+    // readback (error state), which must fail the case instead of dereferencing null.
+    if (nullptr == result || nullptr == rightData) {
+        MNN_ERROR("checkVector: null data (result=%p, rightData=%p), backend readback likely failed\n", result,
+                  rightData);
+        return false;
+    }
     for(int i = 0; i < size; ++i){
         if (!checkScalarWithTolerance(result[i], rightData[i], threshold)) {
             std::cout << "No." << i << " error, right: " << rightData[i] << ", compute: " << result[i] << std::endl;
@@ -64,9 +68,11 @@ bool checkVector(const T* result, const T* rightData, size_t size, T threshold){
 
 template <typename T>
 bool checkVectorByRelativeError(const T* result, const T* rightData, int size, float rtol) {
-    MNN_ASSERT(result != nullptr);
-    MNN_ASSERT(rightData != nullptr);
-    MNN_ASSERT(size >= 0);
+    if (nullptr == result || nullptr == rightData) {
+        MNN_ERROR("checkVectorByRelativeError: null data (result=%p, rightData=%p), backend readback likely failed\n",
+                  result, rightData);
+        return false;
+    }
 
     float maxValue = 0.0f;
     for(int i = 0; i < size; ++i){
@@ -86,9 +92,11 @@ bool checkVectorByRelativeError(const T* result, const T* rightData, int size, f
 
 template <typename T>
 bool checkVectorByRelativeError(const T* result, const T* rightData, const T* alterRightData, int size, float rtol) {
-    MNN_ASSERT(result != nullptr);
-    MNN_ASSERT(rightData != nullptr);
-    MNN_ASSERT(size >= 0);
+    if (nullptr == result || nullptr == rightData || nullptr == alterRightData) {
+        MNN_ERROR("checkVectorByRelativeError: null data (result=%p, rightData=%p, alter=%p), readback likely failed\n",
+                  result, rightData, alterRightData);
+        return false;
+    }
 
     float maxValue = 0.0f;
     for(int i = 0; i < size; ++i) {

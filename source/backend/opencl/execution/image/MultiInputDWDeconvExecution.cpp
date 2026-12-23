@@ -86,6 +86,7 @@ ErrorCode MultiInputDWDeconvExecution::onEncode(const std::vector<Tensor *> &inp
         std::vector<uint32_t> gws = {static_cast<uint32_t>(shape[2] * UP_DIV(shape[3], 4)), static_cast<uint32_t>(shape[0] * shape[1])};
 
         auto kernelW = runtime->buildKernel("buffer_to_image", kernelName, {}, openclBackend->getPrecision(), inputs[1], inputs[1]);
+        OPENCL_CHECK_KERNEL(kernelW);
         auto kernel = kernelW->get();
         cl_int ret = CL_SUCCESS;
         ret |= kernel.setArg(0, gws[0]);
@@ -114,6 +115,7 @@ ErrorCode MultiInputDWDeconvExecution::onEncode(const std::vector<Tensor *> &inp
         auto shape = tensorShapeFormat(inputs[1]);
         
         auto kernelW = runtime->buildKernel("deconv_2d", "iohw2oihw", {}, openclBackend->getPrecision());
+        OPENCL_CHECK_KERNEL(kernelW);
         auto kernel = kernelW->get();
         cl_int ret = CL_SUCCESS;
         ret |= kernel.setArg(0, *rawBufferPtr);
@@ -153,6 +155,7 @@ ErrorCode MultiInputDWDeconvExecution::onEncode(const std::vector<Tensor *> &inp
 
         std::set<std::string> buildOptions;
         auto kernelW = runtime->buildKernel("buffer_to_image", kernelName, buildOptions, openclBackend->getPrecision(), buffer, image);
+        OPENCL_CHECK_KERNEL(kernelW);
         auto kernel = kernelW->get();
 
         uint32_t idx = 0;
@@ -232,6 +235,7 @@ ErrorCode MultiInputDWDeconvExecution::onEncode(const std::vector<Tensor *> &inp
         }
 
         auto kernelW = runtime->buildKernel("depthwise_deconv2d", kernelName, buildOptions, openclBackend->getPrecision());
+        OPENCL_CHECK_KERNEL(kernelW);
         auto kernel = kernelW->get();
         int index = 0;
         

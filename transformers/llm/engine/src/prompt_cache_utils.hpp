@@ -1,15 +1,33 @@
 #ifndef PROMPT_CACHE_UTILS_HPP
 #define PROMPT_CACHE_UTILS_HPP
 
+#include <algorithm>
 #include <fstream>
 #include <string>
 #include <vector>
 #include "MNN_generated.h"
+#include "core/AttentionCommon.hpp"
 #include "core/FileLoader.hpp"
 #include "core/MNNFileUtils.h"
 
 namespace MNN {
 namespace Transformer {
+
+// Only the unchanged prefix has valid positions and causal context. Re-prefill everything after it.
+inline size_t matchEditedPromptPrefix(const std::vector<int>& history, const std::vector<int>& prompt,
+                                      const KVMeta& meta, size_t end) {
+    if (meta.remove > meta.previous || end > meta.previous || meta.previous > history.size()) {
+        return 0;
+    }
+    const size_t begin = meta.previous - meta.remove;
+    if (begin >= end) {
+        return 0;
+    }
+    if (begin >= prompt.size() || !std::equal(history.begin(), history.begin() + begin, prompt.begin())) {
+        return 0;
+    }
+    return begin;
+}
 
 inline const Net* loadVerifiedNet(const std::string& modelPath, std::vector<uint8_t>& modelBuffer,
                                   const uint8_t* data = nullptr, uint64_t size = 0) {
@@ -51,78 +69,61 @@ inline const Net* loadVerifiedNet(const std::string& modelPath, std::vector<uint
     return GetNet(data);
 }
 
-inline bool modelHasLinearAttention(const std::string& modelPath, const uint8_t* data = nullptr, uint64_t size = 0,
-                                    bool* graphValid = nullptr) {
-    if (graphValid) {
-        *graphValid = false;
-    }
-    std::vector<uint8_t> modelBuffer;
-    const auto net = loadVerifiedNet(modelPath, modelBuffer, data, size);
-    if (net == nullptr || net->oplists() == nullptr) {
+// Only the layout is model-specific. Cache payloads and markers can change between requests.
+inline bool inspectAttentionLayout(const Net* net, bool& linear, bool& sparse, std::vector<bool>& needsValue) {
+    needsValue.clear();
+    linear = sparse = false;
+    if (!net || !net->oplists()) {
         return false;
     }
-    if (graphValid) {
-        *graphValid = true;
-    }
+    bool supported = !net->subgraphs() || net->subgraphs()->size() == 0;
     for (const auto op : *net->oplists()) {
-        if (op->type() == OpType_LinearAttention) {
-            return true;
-        }
-    }
-    return false;
-}
-
-inline bool validatePrefixCacheFiles(const std::string& modelPath, const std::string& prefixPath, int layerCount,
-                                     const uint8_t* data = nullptr, uint64_t size = 0, bool* graphValid = nullptr) {
-    if (graphValid) {
-        *graphValid = false;
-    }
-    std::vector<bool> needsValue;
-    {
-        std::vector<uint8_t> modelBuffer;
-        const auto net = loadVerifiedNet(modelPath, modelBuffer, data, size);
-        if (net == nullptr || net->oplists() == nullptr ||
-            (net->subgraphs() != nullptr && net->subgraphs()->size() != 0)) {
-            return false;
-        }
-        // Static modules preserve serialized op order, which assigns prefix-cache layer indices.
-        for (const auto op : *net->oplists()) {
-            if (op->type() == OpType_Attention) {
-                const auto param = op->main_as_AttentionParam();
-                if (param == nullptr) {
-                    return false;
-                }
-                // A KV-shared layer reads its owner's cache file and takes no index of its own.
-                if (param->kv_cache() && param->kv_shared_layer_index() < 0) {
+        if (op->type() == OpType_Attention) {
+            const auto param = op->main_as_AttentionParam();
+            if (!param) {
+                return false;
+            }
+            if (param->kv_cache()) {
+                sparse |= param->has_token_indices();
+                if (param->kv_shared_layer_index() < 0) {
                     needsValue.push_back(true);
                 }
-            } else if (op->type() == OpType_LinearAttention) {
-                const auto param = op->main_as_LinearAttentionParam();
-                if (param == nullptr || param->attn_type() == nullptr) {
-                    return false;
-                }
-                const auto type = param->attn_type()->str();
-                if (type != "short_conv" && type != "gated_delta_rule") {
-                    return false;
-                }
-                needsValue.push_back(type != "short_conv");
             }
+        } else if (op->type() == OpType_SparseAttentionIndexer) {
+            const auto param = op->main_as_SparseAttentionIndexerParam();
+            if (!param) {
+                return false;
+            }
+            sparse |= usesSparseCache(op);
+        } else if (op->type() == OpType_LinearAttention) {
+            const auto param = op->main_as_LinearAttentionParam();
+            if (!param || !param->attn_type()) {
+                return false;
+            }
+            linear = true;
+            const auto type = param->attn_type()->str();
+            supported &= type == "short_conv" || type == "gated_delta_rule";
+            needsValue.push_back(type != "short_conv");
         }
     }
-    if (layerCount <= 0 || needsValue.size() != static_cast<size_t>(layerCount)) {
-        MNN_PRINT("Prefix cache layer layout unavailable or mismatched: %s\n", modelPath.c_str());
+    // K/V files cannot restore the sparse indexer's history.
+    if (!supported || sparse) {
+        needsValue.clear();
+    }
+    return true;
+}
+
+inline bool validatePrefixCacheFiles(const std::string& prefixPath, const std::vector<bool>& needsValue) {
+    if (needsValue.empty()) {
         return false;
     }
-    if (graphValid) {
-        *graphValid = true;
-    }
-    for (int layer = 0; layer < layerCount; ++layer) {
+    for (size_t layer = 0; layer < needsValue.size(); ++layer) {
         const auto base = prefixPath + "_" + std::to_string(layer);
         const bool hasValue = MNNFileExist((base + ".v").c_str());
         const bool hasValueSync = MNNFileExist((base + "_sync.v").c_str());
         if (!MNNFileExist((base + "_sync.k").c_str()) ||
             hasValue != needsValue[layer] || hasValueSync != needsValue[layer]) {
-            MNN_PRINT("Prefix cache required files missing or mismatched at layer %d\n", layer);
+            MNN_PRINT("Prefix cache required files missing or mismatched at layer %zu\n", layer);
             return false;
         }
         for (const char* suffix : {".k", ".v"}) {

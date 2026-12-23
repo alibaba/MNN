@@ -13,6 +13,7 @@
 #include "sampler.hpp"
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
+#include <limits>
 #include <set>
 
 using namespace MNN::Transformer;
@@ -338,5 +339,35 @@ class SamplerRefreshTest : public MNNTestCase {
     }
 };
 MNNTestSuiteRegister(SamplerRefreshTest, "llm/sampler_refresh");
+
+class SamplerNonFiniteTest : public MNNTestCase {
+    bool run(int /* precision */) override {
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        SamplerState state;
+        state.logits = {nan, 0.0f, -inf, 0.0f};
+        state.ensureProbs(1.0f);
+        MNNTEST_ASSERT(state.probs == std::vector<float>({0.0f, 0.5f, 0.0f, 0.5f}));
+        state.invalidateProbs();
+        state.logits = {inf, nan, 1.0f, inf};
+        state.ensureProbs(1.0f);
+        MNNTEST_ASSERT(state.probs == std::vector<float>({0.5f, 0.0f, 0.0f, 0.5f}));
+        state.invalidateProbs();
+        state.logits = {0.0f, 1.0f};
+        state.ensureProbs(nan);
+        MNNTEST_ASSERT(state.probs == std::vector<float>({0.0f, 1.0f}));
+
+        // Use enough candidates to exercise the partition loop in typical sampling.
+        auto cfg = makeConfig(R"({"sampler_type":"typical","typical":0.95,"temperature":1.0})");
+        Sampler sampler(std::make_shared<LlmContext>(), cfg);
+        std::vector<float> logits(40, nan);
+        int token = sampler.sample(makeLogits(logits));
+        MNNTEST_ASSERT(token >= 0 && token < 40);
+        logits[17] = 1.0f;
+        MNNTEST_ASSERT(sampler.sample(makeLogits(logits)) == 17);
+        return true;
+    }
+};
+MNNTestSuiteRegister(SamplerNonFiniteTest, "llm/sampler_non_finite");
 
 #endif // MNN_BUILD_LLM

@@ -130,16 +130,19 @@ static inline HVX_Vector la_rsqrt_v(HVX_Vector x) {
   return y;
 }
 
-// x * sigmoid(x). hvx_my_exp2_vsf is only used on non-positive arguments (as in the softmax kernels):
+// hvx_my_exp2_vsf is only used on non-positive arguments (as in the softmax kernels):
 // e = 2^(-|x| log2 e) in (0, 1], sigmoid = 1 / (1 + e) for x >= 0 and e / (1 + e) otherwise.
-static inline HVX_Vector la_silu(HVX_Vector x) {
+static inline HVX_Vector la_sigmoid(HVX_Vector x) {
   const HVX_Vector ax  = Q6_V_vand_VV(x, Q6_V_vsplat_R(0x7fffffff));
   HVX_Vector       t   = la_mul(ax, la_splat(-1.44269504f));
   t                    = Q6_Vsf_vmax_VsfVsf(t, la_splat(-64.0f));
   const HVX_Vector e   = hvx_my_exp2_vsf(t);
   const HVX_Vector r   = la_recip_1_2(la_add(e, la_splat(1.0f)));
-  const HVX_Vector sig = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(Q6_V_vzero(), x), la_mul(e, r), r);
-  return la_mul(x, sig);
+  return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(Q6_V_vzero(), x), la_mul(e, r), r);
+}
+
+static inline HVX_Vector la_silu(HVX_Vector x) {
+  return la_mul(x, la_sigmoid(x));
 }
 
 // Sum of the 32 fp32 lanes, left in every lane.
@@ -1320,11 +1323,16 @@ static void la_hmx_phase_a(const la_args_t *a, la_hmx_head_t *H, int c) {
   la_hmx_row_sumsq(H->Kn, dk, nvk, H->kk);
   la_hmx_row_sumsq(H->Qn, dk, nvk, H->qq);
   {
-    HVX_Vector     nk_v = la_rsqrt_v(la_add(vmem(H->kk), la_splat(1e-6f)));
-    HVX_Vector     nq_v = la_mul(la_rsqrt_v(la_add(vmem(H->qq), la_splat(1e-6f))), la_splat(qScale));
-    HVX_VectorPred qn   = Q6_Q_vsetq_R(n * 4);
-    vmem(H->nk)         = Q6_V_vmux_QVV(qn, nk_v, la_splat(1.0f));
-    vmem(H->nq)         = Q6_V_vmux_QVV(qn, nq_v, la_splat(qScale));
+    HVX_Vector nk_v = la_rsqrt_v(la_add(vmem(H->kk), la_splat(1e-6f)));
+    HVX_Vector nq_v = la_mul(la_rsqrt_v(la_add(vmem(H->qq), la_splat(1e-6f))), la_splat(qScale));
+    if (n < C) {
+      // Q6_Q_vsetq_R wraps mod 128: n == 32 (128 bytes) would produce an all-zero predicate.
+      HVX_VectorPred qn = Q6_Q_vsetq_R(n * 4);
+      nk_v              = Q6_V_vmux_QVV(qn, nk_v, la_splat(1.0f));
+      nq_v              = Q6_V_vmux_QVV(qn, nq_v, la_splat(qScale));
+    }
+    vmem(H->nk) = nk_v;
+    vmem(H->nq) = nq_v;
   }
   LA_FENCE();
   for (int t = 0; t < n; ++t) {
@@ -2135,9 +2143,13 @@ static void la_grn_unit(const la_grn_args_t *g, int u, int next) {
   }
   // vectorized 1/sqrt over the n means (was per-token scalar sqrtf)
   for (int i0 = 0; i0 < n; i0 += 32) {
-    HVX_VectorPred q = Q6_Q_vsetq_R((n - i0 < 32 ? n - i0 : 32) * 4);
-    HVX_Vector     x = vmemu(inv + i0);
-    vmemu(inv + i0)  = Q6_V_vmux_QVV(q, la_rsqrt_v(x), la_splat(1.0f));
+    const int  cnt = n - i0 < 32 ? n - i0 : 32;
+    HVX_Vector r   = la_rsqrt_v(vmemu(inv + i0));
+    if (cnt < 32) {
+      // Q6_Q_vsetq_R wraps mod 128: cnt == 32 (128 bytes) would produce an all-zero predicate.
+      r = Q6_V_vmux_QVV(Q6_Q_vsetq_R(cnt * 4), r, la_splat(1.0f));
+    }
+    vmemu(inv + i0) = r;
   }
   for (int cb = 0; cb < nb; ++cb) {
     if (cb + 1 < nb) {
@@ -2240,6 +2252,109 @@ AEEResult htp_ops_gated_rms_norm(const DSPGatedRMSNormParam *p, const uint8_t *x
     }
   }
   worker_pool_synctoken_wait(&g.sync);
+  return AEE_SUCCESS;
+}
+
+AEEResult htp_ops_hyper_connection(const DSPHyperConnectionParam *p, uint8_t *const *in, uint8_t *const *out) {
+  const int streams = p->streams, hidden = p->hidden, rank = p->rank;
+  if (p->rows <= 0 || streams <= 0 || hidden <= 0 || rank <= 0 || !(p->epsilon > 0.0f) ||
+      !in[0] || !out[0] || (p->phase != 1 && !in[1]) || (p->phase == 3 && !in[2]) ||
+      (p->phase == 1 && p->inject && !out[1])) {
+    return AEE_EBADPARM;
+  }
+  const __fp16 *x = (const __fp16 *) in[0];
+  __fp16 *dst = (__fp16 *) out[0];
+  const float inv = 1.0f / streams;
+  const HVX_Vector inverse = la_splat(inv);
+  if (p->phase == 1) {
+    for (int row = 0; row < p->rows; ++row) {
+      int i = 0;
+      for (; i + 64 <= rank; i += 64) {
+        HVX_Vector lo, hi;
+        la_widen(vmemu(x + i), &lo, &hi);
+        vmemu(dst + i) = la_narrow(la_silu(la_mul(lo, inverse)), la_silu(la_mul(hi, inverse)));
+      }
+      for (; i < rank; ++i) {
+        const float v = x[i] * inv;
+        dst[i] = v / (1.0f + expf(-v));
+      }
+      if (p->inject) {
+        for (int j = 0; j < streams; ++j) {
+          ((__fp16 *) out[1])[(size_t) row * streams + j] = 2.0f / (1.0f + expf(-x[rank + j] * inv));
+        }
+      }
+      x += rank + p->inject * streams;
+      dst += rank;
+    }
+    return AEE_SUCCESS;
+  }
+
+  const __fp16 *aux = (const __fp16 *) in[1];
+  const size_t groups = (size_t) p->rows * (p->phase == 2 ? 1 : streams);
+  for (size_t g = 0; g < groups; ++g) {
+    const size_t offset = g * hidden * (p->phase == 2 ? streams : 1);
+    const __fp16 *src = x + offset;
+    const __fp16 *other = aux + (p->phase == 0 ? g % streams * hidden :
+                                  p->phase == 2 ? offset : g / streams * hidden);
+    float factor = inv;
+    if (p->phase == 0) {
+      HVX_Vector acc = la_zero();
+      int i = 0;
+      for (; i + 64 <= hidden; i += 64) {
+        HVX_Vector lo, hi;
+        la_widen(vmemu(src + i), &lo, &hi);
+        acc = la_add(acc, la_add(la_mul(lo, lo), la_mul(hi, hi)));
+      }
+      float sum = la_lane0(la_hsum(acc));
+      for (; i < hidden; ++i) {
+        sum += (float) src[i] * src[i];
+      }
+      factor = 1.0f / sqrtf(sum / hidden + p->epsilon);
+    } else if (p->phase == 3) {
+      factor = ((const __fp16 *) in[2])[g];
+    }
+    const HVX_Vector scale = la_splat(factor);
+    int i = 0;
+    for (; i + 64 <= hidden; i += 64) {
+      HVX_Vector lo = la_zero(), hi = la_zero();
+      for (int k = 0; k < (p->phase == 2 ? streams : 1); ++k) {
+        const size_t j = (size_t) k * hidden + i;
+        HVX_Vector a, b, c, d;
+        la_widen(vmemu(src + j), &a, &b);
+        la_widen(vmemu(other + j), &c, &d);
+        if (p->phase == 0) {
+          lo = la_mul(la_mul(a, scale), c);
+          hi = la_mul(la_mul(b, scale), d);
+        } else if (p->phase == 2) {
+          lo = la_add(lo, la_mul(a, la_sigmoid(c)));
+          hi = la_add(hi, la_mul(b, la_sigmoid(d)));
+        } else {
+          lo = la_add(a, la_mul(c, scale));
+          hi = la_add(b, la_mul(d, scale));
+        }
+      }
+      if (p->phase == 2) {
+        lo = la_mul(lo, inverse);
+        hi = la_mul(hi, inverse);
+      }
+      vmemu(dst + i) = la_narrow(lo, hi);
+    }
+    for (; i < hidden; ++i) {
+      if (p->phase == 0) {
+        dst[i] = src[i] * factor * other[i];
+      } else if (p->phase == 2) {
+        float v = 0;
+        for (int k = 0; k < streams; ++k) {
+          const size_t j = (size_t) k * hidden + i;
+          v += src[j] / (1.0f + expf(-other[j]));
+        }
+        dst[i] = v * inv;
+      } else {
+        dst[i] = src[i] + factor * other[i];
+      }
+    }
+    dst += hidden;
+  }
   return AEE_SUCCESS;
 }
 

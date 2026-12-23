@@ -9,11 +9,12 @@
 #import "backend/metal/MetalConvolutionDepthwise.hpp"
 #import "core/Macro.h"
 #import "backend/metal/MetalBackend.hpp"
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 
 namespace MNN {
-static const char* gDepthwiseMultiInputTransform = R"metal(
+static inline MNN_METAL_SHADER(gDepthwiseMultiInputTransform, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -73,7 +74,7 @@ kernel void depthwise_bias_zero(device OType4* dst [[buffer(0)]],
     }
     dst[(int)gid] = OType4(0);
 }
-)metal";
+)metal");
 
 MetalConvolutionDepthwise::MetalConvolutionDepthwise(Backend *backend, const MNN::Op *op)
     : MetalConvolutionCommon(backend, op, nullptr) {
@@ -160,7 +161,7 @@ ErrorCode MetalConvolutionDepthwise::onResize(const std::vector<Tensor *> &input
             [dic setValue:inputType forKey:@"OType"];
             [dic setValue:inputType4 forKey:@"OType4"];
             option.preprocessorMacros = dic;
-            mWeightTransformPipeline = backend->makeComputePipelineWithSourceOption(gDepthwiseMultiInputTransform, "depthwise_weight_pack", option);
+            mWeightTransformPipeline = backend->makeComputePipelineWithSourceOption(gDepthwiseMultiInputTransform(), "depthwise_weight_pack", option);
             rt->insertPipeline(weightKeys, mWeightTransformPipeline);
         }
         auto biasKeys = keys;
@@ -173,7 +174,7 @@ ErrorCode MetalConvolutionDepthwise::onResize(const std::vector<Tensor *> &input
             [dic setValue:inputType forKey:@"OType"];
             [dic setValue:inputType4 forKey:@"OType4"];
             option.preprocessorMacros = dic;
-            mBiasTransformPipeline = backend->makeComputePipelineWithSourceOption(gDepthwiseMultiInputTransform, inputs.size() > 2 ? "depthwise_bias_pack" : "depthwise_bias_zero", option);
+            mBiasTransformPipeline = backend->makeComputePipelineWithSourceOption(gDepthwiseMultiInputTransform(), inputs.size() > 2 ? "depthwise_bias_pack" : "depthwise_bias_zero", option);
             rt->insertPipeline(biasKeys, mBiasTransformPipeline);
         }
         mWeightTransformThreads = [context computeBestGroupAndLocal:mWeightTransformPipeline threads:MTLSizeMake(oc_4, kernelSize, 1)];

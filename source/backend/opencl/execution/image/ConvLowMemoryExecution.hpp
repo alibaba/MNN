@@ -31,10 +31,10 @@ private:
     void tuneGeneralCaseLowMemory(Tensor * input, Tensor * output);
     void tuneGemmLowMemory(Tensor * input, Tensor * output);
     bool convertToQuantWeight1x1Buffer(cl::Buffer input, int icPack, int ocPack);
+    ErrorCode mTuneError = NO_ERROR;
     std::vector<int> mPaddings{0, 0};
     std::vector<uint32_t> mGlobalWorkSize{1, 1, 1};
     std::vector<uint32_t> mLocalWorkSize{1, 1, 1, 1};
-    uint32_t mMaxWorkGroupSize;
     void *mFilterDataPtr = nullptr;
     bool mLowMemoryFlag = false;
     int mNumQuantBit = 0;

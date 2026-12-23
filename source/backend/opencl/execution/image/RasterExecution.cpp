@@ -65,6 +65,7 @@ ErrorCode RasterExecution::onEncode(const std::vector<Tensor *> &____inputs, con
             int region[] = {outputShape[0], UP_DIV(outputShape[3], 4), outputShape[1], outputShape[2]};//nhwc
             Unit &unit          = mUnits[kernel_idx++];
             unit.kernel         = runtime->buildKernel("raster", "image_set_zero", {}, mOpenCLBackend->getPrecision(), output, output);
+            OPENCL_CHECK_KERNEL(unit.kernel);
             unit.localWorkSize  = {8, 8};
             unit.globalWorkSize = {(uint32_t)UP_DIV((region[1] * region[3]), 16)*16,
                                    (uint32_t)UP_DIV((region[0] * region[2]), 16)*16};
@@ -95,6 +96,7 @@ ErrorCode RasterExecution::onEncode(const std::vector<Tensor *> &____inputs, con
 
             Unit &unit          = mUnits[kernel_idx++];
             unit.kernel         = runtime->buildKernel("raster", "raster_image", {}, mOpenCLBackend->getPrecision(), output, output);
+            OPENCL_CHECK_KERNEL(unit.kernel);
 
             const std::vector<uint32_t> gws =  {(uint32_t)C4Region.size[2],
                                                     (uint32_t)C4Region.size[1],
@@ -186,6 +188,7 @@ ErrorCode RasterExecution::onEncode(const std::vector<Tensor *> &____inputs, con
         int region[] = {outputShape[0], outputShape[3], outputShape[1], outputShape[2]};//nhwc
         Unit &unit          = mUnits[kernel_idx++];
         unit.kernel         = runtime->buildKernel("raster", "buffer_set_zero", {}, mOpenCLBackend->getPrecision(), output, output);
+        OPENCL_CHECK_KERNEL(unit.kernel);
 
         std::vector<uint32_t> gws = {(uint32_t)(region[2] * region[3]),
                                      (uint32_t)(region[0] * region[1])};
@@ -229,6 +232,7 @@ ErrorCode RasterExecution::onEncode(const std::vector<Tensor *> &____inputs, con
         {
             unit.kernel         = runtime->buildKernel("buffer_to_image", "image_to_nchw_buffer", {}, mOpenCLBackend->getPrecision(), origin, origin);
         }
+        OPENCL_CHECK_KERNEL(unit.kernel);
 
         std::vector<uint32_t> gws = {(uint32_t)(region[3] * region[1]),
                                      (uint32_t)(region[2] * region[0])};
@@ -268,7 +272,8 @@ ErrorCode RasterExecution::onEncode(const std::vector<Tensor *> &____inputs, con
         
         Unit &unit          = mUnits[kernel_idx++];
         unit.kernel         = runtime->buildKernel("raster", "raster_buffer_combine", {}, mOpenCLBackend->getPrecision(), output, output);
-        
+        OPENCL_CHECK_KERNEL(unit.kernel);
+
         unit.globalWorkSize = {(uint32_t)slice.size[2] * nums,
             (uint32_t)slice.size[1],
             (uint32_t)slice.size[0]};
@@ -315,7 +320,8 @@ ErrorCode RasterExecution::onEncode(const std::vector<Tensor *> &____inputs, con
         {
             Unit &unit          = mUnits[kernel_idx++];
             unit.kernel         = runtime->buildKernel("raster", "raster_buffer", {}, mOpenCLBackend->getPrecision(), output, output);
-            
+            OPENCL_CHECK_KERNEL(unit.kernel);
+
             unit.globalWorkSize = {(uint32_t)slice.size[2],
                 (uint32_t)slice.size[1],
                 (uint32_t)slice.size[0]};
@@ -372,7 +378,8 @@ ErrorCode RasterExecution::onEncode(const std::vector<Tensor *> &____inputs, con
         {
             unit.kernel         = runtime->buildKernel("buffer_to_image", "nchw_buffer_to_image", {}, mOpenCLBackend->getPrecision(), output, output);
         }
-        
+        OPENCL_CHECK_KERNEL(unit.kernel);
+
         std::vector<uint32_t> gws = {(uint32_t)(region[3] * region[1]),
                                      (uint32_t)(region[2] * region[0])};
         uint32_t idx   = 0;

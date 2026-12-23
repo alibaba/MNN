@@ -42,7 +42,12 @@ void main()
         int szb_offset = (pos.z + batchOffset);
         int sz_offset = szb_offset % uConstant.inputSize.z;
         int sb_offset = szb_offset / uConstant.inputSize.z;
-        vec4 color = texelFetch(uInput, ivec2(s0.x+sz_offset*uConstant.inputSize.x, s0.y+sb_offset*uConstant.inputSize.y), 0);
+        // Positions shifted outside the input by padding contribute zeros, matching the generic
+        // im2col boundary handling (texelFetch is undefined for out-of-range coordinates).
+        vec4 color = vec4(0);
+        if (all(greaterThanEqual(s0, ivec2(0))) && all(lessThan(s0, inputSize.xy))) {
+            color = texelFetch(uInput, ivec2(s0.x+sz_offset*uConstant.inputSize.x, s0.y+sb_offset*uConstant.inputSize.y), 0);
+        }
         imageStore(uOutput, ivec2(4*destX+destXOffset, destY), color);
     }
 }

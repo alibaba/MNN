@@ -12,6 +12,9 @@
 #include "MNNTestSuite.h"
 #include "TestUtils.h"
 #include "core/TensorUtils.hpp"
+#include "core/Backend.hpp"
+#include "core/Execution.hpp"
+#include <MNN/Interpreter.hpp>
 
 using namespace MNN;
 using namespace MNN::Express;
@@ -289,6 +292,49 @@ public:
     }
 };
 MNNTestSuiteRegister(LayerNormTest, "op/layernorm");
+
+class LayerNormWeightsTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        ScheduleConfig config;
+        config.type = static_cast<MNNForwardType>(MNNTestSuite::get()->pStaus.forwardType);
+        if (config.type != MNN_FORWARD_CPU && config.type != MNN_FORWARD_METAL) {
+            MNNTestSuite::get()->skipped++;
+            return true;
+        }
+        auto runtimes = Interpreter::createRuntime({config});
+        auto runtime = runtimes.first.find(config.type);
+        if (runtime == runtimes.first.end()) {
+            return false;
+        }
+        std::unique_ptr<Backend> backend(runtime->second->onCreate());
+        if (!backend) {
+            return false;
+        }
+        // On x86 the CPU runtime can select AVX2Backend for LayerNorm.
+        const auto type = backend->type();
+        if (type != config.type && !(config.type == MNN_FORWARD_CPU && type == MNN_FORWARD_CPU_EXTENSION)) {
+            return false;
+        }
+        Tensor input(2), output(2);
+        input.setLength(0, 1);
+        input.setLength(1, 4);
+        TensorUtils::copyShape(&input, &output);
+        auto accepts = [&](int gammaSize, int betaSize) {
+            flatbuffers::FlatBufferBuilder builder;
+            auto axis = builder.CreateVector(std::vector<int32_t>{1});
+            auto gamma = builder.CreateVector(std::vector<float>(gammaSize, 1.0f));
+            auto beta = builder.CreateVector(std::vector<float>(betaSize, 0.0f));
+            auto norm = CreateLayerNorm(builder, axis, 1e-5f, gamma, beta);
+            builder.Finish(CreateOp(builder, 0, OpParameter_LayerNorm, norm.Union(), 0, 0, OpType_LayerNorm));
+            auto op = flatbuffers::GetRoot<Op>(builder.GetBufferPointer());
+            std::unique_ptr<Execution> execution(backend->onCreate({&input}, {&output}, op));
+            return execution != nullptr;
+        };
+        return accepts(4, 4) && !accepts(4, 2) && !accepts(0, 4) && accepts(0, 0);
+    }
+};
+MNNTestSuiteRegister(LayerNormWeightsTest, "op/layernorm/weights");
 
 class LayerNormC4Test : public MNNTestCase {
 public:

@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -82,9 +83,7 @@ void* OpenFromEnhancePlugin(const char* library) {
     return result;
 }
 
-} // namespace
-
-struct HiaiHclV600Runtime::Impl {
+struct HclSymbols {
     using GetVersionFn = const char* (*)();
     using ModelBuildOptionsCreateFn = HclModelBuildOptions* (*)();
     using ModelBuildOptionsDestroyFn = void (*)(HclModelBuildOptions**);
@@ -128,12 +127,7 @@ struct HiaiHclV600Runtime::Impl {
 
     void* hclLibrary = nullptr;
     void* tensorLibrary = nullptr;
-    bool ownsHclLibrary = false;
-    bool ownsTensorLibrary = false;
     std::string runtimeVersion;
-    std::string error;
-    bool enableAutoTuning = false;
-    std::string tuningCacheDirectory;
 
     GetVersionFn getVersion = nullptr;
     ModelBuildOptionsCreateFn createBuildOptions = nullptr;
@@ -177,6 +171,16 @@ struct HiaiHclV600Runtime::Impl {
     TensorDescDestroyFn destroyTensorDesc = nullptr;
     NativeHandleCreateFn createNativeHandle = nullptr;
     NativeHandleDestroyFn destroyNativeHandle = nullptr;
+};
+
+} // namespace
+
+struct HiaiHclV600Runtime::Impl : HclSymbols {
+    bool ownsHclLibrary = false;
+    bool ownsTensorLibrary = false;
+    std::string error;
+    bool enableAutoTuning = false;
+    std::string tuningCacheDirectory;
 
     HclBuiltModel* builtModel = nullptr;
     HclModelManager* manager = nullptr;
@@ -379,6 +383,13 @@ struct HiaiHclV600Runtime::Impl {
     }
 
     bool initialize() {
+        static std::mutex symbolsMutex;
+        std::lock_guard<std::mutex> lock(symbolsMutex);
+        static HclSymbols cachedSymbols;
+        if (cachedSymbols.hclLibrary != nullptr) {
+            static_cast<HclSymbols&>(*this) = cachedSymbols;
+            return true;
+        }
         if (!loadSymbols())
             return false;
         const char* version = getVersion();
@@ -390,6 +401,12 @@ struct HiaiHclV600Runtime::Impl {
         if (!VersionAtLeast(runtimeVersion, kMinimumHclVersion)) {
             error = "HiAI HCL version is older than 100.600";
             return false;
+        }
+        if (ownsHclLibrary && ownsTensorLibrary) {
+            // Pin successful providers for process lifetime; model and I/O state remain per instance.
+            // Borrowed RTLD_DEFAULT symbols and failed probes are not cached.
+            cachedSymbols = *this;
+            ownsHclLibrary = ownsTensorLibrary = false;
         }
         return true;
     }
@@ -562,6 +579,12 @@ bool HiaiHclV600Runtime::IsSupported(std::string* version) {
     return true;
 }
 
+bool HiaiHclV600Runtime::loadCachedModel(const std::string& cacheFile) {
+    mImpl->resetModel();
+    mImpl->error.clear();
+    return mImpl->restoreCachedModel(cacheFile);
+}
+
 bool HiaiHclV600Runtime::buildAndLoad(const void* irData, size_t irSize, const std::string& modelName, bool preferFp16,
                                       const std::string& cacheFile) {
     mImpl->resetModel();
@@ -569,10 +592,6 @@ bool HiaiHclV600Runtime::buildAndLoad(const void* irData, size_t irSize, const s
     if (irData == nullptr || irSize == 0 || modelName.empty()) {
         mImpl->error = "invalid serialized GE model";
         return false;
-    }
-
-    if (mImpl->restoreCachedModel(cacheFile)) {
-        return true;
     }
 
     HclModelBuildOptions* options = mImpl->createBuildOptions();

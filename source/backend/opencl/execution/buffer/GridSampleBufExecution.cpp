@@ -46,9 +46,11 @@ ErrorCode GridSampleBufExecution::onEncode(const std::vector<Tensor *> &inputs, 
         if (mMode == SampleMode_BILINEAR) {
             mKernelName = "bilinear5d_buf";
             unit.kernel = runtime->buildKernel("grid_sample_buf", mKernelName, buildOptions, mOpenCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(unit.kernel);
         } else {
             mKernelName = "nearest5d_buf";
             unit.kernel = runtime->buildKernel("grid_sample_buf", mKernelName, buildOptions, mOpenCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(unit.kernel);
         }
         mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
         mGlobalWorkSize = {
@@ -97,10 +99,12 @@ ErrorCode GridSampleBufExecution::onEncode(const std::vector<Tensor *> &inputs, 
         if (mMode == 0) {
             mKernelName = "bilinear_buf";
             unit.kernel = runtime->buildKernel("grid_sample_buf", mKernelName, buildOptions, mOpenCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(unit.kernel);
         }
         else {
             mKernelName = "nearest_buf";
             unit.kernel = runtime->buildKernel("grid_sample_buf", mKernelName, buildOptions, mOpenCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(unit.kernel);
         }
         mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
         mGlobalWorkSize = {

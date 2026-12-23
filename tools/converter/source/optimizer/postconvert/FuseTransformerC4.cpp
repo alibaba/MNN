@@ -10,6 +10,7 @@
 #include "../Global.hpp"
 #include "config.hpp"
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <map>
 #include <set>
@@ -20,6 +21,11 @@
 using namespace MNN;
 
 namespace {
+
+static bool supportsAttentionC4(const OpT* op) {
+    auto param = op && op->type == OpType_Attention ? op->main.AsAttentionParam() : nullptr;
+    return param && !param->has_token_indices;
+}
 
 static bool sameConsumers(const std::unordered_map<int, std::vector<int>>& consumers, int tensor, int opIdx) {
     auto iter = consumers.find(tensor);
@@ -494,8 +500,7 @@ private:
         std::set<int> removeIndexes;
         for (int idx = 0; idx < (int)mOps.size(); ++idx) {
             auto op = mOps[idx].get();
-            if (op->type != OpType_Attention || op->main.type != OpParameter_AttentionParam ||
-                op->main.AsAttentionParam() == nullptr || op->main.AsAttentionParam()->output_c4 ||
+            if (!supportsAttentionC4(op) || op->main.AsAttentionParam()->output_c4 ||
                 op->outputIndexes.size() != 1) {
                 continue;
             }
@@ -673,7 +678,8 @@ private:
         }
         auto common = conv->main.AsConvolution2D()->common.get();
         if (common == nullptr || common->group > 1 || common->kernelX != 1 || common->kernelY != 1 ||
-            common->strideX != 1 || common->strideY != 1 || common->padX != 0 || common->padY != 0) {
+            common->strideX != 1 || common->strideY != 1 || common->padX != 0 || common->padY != 0 ||
+            common->relu || common->relu6) {
             return member;
         }
         member.pre = matchPreConvertFromConv(convIdx);
@@ -708,6 +714,36 @@ private:
         return PostConvertMatch();
     }
 
+    // Same as matchLinearPostThroughViews, plus the case where the post chain is
+    // already gone: FuseDecomposedRoPE rewires RoPE onto the projection's C4
+    // output and leaves the Convert/Reshape pair dead. The projection is then the
+    // direct producer of the tensor RoPE reads.
+    PostConvertMatch matchProjectionOutput(int tensor) const {
+        auto post = matchLinearPostThroughViews(tensor);
+        if (post.valid) {
+            return post;
+        }
+        int convIdx = producerOf(tensor);
+        if (convIdx < 0) {
+            return PostConvertMatch();
+        }
+        auto conv = mOps[convIdx].get();
+        if (!isConvolution(conv) || conv->outputIndexes.size() != 1 || conv->outputIndexes[0] != tensor) {
+            return PostConvertMatch();
+        }
+        int channel = convolutionOutputCount(conv);
+        if (channel <= 0) {
+            return PostConvertMatch();
+        }
+        PostConvertMatch match;
+        match.valid = true;
+        match.convIdx = convIdx;
+        match.convOut = tensor;
+        match.reshapeOut = tensor;
+        match.channel = channel;
+        return match;
+    }
+
     // Morph the group into one FusedLinear on the earliest member, so the op
     // stays after its own pre chain and before every member's post chain.
     // outputs[i] must carry the value convs[i] produces. Validates everything
@@ -730,7 +766,8 @@ private:
                 }
             }
             if (members[i].pre.inputTensor != members[0].pre.inputTensor ||
-                members[i].pre.hiddenSize != members[0].pre.hiddenSize) {
+                members[i].pre.hiddenSize != members[0].pre.hiddenSize ||
+                mOps[members[i].convIdx]->externalPath != mOps[members[0].convIdx]->externalPath) {
                 return -1;
             }
             // Removed members must not leave graph outputs unproduced.
@@ -779,10 +816,13 @@ private:
             removeIndexes.insert(members[i].convIdx);
             // A pre chain shared with other consumers stays; a private one goes
             // with its conv.
-            if (members[i].pre.convertIdx != members[morphPos].pre.convertIdx && members[i].pre.convUsers.size() == 1 &&
-                members[i].pre.convUsers[0] == members[i].convIdx) {
-                removeIndexes.insert(members[i].pre.convertIdx);
-                removeIndexes.insert(members[i].pre.reshapeIdx);
+            const auto& pre = members[i].pre;
+            if (pre.convertIdx != members[morphPos].pre.convertIdx &&
+                sameConsumers(mConsumers, pre.convertOut, members[i].convIdx) &&
+                !mGraphOutputs.count(pre.convertOut) &&
+                !mGraphOutputs.count(mOps[pre.reshapeIdx]->outputIndexes[0])) {
+                removeIndexes.insert(pre.convertIdx);
+                removeIndexes.insert(pre.reshapeIdx);
             }
         }
         return members[morphPos].convIdx;
@@ -814,8 +854,8 @@ private:
         bool changed = false;
         for (int idx = 0; idx < (int)mOps.size(); ++idx) {
             auto attention = mOps[idx].get();
-            if (attention == nullptr || attention->type != OpType_Attention || attention->inputIndexes.size() < 3 ||
-                attention->outputIndexes.size() != 1) {
+            auto param = attention && attention->type == OpType_Attention ? attention->main.AsAttentionParam() : nullptr;
+            if (!param || attention->inputIndexes.size() < 3 || attention->outputIndexes.size() != 1) {
                 continue;
             }
             int ropeIdx = ropeBehindNorm(attention->inputIndexes[0]);
@@ -826,8 +866,8 @@ private:
             if (rope == nullptr || rope->type != OpType_RoPE || rope->inputIndexes.size() < 2) {
                 continue;
             }
-            auto qPost = matchLinearPostThroughViews(rope->inputIndexes[0]);
-            auto kPost = matchLinearPostThroughViews(rope->inputIndexes[1]);
+            auto qPost = matchProjectionOutput(rope->inputIndexes[0]);
+            auto kPost = matchProjectionOutput(rope->inputIndexes[1]);
             auto vPost = matchLinearPostThroughViews(attention->inputIndexes[2]);
             if (!qPost.valid || !kPost.valid || !vPost.valid) {
                 continue;
@@ -836,6 +876,23 @@ private:
                                                matchProjMember(vPost.convIdx)};
             if (!members[0].valid || !members[1].valid || !members[2].valid) {
                 continue;
+            }
+            // The raw index key is the second output of the split index Q/K projection.
+            if (param->has_token_indices && attention->inputIndexes.size() > 4) {
+                int indexerIdx = producerOf(attention->inputIndexes[4]);
+                auto indexer = indexerIdx >= 0 ? mOps[indexerIdx].get() : nullptr;
+                if (indexer && indexer->type == OpType_SparseAttentionIndexer && indexer->inputIndexes.size() > 1) {
+                    int splitIdx = producerOf(indexer->inputIndexes[1]);
+                    auto split = splitIdx >= 0 ? mOps[splitIdx].get() : nullptr;
+                    if (split && split->type == OpType_Slice && !split->inputIndexes.empty() &&
+                        split->outputIndexes.size() == 2 && split->outputIndexes[1] == indexer->inputIndexes[1]) {
+                        auto post = matchProjectionOutput(split->inputIndexes[0]);
+                        auto member = matchProjMember(post.convIdx);
+                        if (member.valid && member.pre.inputTensor == members[0].pre.inputTensor) {
+                            members.push_back(member);
+                        }
+                    }
+                }
             }
             int mulIdx = singleConsumer(attention->outputIndexes[0]);
             if (mulIdx >= 0 && isBinaryOp(mOps[mulIdx].get(), BinaryOpOperation_MUL) &&
@@ -1494,7 +1551,7 @@ private:
         std::set<int> removeIndexes;
         for (int idx = 0; idx < (int)mOps.size(); ++idx) {
             auto attention = mOps[idx].get();
-            if (attention->type != OpType_Attention || attention->inputIndexes.size() < 3) {
+            if (!supportsAttentionC4(attention) || attention->inputIndexes.size() < 3) {
                 continue;
             }
             auto match = matchAttentionValue(attention->inputIndexes[2], idx);
@@ -2718,7 +2775,7 @@ private:
             return false;
         }
         auto attention = mOps[attentionIdx].get();
-        if (attention == nullptr || attention->type != OpType_Attention || attention->inputIndexes.size() < 3 ||
+        if (!supportsAttentionC4(attention) || attention->inputIndexes.size() < 3 ||
             attention->outputIndexes.size() != 1) {
             return false;
         }
@@ -3146,7 +3203,7 @@ private:
         int attentionCount = 0;
         for (int idx = 0; idx < (int)mOps.size(); ++idx) {
             if (mOps[idx] != nullptr &&
-                (mOps[idx]->type == OpType_Attention || mOps[idx]->type == OpType_LinearAttention)) {
+                (supportsAttentionC4(mOps[idx].get()) || mOps[idx]->type == OpType_LinearAttention)) {
                 attentionCount++;
             }
             HiddenBlockPlan plan;

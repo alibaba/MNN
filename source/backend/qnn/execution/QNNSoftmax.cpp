@@ -13,9 +13,13 @@ namespace QNN {
 #ifdef ENABLE_QNN_ONLINE_FINALIZE
 
 ErrorCode QNNSoftmax::onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
-    this->createParamScalar("axis", (uint32_t) inputs[0]->dimensions() - 1);
+    int dims = inputs[0]->dimensions();
+    if (mAxis < 0 || mAxis >= dims) {
+        return INVALID_VALUE;
+    }
+    this->createParamScalar("axis", (uint32_t) dims - 1);
 
-    if (mAxis != inputs[0]->dimensions() - 1) {
+    if (mAxis != dims - 1) {
         return this->onEncodePermute(inputs, outputs);
     }
 
@@ -90,9 +94,15 @@ public:
     virtual QNNCommonExecution * onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs, const MNN::Op* op,
                                 Backend* backend) const override {
         const auto softmaxParam = op->main_as_Axis();
+        if (softmaxParam == nullptr) {
+            return nullptr;
+        }
         int axis = softmaxParam->axis();
         if (axis < 0) {
             axis = inputs[0]->dimensions() + axis;
+        }
+        if (axis < 0 || axis >= inputs[0]->dimensions()) {
+            return nullptr;
         }
 
         return new QNNSoftmax(backend, op, axis);

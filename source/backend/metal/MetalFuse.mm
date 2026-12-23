@@ -23,7 +23,7 @@ MetalFuse::MetalFuse(Backend *backend, const Op* op) : MetalExecution(backend), 
     auto extra = op->main_as_Extra();
     const char* srcCode = reinterpret_cast<const char*>(extra->info()->data());
     std::ostringstream ss;
-    ss << shader_MetalDefine_metal << "\n" << srcCode;
+    ss << shader_MetalDefine_metal() << "\n" << srcCode;
 #ifdef MNN_FUSE_DEBUG
     MNN_PRINT("MetalFuse srcCode:\n%s\n", srcCode);
 #endif

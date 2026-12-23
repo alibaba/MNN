@@ -57,6 +57,11 @@ using namespace MNN;
 
 using namespace std;
 
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+static int getPyMNNDefaultThreadNum();
+static void setPyMNNDefaultThreadNum(int numberThread);
+#endif
+
 // import submodules define
 #ifdef PYMNN_EXPR_API
 #include "expr.h"
@@ -100,6 +105,9 @@ struct MNN_TLSData {
 #if TARGET_OS_IPHONE
     ExecutorScope* scope = NULL;
 #endif
+#ifdef PYMNN_USE_ALINNPYTHON
+    int defaultThreadNum = 1;
+#endif
 #endif
 };
 static MNN_TLSData* old_python_data = NULL;
@@ -117,6 +125,24 @@ static void setTLSData(MNN_TLSData* tlsData) {
         old_python_data = tlsData;
     }
 }
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+static int& pyMNNDefaultThreadNum() {
+    if (auto tlsData = getTLSData()) {
+        return tlsData->defaultThreadNum;
+    }
+    // A worker may call set_thread_number without having run module initialization.
+    static thread_local int workerDefault = 1;
+    return workerDefault;
+}
+static int getPyMNNDefaultThreadNum() {
+    return pyMNNDefaultThreadNum();
+}
+static void setPyMNNDefaultThreadNum(int numberThread) {
+    if (numberThread > 0) {
+        pyMNNDefaultThreadNum() = numberThread;
+    }
+}
+#endif
 
 static PyObject *importName(const char *name, const char *symbol)
 {
@@ -2620,6 +2646,10 @@ PyMODINIT_FUNC MOD_INIT_FUNC(void) {
     PyModule_AddObject(m, "Tensor_DimensionType_Caffe_C4", DimensionType_Caffe_C4);
 
     struct MNN_TLSData *tlsData = static_cast<MNN_TLSData *>(malloc(sizeof(MNN_TLSData)));
+    memset(tlsData, 0, sizeof(MNN_TLSData));
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    tlsData->defaultThreadNum = 1;
+#endif
     setTLSData(tlsData);
     tlsData->interpreterMap = new std::unordered_map<std::string, Interpreter *>();
     tlsData->sessionCacheMap = new std::unordered_map<std::string, Session *>();

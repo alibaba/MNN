@@ -16,8 +16,7 @@
 #include "backend/cpu/compute/CommonOptFunction.h"
 #include "backend/cpu/compute/TurboQuant.hpp"
 
-// KV cache quantization mode enum
-enum class KVQuantMode : int { None = 0, Int8 = 1, TQ3 = 2, TQ4 = 3 };
+using KVQuantMode = MNN::AttentionConfig::Quant;
 
 #if defined (__aarch64__)
 #define FLOAT16_T __fp16

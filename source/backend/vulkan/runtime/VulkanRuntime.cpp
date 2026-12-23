@@ -8,6 +8,7 @@
 
 #include "VulkanRuntime.hpp"
 #include "VulkanBackend.hpp"
+
 namespace MNN {
 class VulkanBufferAllocator : public BufferAllocator::Allocator {
 public:
@@ -173,6 +174,7 @@ void VulkanRuntime::onGabageCollect(int level) {
     mPipelineFactory->reset();
 }
 
+
 Backend* VulkanRuntime::onCreate(const BackendConfig* config, Backend* origin) const {
     if (nullptr != config) {
         MNN_ASSERT(config->precision == mPrecision);
@@ -192,10 +194,7 @@ int VulkanRuntime::onGetRuntimeStatus(RuntimeStatus statusEnum) const {
             break;
         }
         case STATUS_SUPPORT_FUSED_PROJ: {
-            // Defined by the buffer variant's VulkanBackend.hpp (this file is
-            // compiled for both variants; the image variant answers 0 and the
-            // geometry keeps decomposing the op).
-#ifdef MNN_VULKAN_SUPPORT_FUSED_PROJ
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
             return 1;
 #else
             return 0;

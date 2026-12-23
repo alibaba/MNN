@@ -38,6 +38,7 @@
 #include <dirent.h>
 
 // HWCAP flags
+#define CPUINFO_ARM_LINUX_FEATURE_AES UINT32_C(0x00000008)
 #define CPUINFO_ARM_LINUX_FEATURE_FPHP UINT32_C(0x00000200)
 #define CPUINFO_ARM_LINUX_FEATURE_ASIMDHP UINT32_C(0x00000400)
 #define CPUINFO_ARM_LINUX_FEATURE_ASIMDDP UINT32_C(0x00100000)
@@ -58,6 +59,7 @@
 #include "core/Macro.h"
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
+#include <strings.h>
 #endif
 
 #if __APPLE__
@@ -1395,6 +1397,9 @@ static void _getInfoApple(MNNCPUInfo* cpuinfo_isa) {
         cpuinfo_isa->sme2 = true;
         cpuinfo_isa->smeCoreNumber = _getSME2CoreNumber();
     }
+    if (have_feature("hw.optional.arm.FEAT_AES")) {
+        cpuinfo_isa->aes = true;
+    }
     int perfCores = 0;
     size_t perfCoresSize = sizeof(perfCores);
     if (sysctlbyname("hw.perflevel0.physicalcpu", &perfCores, &perfCoresSize, NULL, 0) == 0) {
@@ -1522,12 +1527,32 @@ static int _getSME2CoreNumber() {
 }
 
 #if defined(__linux__) && defined(__aarch64__)
+#if defined(__ANDROID__) && defined(MNN_SME2_SAFE)
+static bool _isMediaTekSoc() {
+    char value[PROP_VALUE_MAX] = {};
+    if (cpuinfo_android_property_get("ro.soc.manufacturer", value) > 0 && strcasecmp(value, "unknown") != 0) {
+        return strcasecmp(value, "MediaTek") == 0 || strcasecmp(value, "MTK") == 0;
+    }
+    // Older Android builds may only expose the MTxxxx platform identifier.
+    for (const char* key : {"ro.soc.model", "ro.board.platform", "ro.mediatek.platform"}) {
+        if (cpuinfo_android_property_get(key, value) >= 6 && strncasecmp(value, "mt", 2) == 0 &&
+            strspn(value + 2, "0123456789") == 4) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
 static void _getInfoAux(MNNCPUInfo* cpuinfo_isa) {
     // Use AUX to get info for linux-aarch64
     uint32_t isa_features = 0;
     uint64_t isa_features2 = 0;
     // HWCAP features
     isa_features = (uint32_t)getauxval(AT_HWCAP);
+    if (isa_features & CPUINFO_ARM_LINUX_FEATURE_AES) {
+        cpuinfo_isa->aes = true;
+    }
     if (isa_features & CPUINFO_ARM_LINUX_FEATURE_ASIMDDP) {
         cpuinfo_isa->dot = true;
     }
@@ -1549,8 +1574,14 @@ static void _getInfoAux(MNNCPUInfo* cpuinfo_isa) {
         cpuinfo_isa->sve2 = true;
     }
     if (isa_features2 & CPUINFO_ARM_LINUX_FEATURE2_SME2) {
+        const int units = _getSME2CoreNumber();
+#if defined(__ANDROID__) && defined(MNN_SME2_SAFE)
+        if (units != 2 || !_isMediaTekSoc()) {
+            return;
+        }
+#endif
         cpuinfo_isa->sme2 = true;
-        cpuinfo_isa->smeCoreNumber = _getSME2CoreNumber();
+        cpuinfo_isa->smeCoreNumber = units;
     }
 }
 #endif
@@ -1673,6 +1704,7 @@ static void _fillInfo(MNNCPUInfo* cpuinfo_isa) {
     cpuinfo_isa->i8mm = false;
     cpuinfo_isa->sve2 = false;
     cpuinfo_isa->sme2 = false;
+    cpuinfo_isa->aes = false;
 #if defined(MNN_SME2) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
     cpuinfo_isa->fp16fml = false;
 #endif

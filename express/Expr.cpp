@@ -15,6 +15,7 @@
 #include "Utils.hpp"
 #include "RuntimeAttr.hpp"
 #include "core/FileLoader.hpp"
+#include "core/MNNMemoryUtils.h"
 #include "core/TensorUtils.hpp"
 #include "core/WrapExecution.hpp"
 #include "utils/InitNet.hpp"
@@ -96,10 +97,16 @@ bool VARP::fix(VARP::InputType type) const {
     auto tensor = Tensor::clone(inputTensor);
     VARP newVARP = Express::Variable::create(Express::Expr::create(tensor, true));
     newVARP->expr().first->mType = type;
+    auto& runtime = inside->mCache->getSession()->getRuntime();
     auto& pipelineInfo = inside->mCache->getSession()->getPipelineInfo(0);
     if (TensorUtils::getDescribeOrigin(tensor)->getBackend() == pipelineInfo.first.cache.first.get()) {
+        auto iter = runtime.first.find(pipelineInfo.first.info.type);
+        if (iter != runtime.first.end()) {
+            newVARP->expr().first->inside()->mHoldRuntime = iter->second;
+        }
         newVARP->expr().first->inside()->mHoldBackend = pipelineInfo.first.cache.first;
     } else if (TensorUtils::getDescribeOrigin(tensor)->getBackend() == pipelineInfo.first.cache.second.get()) {
+        newVARP->expr().first->inside()->mHoldRuntime = runtime.second;
         newVARP->expr().first->inside()->mHoldBackend = pipelineInfo.first.cache.second;
     }
     Variable::replace(VARP(mContent), newVARP);
@@ -809,17 +816,35 @@ void* Variable::readInternal(bool forShape) {
             // For StaticModule will other-device runtime, we may create Variable with other-device's memory
             // The case won't occurred for varibale = INPUT
             // Need Copy
-            if (nullptr != inside->mHostTensor) {
+            if (nullptr != inside->mHostTensor && !inside->mHostTensorDirty) {
                 // The Varp will not be created as input, so we just need copy once
                 return inside->mHostTensor->host<void>();
             }
-            
-            inside->mHostTensor = new Tensor;
-            TensorUtils::copyShape(originTensor, inside->mHostTensor, true);
-            inside->mHostTensor->buffer().type = originTensor->getType();
-            inside->mHostTensor->buffer().host = (uint8_t*)MNNMemoryAllocAlign(inside->mHostTensor->size(), MNN_MEMORY_ALIGN_DEFAULT);
-            TensorUtils::getDescribe(inside->mHostTensor)->memoryType = Tensor::InsideDescribe::MEMORY_HOST;
-            originTensor->copyToHostTensor(inside->mHostTensor);
+            if (nullptr == inside->mHostTensor) {
+                inside->mHostTensor = std::make_shared<Tensor>();
+                inside->mHostTensorDirty = true;
+            }
+            auto* host = inside->mHostTensor.get();
+            const size_t oldBytes = (nullptr != host->buffer().host) ? host->usize() : 0;
+            TensorUtils::copyShape(originTensor, host, true);
+            host->buffer().type = originTensor->getType();
+            const size_t newBytes = host->usize();
+            if (nullptr == host->buffer().host || oldBytes != newBytes) {
+                if (nullptr != host->buffer().host) {
+                    MNNMemoryFreeAlign(host->buffer().host);
+                    host->buffer().host = nullptr;
+                }
+                TensorUtils::getDescribe(host)->memoryType = Tensor::InsideDescribe::MEMORY_HOST;
+                if (newBytes > 0) {
+                    host->buffer().host = (uint8_t*)MNNMemoryAllocAlign(newBytes, MNN_MEMORY_ALIGN_DEFAULT);
+                    if (nullptr == host->buffer().host) {
+                        return nullptr;
+                    }
+                }
+            }
+            if (newBytes > 0) {
+                originTensor->copyToHostTensor(host);
+            }
             bool hasNoExecution = false;
             if (nullptr != originTensor) {
                 auto backend = TensorUtils::getDescribeOrigin(originTensor)->getBackend();
@@ -835,7 +860,8 @@ void* Variable::readInternal(bool forShape) {
                 MNN_PRINT("\nWarning, Backend has stop execute, return nullptr for current varp\n");
                 return nullptr;
             }
-            return inside->mHostTensor->host<void>();
+            inside->mHostTensorDirty = false;
+            return host->host<void>();
         }
         return originTensor->buffer().host;
     }

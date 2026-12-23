@@ -129,27 +129,16 @@ __kernel void linear_attn_conv_state_update(
     const int gid = get_global_id(0);
     if (gid >= global_dim0) return;
 
-    const int L = seq_len;
-    const int D = conv_dim;
-    const int css = conv_state_size;
-
-    const int i = gid % css;
-    const int bd = gid / css;
-    const int b = bd / D;
-    const int d = bd % D;
-
-    // new_state[i] = padded[L + i]
-    // padded = cat(old_state[css], qkv[L])
-    // position (L + i) in padded: if (L+i) < css -> old_state, else -> qkv[(L+i) - css]
-    int pos = L + i;
-    FLOAT val;
-    if (pos < css) {
-        val = conv_state[b * D * css + d * css + pos];
-    } else {
-        val = qkv[linear_attn_qkv_offset(b, d, pos - css, batch, D, L)];
+    // One work-item shifts a channel in order. Short updates read the same state they overwrite.
+    const int b = gid / conv_dim;
+    const int d = gid % conv_dim;
+    __global FLOAT* state = conv_state + gid * conv_state_size;
+    for (int i = 0; i < conv_state_size; ++i) {
+        const int pos = seq_len + i;
+        state[i] = pos < conv_state_size
+            ? state[pos]
+            : qkv[linear_attn_qkv_offset(b, d, pos - conv_state_size, batch, conv_dim, seq_len)];
     }
-    // Safe: we write to index i, read from index (L+i) where L >= 1, so (L+i) > i always
-    conv_state[b * D * css + d * css + i] = val;
 }
 
 // Kernel 3: Gated Delta Rule (Steps 2-5 fused)
@@ -222,6 +211,7 @@ __kernel void linear_attn_gated_delta_rule(
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     s = __sum[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
     float4 v_data = convert_float4(vload4(0, conv_out + conv_base + 2 * key_dim + h * d_v + x));
     float4 delta = beta_t * (v_data - s);
     s = (float4)(0);
@@ -272,6 +262,7 @@ __kernel void linear_attn_gated_delta_rule(
             barrier(CLK_LOCAL_MEM_FENCE);
         }
         s = __sum[0];
+        barrier(CLK_LOCAL_MEM_FENCE);
         float4 v_data;
         v_data.x = (float)(conv_out[conv_base + (2 * key_dim + h * d_v + x) * seq_len + t]);
         v_data.y = (float)(conv_out[conv_base + (2 * key_dim + h * d_v + x + 1) * seq_len + t]);
@@ -310,82 +301,57 @@ __kernel void l2_norm(__global const FLOAT* input,
                              __private const int key_dim,
                              __private const int seq_len)
 {
-    #ifdef USE_VEC
     const int hl = get_global_id(1);
     const int bk = get_global_id(2);
+    const int lid = get_local_id(0);
     const int seq_len4 = (seq_len + 3) / 4;
-    const int h = hl / seq_len4;
-    const int sq = hl % seq_len4;
-    const int b = bk / 2;
-    const int k = bk % 2;
-    const int lid = get_local_id(0);
-    const int k_head = h / gqa_factor; // GQA: corresponding K-head
-    const int input_offset = (b * conv_dim + k * key_dim + k_head * head_k_dim) * seq_len + (sq << 2);
-    __local float4 __sum[K_SIZE];
-    float4 sum = 0.0f;
-    for(int i = lid; i < K_SIZE; i += K_SIZE){
-        float4 in = convert_float4(vload4(0, input + input_offset + i * seq_len));
-        sum += in * in;
+    const int k_head = hl / seq_len4 / gqa_factor;
+    const int t = (hl % seq_len4) * 4;
+    const int offset = ((bk / 2) * conv_dim + (bk % 2) * key_dim + k_head * head_k_dim + lid) * seq_len + t;
+#ifdef USE_VEC
+    const int remain = seq_len - t;
+    __local float4 sums[K_SIZE];
+    float4 x = 0.0f;
+    if (remain >= 4) {
+        x = convert_float4(vload4(0, input + offset));
+    } else {
+        x.x = (float)input[offset];
+        if (remain > 1) {
+            x.y = (float)input[offset + 1];
+        }
+        if (remain > 2) {
+            x.z = (float)input[offset + 2];
+        }
     }
-    __sum[lid] = sum;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for(int i = K_SIZE/2; i > 0; i /= 2){
-        if (lid < i)
-            __sum[lid] += __sum[lid + i];
+#else
+    __local float sums[K_SIZE];
+    float x = (float)input[offset];
+#endif
+    sums[lid] = x * x;
+    // Keep the unpaired lane when reducing non-power-of-two head dimensions.
+    for (int n = K_SIZE; n > 1; n = (n + 1) / 2) {
         barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    sum = __sum[0];
-    int remain = seq_len - (sq << 2);
-    float4 invNorm = (float4)1.0f / sqrt(sum + (float4)1e-6f);
-    if(remain == 1){
-        for(int i = lid; i < K_SIZE; i += K_SIZE){
-            float4 out = convert_float4(vload4(0, input + input_offset + i * seq_len)) * invNorm;
-            output[input_offset + i * seq_len] = (FLOAT)out.s0;
-        }
-    }else if(remain == 2){
-        for(int i = lid; i < K_SIZE; i += K_SIZE){
-            float4 out = convert_float4(vload4(0, input + input_offset + i * seq_len)) * invNorm;
-            vstore2(CONVERT_FLOAT2(out.s01), 0, output + input_offset + i * seq_len);
-        }
-    }else if(remain == 3){
-        for(int i = lid; i < K_SIZE; i += K_SIZE){
-            float4 out = convert_float4(vload4(0, input + input_offset + i * seq_len)) * invNorm;
-            vstore3(CONVERT_FLOAT3(out.s012), 0, output + input_offset + i * seq_len);
-        }
-    }else{
-        for(int i = lid; i < K_SIZE; i += K_SIZE){
-            float4 out = convert_float4(vload4(0, input + input_offset + i * seq_len)) * invNorm;
-            vstore4(CONVERT_FLOAT4(out), 0, output + input_offset + i * seq_len);
+        if (lid < n / 2) {
+            sums[lid] += sums[lid + (n + 1) / 2];
         }
     }
-    #else
-    const int h = get_global_id(1);
-    const int bk = get_global_id(2);
-    const int b = bk / 2;
-    const int k = bk % 2;
-    const int lid = get_local_id(0);
-    const int k_head = h / gqa_factor; // GQA: corresponding K-head
-    const int input_offset = b * conv_dim + k * key_dim + k_head * head_k_dim;
-    __local float __sum[K_SIZE];
-    float sum = 0.0f;
-    for(int i = lid; i < K_SIZE; i += K_SIZE){
-        float in = (float)(input[input_offset + i]);
-        sum += in * in;
-    }
-    __sum[lid] = sum;
     barrier(CLK_LOCAL_MEM_FENCE);
-    for(int i = K_SIZE/2; i > 0; i /= 2){
-        if (lid < i)
-            __sum[lid] += __sum[lid + i];
-        barrier(CLK_LOCAL_MEM_FENCE);
+    x *= 1.0f / sqrt(sums[0] + 1e-6f);
+#ifdef USE_VEC
+    if (remain >= 4) {
+        vstore4(CONVERT_FLOAT4(x), 0, output + offset);
+    } else {
+        output[offset] = (FLOAT)x.x;
+        if (remain > 1) {
+            output[offset + 1] = (FLOAT)x.y;
+        }
+        if (remain > 2) {
+            output[offset + 2] = (FLOAT)x.z;
+        }
     }
-    sum = __sum[0];
-    float invNorm = 1.0f / sqrt(sum + 1e-6f);
-    for(int i = lid; i < K_SIZE; i += K_SIZE){
-        float out = (float)(input[input_offset + i]) * invNorm;
-        output[input_offset + i] = (FLOAT)out;
-    }
-    #endif
+#else
+    output[offset] = (FLOAT)x;
+#endif
 }
 
 inline float linear_attn_short_input(__global const FLOAT* qkv, int b, int h, int l, int batch, int conv_dim,
@@ -439,16 +405,15 @@ __kernel void linear_attn_short_conv_state_update(
     __private const int hidden) {
     const int gid = get_global_id(0);
     if (gid >= global_dim0) return;
-    const int i = gid % conv_state_size;
-    const int bh = gid / conv_state_size;
-    const int b = bh / hidden;
-    const int h = bh % hidden;
-    int pos = seq_len + i;
-    FLOAT value = pos < conv_state_size
-                      ? conv_state[(b * hidden + h) * conv_state_size + pos]
-                      : (FLOAT)linear_attn_short_input(qkv, b, h, pos - conv_state_size, batch, conv_dim, seq_len,
-                                                       hidden);
-    conv_state[(b * hidden + h) * conv_state_size + i] = value;
+    const int b = gid / hidden;
+    const int h = gid % hidden;
+    __global FLOAT* state = conv_state + gid * conv_state_size;
+    for (int i = 0; i < conv_state_size; ++i) {
+        const int pos = seq_len + i;
+        state[i] = pos < conv_state_size
+            ? state[pos]
+            : (FLOAT)linear_attn_short_input(qkv, b, h, pos - conv_state_size, batch, conv_dim, seq_len, hidden);
+    }
 }
 
 __kernel void linear_attn_short_conv_output(

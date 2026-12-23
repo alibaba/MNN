@@ -470,7 +470,9 @@ ErrorCode CoreMLRaster::onResize(const std::vector<Tensor*>& inputs, const std::
                 if (tensor->getType() == halide_type_of<int>()) {
                     fill = tensor->host<int>()[0];
                 } else if (owner && owner->type() == MNN_FORWARD_NN) {
+#if defined(__ANDROID__) || defined(__aarch64__)
                     MNNDequantizeFP16(tensor->host<int16_t>(), &fill, 1);
+#endif
                 } else {
                     fill = tensor->host<float>()[0];
                 }

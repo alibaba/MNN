@@ -17,6 +17,7 @@
 #include "MNN_generated.h"
 #include <cstring>
 #include <vector>
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
@@ -77,7 +78,7 @@ struct RopeParam {
 };
 
 // Metal kernel source. ftype is float / half selected by MNN_METAL_FLOAT16_STORAGE.
-static const char* gMetalRopeKernelSource = R"metal(
+static inline MNN_METAL_SHADER(gMetalRopeKernelSource, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -636,7 +637,7 @@ kernel void rope_kernel_interleaved(
     }
 #endif
 }
-)metal";
+)metal");
 
 // Token-tiled RoPE geometry. Tokens are the contiguous axis of the C4 input, so
 // ROPE_TILE_T tokens x 4 channels is one ROPE_TILE_T * 8 B run in fp16, a cache line at
@@ -705,7 +706,7 @@ public:
             keys.emplace_back("interleaved");
             auto pipeline = rt->findPipeline(keys);
             if (nil == pipeline) {
-                pipeline = mtbn->makeComputePipelineWithSourceOption(gMetalRopeKernelSource, "rope_kernel_interleaved",
+                pipeline = mtbn->makeComputePipelineWithSourceOption(gMetalRopeKernelSource(), "rope_kernel_interleaved",
                                                                      option);
                 rt->insertPipeline(keys, pipeline);
             }
@@ -736,7 +737,7 @@ public:
         option.preprocessorMacros = macros;
         auto pipeline = rt->findPipeline(keys);
         if (nil == pipeline) {
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gMetalRopeKernelSource, "rope_kernel", option);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gMetalRopeKernelSource(), "rope_kernel", option);
             rt->insertPipeline(keys, pipeline);
         }
         mPipeline = pipeline;
@@ -770,7 +771,7 @@ public:
                                   std::to_string(tileT));
             auto tilePipeline = rt->findPipeline(tileKeys);
             if (nil == tilePipeline) {
-                tilePipeline = mtbn->makeComputePipelineWithSourceOption(gMetalRopeKernelSource, "rope_kernel_tile",
+                tilePipeline = mtbn->makeComputePipelineWithSourceOption(gMetalRopeKernelSource(), "rope_kernel_tile",
                                                                         option);
                 rt->insertPipeline(tileKeys, tilePipeline);
             }

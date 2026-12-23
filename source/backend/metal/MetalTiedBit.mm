@@ -254,7 +254,7 @@ ErrorCode MetalTiedBit::onResize(const std::vector<Tensor*>& inputs, const std::
     macros[@"TIED_BIT_SIMD_WIDTH"] = @(kSimdWidth);
     macros[@"TIED_BIT_C4_SCAN"] = @"1";
     auto option = [[MTLCompileOptions alloc] init];
-    const std::string source = std::string(gBasicConvPrefix) + gMetalTiedBitShader;
+    const std::string source = std::string(gBasicConvPrefix()) + gMetalTiedBitShader();
     if (rt->maxThreadSize() < kAuxThreads) {
         MNN_ERROR("Metal TiedBit: GPU gen=%d tier=%d cannot run the 256-bucket selector\n",
                   gpu.gen, int(gpu.tier));

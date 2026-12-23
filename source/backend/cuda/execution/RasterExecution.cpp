@@ -390,7 +390,9 @@ ErrorCode RasterExecution::onExecute(const std::vector<Tensor *> &inputs, const 
             if (realInput->dimensions() <= 1 || (srcArea == 1 && srcChannel % 8 == 0)) {
                 // When area=1 and channel%8==0, NHWC8 and NCHW have identical memory layout
                 auto copySize = srcBatch * srcChannel * bytes;
-                cudaMemcpy(dstPtr, srcPtr, copySize, cudaMemcpyDeviceToDevice);
+                if (dstPtr != srcPtr) {
+                    runtime->memcpy(dstPtr, srcPtr, copySize, MNNMemcpyDeviceToDevice, false);
+                }
                 return NO_ERROR;
             }
             UnpackBuffer(dstPtr, srcPtr, &pack, bytes, runtime);
@@ -399,7 +401,9 @@ ErrorCode RasterExecution::onExecute(const std::vector<Tensor *> &inputs, const 
             // Pack: NCHW -> NC4HW4 (NHWC8 on device)
             if (output->dimensions() <= 1 || (srcArea == 1 && srcChannel % 8 == 0)) {
                 auto copySize = srcBatch * srcChannel * bytes;
-                cudaMemcpy(dstPtr, srcPtr, copySize, cudaMemcpyDeviceToDevice);
+                if (dstPtr != srcPtr) {
+                    runtime->memcpy(dstPtr, srcPtr, copySize, MNNMemcpyDeviceToDevice, false);
+                }
                 return NO_ERROR;
             }
             PackBuffer(dstPtr, srcPtr, &pack, bytes, runtime);

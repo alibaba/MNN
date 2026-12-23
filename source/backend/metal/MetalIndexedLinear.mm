@@ -678,12 +678,12 @@ private:
                 @"IDX_ADEV" : @(mAdev ? 1 : 0)
             } mutableCopy];
             options.preprocessorMacros = macros;
-            NSString* source = @(gIndexedLinear);
+            NSString* source = @(gIndexedLinear());
             if (kernel == GroupedTensor) {
 #ifdef MNN_METAL_INDEXED_TENSOR_AVAILABLE
                 if (@available(macOS 26.0, iOS 26.0, *)) {
                     options.languageVersion = MTLLanguageVersion4_0;
-                    source = [source stringByAppendingString:@(gIndexedLinearTensor)];
+                    source = [source stringByAppendingString:@(gIndexedLinearTensor())];
                 } else {
                     return false;
                 }

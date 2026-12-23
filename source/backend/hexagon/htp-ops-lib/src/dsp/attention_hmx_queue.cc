@@ -29,20 +29,22 @@ typedef struct {
   int n_kv_heads;
   int output_stride;
   int output_row_offset;
+  uint8_t* vtcm_base;
 } AttentionHmxMatmulJob;
 
 static void attention_hmx_matmul_job(void* opaque) {
   AttentionHmxMatmulJob* job = (AttentionHmxMatmulJob*)opaque;
   attn_hmx_matmul(job->c, job->a, job->b, job->M, job->K, job->N, job->max_K, job->a_stride,
                   job->output_layout_type, job->output_scale, job->weight_layout_type, job->kv_head,
-                  job->n_kv_heads, job->output_stride, job->output_row_offset);
+                  job->n_kv_heads, job->output_stride, job->output_row_offset, job->vtcm_base);
 }
 
 void queued_attn_hmx_matmul(uint8_t* c, const uint8_t* a, const uint8_t* b, int M, int K, int N, int max_K,
                             int a_stride, int output_layout_type, float output_scale, int weight_layout_type,
-                            int kv_head, int n_kv_heads, int output_stride, int output_row_offset) {
+                            int kv_head, int n_kv_heads, int output_stride, int output_row_offset,
+                            uint8_t* vtcm_base) {
   AttentionHmxMatmulJob job = {c, a, b, M, K, N, max_K, a_stride, output_layout_type, output_scale,
-                              weight_layout_type, kv_head, n_kv_heads, output_stride, output_row_offset};
+                              weight_layout_type, kv_head, n_kv_heads, output_stride, output_row_offset, vtcm_base};
   attention_hmx_queue_execute(attention_hmx_matmul_job, &job, M);
 }
 

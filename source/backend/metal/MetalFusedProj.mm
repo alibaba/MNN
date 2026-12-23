@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
@@ -32,7 +33,7 @@ namespace MNN {
 // kernel has no epilogue fold (for example, the prefill GEMM tiles).
 // In the Metal C4 layout, each channel quad stores all tokens consecutively.
 // Each thread updates one vector in place; its token index is index % tokens.
-static const char* const gFusedProjRowScale = R"metal(
+static inline MNN_METAL_SHADER(gFusedProjRowScale, R"metal(
 #include <metal_stdlib>
 using namespace metal;
 kernel void row_scale(device T4* output [[buffer(0)]], const device T4* scale [[buffer(1)]],
@@ -40,7 +41,7 @@ kernel void row_scale(device T4* output [[buffer(0)]], const device T4* scale [[
     if (index >= uint(shape.y)) return;
     output[index] = T4(float4(output[index]) * float(scale[index % uint(shape.x)].x));
 }
-)metal";
+)metal");
 
 #ifdef MNN_LOW_MEMORY
 // kMetalSimdGroupWidth and the GEMV geometry rules come from MetalConv1x1Decode.hpp,
@@ -539,7 +540,7 @@ private:
                 MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
                 options.preprocessorMacros = @{@"T4": half ? @"half4" : @"float4"};
                 mRowScalePipeline =
-                    backend->makeComputePipelineWithSourceOption(gFusedProjRowScale, "row_scale", options);
+                    backend->makeComputePipelineWithSourceOption(gFusedProjRowScale(), "row_scale", options);
                 if (mRowScalePipeline != nil) {
                     backend->runtime()->insertPipeline(keys, mRowScalePipeline);
                 }
@@ -618,14 +619,14 @@ private:
             float scaleCoef;
         };
         static_assert(sizeof(Segment) == 12, "FqMultiProjSegment ABI");
-        std::array<Segment, 4> segments = {};
-        std::array<MetalConv1x1WQuant::QuantMember, 4> members;
+        std::array<Segment, 5> segments = {};
+        std::array<MetalConv1x1WQuant::QuantMember, 5> members;
         id<MTLComputePipelineState> pipeline = nil;
         MTLSize grid = {}, threads = {};
     };
 
     bool prepareMultiProjPrefill(MetalBackend* metal, MultiProjPrefillPlan& plan) {
-        if (mNumConvs < 2 || mNumConvs > 4 || mProjInput->dimensions() != 4 ||
+        if (mNumConvs < 2 || mNumConvs > 5 || mProjInput->dimensions() != 4 ||
             mProjInput->length(2) != 1 || mProjInput->length(3) != 1) {
             return false;
         }
@@ -673,7 +674,7 @@ private:
         for (int i = mNumConvs; i < 4; ++i) {
             plan.segments[i].firstTile = tiles;
         }
-        auto pipeline = _asWQuant(mConvs[0].get())->multiProjPrefillPipeline();
+        auto pipeline = _asWQuant(mConvs[0].get())->multiProjPrefillPipeline(mNumConvs);
         auto ctx = (__bridge MNNMetalContext*)metal->context();
         if (pipeline == nil || pipeline.maxTotalThreadsPerThreadgroup < kernel.threads ||
             pipeline.staticThreadgroupMemoryLength > ctx.device.maxThreadgroupMemoryLength) {
@@ -692,10 +693,10 @@ private:
         const auto& first = mMultiProjPrefill.members[0];
         [encoder setBuffer:first.params offset:0 atIndex:2];
         MetalBackend::setTensor(first.weight, encoder, 6);
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < std::max(4, mNumConvs); ++i) {
             const int p = i < mNumConvs ? i : 0;
             const auto& member = mMultiProjPrefill.members[p];
-            const int binding = 7 + (i - 1) * 4;
+            const int binding = i == 4 ? 20 : 7 + (i - 1) * 4;
             MetalBackend::setTensor(outputs[p], encoder, i == 0 ? 1 : binding);
             MetalBackend::setTensor(member.weight, encoder, i == 0 ? 3 : binding + 1);
             MetalBackend::setTensor(member.bias, encoder, i == 0 ? 4 : binding + 2);
@@ -764,9 +765,13 @@ private:
         const bool silu = plan.kind == DecodeKind::GateUpSilu;
         keys.emplace_back(qkv ? "QKV_FUSED" : "GATE_UP_FUSED");
         [macros setValue:@"1" forKey:(qkv ? @"QKV_FUSED" : @"GATE_UP_FUSED")];
-        if (qkv && mNumConvs == 4) {
+        if (qkv && mNumConvs >= 4) {
             keys.emplace_back("QKV_FUSED_4PROJ");
             [macros setValue:@"1" forKey:@"QKV_FUSED_4PROJ"];
+        }
+        if (qkv && mNumConvs == 5) {
+            keys.emplace_back("QKV_FUSED_5PROJ");
+            [macros setValue:@"1" forKey:@"QKV_FUSED_5PROJ"];
         }
         if (plan.packedGrid) {
             [macros setValue:@"1" forKey:@"QKV_PACKED_GRID"];
@@ -963,7 +968,7 @@ private:
             simds = plan.body == DecodeBody::Oc16Nsg2SplitK1 ? 2 : quadsPerTG * (splitK ? 2 : 1);
         }
         int packedGridX = 0, maxGridX = 0;
-        std::array<int, 4> gridX = {};
+        std::array<int, 5> gridX = {};
         for (int i = 0; i < count; ++i) {
             gridX[i] = UP_DIV(mDecodeMembers[i].outputQuads, quadsPerTG);
             packedGridX += gridX[i];
@@ -979,12 +984,15 @@ private:
         if ((q.bits == 2 || q.bits == 3 || q.bits == 4 || q.bits == 8) && (count == 3 || count == 4)) {
             prepareQKVWeights(metal, plan); // optional: the pipeline also accepts separate buffers
         }
-        const bool p4 = count == 4;
+        const bool p4 = count >= 4;
+        const bool p5 = count == 5;
         const float seg[] = {
             mDecodeMembers[1].scaleCoef, mDecodeMembers[2].scaleCoef,
             float(mDecodeMembers[1].outputQuads), float(mDecodeMembers[2].outputQuads),
             p4 ? mDecodeMembers[3].scaleCoef : 0.0f, p4 ? float(mDecodeMembers[3].outputQuads) : 0.0f,
             float(gridX[0]), float(gridX[0] + gridX[1]), float(gridX[0] + gridX[1] + gridX[2]),
+            p5 ? mDecodeMembers[4].scaleCoef : 0.0f, p5 ? float(mDecodeMembers[4].outputQuads) : 0.0f,
+            float(gridX[0] + gridX[1] + gridX[2] + gridX[3]),
         };
         static_assert(sizeof(seg) == kQKVSegFloats * sizeof(float), "QKV segment layout");
         memcpy(mDecodeSegments.contents, seg, sizeof(seg));
@@ -1069,7 +1077,7 @@ private:
         plan.pipeline = pipeline;
     }
 
-    static constexpr int kQKVSegFloats = 9;
+    static constexpr int kQKVSegFloats = 12;
     bool ensureDecodeSegments(MetalBackend* metal) {
         if (nil == mDecodeSegments) {
             mDecodeSegments = metal->getConstBuffer(kQKVSegFloats * sizeof(float));
@@ -1085,10 +1093,10 @@ private:
         MetalBackend::setTensor(plan.gamma ? inputs[1] : projInput, encoder, 0);
         MetalBackend::setTensor(plan.kind == DecodeKind::GateUp ? mGate.get() : outputs[0], encoder, 1);
         [encoder setBuffer:mDecodeMembers[0].params offset:0 atIndex:2];
-        const int outputSlot[] = {1, 6, 10, 15};
-        const int weightSlot[] = {3, 7, 11, 16};
-        const int biasSlot[] = {4, 8, 12, 17};
-        const int dequantSlot[] = {5, 9, 13, 18};
+        const int outputSlot[] = {1, 6, 10, 15, 24};
+        const int weightSlot[] = {3, 7, 11, 16, 25};
+        const int biasSlot[] = {4, 8, 12, 17, 26};
+        const int dequantSlot[] = {5, 9, 13, 18, 27};
         for (int i = 0; i < mNumConvs; ++i) {
             const auto& m = mDecodeMembers[i];
             if (i > 0) {
@@ -1280,7 +1288,7 @@ private:
 #ifdef MNN_LOW_MEMORY
     DecodePlan mDecode;
     MultiProjPrefillPlan mMultiProjPrefill;
-    std::array<MetalConv1x1WQuant::QuantMember, 4> mDecodeMembers;
+    std::array<MetalConv1x1WQuant::QuantMember, 5> mDecodeMembers;
     // Reuse backing storage across resizes. The installed plan decides which
     // optional resources (LN epsilon or merged weights) the dispatch binds.
     id<MTLBuffer> mDecodeSegments = nil;
@@ -1315,11 +1323,7 @@ class MetalFusedProjCreator : public MetalBackend::Creator {
 public:
     virtual Execution *onCreate(const std::vector<Tensor *> &inputs, const MNN::Op *op, Backend *backend,
                                 const std::vector<Tensor *> &outputs) const override {
-        // Must match GeometryFusedProj::_keepWhole exactly: an op the geometry
-        // keeps whole but this refuses fails session creation with the member
-        // weights already stripped.
-        if (!FusedProjCommon::nativeEnvelopeOk(op, inputs.size(), outputs.size(), /*allowRowMul=*/true) ||
-            !FusedProjCommon::allMembersAre1x1(op)) {
+        if (!FusedProjCommon::validParams(op, inputs.size(), outputs.size())) {
             return nullptr;
         }
         return new MetalFusedProj(backend, op);

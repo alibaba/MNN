@@ -8,6 +8,7 @@
 
 #include "MNNTestSuite.h"
 #include "core/BufferAllocator.hpp"
+#include "core/MNNFileUtils.h"
 #include "core/MNNMemoryUtils.h"
 
 using namespace MNN;
@@ -211,4 +212,98 @@ public:
     }
 };
 MNNTestSuiteRegister(MmapBufferAllocatorTest, "core/buffer_allocator_mmap");
+
+class MmapSyncGuardTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        const char* dir = ".mmap_sync_guard_test";
+        const char* prefix = "0_0_0_0_";
+        const char* posfix = "static";
+        std::string syncPath = MNNFilePathConcat(dir, std::string(prefix) + "sync." + posfix);
+        std::string dataPath = MNNFilePathConcat(dir, std::string(prefix) + "0." + posfix);
+        MNNRemoveFile(syncPath.c_str());
+        MNNRemoveFile(dataPath.c_str());
+
+        // 1. Calling sync() with zero allocations (e.g. backup CPURuntime under Metal/OpenCL)
+        // must NOT create an orphan sync marker and must NOT seal the allocator.
+        {
+            auto emptyMmap = BufferAllocator::Allocator::createMmap(dir, prefix, posfix, false, false);
+            emptyMmap->sync();
+            if (MNNFileExist(syncPath.c_str())) {
+                return false;
+            }
+            if (BufferAllocator::Allocator::validateMmapSync(dir, prefix, posfix)) {
+                return false;
+            }
+            // Allocator must remain usable after an empty sync().
+            auto chunk = emptyMmap->onAlloc(4096, 32);
+            if (chunk.first == nullptr) {
+                return false;
+            }
+            emptyMmap->onRelease(chunk);
+            MNNRemoveFile(dataPath.c_str());
+        }
+
+        // 2. An orphan sync marker (no 0.static data file) must be rejected and cleaned up.
+        {
+            file_t f = MNNCreateFile(syncPath.c_str());
+            if (INVALID_FILE != f) {
+                MNNCloseFile(f);
+            }
+            if (!MNNFileExist(syncPath.c_str())) {
+                return false;
+            }
+            if (BufferAllocator::Allocator::validateMmapSync(dir, prefix, posfix)) {
+                return false;
+            }
+            if (MNNFileExist(syncPath.c_str())) {
+                return false;
+            }
+        }
+
+        // 3. A sync marker paired with an empty (0-byte) 0.static file must also be rejected.
+        {
+            file_t sf = MNNCreateFile(syncPath.c_str());
+            if (INVALID_FILE != sf) {
+                MNNCloseFile(sf);
+            }
+            file_t df = MNNCreateFile(dataPath.c_str());
+            if (INVALID_FILE != df) {
+                MNNCloseFile(df);
+            }
+            if (BufferAllocator::Allocator::validateMmapSync(dir, prefix, posfix)) {
+                return false;
+            }
+            if (MNNFileExist(syncPath.c_str())) {
+                return false;
+            }
+            MNNRemoveFile(dataPath.c_str());
+        }
+
+        // 4. Normal populated mmap allocation + sync() creates both 0.static (>0B) and sync.static,
+        // and validateMmapSync() accepts it.
+        {
+            auto mmap = BufferAllocator::Allocator::createMmap(dir, prefix, posfix, false, false);
+            EagerBufferAllocator allocator(mmap, 32, 0, false);
+            auto block = allocator.alloc(4096);
+            if (block.first == nullptr) {
+                return false;
+            }
+            ::memset(block.ptr(), 42, 4096);
+            allocator.sync();
+            if (!MNNFileExist(syncPath.c_str()) || !MNNFileExist(dataPath.c_str())) {
+                return false;
+            }
+            if (!BufferAllocator::Allocator::validateMmapSync(dir, prefix, posfix)) {
+                return false;
+            }
+            allocator.free(block);
+        }
+
+        MNNRemoveFile(syncPath.c_str());
+        MNNRemoveFile(dataPath.c_str());
+        return true;
+    }
+};
+MNNTestSuiteRegister(MmapSyncGuardTest, "core/buffer_allocator_mmap_sync_guard");
 #endif

@@ -35,7 +35,8 @@ static bool supportPrearrangeClone(const Op* op) {
            op->main_type() == OpParameter_IndexedLinearParam ||
            op->main_type() == OpParameter_FusedLinearParam ||
 #endif
-           op->type() == OpType_Attention || op->type() == OpType_Scale || op->type() == OpType_RoPE ||
+           op->type() == OpType_Attention || op->type() == OpType_SparseAttentionIndexer ||
+           op->type() == OpType_Scale || op->type() == OpType_RoPE ||
            op->type() == OpType_GatherV2;
 }
 
@@ -187,6 +188,7 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
                 break;
             }
             case MNN::OpType_Attention:
+            case MNN::OpType_SparseAttentionIndexer:
             case MNN::OpType_LinearAttention: {
                 // KV Cache sharing: clone from source Attention's execution instead of creating new
                 if (op->type() == OpType_Attention && op->main_type() == OpParameter_AttentionParam) {
@@ -283,23 +285,6 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
             case MNN::OpType_FusedLinear: {
                 cloneBaseExecution(exe, base_executions, op, backend, backupBackend);
                 if (exe == nullptr) {
-                    // Pre-create on every backend that takes the op whole, so the member weights are
-                    // allocated once here and every session shares them through executionCache. A
-                    // backend that decomposes the op in geometry must not pre-create.
-                    // Mirror GeometryFusedProj::_keepWhole. METAL / OPENCL / HEXAGON keep the op whole
-                    // unconditionally and so decide by type here; VULKAN / CUDA answer through
-                    // STATUS_SUPPORT_FUSED_PROJ (their composite path may be compiled out). Getting this
-                    // wrong lets a backend fall through and allocate one copy of every fused projection
-                    // weight per session (2.2 GiB of Hexagon int4 weights became 3.7 GiB, which
-                    // exhausted the DSP-addressable memory and made the model unusable).
-                    auto runtime = backend->getRuntime();
-                    const bool keepsWhole =
-                        backend->type() == MNN_FORWARD_METAL || backend->type() == MNN_FORWARD_OPENCL ||
-                        backend->type() == MNN_FORWARD_HEXAGON ||
-                        (runtime != nullptr && runtime->onGetRuntimeStatus(STATUS_SUPPORT_FUSED_PROJ) != 0);
-                    if (!keepsWhole) {
-                        break;
-                    }
                     std::shared_ptr<BufferStorage> tmpstorage;
                     exe.reset(OpCommonUtils::createExecutionWithExternal(backend, info.inputs, info.outputs, op,
                                                                          &loader, tmpstorage));
@@ -346,9 +331,6 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
                 break;
             }
 #endif
-            default: {
-                break;
-            }
         }
         flatbuffers::FlatBufferBuilder opBuilder;
         opBuilder.Finish(Op::Pack(opBuilder, op_table.get()));
@@ -423,6 +405,7 @@ void StaticModule::resetInputOutputs() {
         mPrevInputTensor[i].second = MNN_FORWARD_CPU;
     }
     mOutputTensors.resize(mResource->mOutputFromTensor.size());
+    mOutputHostTensors.clear();
     for (int i = 0; i < mResource->mOutputFromTensor.size(); ++i) {
         mOutputTensors[i] = mSession->getTensor(mResource->mOutputs[mResource->mOutputFromTensor[i]]);
         auto des = TensorUtils::getDescribe(mOutputTensors[i]);
@@ -816,6 +799,7 @@ std::vector<Express::VARP> StaticModule::onForward(const std::vector<Express::VA
     bool runResize = (!mShapeInferSeperate) || inputs.size() > 0;
     bool runCompute = (!mShapeInferSeperate) || inputs.size() == 0;
     if (runResize) {
+        mOutputVars.clear();
         outputs.resize(mResource->mOutputNumbers);
         for (auto& iter : mResource->mOutputFromInput) {
             outputs[iter.first] = inputs[iter.second];
@@ -852,28 +836,60 @@ std::vector<Express::VARP> StaticModule::onForward(const std::vector<Express::VA
             // Check if needed recopy
             auto inside = var->expr().first->inside();
             if (nullptr != inside->mHostTensor) {
-                inside->mOutputTensors[0]->copyToHostTensor(inside->mHostTensor);
+                if (nullptr != inside->mHostTensor->buffer().host && !inside->mHostTensorDirty) {
+                    inside->mOutputTensors[0]->copyToHostTensor(inside->mHostTensor.get());
+                } else {
+                    inside->mHostTensorDirty = true;
+                }
             }
         }
         return {};
     }
     auto& pipelineInfo = mSession->getPipelineInfo(0);
+    if (mOutputHostTensors.size() != mOutputTensors.size()) {
+        mOutputHostTensors.resize(mOutputTensors.size());
+    }
+    constexpr size_t kMaxHostReadbackCacheBytes = 16 * 1024 * 1024;
     for (int i = 0; i < mOutputTensors.size(); ++i) {
         auto tensor = Tensor::clone(mOutputTensors[i]);
         outputs[mResource->mOutputFromTensor[i]] = Express::Variable::create(Express::Expr::create(tensor, true));
+        auto inside = outputs[mResource->mOutputFromTensor[i]]->expr().first->inside();
+        auto des = TensorUtils::getDescribe(tensor);
+        const size_t outputBytes = tensor->usize();
+        if ((WrapExecution::needWrap(tensor, nullptr) || (des->quantAttr != nullptr && des->applyQuant)) &&
+            outputBytes > 0 && outputBytes <= kMaxHostReadbackCacheBytes) {
+            if (nullptr == mOutputHostTensors[i] || mOutputHostTensors[i].use_count() > 1) {
+                mOutputHostTensors[i] = std::make_shared<Tensor>();
+            }
+            inside->mHostTensor = mOutputHostTensors[i];
+            inside->mHostTensorDirty = true;
+        } else if (nullptr != mOutputHostTensors[i] && mOutputHostTensors[i].use_count() == 1) {
+            mOutputHostTensors[i].reset();
+        }
+        auto& runtime = mSession->getRuntime();
         auto backend = TensorUtils::getDescribeOrigin(tensor)->getBackend();
         if (backend == pipelineInfo.first.cache.first.get()) {
-            outputs[mResource->mOutputFromTensor[i]]->expr().first->inside()->mHoldBackend =
-                pipelineInfo.first.cache.first;
+            auto iter = runtime.first.find(pipelineInfo.first.info.type);
+            if (iter != runtime.first.end()) {
+                inside->mHoldRuntime = iter->second;
+            }
+            inside->mHoldBackend = pipelineInfo.first.cache.first;
         } else if (backend == pipelineInfo.first.cache.second.get()) {
-            outputs[mResource->mOutputFromTensor[i]]->expr().first->inside()->mHoldBackend =
-                pipelineInfo.first.cache.second;
+            inside->mHoldRuntime = runtime.second;
+            inside->mHoldBackend = pipelineInfo.first.cache.second;
         } else if (backend == mResource->mSharedConst->defaultBackend.get()) {
-            outputs[mResource->mOutputFromTensor[i]]->expr().first->inside()->mHoldBackend =
-                mResource->mSharedConst->defaultBackend;
+            inside->mHoldRuntime = mResource->mSharedConst->defaultRuntime ? mResource->mSharedConst->defaultRuntime : runtime.second;
+            inside->mHoldBackend = mResource->mSharedConst->defaultBackend;
         } else if (backend == mResource->mSharedConst->constReplaceBackend.get()) {
-            outputs[mResource->mOutputFromTensor[i]]->expr().first->inside()->mHoldBackend =
-                mResource->mSharedConst->constReplaceBackend;
+            if (mResource->mSharedConst->constReplaceRuntime) {
+                inside->mHoldRuntime = mResource->mSharedConst->constReplaceRuntime;
+            } else {
+                auto iter = runtime.first.find(mResource->mSharedConst->constReplaceBackend->type());
+                if (iter != runtime.first.end()) {
+                    inside->mHoldRuntime = iter->second;
+                }
+            }
+            inside->mHoldBackend = mResource->mSharedConst->constReplaceBackend;
         }
     }
     if (mShapeInferSeperate && runResize) {

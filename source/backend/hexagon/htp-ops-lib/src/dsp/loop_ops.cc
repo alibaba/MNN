@@ -18,6 +18,7 @@
 #include "dsp/pwl.h"
 #include "dsp/vtcm_mgr.h"
 #include "dsp/worker_pool.h"
+#include "transpose_hvx.h"
 #include "region_ops.h"
 
 extern "C" {
@@ -458,12 +459,77 @@ static inline void htp_ops_loop_hmx_pack_activation_tile(__fp16* dst, const uint
         }
         return;
     }
+    // Transposed activation (src0 = [K, E], E contiguous): load E-contiguous rows, transpose to
+    // A-rows, pair-interleave into the HMX tile. Far cheaper than the scalar gather fallback.
+    if (lp->src0StrideXYZ[0] == 2 && kRemain > 0 && validRows > 0) {
+        if (validRows < 32 || kRemain < 32) {
+            memset(tile, 0, 1024 * sizeof(__fp16));
+        }
+        const int E = lp->sizeXYZ[0];
+        const bool canRead64 = (eBase + 64 <= E);
+        HVX_Vector v[32];
+        for (int k = 0; k < 32; ++k) {
+            if (k < kRemain) {
+                const uint8_t* srcK = src0Base + (int64_t)(kBegin + k) * lp->src0StrideXYZ[1] +
+                                      (int64_t)eBase * lp->src0StrideXYZ[0];
+                v[k] = htp_ops_loop_hmx_load_row32(srcK, validRows, canRead64);
+            } else {
+                v[k] = Q6_V_vzero();
+            }
+        }
+        hvx_transpose_32x32(v);
+        for (int m = 0; 2 * m < validRows; ++m) {
+            HVX_Vector row1 = (2 * m + 1 < validRows) ? v[2 * m + 1] : Q6_V_vzero();
+            HVX_VectorPair vp = Q6_W_vdeal_VVR(row1, v[2 * m], 64);
+            vmem((HVX_Vector*)((uint8_t*)tile + m * 128)) = Q6_Vh_vshuff_Vh(Q6_V_lo_W(vp));
+        }
+        return;
+    }
     memset(tile, 0, 1024 * sizeof(__fp16));
     for (int r = 0; r < validRows; ++r) {
         const uint8_t* srcRow = src0Base + (int64_t)(eBase + r) * lp->src0StrideXYZ[0];
         for (int k = 0; k < kRemain; ++k) {
             const int dstIndex = (r / 2) * 64 + k * 2 + (r & 1);
             tile[dstIndex] = *(const __fp16*)(srcRow + (int64_t)(kBegin + k) * lp->src0StrideXYZ[1]);
+        }
+    }
+}
+
+// Fill byte offset r*64 of every K tile from one pair of activation rows (K-contiguous source):
+// one sequential 128B load feeds the two adjacent K tiles of a row pair. Bit-identical output.
+static inline void htp_ops_loop_hmx_pack_activation_row_pair(__fp16* dst, const uint8_t* src0Base,
+                                                             const HtpOpsLoopParam* lp, int K, int kp, int eBase, int r,
+                                                             int validRows) {
+    const uint8_t* rowA = src0Base + (int64_t)(eBase + r) * lp->src0StrideXYZ[0];
+    const uint8_t* rowB = (r + 1 < validRows) ? rowA + lp->src0StrideXYZ[0] : nullptr;
+    const int nChunk = (K + 63) / 64;
+    for (int c = 0; c < nChunk; ++c) {
+        const int kBegin = c * 64;
+        const int kAvail = K - kBegin;
+        const int kt1 = 2 * c + 1;
+        HVX_Vector vA0, vB0, vA1 = Q6_V_vzero(), vB1 = Q6_V_vzero();
+        if (kAvail >= 64) {
+            vA0 = htp_ops_loop_hmx_load_row32(rowA + kBegin * 2, 32, true);
+            vB0 = rowB ? htp_ops_loop_hmx_load_row32(rowB + kBegin * 2, 32, true) : Q6_V_vzero();
+            vA1 = Q6_V_vror_VR(vA0, 64);
+            if (rowB) {
+                vB1 = Q6_V_vror_VR(vB0, 64);
+            }
+        } else {
+            // Tail chunk: never read past the row, let load_row32 zero-pad instead.
+            const int e0 = kAvail < 32 ? kAvail : 32;
+            vA0 = htp_ops_loop_hmx_load_row32(rowA + kBegin * 2, e0, false);
+            vB0 = rowB ? htp_ops_loop_hmx_load_row32(rowB + kBegin * 2, e0, false) : Q6_V_vzero();
+            if (kt1 < kp) {
+                vA1 = htp_ops_loop_hmx_load_row32(rowA + (kBegin + 32) * 2, kAvail - 32, false);
+                vB1 = rowB ? htp_ops_loop_hmx_load_row32(rowB + (kBegin + 32) * 2, kAvail - 32, false) : Q6_V_vzero();
+            }
+        }
+        vmem((HVX_Vector*)((uint8_t*)(dst + (size_t)(2 * c) * 1024) + r * 64)) =
+            Q6_Vh_vshuff_Vh(Q6_V_lo_W(Q6_W_vdeal_VVR(vB0, vA0, 64)));
+        if (kt1 < kp) {
+            vmem((HVX_Vector*)((uint8_t*)(dst + (size_t)kt1 * 1024) + r * 64)) =
+                Q6_Vh_vshuff_Vh(Q6_V_lo_W(Q6_W_vdeal_VVR(vB1, vA1, 64)));
         }
     }
 }
@@ -509,6 +575,113 @@ static inline void htp_ops_loop_hmx_pack_weight_tile(__fp16* dst, const uint8_t*
     }
 }
 
+// Fill byte offset k*64 of every N tile from one pair of weight rows (N-contiguous source):
+// one sequential 128B load feeds the two adjacent N tiles of a row pair. Bit-identical output.
+static inline void htp_ops_loop_hmx_pack_weight_row_pair(__fp16* dst, const uint8_t* src1Base,
+                                                         const HtpOpsLoopParam* lp, int N, int kp, int np, int kt,
+                                                         int k, int kRemain) {
+    const uint8_t* rowA = src1Base + (int64_t)(kt * 32 + k) * lp->src1StrideXYZ[1];
+    const uint8_t* rowB = (k + 1 < kRemain) ? rowA + lp->src1StrideXYZ[1] : nullptr;
+    const int nChunk = (N + 63) / 64;
+    for (int c = 0; c < nChunk; ++c) {
+        const int nBegin = c * 64;
+        const int nAvail = N - nBegin;
+        const int nt1 = 2 * c + 1;
+        HVX_Vector vA0, vB0, vA1 = Q6_V_vzero(), vB1 = Q6_V_vzero();
+        if (nAvail >= 64) {
+            vA0 = htp_ops_loop_hmx_load_row32(rowA + nBegin * 2, 32, true);
+            vB0 = rowB ? htp_ops_loop_hmx_load_row32(rowB + nBegin * 2, 32, true) : Q6_V_vzero();
+            vA1 = Q6_V_vror_VR(vA0, 64);
+            if (rowB) {
+                vB1 = Q6_V_vror_VR(vB0, 64);
+            }
+        } else {
+            // Tail chunk: never read past the row, let load_row32 zero-pad instead.
+            const int e0 = nAvail < 32 ? nAvail : 32;
+            vA0 = htp_ops_loop_hmx_load_row32(rowA + nBegin * 2, e0, false);
+            vB0 = rowB ? htp_ops_loop_hmx_load_row32(rowB + nBegin * 2, e0, false) : Q6_V_vzero();
+            if (nt1 < np) {
+                vA1 = htp_ops_loop_hmx_load_row32(rowA + (nBegin + 32) * 2, nAvail - 32, false);
+                vB1 = rowB ? htp_ops_loop_hmx_load_row32(rowB + (nBegin + 32) * 2, nAvail - 32, false) : Q6_V_vzero();
+            }
+        }
+        vmem((HVX_Vector*)((uint8_t*)(dst + (size_t)(2 * c) * kp * 1024 + (size_t)kt * 1024) + k * 64)) =
+            Q6_Vh_vshuff_Vh(Q6_V_lo_W(Q6_W_vdeal_VVR(vB0, vA0, 64)));
+        if (nt1 < np) {
+            vmem((HVX_Vector*)((uint8_t*)(dst + (size_t)nt1 * kp * 1024 + (size_t)kt * 1024) + k * 64)) =
+                Q6_Vh_vshuff_Vh(Q6_V_lo_W(Q6_W_vdeal_VVR(vB1, vA1, 64)));
+        }
+    }
+}
+
+// Pack the two 32-row tile sets covered by one 64-column load of an E-contiguous source: the same
+// vectors rotated by 64B feed the second block (butterfly stages keep the halves independent).
+static inline void htp_ops_loop_hmx_pack_activation_transposed_pair(__fp16* dst0, __fp16* dst1,
+                                                                   const uint8_t* src0Base, const HtpOpsLoopParam* lp,
+                                                                   int K, int kt, int eBase) {
+    const int kBegin = kt * 32;
+    int kRemain = K - kBegin;
+    if (kRemain > 32) {
+        kRemain = 32;
+    }
+    HVX_Vector lo32[32], hi32[32];
+    for (int k = 0; k < 32; ++k) {
+        if (k < kRemain) {
+            const uint8_t* srcK =
+                src0Base + (int64_t)(kBegin + k) * lp->src0StrideXYZ[1] + (int64_t)eBase * lp->src0StrideXYZ[0];
+            const HVX_Vector raw = htp_ops_loop_hmx_load_row32(srcK, 32, true);
+            lo32[k] = raw;
+            hi32[k] = Q6_V_vror_VR(raw, 64);
+        } else {
+            lo32[k] = Q6_V_vzero();
+            hi32[k] = Q6_V_vzero();
+        }
+    }
+    hvx_transpose_32x32(lo32);
+    hvx_transpose_32x32(hi32);
+    for (int m = 0; m < 16; ++m) {
+        vmem((HVX_Vector*)((uint8_t*)(dst0 + (size_t)kt * 1024) + m * 128)) =
+            Q6_Vh_vshuff_Vh(Q6_V_lo_W(Q6_W_vdeal_VVR(lo32[2 * m + 1], lo32[2 * m], 64)));
+        vmem((HVX_Vector*)((uint8_t*)(dst1 + (size_t)kt * 1024) + m * 128)) =
+            Q6_Vh_vshuff_Vh(Q6_V_lo_W(Q6_W_vdeal_VVR(hi32[2 * m + 1], hi32[2 * m], 64)));
+    }
+}
+
+// One 32x32 output tile. K accumulation is chunked at 32 tiles: v81 HMX deep chains longer than
+// that can drop accumulator rows; splitting is mathematically identical.
+static inline void htp_ops_loop_hmx_run_output_tile(const __fp16* vtcmActivation, const __fp16* vtcmWeight, int kp,
+                                                    int nt, __fp16* vtcmOutput) {
+    for (int kt0 = 0; kt0 < kp; kt0 += 32) {
+        int tiles = kp - kt0;
+        if (tiles > 32) {
+            tiles = 32;
+        }
+        hmx_load_tiles_fp16(vtcmActivation + (size_t)kt0 * 1024,
+                            vtcmWeight + (size_t)nt * kp * 1024 + (size_t)kt0 * 1024, tiles);
+    }
+    hmx_consume_accumulator_fp16(vtcmOutput);
+}
+
+// Store two adjacent 32-column output tiles as one 128B vector per row (vstu_variable's 64B path
+// bounces through a stack memcpy). Requires a row-major dst and N - nt*32 >= 64.
+static inline void htp_ops_loop_hmx_store_output_tile_pair(uint8_t* dstBase, const __fp16* out0, const __fp16* out1,
+                                                           const HtpOpsLoopParam* lp, int eBase, int validRows,
+                                                           int nt) {
+    const int64_t colBytes = (int64_t)nt * 32 * lp->dstStrideXYZ[2];
+    const HVX_Vector* s0 = (const HVX_Vector*)out0;
+    const HVX_Vector* s1 = (const HVX_Vector*)out1;
+    for (int r = 0; r < validRows; r += 2) {
+        const HVX_Vector v0 = Q6_Vh_vdeal_Vh(*s0++);  // low 64B = row r, high = row r+1, columns [nt*32, +32)
+        const HVX_Vector v1 = Q6_Vh_vdeal_Vh(*s1++);  // same two rows, columns [nt*32 + 32, +32)
+        const HVX_VectorPair p = Q6_W_vdeal_VVR(v1, v0, 64);
+        uint8_t* dst0 = dstBase + (int64_t)(eBase + r) * lp->dstStrideXYZ[0] + colBytes;
+        vmemu((HVX_Vector*)dst0) = Q6_V_lo_W(p);
+        if (r + 1 < validRows) {
+            vmemu((HVX_Vector*)(dst0 + lp->dstStrideXYZ[0])) = Q6_V_hi_W(p);
+        }
+    }
+}
+
 static inline void htp_ops_loop_hmx_store_output_tile(uint8_t* dstBase, const __fp16* vtcmOutput,
                                                      const HtpOpsLoopParam* lp, int eBase,
                                                      int validRows, int N, int nt) {
@@ -544,6 +717,23 @@ static inline void htp_ops_loop_hmx_store_output_tile(uint8_t* dstBase, const __
     }
 }
 
+// All output tiles of one 32-row activation block against the packed weight.
+static inline void htp_ops_loop_hmx_run_eblock(uint8_t* dstBase, const __fp16* act, const __fp16* wt, int kp, int np,
+                                              int N, const HtpOpsLoopParam* lp, int eBase, int validRows,
+                                              __fp16* out0, __fp16* out1, bool pairStore) {
+    for (int nt = 0; nt < np; ++nt) {
+        if (pairStore && nt * 32 + 64 <= N) {
+            htp_ops_loop_hmx_run_output_tile(act, wt, kp, nt, out0);
+            htp_ops_loop_hmx_run_output_tile(act, wt, kp, nt + 1, out1);
+            htp_ops_loop_hmx_store_output_tile_pair(dstBase, out0, out1, lp, eBase, validRows, nt);
+            ++nt;
+        } else {
+            htp_ops_loop_hmx_run_output_tile(act, wt, kp, nt, out0);
+            htp_ops_loop_hmx_store_output_tile(dstBase, out0, lp, eBase, validRows, N, nt);
+        }
+    }
+}
+
 static inline bool htp_ops_loop_matmul_hmx_general_eligible(const HtpOpsLoopParam* lp) {
     const int E = lp->sizeXYZ[0];
     const int K = lp->sizeXYZ[1];
@@ -551,10 +741,15 @@ static inline bool htp_ops_loop_matmul_hmx_general_eligible(const HtpOpsLoopPara
     if (E <= 0 || K <= 0 || N <= 0) {
         return false;
     }
-    if (lp->dstStrideXYZ[2] != 2 || lp->src0StrideXYZ[1] != 2 || lp->src1StrideXYZ[2] != 2) {
+    // Activation is either K-contiguous (src0 = [E,K]) or E-contiguous/transposed (src0 = [K,E]);
+    // htp_ops_loop_hmx_pack_activation_tile handles both. Weight (src1) and dst stay N-contiguous.
+    const bool src0Contig = (lp->src0StrideXYZ[1] == 2) || (lp->src0StrideXYZ[0] == 2);
+    if (lp->dstStrideXYZ[2] != 2 || !src0Contig || lp->src1StrideXYZ[2] != 2) {
         return false;
     }
-    if (lp->dstStrideXYZ[0] < 0 || lp->src0StrideXYZ[0] < 0 || lp->src1StrideXYZ[1] < 0) {
+    // Both src0 strides must be non-negative: src0Last assumes (E-1, K-1) is the highest offset.
+    if (lp->dstStrideXYZ[0] < 0 || lp->src0StrideXYZ[0] < 0 || lp->src0StrideXYZ[1] < 0 ||
+        lp->src1StrideXYZ[1] < 0) {
         return false;
     }
     return (int64_t)E * K * N >= 32768;
@@ -578,8 +773,11 @@ static inline bool htp_ops_loop_matmul_batch_hmx_prepare(const HtpOpsLoopParam* 
     const int K = lp->sizeXYZ[1];
     const int N = lp->sizeXYZ[2];
     const bool preferHmxGeneral = ((K | N) & 31) != 0 || K == 32 || N == 32;
+    // E-contiguous (transposed) activation: always prefer HMX -- the HVX fallback would do E*L
+    // strided scalar reads.
+    const bool transposedAct = (lp->src0StrideXYZ[0] == 2 && lp->src0StrideXYZ[1] != 2);
     return htp_ops_loop_matmul_hmx_small_eligible(lp) ||
-           (preferHmxGeneral && htp_ops_loop_matmul_hmx_general_eligible(lp));
+           ((preferHmxGeneral || transposedAct) && htp_ops_loop_matmul_hmx_general_eligible(lp));
 }
 
 static inline bool htp_ops_loop_matmul_hmx_general(uint8_t* dstBase, const uint8_t* src0Base,
@@ -603,12 +801,30 @@ static inline bool htp_ops_loop_matmul_hmx_general(uint8_t* dstBase, const uint8
 
     const int kp = htp_ops_loop_up_div(K, 32);
     const int np = htp_ops_loop_up_div(N, 32);
+    // The second tile set is only used when a full 64-row block fits. vtcm_seq_alloc clamps to the
+    // base on overflow (never null), so budget explicitly and degrade pairAct -> single -> HVX.
+    const size_t vtcmTotal = (size_t)vtcm_manager_get_vtcm_size();
+    const size_t actBytes = (size_t)kp * 1024 * sizeof(__fp16);
+    const size_t weightBytes = (size_t)np * kp * 1024 * sizeof(__fp16);
+    const size_t fixedBytes = 1024 * sizeof(__fp16) * 2 + 256;  // output + output2 + scales
+    bool pairAct = (lp->src0StrideXYZ[0] == 2 && lp->src0StrideXYZ[1] != 2) && (E >= 64);
+    if (actBytes + weightBytes + fixedBytes + (pairAct ? actBytes : 0) > vtcmTotal) {
+        pairAct = false;  // second activation buffer doesn't fit; the single-buffer path stays correct
+    }
+    if (actBytes + weightBytes + fixedBytes > vtcmTotal) {
+        return false;  // even single-buffer HMX doesn't fit -> HVX fallback
+    }
     uint8_t* vtcmPtr = (uint8_t*)vtcm_manager_get_vtcm_base();
-    __fp16* vtcmActivation = (__fp16*)vtcm_seq_alloc(&vtcmPtr, (size_t)kp * 1024 * sizeof(__fp16));
-    __fp16* vtcmWeight = (__fp16*)vtcm_seq_alloc(&vtcmPtr, (size_t)np * kp * 1024 * sizeof(__fp16));
+    // vtcmActivation2 must stay adjacent to vtcmActivation: HMX activation loads need 2 KB
+    // alignment and vtcm_seq_alloc only rounds to 128 B.
+    __fp16* vtcmActivation = (__fp16*)vtcm_seq_alloc(&vtcmPtr, actBytes);
+    __fp16* vtcmActivation2 = pairAct ? (__fp16*)vtcm_seq_alloc(&vtcmPtr, actBytes) : nullptr;
+    __fp16* vtcmWeight = (__fp16*)vtcm_seq_alloc(&vtcmPtr, weightBytes);
     __fp16* vtcmOutput = (__fp16*)vtcm_seq_alloc(&vtcmPtr, 1024 * sizeof(__fp16));
+    __fp16* vtcmOutput2 = (__fp16*)vtcm_seq_alloc(&vtcmPtr, 1024 * sizeof(__fp16));
     __fp16* vtcmScales = (__fp16*)vtcm_seq_alloc(&vtcmPtr, 256);
-    if (vtcmActivation == nullptr || vtcmWeight == nullptr || vtcmOutput == nullptr || vtcmScales == nullptr) {
+    if (vtcmActivation == nullptr || vtcmWeight == nullptr || vtcmOutput == nullptr || vtcmOutput2 == nullptr ||
+        vtcmScales == nullptr) {
         return false;
     }
 
@@ -619,25 +835,58 @@ static inline bool htp_ops_loop_matmul_hmx_general(uint8_t* dstBase, const uint8
     hmx_init_column_scales(vtcmScales, Q6_V_vsplat_R(0x3c00));
     hmx_set_output_scales(vtcmScales);
 
-    for (int nt = 0; nt < np; ++nt) {
+    if (lp->src1StrideXYZ[2] == 2) {
+        // A K that is not a multiple of 32 leaves the tail tile's upper rows unwritten.
+        if ((K & 31) != 0 || (N & 31) != 0) {
+            memset(vtcmWeight, 0, (size_t)np * kp * 1024 * sizeof(__fp16));
+        }
         for (int kt = 0; kt < kp; ++kt) {
-            htp_ops_loop_hmx_pack_weight_tile(vtcmWeight, src1Base, lp, K, N, nt, kt);
+            int kRemain = K - kt * 32;
+            if (kRemain > 32) {
+                kRemain = 32;
+            }
+            for (int k = 0; k < kRemain; k += 2) {
+                htp_ops_loop_hmx_pack_weight_row_pair(vtcmWeight, src1Base, lp, N, kp, np, kt, k, kRemain);
+            }
+        }
+    } else {
+        for (int nt = 0; nt < np; ++nt) {
+            for (int kt = 0; kt < kp; ++kt) {
+                htp_ops_loop_hmx_pack_weight_tile(vtcmWeight, src1Base, lp, K, N, nt, kt);
+            }
         }
     }
 
-    for (int eBase = 0; eBase < E; eBase += 32) {
-        int validRows = E - eBase;
-        if (validRows > 32) {
-            validRows = 32;
+    const bool pairStore = (lp->dstStrideXYZ[0] == N * 2 && lp->dstStrideXYZ[2] == 2);
+    for (int eBase = 0; eBase < E;) {
+        const int validRows = (E - eBase < 32) ? E - eBase : 32;
+        if (vtcmActivation2 != nullptr && eBase + 64 <= E) {
+            for (int kt = 0; kt < kp; ++kt) {
+                htp_ops_loop_hmx_pack_activation_transposed_pair(vtcmActivation, vtcmActivation2, src0Base, lp, K, kt,
+                                                                eBase);
+            }
+            htp_ops_loop_hmx_run_eblock(dstBase, vtcmActivation, vtcmWeight, kp, np, N, lp, eBase, 32, vtcmOutput,
+                                       vtcmOutput2, pairStore);
+            htp_ops_loop_hmx_run_eblock(dstBase, vtcmActivation2, vtcmWeight, kp, np, N, lp, eBase + 32, 32, vtcmOutput,
+                                       vtcmOutput2, pairStore);
+            eBase += 64;
+            continue;
         }
-        for (int kt = 0; kt < kp; ++kt) {
-            htp_ops_loop_hmx_pack_activation_tile(vtcmActivation, src0Base, lp, K, kt, eBase, validRows);
+        if (lp->src0StrideXYZ[1] == 2) {
+            if (validRows < 32) {
+                memset(vtcmActivation, 0, (size_t)kp * 1024 * sizeof(__fp16));
+            }
+            for (int r = 0; r < validRows; r += 2) {
+                htp_ops_loop_hmx_pack_activation_row_pair(vtcmActivation, src0Base, lp, K, kp, eBase, r, validRows);
+            }
+        } else {
+            for (int kt = 0; kt < kp; ++kt) {
+                htp_ops_loop_hmx_pack_activation_tile(vtcmActivation, src0Base, lp, K, kt, eBase, validRows);
+            }
         }
-        for (int nt = 0; nt < np; ++nt) {
-            hmx_load_tiles_fp16(vtcmActivation, vtcmWeight + (size_t)nt * kp * 1024, kp);
-            hmx_consume_accumulator_fp16(vtcmOutput);
-            htp_ops_loop_hmx_store_output_tile(dstBase, vtcmOutput, lp, eBase, validRows, N, nt);
-        }
+        htp_ops_loop_hmx_run_eblock(dstBase, vtcmActivation, vtcmWeight, kp, np, N, lp, eBase, validRows, vtcmOutput,
+                                   vtcmOutput2, pairStore);
+        eBase += 32;
     }
 
     if (!hmxPrepared) {
@@ -949,7 +1198,8 @@ static inline void htp_ops_loop_matmul_region(uint8_t* dstBase, const uint8_t* s
     }
     const bool preferHmxGeneral = ((lp->sizeXYZ[1] | lp->sizeXYZ[2]) & 31) != 0 ||
                                   lp->sizeXYZ[1] == 32 || lp->sizeXYZ[2] == 32;
-    if (preferHmxGeneral &&
+    const bool transposedAct = (lp->src0StrideXYZ[0] == 2 && lp->src0StrideXYZ[1] != 2);
+    if ((preferHmxGeneral || transposedAct) &&
         htp_ops_loop_matmul_hmx_general(dstBase, src0Base, src1Base, lp, outOff, in0Off, in1Off, hmxPrepared)) {
         return;
     }

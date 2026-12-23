@@ -1287,20 +1287,54 @@ static PyObject* PyMNN##NAME##_call(PyObject *self, PyObject *args, PyObject *kw
 // ------------------------ capsule start ------------------------
 
 
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+#define def_class_smart_start(NAME, TYPE) \
+typedef struct { \
+    PyObject_HEAD \
+    std::shared_ptr<TYPE>* ptr; \
+    std::shared_ptr<PyMNNExecutor>* executor; \
+} PyMNN##NAME;
+#define def_class_smart_dealloc(NAME) \
+static void PyMNN##NAME##_dealloc(PyMNN##NAME *self) { \
+    if (self->executor && *(self->executor)) { \
+        auto state = *(self->executor); \
+        std::unique_lock<std::recursive_mutex> sourceLock; \
+        if (state->sourceExecutor) { \
+            sourceLock = std::unique_lock<std::recursive_mutex>(state->sourceExecutor->mutex); \
+        } \
+        ScopedPyMNNExecutor _scope(state); \
+        if (self->ptr) { \
+            delete self->ptr; \
+            self->ptr = nullptr; \
+        } \
+    } else if (self->ptr) { \
+        delete self->ptr; \
+        self->ptr = nullptr; \
+    } \
+    if (self->executor) { \
+        delete self->executor; \
+        self->executor = nullptr; \
+    } \
+    Py_TYPE(self)->tp_free((PyObject *) self); \
+}
+#else
 #define def_class_smart_start(NAME, TYPE) \
 typedef struct { \
     PyObject_HEAD \
     std::shared_ptr<TYPE>* ptr; \
 } PyMNN##NAME;
-#define def_class_smart_end(NAME, TYPE) \
-static PyObject* PyMNN##NAME##_new(PyTypeObject *type, PyObject *args, PyObject *kwds); \
-static PyObject* PyMNN##NAME##_call(PyObject *self, PyObject *args, PyObject *kwds); \
+#define def_class_smart_dealloc(NAME) \
 static void PyMNN##NAME##_dealloc(PyMNN##NAME *self) { \
     if (self->ptr) { \
         delete self->ptr; \
     } \
     Py_TYPE(self)->tp_free((PyObject *) self); \
-} \
+}
+#endif
+#define def_class_smart_end(NAME, TYPE) \
+static PyObject* PyMNN##NAME##_new(PyTypeObject *type, PyObject *args, PyObject *kwds); \
+static PyObject* PyMNN##NAME##_call(PyObject *self, PyObject *args, PyObject *kwds); \
+def_class_smart_dealloc(NAME) \
 static PyTypeObject PyMNN##NAME##Type = { \
     PyVarObject_HEAD_INIT(NULL, 0) \
     #NAME,                                    /*tp_name*/\

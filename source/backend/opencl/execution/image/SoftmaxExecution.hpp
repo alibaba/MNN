@@ -21,12 +21,12 @@ public:
     virtual ~SoftmaxExecution() = default;
     virtual ErrorCode onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
 
-    bool buildSoftmaxKernel(int localSize);
 private:
+    bool buildSoftmaxKernel(int localSize, int kernelAxis);
     int getLocalSize(int size, int maxGroupSize);
     uint32_t mMaxWorkGroupSize;
     OpenCLBackend *mOpenCLBackend;
-    int mAxis;
+    const int mAxis;
 };
 } // namespace OpenCL
 } // namespace MNN

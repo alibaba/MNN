@@ -1,7 +1,17 @@
 #include "AttentionExecution.hpp"
+#include "core/AttentionCommon.hpp"
+#include "backend/cuda/core/runtime/CUDASharedWorkspace.hpp"
+#include <cfloat>
+#include <climits>
+#include <limits>
+#include "AttentionDecode.cuh"
+#include "AttentionDecodeTensor.cuh"
+#include <cstdlib>
+#include "AttentionPrefill.cuh"
 #include "core/TensorUtils.hpp"
 #include "MNNCUDADefine.hpp"
 #include "SoftmaxExecution.hpp"
+#include "AttentionSoftmax.cuh"
 #include "Transpose.cuh"
 
 namespace MNN {
@@ -1073,26 +1083,38 @@ ErrorCode AttentionExecution::reallocKVCache_gpu(int required_total_kv_len, cons
 }
 
 // 为新 KV、QK^T、Softmax 分配 GPU 空间
-ErrorCode AttentionExecution::ensureTempBuffers_gpu(int batch, int num_head, int q_seq_piece_len_max, int current_max_total_kv_len, int head_dim) {
-    // QK Scores: [B, H_q, Max_L_q_piece, Max_L_k_total]
-    std::vector<int> qk_shape = {batch, num_head, q_seq_piece_len_max, current_max_total_kv_len};
-    bool qk_realloc = !mTempQK || mTempQK->shape() != qk_shape;
-    if (qk_realloc) {
-        if(mTempQK && mTempQK->deviceId() != 0) mCudaBackend->onReleaseBuffer(mTempQK.get(), Backend::STATIC);
-        mTempQK.reset(mPrecision == 4
-            ? Tensor::createDevice<float>(qk_shape)
-            : Tensor::createDevice<uint16_t>(qk_shape));
-        if(!mTempQK || !mCudaBackend->onAcquireBuffer(mTempQK.get(), Backend::STATIC)) { MNN_ERROR("Attention: mTempQK STATIC alloc failed\n"); return MNN::OUT_OF_MEMORY; }
-    }
+static bool sharedAttentionTempEnabled(int queryLength) {
+    const char* value = std::getenv("MNN_CUDA_ATTENTION_SHARED_TEMP");
+    return queryLength > 1 && (!value || (value[0] == '1' && value[1] == '\0'));
+}
 
-    // Softmax Probs: 与QK scores形状相同
-    bool softmax_realloc = !mTempSoftmax || mTempSoftmax->shape() != qk_shape;
-    if (softmax_realloc) {
-         if(mTempSoftmax && mTempSoftmax->deviceId() != 0) mCudaBackend->onReleaseBuffer(mTempSoftmax.get(), Backend::STATIC);
-        mTempSoftmax.reset(mPrecision == 4
-            ? Tensor::createDevice<float>(qk_shape)
-            : Tensor::createDevice<uint16_t>(qk_shape));
-        if(!mTempSoftmax || !mCudaBackend->onAcquireBuffer(mTempSoftmax.get(), Backend::STATIC)) { MNN_ERROR("Attention: mTempSoftmax STATIC alloc failed\n"); return MNN::OUT_OF_MEMORY; }
+ErrorCode AttentionExecution::ensureTempBuffers_gpu(int batch, int num_head, int q_seq_piece_len_max, int current_max_total_kv_len, int head_dim) {
+    if (!sharedAttentionTempEnabled(mQuerySeqLen)) {
+        // QK Scores: [B, H_q, Max_L_q_piece, Max_L_k_total]
+        std::vector<int> qk_shape = {batch, num_head, q_seq_piece_len_max, current_max_total_kv_len};
+        bool qk_realloc = !mTempQK || mTempQK->shape() != qk_shape;
+        if (qk_realloc) {
+            if(mTempQK && mTempQK->deviceId() != 0) mCudaBackend->onReleaseBuffer(mTempQK.get(), Backend::STATIC);
+            mTempQK.reset(mPrecision == 4
+                ? Tensor::createDevice<float>(qk_shape)
+                : Tensor::createDevice<uint16_t>(qk_shape));
+            if(!mTempQK || !mCudaBackend->onAcquireBuffer(mTempQK.get(), Backend::STATIC)) { MNN_ERROR("Attention: mTempQK STATIC alloc failed\n"); return MNN::OUT_OF_MEMORY; }
+        }
+
+        // Softmax Probs: 与QK scores形状相同
+        bool softmax_realloc = !mTempSoftmax || mTempSoftmax->shape() != qk_shape;
+        if (softmax_realloc) {
+             if(mTempSoftmax && mTempSoftmax->deviceId() != 0) mCudaBackend->onReleaseBuffer(mTempSoftmax.get(), Backend::STATIC);
+            mTempSoftmax.reset(mPrecision == 4
+                ? Tensor::createDevice<float>(qk_shape)
+                : Tensor::createDevice<uint16_t>(qk_shape));
+            if(!mTempSoftmax || !mCudaBackend->onAcquireBuffer(mTempSoftmax.get(), Backend::STATIC)) { MNN_ERROR("Attention: mTempSoftmax STATIC alloc failed\n"); return MNN::OUT_OF_MEMORY; }
+        }
+    } else {
+        if (mTempQK && mTempQK->deviceId()) mCudaBackend->onReleaseBuffer(mTempQK.get(), Backend::STATIC);
+        if (mTempSoftmax && mTempSoftmax->deviceId()) mCudaBackend->onReleaseBuffer(mTempSoftmax.get(), Backend::STATIC);
+        mTempQK.reset();
+        mTempSoftmax.reset();
     }
 
     if (!mIsKVCacheEnabled) {
@@ -1233,6 +1255,62 @@ ErrorCode AttentionExecution::onResize(const std::vector<Tensor *> &inputs, cons
         }
     }
 
+    mPrefillOutput.reset();
+    mPrefillFiniteKV.reset();
+    mPrefillRowLast.reset();
+    if (inputs.size() < 5 && mQuerySeqLen > 1 && mPrecision == 2 && (mHeadDim == 128 || mHeadDim == 256) &&
+        mCudaBackend->getCUDARuntime()->compute_capability() >= 80) {
+        const bool tiled = tiledPrefillLength(mQuerySeqLen) && mHeadDim == 128 && mBatch == 1 &&
+                           mHasMask && mIsAddMask && mMaskKvLen == mQuerySeqLen;
+        const int flagCount = tiled ? tiledPrefillWorkspace(mQuerySeqLen, mNumHead, mKvNumHead) : 1;
+        mPrefillFiniteKV.reset(Tensor::createDevice<int32_t>({flagCount}));
+        if (!backend()->onAcquireBuffer(mPrefillFiniteKV.get(), Backend::DYNAMIC)) {
+            if (flagCount == 1) return OUT_OF_MEMORY;
+            const int flags = tiledPrefillFlags(mQuerySeqLen, mKvNumHead);
+            mPrefillFiniteKV.reset(Tensor::createDevice<int32_t>({flags}));
+            if (flagCount == flags || !backend()->onAcquireBuffer(mPrefillFiniteKV.get(), Backend::DYNAMIC)) {
+                mPrefillFiniteKV.reset(Tensor::createDevice<int32_t>({1}));
+                if (!backend()->onAcquireBuffer(mPrefillFiniteKV.get(), Backend::DYNAMIC)) return OUT_OF_MEMORY;
+            }
+        }
+        if (mHeadDim == 256) {
+            mPrefillOutput.reset(Tensor::createDevice<int32_t>({mBatch, mQuerySeqLen, mNumHead, mHeadDim}));
+            if (!backend()->onAcquireBuffer(mPrefillOutput.get(), Backend::DYNAMIC)) {
+                backend()->onReleaseBuffer(mPrefillFiniteKV.get(), Backend::DYNAMIC);
+                return OUT_OF_MEMORY;
+            }
+            backend()->onReleaseBuffer(mPrefillOutput.get(), Backend::DYNAMIC);
+        }
+        const int piece = UP_DIV(mQuerySeqLen, mQseqSplitNum);
+        if (mHasMask && mIsAddMask && attentionPrefillPruningSupported(
+                mBatch, mQuerySeqLen, 0, piece, mMaskKvLen, mNumHead, mKvNumHead, mHeadDim)) {
+            mPrefillRowLast.reset(Tensor::createDevice<int32_t>({mNumHead, piece}));
+            // Acquire both flag and row extents together so the memory planner cannot alias them.
+            // This workspace is optional: allocation failure retains the old legacy path.
+            if (mPrefillRowLast && backend()->onAcquireBuffer(mPrefillRowLast.get(), Backend::DYNAMIC)) {
+                backend()->onReleaseBuffer(mPrefillRowLast.get(), Backend::DYNAMIC);
+            } else {
+                mPrefillRowLast.reset();
+            }
+        }
+        backend()->onReleaseBuffer(mPrefillFiniteKV.get(), Backend::DYNAMIC);
+    }
+
+    mDecodeOutput.reset();
+    mDecodeMeta.reset();
+    if (inputs.size() < 5 && mQuerySeqLen == 1 && mIsKVCacheEnabled && mBatch == 1 &&
+        (mHeadDim == 64 || mHeadDim == 128 || mHeadDim == 256)) {
+        const int decodeSplits = mHeadDim == 256 ? 128 : 32;
+        mDecodeOutput.reset(Tensor::createDevice<int32_t>({decodeSplits, mNumHead, mHeadDim}));
+        mDecodeMeta.reset(Tensor::createDevice<int32_t>({decodeSplits, mNumHead, 2}));
+        if (!backend()->onAcquireBuffer(mDecodeOutput.get(), Backend::DYNAMIC) ||
+            !backend()->onAcquireBuffer(mDecodeMeta.get(), Backend::DYNAMIC)) {
+            return OUT_OF_MEMORY;
+        }
+        backend()->onReleaseBuffer(mDecodeOutput.get(), Backend::DYNAMIC);
+        backend()->onReleaseBuffer(mDecodeMeta.get(), Backend::DYNAMIC);
+    }
+
     if (!mParam_gpu) {
         auto cuda_err = cudaMalloc(&mParam_gpu, sizeof(AttentionKernelParam));
         if (cuda_err != cudaSuccess) { MNN_ERROR("cudaMalloc failed for mParam_gpu\n"); return MNN::NOT_SUPPORT; }
@@ -1247,6 +1325,7 @@ ErrorCode AttentionExecution::onExecute(const std::vector<Tensor *> &inputs, con
     const auto* key_input_tensor = inputs[1];
     const auto* value_input_tensor = inputs[2];
     const Tensor* mask_input_tensor = mHasMask ? inputs[3] : nullptr;
+    const bool hasSinks = inputs.size() > 4;
     auto final_output_tensor = outputs[0];
 
     const Tensor* query_execution_tensor = query_input_tensor;
@@ -1290,6 +1369,19 @@ ErrorCode AttentionExecution::onExecute(const std::vector<Tensor *> &inputs, con
     int current_total_kv_len_for_qk;
     int allocated_kv_len_for_value_stride;
 
+    auto tryTiledPrefill = [&](const half* key, const half* value, half* keyCache, half* valueCache) {
+        if (!tiledPrefillLength(mQuerySeqLen) || current_total_kv_len_for_qk != mQuerySeqLen || mMaskKvLen != mQuerySeqLen ||
+            mPrecision != 2 || mHeadDim != 128 || mBatch != 1 || !mHasMask || !mIsAddMask || !mPrefillFiniteKV ||
+            runtime->compute_capability() < 80) return false;
+        const char* rounding = std::getenv("MNN_CUDA_PREFILL_LEGACY_ROUNDING");
+        const char* pruning = std::getenv("MNN_CUDA_DISABLE_PREFILL_PRUNING");
+        if ((rounding && rounding[0] == '0') || (pruning && pruning[0] == '1')) return false;
+        return launchTiledPrefill(getTensorDevicePtr<half>(query_execution_tensor), key, value,
+            getTensorDevicePtr<half>(mask_input_tensor), getTensorDevicePtr<half>(output_execution_tensor),
+            getTensorDevicePtr<int>(mPrefillFiniteKV.get()), mPrefillFiniteKV->length(0), mQuerySeqLen, mNumHead, mKvNumHead,
+            allocated_kv_len_for_value_stride, mScale, stream, keyCache, valueCache);
+    };
+
     if (mIsKVCacheEnabled && mIsKVShared) {
         // The owner layer already appended this step's rows
         param_cpu.past_kv_len = mCache->mPastLength - mNewKvSeqLen;
@@ -1322,6 +1414,15 @@ ErrorCode AttentionExecution::onExecute(const std::vector<Tensor *> &inputs, con
             allocated_kv_len_for_value_stride = mCache->mMaxLength;
 
             current_total_kv_len_for_qk = param_cpu.key_seq_len;
+        }
+
+        if (mNewKvSeqLen == mQuerySeqLen && param_cpu.past_kv_len == 0 &&
+            tryTiledPrefill(getTensorDevicePtr<half>(key_execution_tensor), getTensorDevicePtr<half>(value_execution_tensor),
+                           getTensorDevicePtr<half>(mCache->mPastKey.get()), getTensorDevicePtr<half>(mCache->mPastValue.get()))) {
+            if (cudaPeekAtLastError() != cudaSuccess) return INVALID_VALUE;
+            mCache->mPastLength += mNewKvSeqLen;
+            packC4OutputTail();
+            return NO_ERROR;
         }
 
         // Copy new K, V to cache
@@ -1375,11 +1476,86 @@ ErrorCode AttentionExecution::onExecute(const std::vector<Tensor *> &inputs, con
         effective_value_cache_ptr = getTensorDevicePtr(mTempV_current_step.get());
     }
 
+    if (mQuerySeqLen == 1 && mIsKVCacheEnabled && mDecodeOutput &&
+        (!mHasMask || mIsAddMask || mMaskKvLen == current_total_kv_len_for_qk)) {
+        const int maskType = !mHasMask ? 0 : (mIsAddMask ? 1 : 2);
+        const void* mask = mHasMask ? getTensorDevicePtr(mask_input_tensor) : nullptr;
+        const int smCount = runtime->prop().multiProcessorCount;
+        bool launched = false;
+        if (mPrecision == 2) {
+            const char* disableTensorDecode = std::getenv("MNN_CUDA_DISABLE_TENSOR_DECODE");
+            if (!disableTensorDecode || disableTensorDecode[0] != '1') {
+                if (useCoefficientDecode(mBatch, mNumHead, mKvNumHead, mHeadDim, current_total_kv_len_for_qk,
+                                         allocated_kv_len_for_value_stride)) {
+                    auto* workspace = mCudaBackend->sharedWorkspace();
+                    if (workspace != nullptr) {
+                        const size_t bytes = size_t(mNumHead) * current_total_kv_len_for_qk * sizeof(float2);
+                        CUDASharedWorkspace::Lease coefficients(workspace, bytes, stream);
+                        if (coefficients.status() == cudaSuccess) {
+                            cudaError_t launchStatus = cudaSuccess;
+                            launched = launchAttentionDecodeCoefficients(
+                                static_cast<float2*>(coefficients.data()), getTensorDevicePtr<half>(query_execution_tensor),
+                                static_cast<const half*>(effective_key_cache_ptr),
+                                static_cast<const half*>(effective_value_cache_ptr), mask,
+                                getTensorDevicePtr<half>(output_execution_tensor), getTensorDevicePtr<float>(mDecodeOutput.get()),
+                                getTensorDevicePtr<float>(mDecodeMeta.get()), mBatch, mNumHead, mKvNumHead, mHeadDim,
+                                current_total_kv_len_for_qk, allocated_kv_len_for_value_stride, mMaskKvLen, maskType,
+                                mScale, smCount, stream, &launchStatus);
+                            const auto finishStatus = coefficients.finish();
+                            if (launchStatus != cudaSuccess) {
+                                MNN_ERROR("CUDA exact attention kernel launch failed: %s\n", cudaGetErrorString(launchStatus));
+                                return launchStatus == cudaErrorMemoryAllocation ? OUT_OF_MEMORY : INVALID_VALUE;
+                            }
+                            if (finishStatus != cudaSuccess) return INVALID_VALUE;
+                        } else if (coefficients.status() != cudaErrorMemoryAllocation) {
+                            return INVALID_VALUE;
+                        }
+                    }
+                }
+                if (!launched) launched = launchAttentionDecodeTensor(
+                    getTensorDevicePtr<half>(query_execution_tensor),
+                    static_cast<const half*>(effective_key_cache_ptr),
+                    static_cast<const half*>(effective_value_cache_ptr), mask,
+                    getTensorDevicePtr<half>(output_execution_tensor), getTensorDevicePtr<float>(mDecodeOutput.get()),
+                    getTensorDevicePtr<float>(mDecodeMeta.get()), mBatch, mNumHead, mKvNumHead, mHeadDim,
+                    current_total_kv_len_for_qk, allocated_kv_len_for_value_stride, mMaskKvLen, maskType, mScale,
+                    runtime->compute_capability(), stream, mDecodeOutput->length(0));
+            }
+            if (!launched) {
+                launched = launchAttentionDecode(
+                getTensorDevicePtr<half>(query_execution_tensor),
+                static_cast<const half*>(effective_key_cache_ptr),
+                static_cast<const half*>(effective_value_cache_ptr), mask,
+                getTensorDevicePtr<half>(output_execution_tensor), getTensorDevicePtr<float>(mDecodeOutput.get()),
+                getTensorDevicePtr<float>(mDecodeMeta.get()), mBatch, mNumHead, mKvNumHead, mHeadDim,
+                current_total_kv_len_for_qk, allocated_kv_len_for_value_stride, mMaskKvLen, maskType, mScale,
+                smCount, stream);
+            }
+        } else if (mPrecision == 4) {
+            launched = launchAttentionDecode(
+                getTensorDevicePtr<float>(query_execution_tensor),
+                static_cast<const float*>(effective_key_cache_ptr),
+                static_cast<const float*>(effective_value_cache_ptr), mask,
+                getTensorDevicePtr<float>(output_execution_tensor), getTensorDevicePtr<float>(mDecodeOutput.get()),
+                getTensorDevicePtr<float>(mDecodeMeta.get()), mBatch, mNumHead, mKvNumHead, mHeadDim,
+                current_total_kv_len_for_qk, allocated_kv_len_for_value_stride, mMaskKvLen, maskType, mScale,
+                smCount, stream);
+        }
+        if (launched) {
+            checkKernelErrors;
+            if (!mIsKVShared) {
+                mCache->mPastLength += mNewKvSeqLen;
+            }
+            packC4OutputTail();
+            return NO_ERROR;
+        }
+    }
+
     // =====================================================================
     // P0/OPT-2: Flash Decoding path for decode stage (seq_len == 1, with KV cache)
     // OPT-2: Use split-K when SM utilization is low
     // =====================================================================
-    if (inputs.size() < 5 && mQuerySeqLen == 1 && mIsKVCacheEnabled && !mHasMask) {
+    if (!hasSinks && mQuerySeqLen == 1 && mIsKVCacheEnabled && !mHasMask) {
         const int num_threads = 128;
         const int num_warps = num_threads / 32;
         const int smem_size = num_warps * sizeof(float); // just for QK reduction
@@ -1499,7 +1675,7 @@ ErrorCode AttentionExecution::onExecute(const std::vector<Tensor *> &inputs, con
     // Small seq_len (<=32) with KV cache and additive mask
     // Uses per-query flash decode with online softmax (1-pass, no temp buffers)
     // =====================================================================
-    if (inputs.size() < 5 && mQuerySeqLen <= 32 && mIsKVCacheEnabled && mHasMask && mIsAddMask) {
+    if (!hasSinks && mQuerySeqLen <= 32 && mIsKVCacheEnabled && mHasMask && mIsAddMask) {
         const int num_threads = 128;
         const int num_warps = num_threads / 32;
         const int smem_size = num_warps * sizeof(float);
@@ -1538,6 +1714,44 @@ ErrorCode AttentionExecution::onExecute(const std::vector<Tensor *> &inputs, con
         return MNN::NO_ERROR;
     }
 
+    // Preserve normalized FP16 probabilities by default; online softmax changes their rounding.
+    const char* prefillRounding = std::getenv("MNN_CUDA_PREFILL_LEGACY_ROUNDING");
+    const bool useGemmPrefill = !hasSinks && (!prefillRounding || prefillRounding[0] != '0') &&
+        mQuerySeqLen > 1 && mPrecision == 2 && mBatch == 1 &&
+        runtime->compute_capability() >= 80 && mHasMask && mIsAddMask &&
+        mMaskKvLen == current_total_kv_len_for_qk && current_total_kv_len_for_qk % 8 == 0 &&
+        (mHeadDim == 128 || mHeadDim == 256);
+    const char* disablePruning = std::getenv("MNN_CUDA_DISABLE_PREFILL_PRUNING");
+    if (useGemmPrefill && tryTiledPrefill(static_cast<const half*>(effective_key_cache_ptr),
+                                         static_cast<const half*>(effective_value_cache_ptr), nullptr, nullptr)) {
+        if (cudaPeekAtLastError() != cudaSuccess) return INVALID_VALUE;
+        if (mIsKVCacheEnabled && !mIsKVShared) mCache->mPastLength += mNewKvSeqLen;
+        packC4OutputTail();
+        return NO_ERROR;
+    }
+    if (!hasSinks && !useGemmPrefill && mQuerySeqLen > 1 && mPrecision == 2 && runtime->compute_capability() >= 80 &&
+        (!mHasMask || mIsAddMask)) {
+        const half* additiveMask = mHasMask ? getTensorDevicePtr<half>(mask_input_tensor) : nullptr;
+        int* finiteKVFlag = mPrefillFiniteKV && (!disablePruning || disablePruning[0] != '1')
+            ? getTensorDevicePtr<int>(mPrefillFiniteKV.get()) : nullptr;
+        if (launchAttentionPrefill(
+                getTensorDevicePtr<half>(query_execution_tensor),
+                static_cast<const half*>(effective_key_cache_ptr),
+                static_cast<const half*>(effective_value_cache_ptr),
+                getTensorDevicePtr<half>(output_execution_tensor),
+                mPrefillOutput ? getTensorDevicePtr<float>(mPrefillOutput.get()) : nullptr,
+                additiveMask, mBatch, mQuerySeqLen, current_total_kv_len_for_qk,
+                allocated_kv_len_for_value_stride, mNumHead, mKvNumHead, mHeadDim,
+                mMaskKvLen, mIsCausalMask, mScale, stream, finiteKVFlag)) {
+            checkKernelErrors;
+            if (mIsKVCacheEnabled && !mIsKVShared) {
+                mCache->mPastLength += mNewKvSeqLen;
+            }
+            packC4OutputTail();
+            return NO_ERROR;
+        }
+    }
+
     // =====================================================================
     // Prefill path (seq_len > 1) or decode with mask
     // =====================================================================
@@ -1545,6 +1759,31 @@ ErrorCode AttentionExecution::onExecute(const std::vector<Tensor *> &inputs, con
 
     ErrorCode temp_buf_err = ensureTempBuffers_gpu(mBatch, mNumHead, max_q_seq_piece_len, current_total_kv_len_for_qk, mHeadDim);
     if (temp_buf_err != MNN::NO_ERROR) return temp_buf_err;
+
+    void* qkStorage = nullptr;
+    void* probabilityStorage = nullptr;
+    std::unique_ptr<CUDASharedWorkspace::Lease> tempLease;
+    if (sharedAttentionTempEnabled(mQuerySeqLen)) {
+        size_t elements = 1;
+        const int extents[] = {mBatch, mNumHead, max_q_seq_piece_len, current_total_kv_len_for_qk};
+        const size_t limit = (std::numeric_limits<size_t>::max() / 2 - 255) / size_t(mPrecision);
+        for (int extent : extents) {
+            if (extent <= 0 || elements > limit / size_t(extent)) return OUT_OF_MEMORY;
+            elements *= size_t(extent);
+        }
+        const size_t bytes = (elements * size_t(mPrecision) + 255) & ~size_t(255);
+        auto workspace = mCudaBackend->sharedWorkspace();
+        if (!workspace) return INVALID_VALUE;
+        tempLease.reset(new CUDASharedWorkspace::Lease(workspace, 2 * bytes, stream));
+        if (tempLease->status() != cudaSuccess) {
+            return tempLease->status() == cudaErrorMemoryAllocation ? OUT_OF_MEMORY : INVALID_VALUE;
+        }
+        qkStorage = tempLease->data();
+        probabilityStorage = static_cast<unsigned char*>(qkStorage) + bytes;
+    } else {
+        qkStorage = getTensorDevicePtr(mTempQK.get());
+        probabilityStorage = getTensorDevicePtr(mTempSoftmax.get());
+    }
 
     const void* mask_ptr_device = mHasMask ? getTensorDevicePtr(mask_input_tensor) : nullptr;
 
@@ -1565,15 +1804,47 @@ ErrorCode AttentionExecution::onExecute(const std::vector<Tensor *> &inputs, con
                           UP_DIV(current_piece_actual_len, QK_TILE),
                           mBatch * mNumHead);
 
-        if (mPrecision == 4) {
+        int* prefillPruneFlags = nullptr;
+        int* prefillRowLast = nullptr;
+        if (useGemmPrefill && mPrefillFiniteKV && mPrefillRowLast &&
+            (!disablePruning || disablePruning[0] != '1') &&
+            attentionPrefillPruningSupported(
+                mBatch, mQuerySeqLen, q_seq_offset, current_piece_actual_len, current_total_kv_len_for_qk,
+                mNumHead, mKvNumHead, mHeadDim) &&
+            launchAttentionPrefillPruneValidation(
+                getTensorDevicePtr<half>(query_execution_tensor), static_cast<const half*>(effective_key_cache_ptr),
+                static_cast<const half*>(effective_value_cache_ptr), static_cast<const half*>(mask_ptr_device),
+                getTensorDevicePtr<int>(mPrefillFiniteKV.get()), mBatch, mQuerySeqLen, current_total_kv_len_for_qk,
+                allocated_kv_len_for_value_stride, mNumHead, mKvNumHead, mHeadDim, mScale, stream)) {
+            prefillPruneFlags = getTensorDevicePtr<int>(mPrefillFiniteKV.get());
+            prefillRowLast = getTensorDevicePtr<int>(mPrefillRowLast.get());
+        }
+        checkKernelErrors;
+
+        bool tensorCoreQk = false;
+        if (useGemmPrefill) {
+            tensorCoreQk = launchAttentionPrefillQK(
+                getTensorDevicePtr<half>(query_execution_tensor),
+                static_cast<const half*>(effective_key_cache_ptr), static_cast<const half*>(mask_ptr_device),
+                static_cast<half*>(qkStorage), mBatch, mQuerySeqLen, q_seq_offset,
+                current_piece_actual_len, current_total_kv_len_for_qk, mNumHead, mKvNumHead, mHeadDim,
+                mMaskKvLen, mScale, stream, prefillPruneFlags);
+        }
+        if (!tensorCoreQk) {
+            prefillPruneFlags = nullptr;
+            prefillRowLast = nullptr;
+        }
+        if (tensorCoreQk) {
+            // The existing softmax below materializes normalized probabilities in FP16.
+        } else if (mPrecision == 4) {
             qk_kernel_tiled<float><<<qk_gridDim, qk_blockDim, 0, stream>>>(
                 getTensorDevicePtr<float>(query_execution_tensor), static_cast<const float*>(effective_key_cache_ptr),
-                getTensorDevicePtr<float>(mTempQK.get()), mask_ptr_device, mParam_gpu, q_seq_offset, mHasMask,
+                static_cast<float*>(qkStorage), mask_ptr_device, mParam_gpu, q_seq_offset, mHasMask,
                 mIsAddMask, mIsCausalMask);
         } else if (mPrecision == 2) {
             qk_kernel_tiled<__half><<<qk_gridDim, qk_blockDim, 0, stream>>>(
                 getTensorDevicePtr<__half>(query_execution_tensor), static_cast<const __half*>(effective_key_cache_ptr),
-                getTensorDevicePtr<__half>(mTempQK.get()), mask_ptr_device, mParam_gpu, q_seq_offset, mHasMask,
+                static_cast<__half*>(qkStorage), mask_ptr_device, mParam_gpu, q_seq_offset, mHasMask,
                 mIsAddMask, mIsCausalMask);
         } else { return MNN::NOT_SUPPORT; }
         checkKernelErrors;
@@ -1584,10 +1855,10 @@ ErrorCode AttentionExecution::onExecute(const std::vector<Tensor *> &inputs, con
         const int outside = mBatch * mNumHead * current_piece_actual_len;
         const int count = outside * inside;
 
-        const void* qk_scores_ptr = getTensorDevicePtr(mTempQK.get());
-        void* softmax_result_ptr = getTensorDevicePtr(mTempSoftmax.get());
+        const void* qk_scores_ptr = qkStorage;
+        void* softmax_result_ptr = probabilityStorage;
 
-        if (inputs.size() > 4) {
+        if (hasSinks) {
             if (mPrecision == 4) {
                 attention_softmax_sinks<float><<<outside, 256, 0, stream>>>(
                     static_cast<const float*>(qk_scores_ptr), static_cast<float*>(softmax_result_ptr),
@@ -1610,7 +1881,15 @@ ErrorCode AttentionExecution::onExecute(const std::vector<Tensor *> &inputs, con
         } else {
             const auto* input_ptr = static_cast<const __half*>(qk_scores_ptr);
             auto* output_ptr = static_cast<__half*>(softmax_result_ptr);
-            if (axis <= 32) {
+            const bool cachedSoftmax =
+                launchAttentionSoftmax(input_ptr, output_ptr, axis, count, stream, prefillRowLast);
+            if (!cachedSoftmax) {
+                prefillPruneFlags = nullptr;
+                prefillRowLast = nullptr;
+            }
+            if (cachedSoftmax) {
+                // Normalized probabilities retain the existing FP16 rounding.
+            } else if (axis <= 32) {
                 SOFTMAX_WARP_32<__half><<<count, 32, 0, stream>>>(input_ptr, output_ptr, inside, axis, outside, count);
             } else {
                 constexpr int threads_per_block = 256;
@@ -1625,17 +1904,30 @@ ErrorCode AttentionExecution::onExecute(const std::vector<Tensor *> &inputs, con
         dim3 qkv_gridDim(UP_DIV(mHeadDim, qkv_blockDim.x),
                          UP_DIV(current_piece_actual_len, qkv_blockDim.y),
                          mBatch * mNumHead);
-        if (mPrecision == 4) {
+        bool tensorCorePv = false;
+        if (useGemmPrefill) {
+            tensorCorePv = launchAttentionPrefillPV(
+                static_cast<half*>(probabilityStorage),
+                static_cast<const half*>(effective_value_cache_ptr), getTensorDevicePtr<half>(output_execution_tensor),
+                mBatch, mQuerySeqLen, q_seq_offset, current_piece_actual_len, current_total_kv_len_for_qk,
+                allocated_kv_len_for_value_stride, mNumHead, mKvNumHead, mHeadDim, stream,
+                prefillPruneFlags, prefillRowLast);
+        }
+        if (tensorCorePv) {
+            // Tensor Core PV keeps FP32 accumulation and the original FP16 output storage.
+        } else if (mPrecision == 4) {
             qkv_kernel_tiled<float><<<qkv_gridDim, qkv_blockDim, 0, stream>>>(
-                getTensorDevicePtr<float>(mTempSoftmax.get()), static_cast<const float*>(effective_value_cache_ptr),
+                static_cast<float*>(probabilityStorage), static_cast<const float*>(effective_value_cache_ptr),
                 getTensorDevicePtr<float>(output_execution_tensor), mParam_gpu, q_seq_offset);
         } else if (mPrecision == 2) {
             qkv_kernel_tiled<__half><<<qkv_gridDim, qkv_blockDim, 0, stream>>>(
-                getTensorDevicePtr<__half>(mTempSoftmax.get()), static_cast<const __half*>(effective_value_cache_ptr),
+                static_cast<__half*>(probabilityStorage), static_cast<const __half*>(effective_value_cache_ptr),
                 getTensorDevicePtr<__half>(output_execution_tensor), mParam_gpu, q_seq_offset);
         } else { return MNN::NOT_SUPPORT; }
         checkKernelErrors;
     }
+
+    if (tempLease && tempLease->finish() != cudaSuccess) return INVALID_VALUE;
 
     if (mIsKVCacheEnabled && !mIsKVShared) {
         mCache->mPastLength += mNewKvSeqLen;
@@ -1647,6 +1939,379 @@ ErrorCode AttentionExecution::onExecute(const std::vector<Tensor *> &inputs, con
 }
 
 
+namespace {
+
+template <typename T>
+__device__ __forceinline__ float sparseAttnToFloat(T v);
+template <>
+__device__ __forceinline__ float sparseAttnToFloat<float>(float v) { return v; }
+template <>
+__device__ __forceinline__ float sparseAttnToFloat<half>(half v) { return __half2float(v); }
+
+template <typename T>
+__device__ __forceinline__ T sparseAttnFromFloat(float v);
+template <>
+__device__ __forceinline__ float sparseAttnFromFloat<float>(float v) { return v; }
+template <>
+__device__ __forceinline__ half sparseAttnFromFloat<half>(float v) { return __float2half(v); }
+
+__device__ __forceinline__ int sparseAttnVisibleCount(int maskMode, int retained, int total, int query) {
+    return maskMode == 1 ? retained + query + 1 : total;
+}
+
+template <typename T>
+__global__ void sparseAttnAppendKernel(const T* key, const T* value, T* cache,
+                                    int length, int retained, int kvDim, int stride) {
+    const int elem = blockIdx.x * blockDim.x + threadIdx.x;
+    if (elem >= length * stride) {
+        return;
+    }
+    const int token = elem / stride;
+    const int ch = elem % stride;
+    cache[size_t(retained) * stride + elem] = ch < kvDim ? key[token * kvDim + ch] : value[token * kvDim + (ch - kvDim)];
+}
+
+template <typename MaskT>
+__global__ void sparseAttnVisibleKernel(const MaskT* mask, int* visible, int* counts,
+                                     int length, int retained, int total,
+                                     int maskMode, int maskStride, int maskGap) {
+    const int query = blockIdx.x * blockDim.x + threadIdx.x;
+    if (query >= length) {
+        return;
+    }
+    int count = 0;
+    bool invalid = false;
+    int* visRow = visible + size_t(query) * total;
+    for (int token = 0; token < total; ++token) {
+        bool keep = false;
+        if (maskMode == 1) {
+            keep = token <= retained + query;
+        } else if (maskMode == 2 || token < maskGap) {
+            keep = true;
+        } else {
+            const size_t off = size_t(query) * maskStride + (token - maskGap);
+            keep = sparseAttnToFloat(mask[off]) == 0.0f;
+        }
+        if (keep && token > retained + query) {
+            invalid = true;
+        }
+        if (keep) {
+            visRow[count++] = token;
+        }
+    }
+    counts[query] = invalid ? 0 : count;
+}
+
+template <>
+__global__ void sparseAttnVisibleKernel<int>(const int* mask, int* visible, int* counts,
+                                          int length, int retained, int total,
+                                          int maskMode, int maskStride, int maskGap) {
+    const int query = blockIdx.x * blockDim.x + threadIdx.x;
+    if (query >= length) {
+        return;
+    }
+    int count = 0;
+    bool invalid = false;
+    int* visRow = visible + size_t(query) * total;
+    for (int token = 0; token < total; ++token) {
+        bool keep = false;
+        if (maskMode == 1) {
+            keep = token <= retained + query;
+        } else if (maskMode == 2 || token < maskGap) {
+            keep = true;
+        } else {
+            const size_t off = size_t(query) * maskStride + (token - maskGap);
+            keep = mask[off] != 0;
+        }
+        if (keep && token > retained + query) {
+            invalid = true;
+        }
+        if (keep) {
+            visRow[count++] = token;
+        }
+    }
+    counts[query] = invalid ? 0 : count;
+}
+
+// One 64-thread block per (head, query): single-pass online softmax over selected tokens.
+template <typename T>
+__global__ void sparseAttnComputeKernel(const T* queryData, const T* cache, const int* visible,
+                                     const int* counts, const int* sparseIndices, T* output,
+                                     int length, int heads, int kvHeads, int headDim,
+                                     int retained, int total, int stride, int maskMode, int rowStride) {
+    const int head = blockIdx.x;
+    const int query = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (head >= heads || query >= length) {
+        return;
+    }
+    const int group = heads / kvHeads;
+    const int kvHead = head / group;
+    const int kvOffset = kvHead * headDim;
+    const int kvDim = kvHeads * headDim;
+    const int* selRow = sparseIndices + size_t(query) * rowStride;
+    const int selCount = selRow[0];
+    const bool useDense = selCount < 0;
+    const int tokens = useDense
+        ? (maskMode != 0 ? sparseAttnVisibleCount(maskMode, retained, total, query) : counts[query])
+        : min(selCount, rowStride - 1);
+    T* outPtr = output + (size_t(query) * heads + head) * headDim;
+    if (tokens <= 0) {
+        for (int c = tid; c < headDim; c += 64) outPtr[c] = sparseAttnFromFloat<T>(0.0f);
+        return;
+    }
+    const T* qPtr = queryData + (size_t(query) * heads + head) * headDim;
+    const float scale = rsqrtf(float(headDim));
+    const int rounds = (headDim + 63) / 64;
+    float qReg[16];
+    float acc[16];
+    for (int r = 0; r < rounds; ++r) {
+        const int c = tid + r * 64;
+        qReg[r] = c < headDim ? sparseAttnToFloat(qPtr[c]) * scale : 0.0f;
+        acc[r] = 0.0f;
+    }
+    __shared__ float sSum[64];
+    float maximum = -FLT_MAX;
+    bool hasMax = false;
+    float denom = 0.0f;
+    for (int slot = 0; slot < tokens; ++slot) {
+        const int token = useDense
+            ? (maskMode != 0 ? slot : visible[size_t(query) * total + slot])
+            : selRow[1 + slot];
+        if (token < 0 || token >= total) {
+            continue;
+        }
+        const T* kPtr = cache + size_t(token) * stride + kvOffset;
+        const T* vPtr = kPtr + kvDim;
+        float partial = 0.0f;
+        for (int r = 0; r < rounds; ++r) {
+            const int c = tid + r * 64;
+            if (c < headDim) {
+                partial += qReg[r] * sparseAttnToFloat(kPtr[c]);
+            }
+        }
+        sSum[tid] = partial;
+        __syncthreads();
+        for (int s = 32; s > 0; s >>= 1) {
+            if (tid < s) {
+                sSum[tid] += sSum[tid + s];
+            }
+            __syncthreads();
+        }
+        const float dotVal = sSum[0];
+        const float nextMax = hasMax ? fmaxf(maximum, dotVal) : dotVal;
+        const float corr = hasMax ? expf(maximum - nextMax) : 0.0f;
+        const float weight = expf(dotVal - nextMax);
+        denom = denom * corr + weight;
+        for (int r = 0; r < rounds; ++r) {
+            const int c = tid + r * 64;
+            if (c < headDim) {
+                acc[r] = acc[r] * corr + weight * sparseAttnToFloat(vPtr[c]);
+            }
+        }
+        maximum = nextMax;
+        hasMax = true;
+        __syncthreads();
+    }
+    const float invDenom = denom > 0.0f ? (1.0f / denom) : 0.0f;
+    for (int r = 0; r < rounds; ++r) {
+        const int c = tid + r * 64;
+        if (c < headDim) {
+            outPtr[c] = sparseAttnFromFloat<T>(acc[r] * invDenom);
+        }
+    }
+}
+
+} // namespace
+
+class SparseAttentionExecution : public Execution {
+    struct Cache {
+        int length = 0;
+        void* tokens = nullptr;
+        int capacity = 0;
+        int kvDim = 0;
+        bool fp16 = false;
+        ~Cache() {
+            if (tokens) {
+                cudaFree(tokens);
+            }
+        }
+    };
+
+public:
+    SparseAttentionExecution(const Op* op, Backend* backend) : Execution(backend), mOp(op) {
+        bindSparseAttentionState(mKVCache, backend, op, backend->getRuntime());
+    }
+
+    ~SparseAttentionExecution() override {
+        if (mVisibleBuf) {
+            cudaFree(mVisibleBuf);
+        }
+        if (mCountsBuf) {
+            cudaFree(mCountsBuf);
+        }
+    }
+
+    bool onClone(Backend* bn, const Op* op, Execution** dst) override {
+        if (!dst) {
+            return true;
+        }
+        auto execution = new SparseAttentionExecution(op, bn);
+        execution->mKVCache.shareFrom(mKVCache);
+        *dst = execution;
+        return true;
+    }
+
+    ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        if (outputs.size() != 1 || !validateIndexedSparseAttention(mOp, inputs)) {
+            return INPUT_DATA_ERROR;
+        }
+        if (inputs[0]->length(3) > 1024) {
+            return NOT_SUPPORT;
+        }
+        return NO_ERROR;
+    }
+
+    ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        auto cudaBn = static_cast<CUDABackend*>(backend());
+        return cudaBn->useFp16() ? runTyped<half>(inputs, outputs) : runTyped<float>(inputs, outputs);
+    }
+
+private:
+    template <typename T>
+    ErrorCode runTyped(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+        const int length = inputs[0]->length(1);
+        const int heads = inputs[0]->length(2);
+        const int headDim = inputs[0]->length(3);
+        const int kvHeads = inputs[1]->length(2);
+        const int kvDim = kvHeads * headDim;
+        const int stride = 2 * kvDim;
+        const int rowStride = inputs[4]->length(2);
+        const bool intMask = inputs[3]->getType().code == halide_type_int;
+        const bool isFp16 = sizeof(T) == 2;
+
+        SparseAttentionStep step;
+        auto code = planSparseAttention(mKVCache.meta(), mKVCache.length(), length, step);
+        if (code != NO_ERROR) {
+            return code;
+        }
+        const int retained = step.keptLen;
+        const int total = step.committedLen;
+        int maskMode = 0, maskStride = total, maskGap = 0;
+        code = parseSparseAttentionMaskDims(inputs[3], length, total, maskMode, maskStride, maskGap);
+        if (code != NO_ERROR) {
+            return code;
+        }
+        if (int64_t(stride) > INT_MAX / total) {
+            return NOT_SUPPORT;
+        }
+        const bool differentShape = mKVCache->kvDim != kvDim || mKVCache->fp16 != isFp16;
+        if (retained > 0 && differentShape) {
+            return INPUT_DATA_ERROR;
+        }
+
+        int capacity = differentShape ? 0 : mKVCache->capacity;
+        if (!mKVCache->tokens || capacity < total || step.hasCompaction() || differentShape) {
+            capacity = step.tokenCapacity(capacity, stride);
+            void* nextTokens = nullptr;
+            if (cudaMalloc(&nextTokens, size_t(capacity) * stride * sizeof(T)) != cudaSuccess) {
+                return OUT_OF_MEMORY;
+            }
+            if (retained > 0 && mKVCache->tokens) {
+                cudaError_t err = cudaSuccess;
+                step.copyRetained([&](int src, int dst, int count) {
+                    if (err != cudaSuccess) {
+                        return;
+                    }
+                    err = cudaMemcpy(static_cast<T*>(nextTokens) + size_t(dst) * stride,
+                                     static_cast<const T*>(mKVCache->tokens) + size_t(src) * stride,
+                                     size_t(count) * stride * sizeof(T), cudaMemcpyDeviceToDevice);
+                });
+                if (err != cudaSuccess) {
+                    cudaFree(nextTokens);
+                    return INVALID_VALUE;
+                }
+            }
+            if (mKVCache->tokens) {
+                cudaFree(mKVCache->tokens);
+            }
+            mKVCache->tokens = nextTokens;
+            mKVCache->capacity = capacity;
+        }
+        mKVCache->kvDim = kvDim;
+        mKVCache->fp16 = isFp16;
+
+        const int appendElems = length * stride;
+        sparseAttnAppendKernel<T><<<(appendElems + 255) / 256, 256>>>(
+            reinterpret_cast<const T*>(inputs[1]->deviceId()),
+            reinterpret_cast<const T*>(inputs[2]->deviceId()),
+            static_cast<T*>(mKVCache->tokens), length, retained, kvDim, stride);
+
+        const size_t visBytes = maskMode == 0 ? size_t(length) * total * sizeof(int) : 16;
+        const size_t cntBytes = std::max<size_t>(size_t(length) * sizeof(int), 16);
+        if (!mVisibleBuf || mVisibleCap < visBytes) {
+            const size_t grown = std::max(visBytes, mVisibleCap + std::max<size_t>(mVisibleCap / 2, 4096));
+            void* next = nullptr;
+            if (cudaMalloc(&next, grown) != cudaSuccess) {
+                return OUT_OF_MEMORY;
+            }
+            if (mVisibleBuf) {
+                cudaFree(mVisibleBuf);
+            }
+            mVisibleBuf = next;
+            mVisibleCap = grown;
+        }
+        if (!mCountsBuf || mCountsCap < cntBytes) {
+            const size_t grown = std::max(cntBytes, mCountsCap + std::max<size_t>(mCountsCap / 2, 4096));
+            void* next = nullptr;
+            if (cudaMalloc(&next, grown) != cudaSuccess) {
+                return OUT_OF_MEMORY;
+            }
+            if (mCountsBuf) {
+                cudaFree(mCountsBuf);
+            }
+            mCountsBuf = next;
+            mCountsCap = grown;
+        }
+
+        if (maskMode == 0) {
+            if (intMask) {
+                sparseAttnVisibleKernel<int><<<(length + 255) / 256, 256>>>(
+                    reinterpret_cast<const int*>(inputs[3]->deviceId()),
+                    static_cast<int*>(mVisibleBuf), static_cast<int*>(mCountsBuf),
+                    length, retained, total, maskMode, maskStride, maskGap);
+            } else {
+                sparseAttnVisibleKernel<T><<<(length + 255) / 256, 256>>>(
+                    reinterpret_cast<const T*>(inputs[3]->deviceId()),
+                    static_cast<int*>(mVisibleBuf), static_cast<int*>(mCountsBuf),
+                    length, retained, total, maskMode, maskStride, maskGap);
+            }
+        }
+
+        dim3 grid(heads, length);
+        sparseAttnComputeKernel<T><<<grid, 64>>>(
+            reinterpret_cast<const T*>(inputs[0]->deviceId()),
+            static_cast<const T*>(mKVCache->tokens),
+            static_cast<const int*>(mVisibleBuf), static_cast<const int*>(mCountsBuf),
+            reinterpret_cast<const int*>(inputs[4]->deviceId()),
+            reinterpret_cast<T*>(outputs[0]->deviceId()),
+            length, heads, kvHeads, headDim, retained, total, stride, maskMode, rowStride);
+
+        if (cudaPeekAtLastError() != cudaSuccess) {
+            return INVALID_VALUE;
+        }
+        mKVCache.stage(total);
+        return NO_ERROR;
+    }
+
+    const Op* mOp;
+    RuntimeStateBinding<Cache> mKVCache;
+    void* mVisibleBuf = nullptr;
+    void* mCountsBuf = nullptr;
+    size_t mVisibleCap = 0;
+    size_t mCountsCap = 0;
+};
+
 // Creator 注册
 class AttentionCreator : public CUDABackend::Creator {
 public:
@@ -1656,6 +2321,15 @@ public:
         if (op->main_type() == OpParameter_AttentionParam) {
              auto att_param = op->main_as_AttentionParam();
              if (att_param) {
+                 if (att_param->has_token_indices()) {
+                     if (inputs.size() == 6) {
+                         return nullptr;
+                     }
+                     if (backend->getRuntime()->hint().attention.quantizedKVCache()) {
+                         MNN_PRINT("Sparse attention: using native KV precision for quantized cache request.\n");
+                     }
+                     return new SparseAttentionExecution(op, backend);
+                 }
                  op_kv_cache_enabled = att_param->kv_cache();
              }
         } else {

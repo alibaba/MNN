@@ -48,10 +48,7 @@ LayerNormBufExecution::LayerNormBufExecution(const std::vector<Tensor*>& inputs,
     mResource->RMSNorm = layer_norm_param->useRMSNorm();
     auto bufferUnitSize =
         mOpenCLBackend->getPrecision() != BackendConfig::Precision_High ? sizeof(half_float::half) : sizeof(float);
-    auto kernel =
-        runtime->buildKernel("layernorm_buf", "layernorm_buf", {"-DLOCAL_SIZE=512"}, mOpenCLBackend->getPrecision());
-    OPENCL_CHECK_KERNEL_CTOR(kernel);
-    mResource->mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(kernel));
+    mResource->mMaxWorkGroupSize = static_cast<uint32_t>(runtime->MaxWorkGroupSize());
 
     mResource->has_gamma_beta_ = (layer_norm_param->gamma() && layer_norm_param->beta());
     int gammasize = 0;
@@ -215,6 +212,44 @@ void LayerNormBufExecution::prebuildOpenCLPrograms(const std::vector<Tensor*>& i
     }
 }
 
+static int floorPow2(int v) {
+    int p = 1;
+    while ((p << 1) <= v) {
+        p <<= 1;
+    }
+    return p;
+}
+
+static std::shared_ptr<KernelWrap> buildLayerNormKernelWithWgCheck(OpenCLRuntime* runtime,
+                                                                   const std::string& kernelName,
+                                                                   const std::set<std::string>& baseOptions,
+                                                                   int precision, int& localSize,
+                                                                   uint32_t& cachedMaxWgSize) {
+    auto build = [&](int ls) {
+        auto opts = baseOptions;
+        opts.emplace("-DLOCAL_SIZE=" + std::to_string(ls));
+        return runtime->buildKernel("layernorm_buf", kernelName, opts, precision);
+    };
+    auto kernel = build(localSize);
+    if (kernel == nullptr) {
+        return nullptr;
+    }
+    while (localSize > 1) {
+        const uint32_t kernelMaxWg = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(kernel));
+        if (kernelMaxWg == 0 || static_cast<uint32_t>(localSize) <= kernelMaxWg) {
+            break;
+        }
+        cachedMaxWgSize = std::min(cachedMaxWgSize, kernelMaxWg);
+        const int nextLocalSize = std::min(localSize >> 1, floorPow2(static_cast<int>(kernelMaxWg)));
+        localSize = std::max(1, nextLocalSize);
+        kernel = build(localSize);
+        if (kernel == nullptr) {
+            return nullptr;
+        }
+    }
+    return kernel;
+}
+
 ErrorCode LayerNormBufExecution::onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
     Tensor* input = inputs[0];
     Tensor* output = outputs[0];
@@ -274,16 +309,15 @@ ErrorCode LayerNormBufExecution::onEncode(const std::vector<Tensor*>& inputs, co
         kernelName = "layernorm_buf";
     }
 
-    std::set<std::string> buildOptions;
-    buildOptions.emplace("-DLOCAL_SIZE=" + std::to_string(local_size));
+    std::set<std::string> baseOptions;
     if (mResource->RMSNorm) {
-        buildOptions.emplace("-DRMSNORM");
+        baseOptions.emplace("-DRMSNORM");
     }
     if (mResource->has_gamma_beta_) {
-        buildOptions.emplace("-DGAMMA_BETA");
+        baseOptions.emplace("-DGAMMA_BETA");
     }
     if (!isNC4HW4 && inner_size % 4 != 0) {
-        buildOptions.emplace("-DPACK_LEAVE");
+        baseOptions.emplace("-DPACK_LEAVE");
     }
 
     // Folding the residual add into the row reduce only pays when the rows are
@@ -303,8 +337,9 @@ ErrorCode LayerNormBufExecution::onEncode(const std::vector<Tensor*>& inputs, co
         // pays; the C4 transformer blocks run this op twice per layer.
         mUnits.resize(1);
         auto& unit = mUnits[0];
-        unit.kernel = runtime->buildKernel("layernorm_buf", "binary_add_rms_norm_c4_buf", buildOptions,
-                                           mOpenCLBackend->getPrecision());
+        unit.kernel =
+            buildLayerNormKernelWithWgCheck(runtime, "binary_add_rms_norm_c4_buf", baseOptions,
+                                            mOpenCLBackend->getPrecision(), local_size, mResource->mMaxWorkGroupSize);
         OPENCL_CHECK_KERNEL(unit.kernel);
         mGWS = {(uint32_t)local_size, (uint32_t)outter_size};
         mLWS = {(uint32_t)local_size, 1};
@@ -364,8 +399,9 @@ ErrorCode LayerNormBufExecution::onEncode(const std::vector<Tensor*>& inputs, co
         // unit[1]: layernorm_c4_buf (reads output0 residual, writes output1 norm)
         {
             auto& u1 = mUnits[1];
-            u1.kernel =
-                runtime->buildKernel("layernorm_buf", "layernorm_c4_buf", buildOptions, mOpenCLBackend->getPrecision());
+            u1.kernel = buildLayerNormKernelWithWgCheck(runtime, "layernorm_c4_buf", baseOptions,
+                                                        mOpenCLBackend->getPrecision(), local_size,
+                                                        mResource->mMaxWorkGroupSize);
             OPENCL_CHECK_KERNEL(u1.kernel);
             mGWS = {(uint32_t)local_size, (uint32_t)outter_size};
             mLWS = {(uint32_t)local_size, 1};
@@ -392,7 +428,8 @@ ErrorCode LayerNormBufExecution::onEncode(const std::vector<Tensor*>& inputs, co
     // ---------- Single-kernel path (no residual add, or non-NC4HW4) ----------
     mUnits.resize(1);
     auto& unit = mUnits[0];
-    unit.kernel = runtime->buildKernel("layernorm_buf", kernelName, buildOptions, mOpenCLBackend->getPrecision());
+    unit.kernel = buildLayerNormKernelWithWgCheck(runtime, kernelName, baseOptions, mOpenCLBackend->getPrecision(),
+                                                  local_size, mResource->mMaxWorkGroupSize);
     OPENCL_CHECK_KERNEL(unit.kernel);
     mGWS = {static_cast<uint32_t>(local_size), static_cast<uint32_t>(outter_size)};
     mLWS = {static_cast<uint32_t>(local_size), 1};

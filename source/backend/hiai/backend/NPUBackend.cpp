@@ -56,6 +56,17 @@ std::string HiaiModelIdentity(const void* data, std::size_t size) {
     return identity;
 }
 
+std::string HiaiTensorCacheDescriptor(const Tensor* tensor) {
+    const auto* description = TensorUtils::getDescribe(tensor);
+    const auto type = tensor->getType();
+    std::ostringstream value;
+    value << description->index << ':' << static_cast<int>(description->dimensionFormat)
+          << ':' << static_cast<int>(type.code) << ':' << static_cast<int>(type.bits)
+          << ':' << type.lanes << ':' << tensor->dimensions();
+    for (int i = 0; i < tensor->dimensions(); ++i) value << ':' << tensor->length(i);
+    return value.str();
+}
+
 std::string HiaiCacheFile(const std::string& basePath, const std::string& modelIdentity, const char* suffix) {
     return basePath.empty() || modelIdentity.empty() ? std::string() : basePath + "." + modelIdentity + suffix;
 }
@@ -509,6 +520,9 @@ bool HiaiForceV320(const Backend::Info& info,
                 mGrapMap.insert(make_pair(inputIndex, ops));
                 std::pair<int, std::vector<ge::Operator>> item(inputOpsIndex, {*data.get()});
                 mInputOps.insert(item);
+                if (isExplicitHiAISession()) {
+                    mCacheInputDescriptors[inputIndex] = HiaiTensorCacheDescriptor(inputTensor);
+                }
             }
 
             bool isConst = TensorUtils::getDescribe(inputTensor)->usage==Tensor::InsideDescribe::Usage::CONSTANT;
@@ -720,6 +734,7 @@ bool HiaiForceV320(const Backend::Info& info,
         mGrapMap.clear();
         mOutGEOpMap.clear();
         mInputOps.clear();
+        mCacheInputDescriptors.clear();
         mInputTensors.clear();
         mOutputTensors.clear();
         mHostInputTensors.clear();
@@ -1012,21 +1027,58 @@ bool HiaiForceV320(const Backend::Info& info,
             }
         }
 
+        const bool stableCacheIdentity = isExplicitHiAISession() && !mNPURuntime->mCachePath.empty();
         ge::Buffer buffer;
-        ge::GraphErrCodeStatus geret = model.Save(buffer);
-        if (geret != ge::GRAPH_SUCCESS) {
-            MNN_ERROR("[NPU] Model save failed \n");
-            if (isExplicitHiAISession()) {
-                return INVALID_VALUE;
+        const auto serializeModel = [&]() {
+            if (model.Save(buffer) != ge::GRAPH_SUCCESS) {
+                MNN_ERROR("[NPU] Model save failed \n");
+                return !isExplicitHiAISession();
             }
+            return true;
+        };
+        if (!stableCacheIdentity && !serializeModel()) {
+            return INVALID_VALUE;
         }
-        const std::string modelIdentity = HiaiModelIdentity(buffer.GetData(), buffer.GetSize());
+        std::string modelIdentity;
+        if (stableCacheIdentity) {
+            // The caller's cache path identifies model content; GE serialization is not stable.
+            std::ostringstream identity;
+            identity << "hiai-model-cache-v2\n";
+            const auto append = [&identity](const std::string& value) {
+                identity << value.size() << ':' << value << '\n';
+            };
+            append(mNPURuntime->mCachePath);
+            append(MNN_VERSION);
+            append(mHclV600Runtime != nullptr ? mHclV600Runtime->version() : mNPURuntime->mHiaiRuntimeVersion);
+            identity << static_cast<int>(mPrecision) << ':' << mNPURuntime->mHiAIOptions->autoTuning << '\n';
+            identity << mCacheInputDescriptors.size() << '\n';
+            for (const auto& input : mCacheInputDescriptors) append(input.second);
+            size_t outputCount = 0;
+            for (const auto& output : mOutGEOpMap) outputCount += output.second.size();
+            identity << outputCount << '\n';
+            // Preserve actual output ordering while recording stable tensor indexes, not pointers.
+            for (const auto& output : mOutGEOpMap) {
+                for (const auto* tensor : output.second) {
+                    append(HiaiTensorCacheDescriptor(tensor));
+                }
+            }
+            identity << mGrapMap.size() << '\n';
+            for (const auto& tensor : mGrapMap) identity << tensor.first << ',';
+            const auto bytes = identity.str();
+            modelIdentity = "model-v2-" + HiaiModelIdentity(bytes.data(), bytes.size());
+        } else {
+            modelIdentity = HiaiModelIdentity(buffer.GetData(), buffer.GetSize());
+        }
 
         if (mHclV600Runtime != nullptr) {
             const bool preferFp16 = mPrecision == BackendConfig::Precision_Low;
-            if (!mHclV600Runtime->buildAndLoad(
-                    buffer.GetData(), buffer.GetSize(), modelName, preferFp16,
-                    HiaiCacheFile(mNPURuntime->mCachePath, modelIdentity, kHiaiV600CacheSuffix))) {
+            const auto cacheFile = HiaiCacheFile(mNPURuntime->mCachePath, modelIdentity, kHiaiV600CacheSuffix);
+            const bool loadedFromCache = mHclV600Runtime->loadCachedModel(cacheFile);
+            if (!loadedFromCache && stableCacheIdentity && !serializeModel()) {
+                return INVALID_VALUE;
+            }
+            if (!loadedFromCache && !mHclV600Runtime->buildAndLoad(
+                    buffer.GetData(), buffer.GetSize(), modelName, preferFp16, cacheFile)) {
                 if (mNativeIoContext != nullptr) {
                     mNativeIoContext->reserved[MNN_HIAI_SESSION_STATUS_INDEX] = MNN_HIAI_SESSION_HCL_V600_FAILED;
                 }
@@ -1123,6 +1175,13 @@ bool HiaiForceV320(const Backend::Info& info,
             } else {
                 MNN_PRINT("MNN_HIAI_CACHE_AUDIT: MISS abi=V320 file=%s\n", v320CacheFile.c_str());
             }
+        }
+        bool requireSerialization = !loadedFromV320Cache;
+#ifdef HIAI_DEBUG
+        requireSerialization = true;
+#endif
+        if (stableCacheIdentity && requireSerialization && !serializeModel()) {
+            return INVALID_VALUE;
         }
 #ifdef HIAI_DEBUG
         WriteToBufferFile(buffer, "/data/local/tmp/test.irpb");

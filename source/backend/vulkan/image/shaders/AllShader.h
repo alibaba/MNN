@@ -1,5 +1,13 @@
 #ifndef VK_GLSL_SHADER_AUTO_GENERATE_H
 #define VK_GLSL_SHADER_AUTO_GENERATE_H
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+extern const unsigned char glsl_binaryImage_FUSED_PROJ_comp[];
+extern unsigned int glsl_binaryImage_FUSED_PROJ_comp_len;
+#endif
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+extern const unsigned char glsl_hyper_connection_comp[];
+extern unsigned int glsl_hyper_connection_comp_len;
+#endif
 extern const unsigned char glsl_dwweightcopy_comp[];
 extern unsigned int glsl_dwweightcopy_comp_len;
 extern const unsigned char glsl_deconvCol2Im_comp[];

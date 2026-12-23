@@ -16,12 +16,23 @@
 #include "core/Execution.hpp"
 #include "core/BufferAllocator.hpp"
 #include "MNN_generated.h"
+#if defined(MNN_INTERNAL_ENABLED) && defined(__aarch64__)
+#include "compute/CommonOptFunction.h"
+#endif
 
 #ifdef MNN_USE_THREAD_POOL
 #include "ThreadPool.hpp"
 #endif
 
 namespace MNN {
+#if defined(MNN_INTERNAL_ENABLED) && defined(__aarch64__)
+static inline void appendCpuIsaMetrics(int backendType, std::map<std::string, std::string>& metrics) {
+    if (backendType == MNN_FORWARD_CPU || backendType == MNN_FORWARD_CPU_EXTENSION) {
+        metrics.emplace("CPU_ISA", std::to_string(MNNGetCoreFunctions()->isaMask));
+    }
+}
+#endif
+
 class WorkerThread;
 class CPUResizeCache;
 class CPURuntime : public Runtime {
@@ -112,10 +123,8 @@ public:
     // Return sizeDivide, scheduleNumber aligned memory
     std::pair<int, int> multiThreadDivide(int size) const;
     virtual bool onSelectDynamicAllocator(int index, int maxIndex) override;
-    // dividedSize's length should be larger than threadNumber
-    // threads > 0: divide for that many workers instead of mThreadNumber (for callers
-    // whose concurrency is capped by computeThreadNumber)
-    void computeDivideSizes(int size, int* dst, float computeI = 0.f, int threads = 0) const;
+    // dst must hold one end offset per backend thread.
+    void computeDivideSizes(int size, int* dst, float computeI = 0.f) const;
 
 public:
     virtual MemObj* onAcquire(const Tensor* nativeTensor, StorageType storageType) override;
@@ -161,13 +170,6 @@ public:
     inline int threadNumber() const {
         return mThreadNumber;
     }
-
-    // Thread count for compute-bound work split statically across many
-    // independent items (prefill-shaped). Efficiency-core workers only
-    // straggle such splits at the barrier, so participation is capped at the
-    // performance-cluster size. Single/few-item work (decode) is
-    // bandwidth-bound and keeps every thread.
-    int computeThreadNumber(int workItems) const;
 
     BufferAllocator* getBufferAllocator(bool defer_allocator = true) const {
         return mDmaInfo->mCurrentDynamicAllocator;

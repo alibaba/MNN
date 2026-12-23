@@ -6,7 +6,9 @@
 //
 
 #include "llm/llm.hpp"
+#if MNN_BUILD_LLM_OMNI
 #include "omni.hpp"
+#endif
 #include "llmconfig.hpp"
 #include "tokenizer/tokenizer.hpp"
 #include "diskembedding.hpp"
@@ -44,7 +46,17 @@ Embedding* Embedding::createEmbedding(const std::string& config_path, bool load)
     } else {
         config.reset(new LlmConfig(config_path));
     }
-    Embedding* embedding = config->is_visual() ? static_cast<Embedding*>(new Omni(config)) : new Embedding(config);
+    Embedding* embedding = nullptr;
+    if (config->is_visual()) {
+#if MNN_BUILD_LLM_OMNI
+        embedding = static_cast<Embedding*>(new Omni(config));
+#else
+        MNN_ERROR("Multimodal embedding requires MNN_BUILD_LLM_OMNI=ON.\n");
+        return nullptr;
+#endif
+    } else {
+        embedding = new Embedding(config);
+    }
     if (load && !embedding->load()) {
         delete embedding;
         return nullptr;

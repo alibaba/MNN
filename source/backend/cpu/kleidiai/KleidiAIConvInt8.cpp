@@ -110,6 +110,10 @@ bool KleidiAIConvInt8::isSupported(KernelType type, const Convolution2DCommon* c
             return false;
         }
     }
+    const auto* pads = common->pads();
+    if (nullptr != pads && std::any_of(pads->begin(), pads->end(), [](int32_t p) { return p != 0; })) {
+        return false;
+    }
     if (common->kernelX() == 1 && common->kernelY() == 1
         && common->padX() == 0 && common->padY() == 0
         && common->strideX() == 1 && common->strideY() == 1

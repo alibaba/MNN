@@ -28,7 +28,10 @@ struct Expr::Inside {
     bool mInfoDirty = true;
     bool mContentDirty = true;
     bool mOwnTensor = true;
-    Tensor* mHostTensor = nullptr;
+    bool mHostTensorDirty = false;
+    std::shared_ptr<Tensor> mHostTensor;
+    // Keep the owning Runtime alive until after mOutputTensors and mHoldBackend release.
+    std::shared_ptr<Runtime> mHoldRuntime;
     std::shared_ptr<Backend> mHoldBackend;
 };
 struct Executor::DebugTools {

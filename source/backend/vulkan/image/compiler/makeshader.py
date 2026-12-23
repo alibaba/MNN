@@ -134,8 +134,13 @@ class ShaderCache:
         ck_size = '%d' %ck_size
         ck_mtime = os.path.getmtime(f)
         ck_lastmodify = datetime.datetime.fromtimestamp(ck_mtime).strftime('%Y-%m-%d %H:%M:%S %f')
-        ck_md5 = hashlib.md5(f)
-        ck_sha1 = hashlib.sha1(f)
+        key = f
+        if os.path.basename(f).startswith(b"hyper_connection") and f.endswith(b".comp"):
+            include = os.path.join(os.path.dirname(f), b"../../../component/HyperConnection.glsl")
+            with open(include, "rb") as shader_include:
+                key += shader_include.read()
+        ck_md5 = hashlib.md5(key)
+        ck_sha1 = hashlib.sha1(key)
         return ck_size,ck_lastmodify,ck_md5.hexdigest(),ck_sha1.hexdigest()
 
     def __readShaderFileConfigInformation__(self,shader):
@@ -375,6 +380,12 @@ def removeRefCompFiles(objs):
             if os.path.exists(s) and os.path.isfile(s):
                 os.remove(s)
 
+def shader_guard(name, source):
+    if name.startswith(("glsl_hyper_connection_", "glsl_binaryImage_FUSED_PROJ_")):
+        return "#ifdef MNN_SUPPORT_TRANSFORMER_FUSE\n" + source + "#endif\n"
+    return source
+
+
 def genMapFile(objs):
     mapFile = "VulkanShaderMap.cpp"
     cpp = '/*Auto Generated File, Don\' Modified.*/\n'
@@ -384,7 +395,8 @@ def genMapFile(objs):
     cpp += 'void VulkanShaderMap::init() {\n'
     for obj in objs:
         name = obj.getFileName()
-        cpp += 'mMaps.insert(std::make_pair(\"'+ name + '", std::make_pair(' + name + ',' + name + '_len' ')));\n'
+        entry = 'mMaps.insert(std::make_pair(\"'+ name + '", std::make_pair(' + name + ',' + name + '_len' ')));\n'
+        cpp += shader_guard(name, entry)
     cpp += '}\n'
     cpp += '}\n'
     with open(mapFile, 'w') as f:
@@ -417,7 +429,8 @@ def genCppFile(objs, inc, dst):
             rep = out.replace(os.sep,'_')
             rep = rep.replace('.','_')
             allContent = f.read().replace(rep, name)
-            cpp += 'const ' + allContent + '\n'
+            align = "alignas(4) " if name.startswith(("glsl_hyper_connection_", "glsl_binaryImage_FUSED_PROJ_")) else ""
+            cpp += shader_guard(name, align + 'const ' + allContent + '\n')
         if os.path.exists(cpp_tmp_file) and os.path.isfile(cpp_tmp_file) :
             os.remove(cpp_tmp_file)
         if rm and os.path.exists(out) and os.path.isfile(out) :
@@ -434,8 +447,9 @@ def genHppFile(objs, fileName):
     for obj in objs:
         name = obj.getFileName()
         print(name)
-        h += "extern const unsigned char " + name + "[];\n";
-        h += 'extern unsigned int ' + name + '_len;\n'
+        declaration = "extern const unsigned char " + name + "[];\n"
+        declaration += 'extern unsigned int ' + name + '_len;\n'
+        h += shader_guard(name, declaration)
     h += "#endif"
     with open(fileName, "w") as f:
         f.write(h)

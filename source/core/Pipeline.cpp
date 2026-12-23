@@ -660,6 +660,8 @@ static void _SetTensorBackend(Schedule::PipelineInfo& mInfo, bool ownInputs) {
     }
 
     // Set Tensor's Backend
+    const auto primaryBackend = mInfo.first.cache.first.get();
+    bool hasFallback = false;
     for (auto& info : mInfo.second) {
         if (info.type == Schedule::CONSTANT) {
             continue;
@@ -672,6 +674,7 @@ static void _SetTensorBackend(Schedule::PipelineInfo& mInfo, bool ownInputs) {
                 continue;
             }
             auto curBackend = iter.execution->backend();
+            hasFallback |= curBackend != primaryBackend;
             if (ownInputs) {
                 for (auto t : iter.inputs) {
                     auto des = TensorUtils::getDescribeOrigin(t);
@@ -687,6 +690,9 @@ static void _SetTensorBackend(Schedule::PipelineInfo& mInfo, bool ownInputs) {
                 }
             }
         }
+    }
+    if (hasFallback) {
+        primaryBackend->onFallback();
     }
 }
 static void _makeCopyOp(std::shared_ptr<BufferStorage>& copyOp) {
@@ -998,6 +1004,7 @@ void Pipeline::_clearBufferViews() {
             description->storageRoot = nullptr;
         }
     }
+    mViewCommands.clear();
     mViewDescriptions.clear();
 }
 
@@ -1072,6 +1079,7 @@ void Pipeline::_planBufferViews() {
                     TensorUtils::setLinearLayout(output);
                     dst->storageRoot = root;
                     src->storageRoot = root;
+                    mViewCommands.emplace_back(cmd.get());
                     mViewDescriptions.emplace_back(TensorUtils::getDescribeOrigin(output)->mContent);
                     mViewDescriptions.emplace_back(TensorUtils::getDescribeOrigin(root)->mContent);
                 }
@@ -1105,17 +1113,18 @@ static bool _validBufferView(const Command& cmd) {
 }
 
 ErrorCode Pipeline::_bindBufferViews() const {
-    for (auto& info : mInfo.second) {
-        for (auto& cmd : info.executeBuffer.command) {
-            auto root = _viewRoot(*cmd);
-            if (root == nullptr) {
-                continue;
-            }
-            if (!_validBufferView(*cmd)) {
-                return INVALID_VALUE;
-            }
-            _bindBufferView(cmd->workOutputs[0], root);
+    for (auto cmd : mViewCommands) {
+        if (!cmd || (cmd->workOutputs.size() == 1 && !cmd->workOutputs[0])) {
+            return INVALID_VALUE;
         }
+        auto root = _viewRoot(*cmd);
+        if (root == nullptr) {
+            continue;
+        }
+        if (!_validBufferView(*cmd)) {
+            return INVALID_VALUE;
+        }
+        _bindBufferView(cmd->workOutputs[0], root);
     }
     return NO_ERROR;
 }
@@ -1330,6 +1339,7 @@ ErrorCode Pipeline::allocMemory(bool firstMalloc, bool forbidReplace) {
     mBackend->onClearBuffer();
     mBackupBackend->onClearBuffer();
     _SetTensorBackend(mInfo, mAllocInput);
+    _clearBufferViews();
     // Insert Wrap If needed
     {
         // Reset memory allocator for backend

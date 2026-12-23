@@ -269,8 +269,10 @@ CoreML__Specification__MILSpec__Value* MilValueBuilder::build() {
             auto size                                       = array_float.size() * sizeof(int16_t);
             val->immediatevalue->tensor->bytes->values.len  = size;
             val->immediatevalue->tensor->bytes->values.data = (uint8_t*)malloc(size);
+#if defined(__ANDROID__) || defined(__aarch64__)
             int16_t* dstPtr                                 = (int16_t*)val->immediatevalue->tensor->bytes->values.data;
             MNNQuantizeFP16((const float*)array_float.data(), dstPtr, array_float.size());
+#endif
             return val;
         }
         case MilValueBuilder::Type::ARRAY_BOOL: {
@@ -329,8 +331,10 @@ CoreML__Specification__MILSpec__Value* MilValueBuilder::build() {
                 create_and_init<CoreML__Specification__MILSpec__TensorValue__RepeatedBytes>();
             val->immediatevalue->tensor->bytes->values.len  = sizeof(int16_t);
             val->immediatevalue->tensor->bytes->values.data = (uint8_t*)malloc(sizeof(int16_t));
+#if defined(__ANDROID__) || defined(__aarch64__)
             int16_t* dstPtr                                 = (int16_t*)val->immediatevalue->tensor->bytes->values.data;
             MNNQuantizeFP16(&scalar_float, dstPtr, 1);
+#endif
             return val;
         }
         case MilValueBuilder::Type::SCALAR_STRING: {

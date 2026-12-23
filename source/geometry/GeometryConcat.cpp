@@ -17,10 +17,18 @@ public:
         int basicAxis = 0;
         bool inputFix = false;
         if (op->type() == OpType_Concat) {
-            basicAxis = op->main_as_Axis()->axis();
+            if (auto param = op->main_as_Axis()) {
+                basicAxis = param->axis();
+            }
         } else if (op->type() == OpType_QuantizedConcat) {
+            if (nullptr == op->main_as_QuantizedConcat()) {
+                return false;
+            }
             basicAxis = op->main_as_QuantizedConcat()->axis();
         } else if (op->type() == OpType_Pack) {
+            if (nullptr == op->main_as_PackParam()) {
+                return false;
+            }
             basicAxis = op->main_as_PackParam()->axis();
             inputFix  = true;
         }
@@ -28,6 +36,9 @@ public:
         int axis    = basicAxis;
         if (axis < 0) {
             axis = output->dimensions() + axis;
+        }
+        if (axis < 0 || axis >= output->dimensions()) {
+            return false;
         }
         auto outputDes        = TensorUtils::getDescribe(output);
         outputDes->memoryType = Tensor::InsideDescribe::MEMORY_VIRTUAL;

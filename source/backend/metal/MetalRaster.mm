@@ -12,6 +12,7 @@
 #import "backend/metal/MetalBackend.hpp"
 #include "core/TensorUtils.hpp"
 #include "core/OpCommonUtils.hpp"
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 namespace MNN {
@@ -60,7 +61,7 @@ static std::string getUnitName(int bytes) {
     return unitName;
 }
 
-static const char* gMultiBlitMetal = R"metal(
+static inline MNN_METAL_SHADER(gMultiBlitMetal, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -87,9 +88,9 @@ kernel void mblit(const device T *in [[buffer(0)]],
         }
     }
 }
-)metal";
+)metal");
 
-static const char* gSingleBlitMetal = R"metal(
+static inline MNN_METAL_SHADER(gSingleBlitMetal, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -108,9 +109,9 @@ kernel void sblit(const device T *in [[buffer(0)]],
         out[int(dstOffset)] = in[int(srcOffset)];
     }
 }
-)metal";
+)metal");
 
-static const char* gMultiRasterTemplate = R"metal(
+static inline MNN_METAL_SHADER(gMultiRasterTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -172,9 +173,9 @@ kernel void mraster(const device T *in [[buffer(0)]],
         }
     }
 }
-)metal";
+)metal");
 
-static const char* gSingleRasterTemplate = R"metal(
+static inline MNN_METAL_SHADER(gSingleRasterTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -227,9 +228,9 @@ kernel void sraster(const device T *in [[buffer(0)]],
         out[dstOffsetReal] = in[srcOffsetReal];
     }
 }
-)metal";
+)metal");
 
-static const char* gFastC4ToNCHWTemplate = R"metal(
+static inline MNN_METAL_SHADER(gFastC4ToNCHWTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -257,9 +258,9 @@ kernel void c4_to_nchw(const device T *in [[buffer(0)]],
     uint srcOffset = (((channel / 4) * info.srcBatch + batch) * info.srcArea + areaIndex) * 4 + (channel % 4);
     out[gid] = in[srcOffset];
 }
-)metal";
+)metal");
 
-static const char* gFastRawCopyTemplate = R"metal(
+static inline MNN_METAL_SHADER(gFastRawCopyTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -275,7 +276,7 @@ kernel void raw_copy_int4(const device int4 *in [[buffer(0)]],
     }
     out[gid] = in[gid];
 }
-)metal";
+)metal");
 
 static bool isFullCopyRegion(const Tensor::InsideDescribe::Region& region, const Tensor* output) {
     if (region.src.offset != 0 || region.dst.offset != 0) {
@@ -287,7 +288,7 @@ static bool isFullCopyRegion(const Tensor::InsideDescribe::Region& region, const
     return region.size[0] * region.size[1] * region.size[2] == TensorUtils::getRawSize(output);
 }
 
-static const char* gFillInt4 = R"metal(
+static inline MNN_METAL_SHADER(gFillInt4, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -302,7 +303,7 @@ kernel void fill(device int4 *out   [[buffer(0)]],
         out[gid.x] = info.value;
     }
 }
-)metal";
+)metal");
 
 id<MTLComputePipelineState> MetalRaster::getBlitPipeline(int bytes, Backend* backend, bool multiRegion) {
     auto mtbn = static_cast<MetalBackend*>(backend);
@@ -325,11 +326,13 @@ id<MTLComputePipelineState> MetalRaster::getBlitPipeline(int bytes, Backend* bac
             @"T" : @(unitName.c_str()),
         };
         if (multiRegion) {
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gMultiBlitMetal, "mblit", compileOptions);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gMultiBlitMetal(), "mblit", compileOptions);
         } else {
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gSingleBlitMetal, "sblit", compileOptions);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gSingleBlitMetal(), "sblit", compileOptions);
         }
-        mtbn->runtime()->insertPipeline(keys, pipeline);
+        if (nil != pipeline) {
+            mtbn->runtime()->insertPipeline(keys, pipeline);
+        }
     }
     return pipeline;
 }
@@ -395,8 +398,14 @@ ErrorCode MetalRaster::onResize(const std::vector<Tensor *> &____inputs, const s
         };
         auto pipeline = mtbn->runtime()->findPipeline(keys);
         if (nil == pipeline) {
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gFillInt4, "fill", nil);
-            mtbn->runtime()->insertPipeline(keys, pipeline);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gFillInt4(), "fill", nil);
+            if (nil != pipeline) {
+                mtbn->runtime()->insertPipeline(keys, pipeline);
+            }
+        }
+        if (nil == pipeline) {
+            mNeedZero = false;
+            return NOT_SUPPORT;
         }
         mZeroPipeline = pipeline;
         mZeroCopy = mtbn->getConstBuffer(sizeof(MemsetInfo));
@@ -418,18 +427,23 @@ ErrorCode MetalRaster::onResize(const std::vector<Tensor *> &____inputs, const s
                     struct FastRawCopyInfo {
                         uint32_t count;
                     };
+                    std::vector<std::string> keys = {"fast_raw_copy_int4"};
+                    auto pipeline = mtbn->runtime()->findPipeline(keys);
+                    if (nil == pipeline) {
+                        pipeline = mtbn->makeComputePipelineWithSourceOption(gFastRawCopyTemplate(), "raw_copy_int4",
+                                                                              nil);
+                        if (nil != pipeline) {
+                            mtbn->runtime()->insertPipeline(keys, pipeline);
+                        }
+                    }
+                    if (nil == pipeline) {
+                        return NOT_SUPPORT;
+                    }
                     mFastRawCopy = true;
                     mFastInput = origin;
                     mFastRawCopyParam = mtbn->getConstBuffer(sizeof(FastRawCopyInfo));
                     auto info = (FastRawCopyInfo*)mFastRawCopyParam.contents;
                     info->count = (uint32_t)(rawBytes / 16);
-                    std::vector<std::string> keys = {"fast_raw_copy_int4"};
-                    auto pipeline = mtbn->runtime()->findPipeline(keys);
-                    if (nil == pipeline) {
-                        pipeline = mtbn->makeComputePipelineWithSourceOption(gFastRawCopyTemplate, "raw_copy_int4",
-                                                                              nil);
-                        mtbn->runtime()->insertPipeline(keys, pipeline);
-                    }
                     mFastRawCopyPipeline = pipeline;
                     mFastRawCopyThreads = [context computeBestGroupAndLocal:pipeline
                                                                      threads:MTLSizeMake(info->count, 1, 1)];
@@ -441,6 +455,20 @@ ErrorCode MetalRaster::onResize(const std::vector<Tensor *> &____inputs, const s
                     uint32_t srcChannel;
                     uint32_t srcArea;
                 };
+                std::vector<std::string> keys = {unitName, "fast_c4_to_nchw"};
+                auto pipeline = mtbn->runtime()->findPipeline(keys);
+                if (nil == pipeline) {
+                    MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+                    options.preprocessorMacros = @{@"T" : @(unitName.c_str())};
+                    pipeline = mtbn->makeComputePipelineWithSourceOption(gFastC4ToNCHWTemplate(), "c4_to_nchw",
+                                                                          options);
+                    if (nil != pipeline) {
+                        mtbn->runtime()->insertPipeline(keys, pipeline);
+                    }
+                }
+                if (nil == pipeline) {
+                    return NOT_SUPPORT;
+                }
                 mFastC4ToNCHW = true;
                 mFastInput = origin;
                 mFastC4ToNCHWParam = mtbn->getConstBuffer(sizeof(FastC4ToNCHWInfo));
@@ -449,15 +477,6 @@ ErrorCode MetalRaster::onResize(const std::vector<Tensor *> &____inputs, const s
                 info->srcBatch = (uint32_t)origin->length(0);
                 info->srcChannel = (uint32_t)origin->length(1);
                 info->srcArea = (uint32_t)srcArea;
-                std::vector<std::string> keys = {unitName, "fast_c4_to_nchw"};
-                auto pipeline = mtbn->runtime()->findPipeline(keys);
-                if (nil == pipeline) {
-                    MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-                    options.preprocessorMacros = @{@"T" : @(unitName.c_str())};
-                    pipeline = mtbn->makeComputePipelineWithSourceOption(gFastC4ToNCHWTemplate, "c4_to_nchw",
-                                                                          options);
-                    mtbn->runtime()->insertPipeline(keys, pipeline);
-                }
                 mFastC4ToNCHWPipeline = pipeline;
                 mFastC4ToNCHWThreads = [context computeBestGroupAndLocal:pipeline
                                                                   threads:MTLSizeMake(info->element, 1, 1)];
@@ -480,8 +499,12 @@ ErrorCode MetalRaster::onResize(const std::vector<Tensor *> &____inputs, const s
             }
         }
         if (fast) {
+            auto pipeline = getBlitPipeline(bytes * 4, backend(), true);
+            if (nil == pipeline) {
+                return NOT_SUPPORT;
+            }
             mBlitPipeline.resize(1);
-            mBlitPipeline[0] = getBlitPipeline(bytes * 4, backend(), true);
+            mBlitPipeline[0] = pipeline;
             std::map<Tensor*, std::vector<int>> collectForTensor;
             for (int i=0; i< des->regions.size(); ++i) {
                 auto& slice = des->regions[i];
@@ -583,11 +606,16 @@ ErrorCode MetalRaster::onResize(const std::vector<Tensor *> &____inputs, const s
                 @"T" : @(unitName.c_str()),
             };
             if(iter.second.size() == 1) {
-                pipeline = mtbn->makeComputePipelineWithSourceOption(gSingleRasterTemplate, "sraster", options);
+                pipeline = mtbn->makeComputePipelineWithSourceOption(gSingleRasterTemplate(), "sraster", options);
             } else {
-                pipeline = mtbn->makeComputePipelineWithSourceOption(gMultiRasterTemplate, "mraster", options);
+                pipeline = mtbn->makeComputePipelineWithSourceOption(gMultiRasterTemplate(), "mraster", options);
             }
-            mtbn->runtime()->insertPipeline(keys, pipeline);
+            if (nil != pipeline) {
+                mtbn->runtime()->insertPipeline(keys, pipeline);
+            }
+        }
+        if (nil == pipeline) {
+            return NOT_SUPPORT;
         }
         mBlitPipeline[index] = pipeline;
         

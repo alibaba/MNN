@@ -59,6 +59,7 @@ ErrorCode CastBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
     auto buildOptions = castBuildOptions(mBuildOptions, totalSize);
     unit.kernel = runtime->buildKernel("cast_buf", "cast_buf", buildOptions, openCLBackend->getPrecision(), inputs[0],
                                        outputs[0]);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
     
     mGlobalWorkSize = {

@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <set>
 #include <memory>
 #include <vector>
@@ -90,6 +91,7 @@ public:
         virtual void sync() {};
         static std::shared_ptr<Allocator> createDefault();
         static std::shared_ptr<Allocator> createMmap(const char* dirName, const char* prefix, const char* posfix, bool autoRemove = true, bool syncValid = false);
+        static bool validateMmapSync(const char* dirName, const char* prefix, const char* posfix);
         static std::shared_ptr<Allocator> createRecurse(BufferAllocator* parent);
     };
     BufferAllocator() = default;
@@ -188,7 +190,9 @@ private:
 
     static void returnMemory(FREELIST* list, SharedPtr<Node> node, bool permitMerge = true);
     std::pair<void*, size_t> getFromFreeList(FREELIST* list, size_t size, bool permiteSplit, size_t align);
+    void releaseLocked(bool allRelease);
 
+    std::mutex mMutex;
     std::map<std::pair<void*, size_t>, SharedPtr<Node>> mUsedList;
     FREELIST mFreeList;
 

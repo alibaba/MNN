@@ -1732,6 +1732,121 @@ AEEResult htp_ops_zero(uint8_t* dst, int32_t size) {
   return 0;
 }
 
+// ---- Parallel generic fallback (per region) ----
+// Regions matching no specialized pattern spread their (z,y) units across the worker pool.
+// Region ORDER is load-bearing (later regions overwrite earlier ones), so regions still run in
+// index order; parallelism is intra-region only, gated on an injective dst map and no dst reads.
+static inline void htp_ops_fallback_unit(const HtpOpsRasterRegion* r, uint8_t* dstBase,
+                                         const uint8_t* srcBase, int z, int y, int unitBytes,
+                                         HtpOpsRasterBlitProc proc) {
+  const uint8_t* srcY = srcBase + ((ptrdiff_t)z * r->srcStride[0] + (ptrdiff_t)y * r->srcStride[1]) * unitBytes;
+  uint8_t* dstY = dstBase + ((ptrdiff_t)z * r->dstStride[0] + (ptrdiff_t)y * r->dstStride[1]) * unitBytes;
+  if (r->srcStride[2] == 1 && r->dstStride[2] == 1) {
+    htp_ops_copy_bytes_hvx(dstY, srcY, (size_t)r->size[2] * unitBytes, false);
+  } else {
+    proc(dstY, srcY, r->size[2], (ptrdiff_t)r->srcStride[2] * unitBytes,
+         (ptrdiff_t)r->dstStride[2] * unitBytes, unitBytes);
+  }
+}
+
+// Sufficient injectivity test for the dst map: sort dims by |stride| and require mixed-radix
+// nesting (each stride >= previous stride * size). Folding/broadcast regions fail and stay serial.
+static inline bool htp_ops_region_dst_injective(const HtpOpsRasterRegion* r) {
+  int64_t s[3], n[3];
+  for (int i = 0; i < 3; ++i) {
+    int64_t stride = r->dstStride[i];
+    s[i] = stride < 0 ? -stride : stride;
+    n[i] = r->size[i];
+  }
+  // insertion sort by stride ascending, keeping n paired
+  for (int i = 1; i < 3; ++i) {
+    const int64_t ks = s[i], kn = n[i];
+    int j = i - 1;
+    while (j >= 0 && s[j] > ks) {
+      s[j + 1] = s[j];
+      n[j + 1] = n[j];
+      --j;
+    }
+    s[j + 1] = ks;
+    n[j + 1] = kn;
+  }
+  int64_t reach = 1; // elements exclusively covered by the processed (smaller-stride) dims
+  for (int i = 0; i < 3; ++i) {
+    if (n[i] <= 1) {
+      continue;
+    }
+    if (s[i] < reach) {
+      return false;
+    }
+    reach = s[i] * n[i];
+    if (reach < 0) {
+      return false; // overflow guard
+    }
+  }
+  return true;
+}
+
+typedef struct {
+  uint8_t* dst;
+  uint8_t** src;
+  const HtpOpsRasterRegion* regions;
+  const int* fbIdx;
+  int fbCount;
+  int64_t totalUnits;
+  int unitBytes;
+  int grain;
+  HtpOpsRasterBlitProc proc;
+  unsigned int task_id;
+  worker_synctoken_t sync_ctx;
+} HtpOpsRasterFallbackState;
+
+static void htp_ops_raster_fallback_worker(void* data, int worker_id) {
+  (void)worker_id;
+  HtpOpsRasterFallbackState* st = (HtpOpsRasterFallbackState*)data;
+  while (1) {
+    const int taskId = (int)worker_pool_atomic_inc_return(&st->task_id) - 1;
+    const int64_t begin = (int64_t)taskId * st->grain;
+    if (begin >= st->totalUnits) {
+      break;
+    }
+    int64_t end = begin + st->grain;
+    if (end > st->totalUnits) {
+      end = st->totalUnits;
+    }
+    int64_t cursor = 0;
+    int j = 0;
+    while (j < st->fbCount) {
+      const HtpOpsRasterRegion* r0 = &st->regions[st->fbIdx[j]];
+      const int64_t units = (int64_t)r0->size[0] * r0->size[1];
+      if (cursor + units > begin) {
+        break;
+      }
+      cursor += units;
+      ++j;
+    }
+    while (j < st->fbCount && cursor < end) {
+      const HtpOpsRasterRegion* r = &st->regions[st->fbIdx[j]];
+      const int yCount = r->size[1];
+      const int64_t units = (int64_t)r->size[0] * yCount;
+      const int64_t lo = begin > cursor ? begin - cursor : 0;
+      int64_t hi = end - cursor;
+      if (hi > units) {
+        hi = units;
+      }
+      uint8_t* dstBase = st->dst + (ptrdiff_t)r->dstOffset * st->unitBytes;
+      const uint8_t* srcBase = st->src[r->srcIndex] + (ptrdiff_t)r->srcOffset * st->unitBytes;
+      for (int64_t idx = lo; idx < hi; ++idx) {
+        const int z = (int)(idx / yCount);
+        const int y = (int)(idx - (int64_t)z * yCount);
+        htp_ops_fallback_unit(r, dstBase, srcBase, z, y, st->unitBytes, st->proc);
+      }
+      cursor += units;
+      ++j;
+    }
+  }
+  worker_pool_synctoken_jobdone(&st->sync_ctx);
+}
+
 AEEResult htp_ops_raster_blit(uint8_t* dst, uint8_t** src, int src_number, uint8_t* region, int32_t regionCount, int32_t bytes) {
   if (regionCount <= 0) {
     return -1;
@@ -1813,6 +1928,42 @@ AEEResult htp_ops_raster_blit(uint8_t* dst, uint8_t** src, int src_number, uint8
         htp_ops_transpose_16_hvx(dstBase, srcBase, r);
         continue;
       }
+    }
+    // Generic fallback. Large regions with a provably injective dst map and no in-place aliasing
+    // spread their (z,y) units across the worker pool; everything else keeps the sequential loop.
+    const int64_t units = (int64_t)r->size[0] * r->size[1];
+    const size_t workBytes = (units > 0 && r->size[2] > 0) ? (size_t)units * r->size[2] * bytes : 0;
+    int nTasks = 1;
+    if (workBytes >= 16384 && units >= 64 && pSrc != pDst && htp_ops_region_dst_injective(r)) {
+      nTasks = htp_ops_raster_pick_task_count(workBytes, (int)units);
+    }
+    if (nTasks > 1) {
+      const int selfIdx = i;
+      HtpOpsRasterFallbackState state = {};
+      state.dst = pDst;
+      state.src = src;
+      state.regions = regions;
+      state.fbIdx = &selfIdx;
+      state.fbCount = 1;
+      state.totalUnits = units;
+      state.unitBytes = (int)unitBytes;
+      state.proc = blitProc;
+      state.task_id = 0;
+      int64_t grain = units / ((int64_t)nTasks * 4);
+      if (grain < 32) {
+        grain = 32;
+      }
+      // state.grain is int; clamp so a pathological unit count can't truncate to a negative stride.
+      state.grain = (int)(grain > INT32_MAX ? (int64_t)INT32_MAX : grain);
+      worker_pool_job_t job;
+      job.fptr = htp_ops_raster_fallback_worker;
+      job.dptr = &state;
+      worker_pool_synctoken_init(&state.sync_ctx, nTasks);
+      for (int t = 0; t < nTasks; ++t) {
+        worker_pool_submit(NULL, job);
+      }
+      worker_pool_synctoken_wait(&state.sync_ctx);
+      continue;
     }
     for (int z = 0; z < r->size[0]; ++z) {
       const ptrdiff_t srcZOffset = (ptrdiff_t)z * r->srcStride[0] * unitBytes;

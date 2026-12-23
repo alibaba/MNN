@@ -155,6 +155,11 @@ ErrorCode GeometryComputerUtils::shapeComputeAndGeometryTransform(
     // Size Compute and compute Const
     for (int i=0; i<infos.size(); ++i) {
         auto& info = infos[i];
+        // Unlike a standalone shape copy, scheduled geometry requires a concrete op.
+        if (nullptr == info.op) {
+            MNN_ERROR("Missing op at pipeline index %d\n", i);
+            return COMPUTE_SIZE_ERROR;
+        }
         auto& cmdBufferVir = info.executeBuffer;
         auto& tempBuffer = info.cacheBuffer;
         // TODO: Optimize
@@ -251,7 +256,7 @@ ErrorCode GeometryComputerUtils::shapeComputeAndGeometryTransform(
                     res = geo->onCompute(info.op, info.inputs, info.outputs, geoContext, tempBuffer);
                 }
                 if (!res) {
-                    MNN_ERROR("Const Folder Error in geometry for %s\n", info.op->name()->c_str());
+                    MNN_ERROR("Const Folder Error in geometry for %s\n", info.op->name() ? info.op->name()->c_str() : "");
                     return NOT_SUPPORT;
                 }
             }

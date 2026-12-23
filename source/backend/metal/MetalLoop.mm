@@ -12,10 +12,11 @@
 #import "MetalBackend.hpp"
 #import "MNNMetalContext.h"
 #include "MNN_generated.h"
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 namespace MNN {
-static const char* gMatMulUnitTemplate = R"metal(
+static inline MNN_METAL_SHADER(gMatMulUnitTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -166,7 +167,7 @@ kernel void loop_matmul(device T* uOutput [[buffer(0)]], const device T* uInputA
         }
     }
 }
-)metal";
+)metal");
 
 struct VulkanBatchMatMulInfo {
     int size[4];
@@ -232,7 +233,7 @@ public:
                     @"HAS_BIAS":@"1",
                 };
             }
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gMatMulUnitTemplate, "loop_matmul", compileOptions);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gMatMulUnitTemplate(), "loop_matmul", compileOptions);
             mtbn->runtime()->insertPipeline(keys, pipeline);
 
         }
@@ -300,7 +301,7 @@ public:
     }
 };
 
-static const char* gBlitRegion = R"metal(
+static inline MNN_METAL_SHADER(gBlitRegion, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -373,7 +374,7 @@ kernel void gather_blit(device sourceBuffer& uOutput [[buffer(0)]], const device
         }
     }
 }
-)metal";
+)metal");
 
 struct GatherInfo {
     int stride[4];
@@ -389,7 +390,7 @@ struct InitInfo {
     int size[4];
     int totalSize[4];
 };
-static const char* gInitRegion = R"metal(
+static inline MNN_METAL_SHADER(gInitRegion, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -432,7 +433,7 @@ kernel void set_copy(device T *out   [[buffer(0)]],
         }
     }
 }
-)metal";
+)metal");
     
 class MetalGather : public MetalExecution {
 private:
@@ -468,7 +469,7 @@ public:
                 compileOptions.preprocessorMacros = @{
                     @"T" : T,
                 };
-                pipeline = mtbn->makeComputePipelineWithSourceOption(gBlitRegion, "gather_blit", compileOptions);
+                pipeline = mtbn->makeComputePipelineWithSourceOption(gBlitRegion(), "gather_blit", compileOptions);
                 mtbn->runtime()->insertPipeline(keys, pipeline);
             }
             if (nil == pipeline) {
@@ -548,7 +549,7 @@ public:
 };
 
 
-static const char* gBinaryBroadcast = R"metal(
+static inline MNN_METAL_SHADER(gBinaryBroadcast, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -591,7 +592,7 @@ kernel void loop_binary(device T1* uOutput [[buffer(0)]], const device T0* uInpu
         uOutput[d] = CUSTOM;
     }
 }
-)metal";
+)metal");
 
 struct BinaryBroadCastInfo {
     int srcview0[4];
@@ -630,7 +631,7 @@ public:
                 @"T1" : T1,
                 @"CUSTOM" : CUSTOM,
             };
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gBinaryBroadcast, "loop_binary", compileOptions);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gBinaryBroadcast(), "loop_binary", compileOptions);
             mtbn->runtime()->insertPipeline(keys, pipeline);
         }
         if (nil == pipeline) {
@@ -719,7 +720,7 @@ public:
                 compileOptions.preprocessorMacros = @{
                     @"T" : T,
                 };
-                pipeline = mtbn->makeComputePipelineWithSourceOption(gInitRegion, shader.c_str(), compileOptions);
+                pipeline = mtbn->makeComputePipelineWithSourceOption(gInitRegion(), shader.c_str(), compileOptions);
                 mtbn->runtime()->insertPipeline(keys, pipeline);
             }
             if (nil == pipeline) {

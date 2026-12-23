@@ -187,22 +187,6 @@ class OmniQuantizer:
                 sanitized_kwargs[k] = v
         return sanitized_kwargs
 
-    def _select_layer_kwargs(self, module, inputs_kwargs):
-        """Select per-layer kwargs for mixed attention models."""
-        selected_kwargs = dict(inputs_kwargs)
-        attention_mask = selected_kwargs.get("attention_mask", None)
-        if attention_mask is None:
-            return selected_kwargs
-
-        if getattr(self.model.config, "attention_type", None) != "mix":
-            return selected_kwargs
-
-        if isinstance(attention_mask, torch.Tensor) and attention_mask.dim() >= 1 and attention_mask.shape[0] == 2:
-            layer_type = getattr(module, "layer_type", None)
-            is_sliding = layer_type in ("linear_attention", "sliding_attention")
-            selected_kwargs["attention_mask"] = attention_mask[int(is_sliding)]
-        return selected_kwargs
-
     def _clear_block_kv_cache(self, block):
         """Clear KV cache on the block's attention so each calibration sample is independent."""
         if hasattr(block, "self_attn") and block.self_attn is not None:
@@ -461,8 +445,7 @@ class OmniQuantizer:
         for name in named_linears:
             handles.append(named_linears[name].register_forward_hook(functools.partial(stat_io_hook, name=name)))
 
-        layer_kwargs = self._select_layer_kwargs(layer, module_kwargs)
-        sanitized_kwargs = self._sanitize_kwargs(layer_kwargs, layer)
+        sanitized_kwargs = self._sanitize_kwargs(module_kwargs, layer)
 
         with torch.no_grad():
             self._safe_forward(x_in, layer, sanitized_kwargs)
@@ -576,7 +559,6 @@ class OmniQuantizer:
                     sample_kw_gpu[k] = v.to(self.best_device)
                 else:
                     sample_kw_gpu[k] = v
-            sample_kw_gpu = self._select_layer_kwargs(block, sample_kw_gpu)
             sanitized_kw_template = self._sanitize_kwargs(sample_kw_gpu, block)
 
             # Single forward pass: collect hooks AND compute outputs
@@ -585,7 +567,6 @@ class OmniQuantizer:
                     # Clear KV cache so each sample is processed independently (no past_key_value from previous iteration)
                     self._clear_block_kv_cache(block)
                     inp_gpu = inp.to(self.best_device)
-                    kw = self._select_layer_kwargs(block, kw)
 
                     # Reuse sanitized keys, only update tensor values
                     kw_gpu = {}
@@ -735,7 +716,6 @@ class OmniQuantizer:
                     # Process each calibration sample independently to avoid KV cache from the previous sample causing dimension mismatch between attn_weights and attention_mask
                     self._clear_block_kv_cache(block)
                     inp_gpu = inp.to(self.best_device)
-                    kw = self._select_layer_kwargs(block, kw)
                     kw_gpu = {k: (v.to(self.best_device) if isinstance(v, torch.Tensor) else v) for k, v in kw.items()}
 
                     # First forward: collect activation scales

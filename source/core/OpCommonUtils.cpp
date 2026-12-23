@@ -12,6 +12,32 @@
 #include "Macro.h"
 
 namespace MNN {
+int OpCommonUtils::layerNormWeightCount(const LayerNorm* param, bool useExternal) {
+    if (!param) {
+        return -1;
+    }
+    // Both backends allocate byte tensors whose extents must fit in an int.
+    if (USE_EXTERNAL_DATA(param)) {
+        auto ext = param->external();
+        if (!useExternal || ext->size() < 3 || ext->Get(0) < 0) {
+            return -1;
+        }
+        auto bytes = ext->Get(1);
+        if (bytes < 0 || bytes > INT32_MAX || bytes % sizeof(float) != 0 || bytes != ext->Get(2)) {
+            return -1;
+        }
+        return static_cast<int>(bytes / sizeof(float));
+    }
+    if (!param->gamma() || !param->beta()) {
+        return 0;
+    }
+    auto count = param->gamma()->size();
+    if (count != param->beta()->size() || count > INT32_MAX / sizeof(float)) {
+        return -1;
+    }
+    return static_cast<int>(count);
+}
+
 bool OpCommonUtils::checkNet(const void* buffer, size_t length) {
     // For mnn build mini, skip check buffer, it will reduce 100k size
 #ifndef MNN_SKIPBUILD_GEOMETRY
@@ -48,10 +74,16 @@ Tensor::DimensionType OpCommonUtils::convertDimType(MNN_DATA_FORMAT dimensionFor
 }
 
 bool OpCommonUtils::loadBlobData(FileLoader* loader, const Op* op, char* ptr, int size) {
-    if (OpParameter_Blob != op->main_type()) {
+    if (nullptr == op || OpParameter_Blob != op->main_type()) {
         return false;
     }
-    auto b       = op->main_as_Blob();
+    auto b = op->main_as_Blob();
+    if (nullptr == b || nullptr == ptr || size < 0) {
+        return false;
+    }
+    if (0 == size) {
+        return true;
+    }
     if (USE_EXTERNAL_DATA(b)) {
         if (op->externalPath() != nullptr) {
             loader = new FileLoader(op->externalPath()->c_str());
@@ -62,27 +94,48 @@ bool OpCommonUtils::loadBlobData(FileLoader* loader, const Op* op, char* ptr, in
         }
         return loaded;
     }
-    void* result = nullptr;
+    const void* result = nullptr;
+    size_t availableBytes = 0;
     switch (b->dataType()) {
         case DataType_DT_FLOAT:
-            result = (void*)b->float32s()->Data();
+            if (nullptr != b->float32s()) {
+                result = b->float32s()->Data();
+                availableBytes = static_cast<size_t>(b->float32s()->size()) * sizeof(float);
+            }
             break;
         case DataType_DT_BFLOAT16:
-            result = (void*)b->uint8s()->Data();
+            if (nullptr != b->uint8s()) {
+                result = b->uint8s()->Data();
+                availableBytes = static_cast<size_t>(b->uint8s()->size());
+            }
             break;
         case DataType_DT_INT32:
-            result = (void*)b->int32s()->Data();
+            if (nullptr != b->int32s()) {
+                result = b->int32s()->Data();
+                availableBytes = static_cast<size_t>(b->int32s()->size()) * sizeof(int32_t);
+            }
             break;
         case DataType_DT_QUINT8:
         case DataType_DT_UINT8:
-            result = (void*)b->uint8s()->Data();
+            if (nullptr != b->uint8s()) {
+                result = b->uint8s()->Data();
+                availableBytes = static_cast<size_t>(b->uint8s()->size());
+            }
             break;
         case DataType_DT_INT8:
-            result = (void*)b->int8s()->Data();
+            if (nullptr != b->int8s()) {
+                result = b->int8s()->Data();
+                availableBytes = static_cast<size_t>(b->int8s()->size());
+            }
             break;
         default:
             MNN_ASSERT(false);
             break;
+    }
+    if (nullptr == result || availableBytes < static_cast<size_t>(size)) {
+        MNN_ERROR("OpCommonUtils::loadBlobData: invalid or truncated blob data (type=%d, need=%d, available=%zu)\n",
+                  b->dataType(), size, availableBytes);
+        return false;
     }
     ::memcpy(ptr, result, size);
     return true;
@@ -500,6 +553,7 @@ bool OpCommonUtils::opCompabilityForLowp(const Op* op, int bytes) {
         case OpType_MatMul:
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
         case OpType_IndexedLinear:
+        case OpType_HyperConnection:
 #endif
         case OpType_BatchMatMul:
         case OpType_BinaryOp:
@@ -517,6 +571,7 @@ bool OpCommonUtils::opCompabilityForLowp(const Op* op, int bytes) {
         case OpType_RNNSequenceGRU:
         case OpType_DynamicQuant:
         case OpType_Attention:
+        case OpType_SparseAttentionIndexer:
         case OpType_LinearAttention:
         case OpType_FusedLinear:
         case OpType_RoPE:
@@ -583,11 +638,14 @@ static bool _RebuildExternalOp(FileLoader* external, const MNN::Op* origin, flat
         case OpParameter_LayerNorm:
         {
             auto layer_norm_param = origin->main_as_LayerNorm();
+            int count = OpCommonUtils::layerNormWeightCount(layer_norm_param, true);
+            if (count < 0) {
+                loaded = false;
+                break;
+            }
             auto externalInfo = layer_norm_param->external()->data();
-            auto externalSize = layer_norm_param->external()->size();
-            int32_t size = static_cast<int32_t>(externalInfo[1]);
-            std::vector<float> gamma(size / sizeof(float));
-            std::vector<float> beta(size / sizeof(float));
+            std::vector<float> gamma(count);
+            std::vector<float> beta(count);
             loaded = loaded && external->offset(externalInfo[0]) == 0;
             loaded = loaded && external->read((char*)gamma.data(), externalInfo[1]);
             loaded = loaded && external->read((char*)beta.data(), externalInfo[2]);

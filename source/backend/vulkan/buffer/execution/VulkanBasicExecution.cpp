@@ -10,6 +10,18 @@
 #include "VulkanBackend.hpp"
 #include "core/TensorUtils.hpp"
 namespace MNN {
+void VulkanBasicExecution::barrierInputs(const std::vector<Tensor*>& inputs,
+                                         const VulkanCommandPool::Buffer* cmdBuffer) const {
+    auto vkBn = static_cast<VulkanBackend*>(mBackend);
+    for (auto input : inputs) {
+        if (input->deviceId() == 0) {
+            continue;
+        }
+        auto buffer = vkBn->getTensorBuffer(input);
+        cmdBuffer->barrierSource(buffer.first->buffer(), buffer.second, vkBn->getTensorSize(input));
+    }
+}
+
 VulkanBasicExecutionDirect::VulkanBasicExecutionDirect(std::shared_ptr<VulkanBasicExecution> encoder) : Execution(encoder->backend()) {
     mEncoder = encoder;
     auto extra = static_cast<VulkanBackend *>(encoder->backend());
@@ -30,24 +42,11 @@ ErrorCode VulkanBasicExecutionDirect::onExecute(const std::vector<Tensor *> &inp
 ErrorCode VulkanBasicExecutionDirect::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
     mCmdBuffer->begin(0);
 
-    auto vkBn = static_cast<VulkanBackend*>(backend());
-    for (auto input : inputs) {
-        auto des = TensorUtils::getDescribeOrigin(input);
-        if (0 == input->deviceId()) {
-            continue;
-        }
-        auto vkTensor = (VulkanBuffer*)(input->deviceId());
-        if (nullptr == vkTensor) {
-            // The case occurred if we don't need the content of input
-            continue;
-        }
-        auto offset = des->offset;
-        mCmdBuffer->barrierSource(vkTensor->buffer(), offset, vkBn->getTensorSize(input));
-    }
-
+    mEncoder->barrierInputs(inputs, mCmdBuffer.get());
 #ifdef ENABLE_VULKAN_TIME_PROFILE
     ErrorCode code = NO_ERROR;
     {
+        auto vkBn = static_cast<VulkanBackend*>(backend());
         VulkanTimeProfileScope scope(vkBn->timeProfiler(), mCmdBuffer->get(), mEncoder->getName().c_str(),
                                      VulkanTimeProfiler::Kind::Execution);
         code = mEncoder->onEncode(inputs, outputs, mCmdBuffer.get());
@@ -64,38 +63,43 @@ ErrorCode VulkanBasicExecutionDirect::onResize(const std::vector<Tensor *> &inpu
 VulkanBasicExecutionInDirect::VulkanBasicExecutionInDirect(std::shared_ptr<VulkanBasicExecution> encoder) : Execution(encoder->backend()) {
     mEncoder = encoder;
 }
-ErrorCode VulkanBasicExecutionInDirect::onExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
+ErrorCode VulkanBasicExecutionInDirect::onExecute(const std::vector<Tensor*>& inputs,
+                                                const std::vector<Tensor*>& outputs) {
+    auto vk = static_cast<VulkanBackend*>(backend());
+    // Standalone executions have no Pipeline command list.
+    if (mPending) {
+        mSegment.reset(vk->getPool().allocBuffer());
+        mSegment->begin(0);
+        auto code = record(inputs, outputs, mSegment.get());
+        mSegment->end();
+        if (code != NO_ERROR) {
+            return code;
+        }
+    }
     auto code = mEncoder->onBeforeExecute(inputs, outputs);
+    if (code == NO_ERROR && mSegment) {
+        vk->pushCommand(mSegment->get());
+    }
     return code;
 }
-ErrorCode VulkanBasicExecutionInDirect::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
-    auto extra = static_cast<VulkanBackend *>(backend());
-    auto cmdBuffer = extra->acquireIndirectSegmentForRecord();
-    auto vkBn = static_cast<VulkanBackend*>(backend());
-    for (auto input : inputs) {
-        auto vkTensor = (VulkanBuffer*)(input->deviceId());
-        auto des = TensorUtils::getDescribeOrigin(input);
-        if (nullptr == vkTensor) {
-            // The case occured if we don't need the content of input
-            continue;
-        }
-        auto offset = des->offset;
-        cmdBuffer->barrierSource(vkTensor->buffer(), offset, vkBn->getTensorSize(input));
-    }
-    ErrorCode code = NO_ERROR;
+
+ErrorCode VulkanBasicExecutionInDirect::onResize(const std::vector<Tensor*>&, const std::vector<Tensor*>&) {
+    mSegment.reset();
+    mPending = true;
+    static_cast<VulkanBackend*>(backend())->deferRecording(this);
+    return NO_ERROR;
+}
+
+ErrorCode VulkanBasicExecutionInDirect::record(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                                             const VulkanCommandPool::Buffer* buffer) {
+    mEncoder->barrierInputs(inputs, buffer);
 #ifdef ENABLE_VULKAN_TIME_PROFILE
-    {
-        // The scope must finish before the indirect segment may be sealed.
-        VulkanTimeProfileScope scope(vkBn->timeProfiler(), cmdBuffer->get(), mEncoder->getName().c_str(),
-                                     VulkanTimeProfiler::Kind::Execution);
-        code = mEncoder->onEncode(inputs, outputs, cmdBuffer.get());
-    }
-#else
-    code = mEncoder->onEncode(inputs, outputs, cmdBuffer.get());
+    auto vk = static_cast<VulkanBackend*>(backend());
+    VulkanTimeProfileScope scope(vk->timeProfiler(), buffer->get(), mEncoder->getName().c_str(),
+                                 VulkanTimeProfiler::Kind::Execution);
 #endif
-    if (NO_ERROR == code) {
-        extra->finishIndirectRecordedOp();
-    }
+    auto code = mEncoder->onEncode(inputs, outputs, buffer);
+    mPending = code != NO_ERROR;
     return code;
 }
 } // namespace MNN

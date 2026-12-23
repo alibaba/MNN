@@ -45,7 +45,7 @@ bool MtpGeneration::load(Module::Config module_config) {
 std::vector<VARP> MtpGeneration::mtpForward(const std::vector<int>& input_ids, VARP hidden_states) {
     CHECK_LLM_RUNNING_RET(mContext, std::vector<VARP>());
     
-    auto input_embeds = mLlm->embedding(input_ids);
+    auto input_embeds = draftEmbedding(input_ids);
     if(input_embeds == nullptr) {
         return {};
     }
@@ -130,7 +130,7 @@ void MtpGeneration::generate(GenerationParams& param) {
         auto input_ids = param.input_ids;
         std::vector<int> current_ids(input_ids.begin()+1, input_ids.end());
         current_ids.push_back(mContext->current_token);
-        input_embeds = mLlm->embedding(current_ids);
+        input_embeds = draftEmbedding(current_ids);
     }
     VARP prev_hidden_states = param.outputs[mHiddenStateIndex];
     
@@ -138,7 +138,7 @@ void MtpGeneration::generate(GenerationParams& param) {
     std::vector<int> mtp_draft(mLlm->mDraftLength);
     {
         mMtpMeta->remove = 0;
-        auto cur_embed = mLlm->embedding({mContext->current_token});
+        auto cur_embed = draftEmbedding({mContext->current_token});
         auto pre_embeds = _Split(input_embeds, {1, input_embeds->getInfo()->dim[0]-1}, 0);
         auto prefill_embeds = _Concat({pre_embeds[1], cur_embed}, 0);
 
@@ -190,12 +190,13 @@ void MtpGeneration::generate(GenerationParams& param) {
 
             AUTOTIME;
             // do draft token parallel verify
-            auto outputs = mLlm->forwardVec(drafts);
+            auto outputs = forwardDraft(drafts);
             if(outputs.empty()) {
                 break;
             }
             auto logits = outputs[0];
             if (logits->getInfo()->size == 0) {
+                commitDraft(drafts.size(), 0);
                 break;
             }
 
@@ -210,7 +211,7 @@ void MtpGeneration::generate(GenerationParams& param) {
                     currentIds.push_back(drafts[i]);
                 }
                 currentIds.push_back(mContext->current_token);
-                auto prev_hidden_states = outputs[1];
+                auto prev_hidden_states = outputs[mHiddenStateIndex];
                 auto mtpDraft = mtpForward(currentIds, prev_hidden_states);
                 mMtpMeta->remove         = drafts.size() - i_dft;
 
@@ -222,8 +223,6 @@ void MtpGeneration::generate(GenerationParams& param) {
                 }
                 
             }
-            // clear dirty kv-cache
-            mLlm->mMeta->remove = drafts.size() - i_dft;
             len += i_dft;
 
             // update context state

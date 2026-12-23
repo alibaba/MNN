@@ -166,19 +166,20 @@ public:
         mCache.erase(iter);
     }
     virtual void sync() override {
-        if (mSynced) {
+        if (mSynced || mCache.empty()) {
             return;
         }
         if (!mRemove) {
-            if (mNewMmap) {
+            if (mNewMmap || !mSyncValid) {
                 for (auto& iter : mCache) {
                     MNNMmapSync(iter.first, std::get<1>(iter.second));
                 }
-            }
-            if (mNewMmap || !mSyncValid) {
                 std::string cacheName = mPrefix + "sync." + mPosfix;
                 std::string fileName = MNNFilePathConcat(mFileName, cacheName);
-                MNNCreateFile(fileName.c_str());
+                file_t file = MNNCreateFile(fileName.c_str());
+                if (INVALID_FILE != file) {
+                    MNNCloseFile(file);
+                }
                 mSynced = true;
             }
         }
@@ -213,6 +214,31 @@ std::shared_ptr<BufferAllocator::Allocator> BufferAllocator::Allocator::createMm
     return _res;
 }
 
+bool BufferAllocator::Allocator::validateMmapSync(const char* dirName, const char* prefix, const char* posfix) {
+    if (nullptr == dirName || nullptr == prefix || nullptr == posfix) {
+        return false;
+    }
+    std::string syncPath = MNNFilePathConcat(dirName, std::string(prefix) + "sync." + posfix);
+    if (!MNNFileExist(syncPath.c_str())) {
+        return false;
+    }
+    std::string dataPath = MNNFilePathConcat(dirName, std::string(prefix) + "0." + posfix);
+    bool hasData = false;
+    if (MNNFileExist(dataPath.c_str())) {
+        file_t dataFile = MNNOpenFile(dataPath.c_str(), MNN_FILE_READ);
+        if (INVALID_FILE != dataFile) {
+            size_t dataSize = MNNGetFileSize(dataFile);
+            hasData = (INVALID_SIZE != dataSize && dataSize > 0);
+            MNNCloseFile(dataFile);
+        }
+    }
+    if (!hasData) {
+        MNNRemoveFile(syncPath.c_str());
+        return false;
+    }
+    return true;
+}
+
 std::shared_ptr<BufferAllocator::Allocator> BufferAllocator::Allocator::createRecurse(BufferAllocator* parent) {
     std::shared_ptr<BufferAllocator::Allocator> _res;
     _res.reset(new RecurseAllocator(parent));
@@ -237,6 +263,7 @@ EagerBufferAllocator::Node::~Node() {
     }
 }
 MemChunk EagerBufferAllocator::alloc(size_t size, bool separate, size_t align) {
+    std::lock_guard<std::mutex> lock(mMutex);
 #ifdef DUMP_USAGE
     auto memoryUsed = size / 1024.0f / 1024.0f;
     MNN_PRINT("Alloc: %f\n", memoryUsed);
@@ -259,7 +286,7 @@ MemChunk EagerBufferAllocator::alloc(size_t size, bool separate, size_t align) {
         }
     }
     if (mReleaseFreeOnMiss && mGroups.empty()) {
-        release(false);
+        releaseLocked(false);
     }
     auto allocSize = size;
     if (mMinAllocSize != 0) {
@@ -345,6 +372,7 @@ void EagerBufferAllocator::returnMemory(FREELIST* listP, SharedPtr<Node> node, b
 }
 
 bool EagerBufferAllocator::free(MemChunk chunk) {
+    std::lock_guard<std::mutex> lock(mMutex);
     std::pair<void*, size_t> pointer(chunk.first, chunk.second);
     // get node
     auto x = mUsedList.find(pointer);
@@ -369,7 +397,12 @@ bool EagerBufferAllocator::free(MemChunk chunk) {
     return true;
 }
 
-void EagerBufferAllocator::release(bool allRelease) {    
+void EagerBufferAllocator::release(bool allRelease) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    releaseLocked(allRelease);
+}
+
+void EagerBufferAllocator::releaseLocked(bool allRelease) {
     MNN_ASSERT(mGroups.empty());
     if (allRelease) {
         mUsedList.clear();
@@ -389,10 +422,12 @@ void EagerBufferAllocator::release(bool allRelease) {
 }
 
 void EagerBufferAllocator::barrierBegin() {
+    std::lock_guard<std::mutex> lock(mMutex);
     MNN_ASSERT(mGroups.empty());
 }
 
 void EagerBufferAllocator::barrierEnd() {
+    std::lock_guard<std::mutex> lock(mMutex);
     for (auto& freeGroup : mGroups) {
         auto freeList = *freeGroup;
         for (auto& iter : freeList) {
@@ -403,16 +438,19 @@ void EagerBufferAllocator::barrierEnd() {
 }
 
 void EagerBufferAllocator::beginGroup() {
+    std::lock_guard<std::mutex> lock(mMutex);
     std::shared_ptr<FREELIST> newFreeList(new FREELIST);
     mCurrentFreeList = newFreeList.get();
     mGroups.emplace_back(newFreeList);
 }
 
 void EagerBufferAllocator::endGroup() {
+    std::lock_guard<std::mutex> lock(mMutex);
     mCurrentFreeList = nullptr;
 }
 
 void EagerBufferAllocator::sync() {
+    std::lock_guard<std::mutex> lock(mMutex);
     mAllocator->sync();
 }
 

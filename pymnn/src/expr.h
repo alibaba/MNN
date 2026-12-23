@@ -1,4 +1,5 @@
 #ifdef PYMNN_EXPR_API
+#include <limits>
 
 // Expr Module Start
 def_enum(data_format, Dimensionformat,
@@ -1018,7 +1019,10 @@ static PyObject* PyMNNExpr_set_thread_number(PyObject *self, PyObject *args) {
     if (numberThread > 8) {
         numberThread = 8;
     }
-    auto exe = Executor::getGlobalExecutor();
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    setPyMNNDefaultThreadNum(numberThread);
+#endif
+    auto exe = ExecutorScope::Current();
     BackendConfig config;
     exe->setGlobalExecutorConfig(MNN_FORWARD_CPU, config, numberThread);
     Py_RETURN_NONE;
@@ -1105,6 +1109,11 @@ static PyObject* PyMNNExpr_set_global_executor_config(PyObject *self, PyObject *
         Py_RETURN_NONE;
     }
 
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+    if (numberThread > 0) {
+        setPyMNNDefaultThreadNum(numberThread);
+    }
+#endif
     auto exe = ExecutorScope::Current();
     BackendConfig config;
     config.precision = (BackendConfig::PrecisionMode)precisionType;
@@ -1346,48 +1355,89 @@ static PyObject* PyMNNExpr_const(PyObject *self, PyObject *args, PyObject *kwarg
     }
     auto data_format = (format == nullptr ? NCHW : toEnum<Dimensionformat>(format));
     auto dtype = (type == nullptr ? DType_FLOAT : toEnum<DType>(type));
+    auto htype = dtype2htype(dtype);
     auto shape = toInts(shapes);
     int64_t total_length = 1;
-    for(size_t i = 0; i < shape.size(); i++) {
+    bool shape_overflow = false;
+    for (size_t i = 0; i < shape.size(); i++) {
+        if (shape[i] <= 0) {
+            total_length = 0;
+            break;
+        }
+        int64_t dim = shape[i];
         if (data_format == NC4HW4 && 1 == i) {
 #ifndef ROUND_UP
 #define ROUND_UP(x, y) (((x) + (y) - (1)) / (y) * (y))
 #endif
-            total_length *= ROUND_UP(shape[i], 4);
-        } else {
-            total_length *= shape[i];
+            dim = ROUND_UP(dim, 4);
         }
+        if (dim > std::numeric_limits<int64_t>::max() / total_length) {
+            shape_overflow = true;
+            break;
+        }
+        total_length *= dim;
     }
-    auto ret = getVar();
+    int64_t dtype_bytes = htype.bytes();
+    const uint64_t max_bytes = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) < static_cast<uint64_t>(std::numeric_limits<size_t>::max())
+        ? static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
+        : static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+    if (shape_overflow || (total_length > 0 && dtype_bytes > 0 && static_cast<uint64_t>(total_length) > max_bytes / static_cast<uint64_t>(dtype_bytes))) {
+        PyErr_SetString(PyExc_ValueError, "const: shape size overflow");
+        return NULL;
+    }
     if (total_length > 0) {
         void* data = nullptr;
         bool need_free = false;
         if (PyCapsule_CheckExact(value)) {
             data = PyCapsule_GetPointer(value, NULL);
+            if (nullptr == data) {
+                if (!PyErr_Occurred()) {
+                    PyErr_SetString(PyExc_ValueError, "const: PyCapsule pointer is null");
+                }
+                return NULL;
+            }
         } else if (isInt(value)) {
             // Retain raw integer addresses for compatibility despite the memory-safety risk.
             // Callers must keep a readable buffer of the required shape/format/dtype alive
             // throughout this call. Invalid addresses or undersized buffers can cause
             // out-of-bounds reads or crashes.
             data = PyLong_AsVoidPtr(value);
+            if (nullptr == data) {
+                if (!PyErr_Occurred()) {
+                    PyErr_SetString(PyExc_ValueError, "const: integer address is null");
+                }
+                return NULL;
+            }
         } else if (PyBytes_Check(value)) {
             int64_t bytesize = PyBytes_Size(value);
+            int64_t required_bytes = total_length * dtype_bytes;
+            if (bytesize < required_bytes) {
+                PyErr_SetString(PyExc_ValueError, "const: bytes length is smaller than required size");
+                return NULL;
+            }
             data = toPtr(value, DType_UINT8, bytesize);
             need_free = true;
         } else {
             data = toPtr(value, dtype, total_length);
             need_free = true;
         }
-        if(data) {
-            *(ret->var) = _Const((const void*)data, shape, data_format, dtype2htype(dtype));
-            if (need_free) {
-                free(data);
+        if (nullptr == data) {
+            if (!PyErr_Occurred()) {
+                PyErr_SetString(PyExc_ValueError, "const: failed to extract data buffer");
             }
+            return NULL;
         }
+        auto ret = getVar();
+        *(ret->var) = _Const((const void*)data, shape, data_format, htype);
+        if (need_free) {
+            free(data);
+        }
+        return (PyObject *)ret;
     } else {
-        *(ret->var) = _Const(nullptr, shape, data_format, dtype2htype(dtype));
+        auto ret = getVar();
+        *(ret->var) = _Const(nullptr, shape, data_format, htype);
+        return (PyObject *)ret;
     }
-    return (PyObject *)ret;
 }
 static PyObject* PyMNNExpr_conv2d(PyObject *self, PyObject *args) {
     INTS default_stride = {1, 1};

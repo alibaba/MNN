@@ -43,10 +43,14 @@ enum Category : uint8_t {
 };
 
 struct CategoryRange {
-    uint32_t start;
-    uint32_t end;
-    uint8_t category;
+    // The ranges cover the full Unicode space, so start is previous end + 1.
+    uint32_t end : 21;
+    uint32_t category : 5;
+
+    constexpr CategoryRange(uint32_t /* rangeStart */, uint32_t rangeEnd, uint8_t rangeCategory)
+        : end(rangeEnd), category(rangeCategory) {}
 };
+static_assert(sizeof(CategoryRange) == 4, "Unicode ranges should fit in one word");
 
 struct CaseMapping {
     uint32_t from;

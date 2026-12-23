@@ -144,11 +144,7 @@ ConvExecution::ConvExecution(const std::vector<Tensor *> &inputs, const std::vec
     mResource->mDilations          = {conv2dCommonParams->dilateY(), conv2dCommonParams->dilateX()};
     mResource->mRelu               = conv2dCommonParams->relu();
     mResource->mRelu6              = conv2dCommonParams->relu6();
-        
-    auto pad = ConvolutionCommon::convolutionPad(inputs[0], outputs[0], mResource->mConv2dCommonParams);
-    mPaddings[0] = pad.second;
-    mPaddings[1] = pad.first;
-        
+
     int kernelWidth   = conv2dCommonParams->kernelX();
     int kernelHeight  = conv2dCommonParams->kernelY();
     int outputChannel = conv2dCommonParams->outputCount();
@@ -181,18 +177,14 @@ ConvExecution::ConvExecution(const std::vector<Tensor *> &inputs, const std::vec
         filterDataPtr = conv2dParams->weight()->data();
     }
     int inputChannel = weightSize / (kernelWidth * kernelHeight * outputChannel);
-    
-    //select opt conv method
-    std::string kernelName = "conv_2d_c4h1w4";
-    if (kernelHeight == kernelWidth && kernelHeight == 1 && mPaddings[0] == 0 && mPaddings[1] == 0) {
-        mResource->mConv1x1Opt = (mResource->mStrides[0] == 1 && mResource->mStrides[1] == 1 && gpuType == GpuType::MALI && !mResource->mWeightUseBuffer);
-        if(mResource->mConv1x1Opt){
-            kernelName = "conv_2d_1x1_mali";
-        }else{
-            kernelName = "conv_2d_1x1";
-        }
+
+    // select opt conv method
+    bool is1x1Op = (kernelHeight == kernelWidth && kernelHeight == 1);
+    if (is1x1Op) {
+        mResource->mConv1x1Opt = (mResource->mStrides[0] == 1 && mResource->mStrides[1] == 1 &&
+                                  gpuType == GpuType::MALI && !mResource->mWeightUseBuffer);
     }
-    
+
     if(mResource->mConv1x1Opt){
         cl_int error;
         std::shared_ptr<Tensor> filterBuffer(Tensor::createDevice<float>({UP_DIV(outputChannel, 4)*4, UP_DIV(inputChannel, 4)*4, kernelWidth, kernelHeight}));
@@ -223,8 +215,8 @@ ConvExecution::ConvExecution(const std::vector<Tensor *> &inputs, const std::vec
             MNN_ERROR("Map error ptrCL == nullptr \n");
         }
         mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*(mResource->mKernelBuffer.get()), kernelBufferPtr);
-        
-    }else if(kernelHeight == kernelWidth && kernelHeight == 1 && mPaddings[0] == 0 && mPaddings[1] == 0 && mResource->mWeightUseBuffer){
+
+    } else if (is1x1Op && mResource->mWeightUseBuffer) {
         cl_int error;
         std::shared_ptr<Tensor> filterBuffer(Tensor::createDevice<float>({UP_DIV(outputChannel, 4), ROUND_UP(inputChannel, 4), 4}));
         
@@ -254,7 +246,7 @@ ConvExecution::ConvExecution(const std::vector<Tensor *> &inputs, const std::vec
             MNN_ERROR("Map error ptrCL == nullptr \n");
         }
         mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*(mResource->mKernelBuffer.get()), kernelBufferPtr);
-    }else{
+    } else {
         std::vector<int> filterImageShape{(int)ROUND_UP(inputChannel, 4), (int)(UP_DIV(outputChannel, 4) * kernelWidth * kernelHeight)};
         std::shared_ptr<Tensor> filterBuffer(
                                              Tensor::createDevice<float>({outputChannel, ROUND_UP(inputChannel, 4), kernelWidth, kernelHeight}));
@@ -304,7 +296,7 @@ ConvExecution::ConvExecution(const std::vector<Tensor *> &inputs, const std::vec
             imageBufferConvertor.convertBufferToImage(filterBuffer.get(), MNN::OpenCL::CONV2D_FILTER, mResource->mFilter.get(), mOpenCLBackend->getPrecision(), false, buildOption);
         }
     }
-    
+
     // Create Kernel
     if (mResource->mStrides[0] == 1 && mResource->mStrides[1] == 1 && mResource->mDilations[0] == 1 && mResource->mDilations[1] == 1) {
         mResource->mBuildOptions.emplace("-DMNN_CONV_S1D1");
@@ -357,13 +349,28 @@ ErrorCode ConvExecution::onEncode(const std::vector<Tensor *> &inputs, const std
     auto pad = ConvolutionCommon::convolutionPad(input, output, mResource->mConv2dCommonParams);
     mPaddings[0] = pad.second;
     mPaddings[1] = pad.first;
-    
-    std::string info = std::to_string(inputChannels) + "_" + std::to_string(channel) + "_" + std::to_string(kernelHeight) + "_" + std::to_string(kernelWidth) + "_" + std::to_string(mResource->mStrides[0]) + "_" + std::to_string(mResource->mStrides[1]) + "_" + std::to_string(mResource->mDilations[0]) + "_" + std::to_string(mResource->mDilations[1]);
-    if (kernelHeight == kernelWidth && kernelHeight == 1 && mPaddings[0] == 0 && mPaddings[1] == 0) {
-        if(mResource->mConv1x1Opt){
-            
+
+    std::string info = std::to_string(inputChannels) + "_" + std::to_string(channel) + "_" +
+                       std::to_string(kernelHeight) + "_" + std::to_string(kernelWidth) + "_" +
+                       std::to_string(mResource->mStrides[0]) + "_" + std::to_string(mResource->mStrides[1]) + "_" +
+                       std::to_string(mResource->mDilations[0]) + "_" + std::to_string(mResource->mDilations[1]);
+    bool is1x1 = (kernelHeight == kernelWidth && kernelHeight == 1);
+    if (is1x1) {
+        auto padFull = ConvolutionCommon::convolutionPadFull(input, output, mResource->mConv2dCommonParams);
+        const bool hasPad = (0 != std::get<0>(padFull) || 0 != std::get<1>(padFull) || 0 != std::get<2>(padFull) ||
+                             0 != std::get<3>(padFull));
+        info += "_pad" + std::to_string(hasPad ? 1 : 0);
+        int padShapeArr[2] = {mPaddings[0], mPaddings[1]};
+        int padInfoArr[4] = {mPaddings[0], mPaddings[1], inputHeight, inputWidth};
+        if (mResource->mConv1x1Opt) {
             std::string kernelName = "conv_2d_1x1_mali";
-            unit.kernel             = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d", kernelName, mResource->mBuildOptions, mOpenCLBackend->getPrecision());
+            std::set<std::string> maliBuildOption = mResource->mBuildOptions;
+            if (hasPad) {
+                maliBuildOption.emplace("-DHAS_PAD");
+            }
+            unit.kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d", kernelName, maliBuildOption,
+                                                                          mOpenCLBackend->getPrecision());
+            OPENCL_CHECK_KERNEL(unit.kernel);
             uint32_t idx            = 0;
             
             mGlobalWorkSize = {static_cast<uint32_t>(UP_DIV(outputShape.at(3), 4) * UP_DIV(outputShape.at(2), 4)),
@@ -378,13 +385,21 @@ ErrorCode ConvExecution::onEncode(const std::vector<Tensor *> &inputs, const std
             unit.kernel->get().setArg(idx++, static_cast<int>(inputChannelBlocks));
             unit.kernel->get().setArg(idx++, height);
             unit.kernel->get().setArg(idx++, width);
+            if (hasPad) {
+                unit.kernel->get().setArg(idx++, sizeof(padInfoArr), padInfoArr);
+            }
             if(mResource->mPrelu){
                 unit.kernel->get().setArg(idx++, openCLImage(mResource->mSlope.get()));
             }
-            
-            mLocalWorkSize = localWS2DDefault(mGlobalWorkSize, mResource->mMaxWorkGroupSize, mOpenCLBackend->getOpenCLRuntime(), kernelName, unit.kernel, mOpenCLBackend->getCLTuneLevel(), "conv_2d").first;
+
+            uint32_t maxWorkGroupSize =
+                static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(unit.kernel));
+            mLocalWorkSize =
+                localWS2DDefault(mGlobalWorkSize, maxWorkGroupSize, mOpenCLBackend->getOpenCLRuntime(),
+                                 kernelName + info, unit.kernel, mOpenCLBackend->getCLTuneLevel(), "conv_2d")
+                    .first;
             mOpenCLBackend->recordKernel2d(unit.kernel, mGlobalWorkSize, mLocalWorkSize);
-        }else{
+        } else {
             int inputImageShape[2]  = {inputHeight, inputWidth};
             int outputImageShape[2] = {height, width};
             int stideShape[2]       = {mResource->mStrides[0], mResource->mStrides[1]};
@@ -393,20 +408,33 @@ ErrorCode ConvExecution::onEncode(const std::vector<Tensor *> &inputs, const std
             int itemC[total_kernel] = {4, 8};
             int itemH[total_kernel] = {1, 1};
             int itemW[total_kernel] = {4, 4};
-            
-            int actual_kernel = total_kernel;
-            
+
+            // Candidate 1 (conv_2d_1x1_c8h1w4) stays untuned, as before this series.
+            int actual_kernel = 1;
+
             std::shared_ptr<KernelWrap> kernel[total_kernel];
             std::vector<uint32_t> globalWorkSize[total_kernel];
             std::vector<uint32_t> localWorkSize[total_kernel];
-            std::pair<int, int> min_cost(INT_MAX, 0);//(min_time, min_index)
-            
-            for(int knl_idx = 0; knl_idx < 1; knl_idx++) {
+            std::pair<int, int> min_cost(INT_MAX, 0); //(min_time, min_index)
+            int firstBuilt = -1;
+            mLocalWorkSize = {0, 0};
+
+            for (int knl_idx = 0; knl_idx < actual_kernel; knl_idx++) {
                 std::set<std::string> buildOption = mResource->mBuildOptions;
                 if(itemC[knl_idx] == 8 && outputShape.at(3) % itemC[knl_idx] > 0 && outputShape.at(3) % itemC[knl_idx] <= 4){
                     buildOption.emplace("-DCHANNEL_BOUNDARY_PROTECT");
                 }
+                if (hasPad) {
+                    buildOption.emplace("-DHAS_PAD");
+                }
                 kernel[knl_idx]        = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d", kernelName[knl_idx], buildOption, mOpenCLBackend->getPrecision());
+                if (nullptr == kernel[knl_idx]) {
+                    MNN_ERROR("OpenCL tuning candidate %s build failed, skip\n", kernelName[knl_idx].c_str());
+                    continue;
+                }
+                if (firstBuilt < 0) {
+                    firstBuilt = knl_idx;
+                }
                 uint32_t maxWorkGroupSize = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(kernel[knl_idx]));
                 
                 globalWorkSize[knl_idx] = {static_cast<uint32_t>(UP_DIV(outputShape.at(3), itemC[knl_idx]) * UP_DIV(outputShape.at(2), itemW[knl_idx])), static_cast<uint32_t>(outputShape.at(0) * UP_DIV(outputShape.at(1), itemH[knl_idx]))};
@@ -427,6 +455,9 @@ ErrorCode ConvExecution::onEncode(const std::vector<Tensor *> &inputs, const std
                 kernel[knl_idx]->get().setArg(idx++, sizeof(stideShape), stideShape);
                 kernel[knl_idx]->get().setArg(idx++, UP_DIV(width, 4));
                 kernel[knl_idx]->get().setArg(idx++, UP_DIV(outputShape.at(3), 4));
+                if (hasPad) {
+                    kernel[knl_idx]->get().setArg(idx++, sizeof(padShapeArr), padShapeArr);
+                }
                 if(mResource->mPrelu){
                     kernel[knl_idx]->get().setArg(idx++, openCLImage(mResource->mSlope.get()));
                 }
@@ -441,15 +472,26 @@ ErrorCode ConvExecution::onEncode(const std::vector<Tensor *> &inputs, const std
                     mLocalWorkSize = {retTune.first[0], retTune.first[1]};
                 }
             }
+            if (firstBuilt < 0) {
+                MNN_ERROR("ConvExecution: all tuning candidates failed to build\n");
+                return NOT_SUPPORT;
+            }
             int min_index  = min_cost.second;
+            if (nullptr == kernel[min_index]) {
+                min_index = firstBuilt;
+            }
             //printf("min_index = %d  %d\n", min_index, min_cost.first);
             mGlobalWorkSize = {globalWorkSize[min_index][0], globalWorkSize[min_index][1]};
             std::set<std::string> buildOption = mResource->mBuildOptions;
             if(itemC[min_index] == 8 && outputShape.at(3) % itemC[min_index] > 0 && outputShape.at(3) % itemC[min_index] <= 4){
                 buildOption.emplace("-DCHANNEL_BOUNDARY_PROTECT");
             }
+            if (hasPad) {
+                buildOption.emplace("-DHAS_PAD");
+            }
             unit.kernel        = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d", kernelName[min_index], buildOption, mOpenCLBackend->getPrecision());
-            
+            OPENCL_CHECK_KERNEL(unit.kernel);
+
             uint32_t idx = 0;
             unit.kernel->get().setArg(idx++, mGlobalWorkSize[0]);
             unit.kernel->get().setArg(idx++, mGlobalWorkSize[1]);
@@ -467,12 +509,15 @@ ErrorCode ConvExecution::onEncode(const std::vector<Tensor *> &inputs, const std
             unit.kernel->get().setArg(idx++, sizeof(stideShape), stideShape);
             unit.kernel->get().setArg(idx++, UP_DIV(width, 4));
             unit.kernel->get().setArg(idx++, UP_DIV(outputShape.at(3), 4));
+            if (hasPad) {
+                unit.kernel->get().setArg(idx++, sizeof(padShapeArr), padShapeArr);
+            }
             if(mResource->mPrelu){
                 unit.kernel->get().setArg(idx++, openCLImage(mResource->mSlope.get()));
             }
             mOpenCLBackend->recordKernel2d(unit.kernel, mGlobalWorkSize, mLocalWorkSize);
         }
-    }else {
+    } else {
         int inputImageShape[2]  = {inputHeight, inputWidth};
         int outputImageShape[2] = {height, width};
         int kernelShape[2]      = {kernelHeight, kernelWidth};
@@ -492,14 +537,23 @@ ErrorCode ConvExecution::onEncode(const std::vector<Tensor *> &inputs, const std
         std::shared_ptr<KernelWrap> kernel[total_kernel];
         std::vector<uint32_t> globalWorkSize[total_kernel];
         std::vector<uint32_t> localWorkSize[total_kernel];
-        std::pair<int, int> min_cost(INT_MAX, 0);//(min_time, min_index)
-        
+        std::pair<int, int> min_cost(INT_MAX, 0); //(min_time, min_index)
+        int firstBuilt = -1;
+        mLocalWorkSize = {0, 0};
+
         for(int knl_idx = 0; knl_idx < total_kernel; knl_idx++) {
             std::set<std::string> buildOption = mResource->mBuildOptions;
             if(itemC[knl_idx] == 8 && outputShape.at(3) % itemC[knl_idx] > 0 && outputShape.at(3) % itemC[knl_idx] <= 4){
                 buildOption.emplace("-DCHANNEL_BOUNDARY_PROTECT");
             }
             kernel[knl_idx]        = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d", kernelName[knl_idx], buildOption, mOpenCLBackend->getPrecision());
+            if (nullptr == kernel[knl_idx]) {
+                MNN_ERROR("OpenCL tuning candidate %s build failed, skip\n", kernelName[knl_idx].c_str());
+                continue;
+            }
+            if (firstBuilt < 0) {
+                firstBuilt = knl_idx;
+            }
             uint32_t maxWorkGroupSize = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->getMaxWorkGroupSize(kernel[knl_idx]));
             
             globalWorkSize[knl_idx] = {static_cast<uint32_t>(UP_DIV(outputShape.at(3), itemC[knl_idx]) * UP_DIV(outputShape.at(2), itemW[knl_idx])), static_cast<uint32_t>(outputShape.at(0) * UP_DIV(outputShape.at(1), itemH[knl_idx]))};
@@ -539,14 +593,22 @@ ErrorCode ConvExecution::onEncode(const std::vector<Tensor *> &inputs, const std
                 mLocalWorkSize = {retTune.first[0], retTune.first[1]};
             }
         }
+        if (firstBuilt < 0) {
+            MNN_ERROR("ConvExecution: all tuning candidates failed to build\n");
+            return NOT_SUPPORT;
+        }
         int min_index  = min_cost.second;
+        if (nullptr == kernel[min_index]) {
+            min_index = firstBuilt;
+        }
         mGlobalWorkSize = {globalWorkSize[min_index][0], globalWorkSize[min_index][1]};
         std::set<std::string> buildOption = mResource->mBuildOptions;
         if(itemC[min_index] == 8 && outputShape.at(3) % itemC[min_index] > 0 && outputShape.at(3) % itemC[min_index] <= 4){
             buildOption.emplace("-DCHANNEL_BOUNDARY_PROTECT");
         }
         unit.kernel        = mOpenCLBackend->getOpenCLRuntime()->buildKernel("conv_2d", kernelName[min_index], buildOption, mOpenCLBackend->getPrecision());
-        
+        OPENCL_CHECK_KERNEL(unit.kernel);
+
         uint32_t idx            = 0;
         cl_int ret = CL_SUCCESS;
         ret |= unit.kernel->get().setArg(idx++, mGlobalWorkSize[0]);

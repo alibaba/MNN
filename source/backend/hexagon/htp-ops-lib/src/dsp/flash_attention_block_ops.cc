@@ -272,8 +272,10 @@ static inline void flash_attention_block_hmx_matmul_ex(uint8_t* c, const uint8_t
                                                          int output_stride, int output_row_offset) {
   sync_attention_matmul_lock_acquire();
   hmx_manager_enable_execution();
+  // No SyncAttentionTaskState here, so nothing to place in VTCM: NULL keeps the kernel bumping from
+  // the start of the region.
   attn_hmx_matmul(c, a, b, M, K, N, max_K, a_stride, output_layout_type, output_scale,
-                  weight_layout_type, kv_head, n_kv_heads, output_stride, output_row_offset);
+                  weight_layout_type, kv_head, n_kv_heads, output_stride, output_row_offset, NULL);
   hmx_manager_disable_execution();
   sync_attention_matmul_lock_release();
 }

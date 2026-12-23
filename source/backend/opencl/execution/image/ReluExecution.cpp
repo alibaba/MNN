@@ -55,6 +55,7 @@ ErrorCode ReluExecution::onEncode(const std::vector<Tensor *> &inputs, const std
     
     auto mOpenCLBackend  = static_cast<OpenCLBackend *>(backend());
     mUnits[0].kernel = mOpenCLBackend->getOpenCLRuntime()->buildKernel("binary", "binary_prelu", {"-DOPERATOR=select(in0*in1,in0,in0>=(float4)0)"}, mOpenCLBackend->getPrecision(), inputs[0], outputs[0]);
+    OPENCL_CHECK_KERNEL(mUnits[0].kernel);
     cl_int ret = CL_SUCCESS;
     ret |= mUnits[0].kernel->get().setArg(0, openCLImage(inputs[0]));
     ret |= mUnits[0].kernel->get().setArg(1, openCLImage(mPreluParam.get()));

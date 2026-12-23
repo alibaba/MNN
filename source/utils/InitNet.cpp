@@ -43,13 +43,28 @@ bool computeShapeForBlob(const Blob* parameter, Tensor* output) {
 
 bool initConstTensors(std::vector<std::shared_ptr<Tensor>>& tensors, const Net* net, Backend* defaultBackend, ErrorCode& code, FileLoader* external) {
     bool valid    = true;
+    auto fail = [&](ErrorCode err) {
+        tensors.clear();
+        code = err;
+        return false;
+    };
     tensors.resize(net->tensorName()->size());
     // Set up const
     for (int opIndex = 0; opIndex < net->oplists()->size(); ++opIndex) {
         auto op = net->oplists()->GetAs<Op>(opIndex);
+        const auto* outputs = op->outputIndexes();
+        if (outputs != nullptr) {
+            for (auto index : *outputs) {
+                if (index < 0 || static_cast<size_t>(index) >= tensors.size()) {
+                    return fail(INVALID_VALUE);
+                }
+            }
+        }
         if (OpType_Const == op->type() || OpType_TrainableParam == op->type()) {
-            MNN_ASSERT(nullptr != op->outputIndexes());
-            auto index = op->outputIndexes()->data()[0];
+            if (outputs == nullptr || outputs->size() == 0) {
+                return fail(INVALID_VALUE);
+            }
+            auto index = outputs->Get(0);
             tensors[index].reset(new Tensor);
             TensorUtils::getDescribe(tensors[index].get())->index = index;
             auto parameter = op->main_as_Blob();
@@ -67,14 +82,12 @@ bool initConstTensors(std::vector<std::shared_ptr<Tensor>>& tensors, const Net* 
             }
             auto res = defaultBackend->onAcquireBuffer(output, Backend::STATIC);
             if (!res) {
-                code = OUT_OF_MEMORY;
-                return false;
+                return fail(OUT_OF_MEMORY);
             }
             if (parameter->dataType() == DataType_DT_HALF) {
                 if (nullptr == parameter->uint8s() && !USE_EXTERNAL_DATA(parameter)) {
                     // Error half const
-                    code = INVALID_VALUE;
-                    return false;
+                    return fail(INVALID_VALUE);
                 }
                 auto outputPtr = output->host<float>();
                 auto size = output->elementSize();
@@ -85,8 +98,7 @@ bool initConstTensors(std::vector<std::shared_ptr<Tensor>>& tensors, const Net* 
                     src = tmp.get();
                     if (!OpCommonUtils::loadBlobData(external, op, reinterpret_cast<char*>(src),
                                                     size * sizeof(half_float::half))) {
-                        code = INPUT_DATA_ERROR;
-                        return false;
+                        return fail(INPUT_DATA_ERROR);
                     }
                 } else {
                     src = (half_float::half*)parameter->uint8s()->data();
@@ -96,21 +108,17 @@ bool initConstTensors(std::vector<std::shared_ptr<Tensor>>& tensors, const Net* 
                 }
             } else {
                 if (!OpCommonUtils::loadBlobData(external, op, output->host<char>(), output->size())) {
-                    code = INPUT_DATA_ERROR;
-                    return false;
+                    return fail(INPUT_DATA_ERROR);
                 }
             }
-        } else {
-            if (nullptr != op->outputIndexes()) {
-                for (int i=0; i<op->outputIndexes()->size(); ++i) {
-                    auto index = op->outputIndexes()->data()[i];
-                    if (nullptr == tensors[index].get()) {
-                        continue;
-                    }
-                    auto des = TensorUtils::getDescribe(tensors[index].get());
-                    if (des->usage == Tensor::InsideDescribe::CONSTANT) {
-                        des->usage = Tensor::InsideDescribe::TRAINABLE;
-                    }
+        } else if (outputs != nullptr) {
+            for (auto index : *outputs) {
+                if (nullptr == tensors[index].get()) {
+                    continue;
+                }
+                auto des = TensorUtils::getDescribe(tensors[index].get());
+                if (des->usage == Tensor::InsideDescribe::CONSTANT) {
+                    des->usage = Tensor::InsideDescribe::TRAINABLE;
                 }
             }
         }

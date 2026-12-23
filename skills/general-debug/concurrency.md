@@ -7,7 +7,7 @@
 > CPU 多线程动态分发 × 异构 kernel 导致的逐 run 数值差异见 [`nondeterminism.md`](nondeterminism.md) §10；
 > 纯崩溃（栈、信号、真机 crash 日志的读法）见 [`crash-debug`](../crash-debug/SKILL.md)。
 >
-> **边界**：不读不改 `schema/private/`、`source/internal/`。
+> 遵守[仓库访问限制](../../AGENTS.md#restricted-access)，不得读取、修改或引用受限文件。
 
 **触发**（满足以下之一强烈怀疑本类）：
 - 崩溃点在**析构链**上（`~XxxMemObj` / `~Tensor` / 容器析构），但那段代码单线程跑一万次都没问题；

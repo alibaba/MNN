@@ -263,6 +263,12 @@ OpenCLRuntime::OpenCLRuntime(int platformSize, int platformId, int deviceId, voi
 #else
             mCommandQueueTuning =
                 std::make_shared<cl::CommandQueue>(*mContext, *mFirstGPUDevicePtr, CL_QUEUE_PROFILING_ENABLE, &res);
+            if (res != CL_SUCCESS) {
+                MNN_ERROR("Create tuning command queue failed:%d, fallback to main queue; auto-tuning disabled\n",
+                          (int)res);
+                mCommandQueueTuning = mCommandQueuePtr;
+                mTuneProfileAvailable = false;
+            }
 #endif
             mCurrentCommandQueue = mCommandQueuePtr.get();
             mFirstGPUDevicePtr->getInfo(CL_DEVICE_GLOBAL_MEM_CACHE_SIZE, &mGPUGlobalMemeryCacheSize);
@@ -1108,6 +1114,10 @@ std::shared_ptr<KernelWrap> OpenCLRuntime::buildKernelFromSource(const std::stri
     }
     if (!status) {
         FUNC_PRINT_ALL(kernelName.c_str(), s);
+        // Match buildKernelWithCache's contract: return nullptr on failure. Returning a KernelWrap
+        // around an invalid cl::Kernel defeats every caller's null check and only surfaces later as
+        // an ignored CL_INVALID_KERNEL at enqueue time.
+        return nullptr;
     }
     // mBuildProgramMap.emplace(key, program);
 
@@ -1115,11 +1125,18 @@ std::shared_ptr<KernelWrap> OpenCLRuntime::buildKernelFromSource(const std::stri
     std::shared_ptr<cl::Kernel> kernel;
     kernel.reset(new cl::Kernel(program, kernelName.c_str(), &res));
     MNN_CHECK_CL_SUCCESS(res, "getKernel");
+    if (CL_SUCCESS != res) {
+        return nullptr;
+    }
     std::shared_ptr<KernelWrap> kw(new KernelWrap(kernel, nullptr));
     return kw;
 }
 
 uint64_t OpenCLRuntime::getMaxWorkGroupSize(std::shared_ptr<KernelWrap> kernel) {
+    if (nullptr == kernel) {
+        MNN_ERROR("getMaxWorkGroupSize: null kernel\n");
+        return 0;
+    }
     if (nullptr != kernel->mRecycle) {
         return kernel->mRecycle->maxWorkGroupSize;
     }
@@ -1129,6 +1146,10 @@ uint64_t OpenCLRuntime::getMaxWorkGroupSize(std::shared_ptr<KernelWrap> kernel) 
 }
 
 uint64_t OpenCLRuntime::GetKernelWaveSize(std::shared_ptr<KernelWrap> kernel) {
+    if (nullptr == kernel) {
+        MNN_ERROR("GetKernelWaveSize: null kernel\n");
+        return 0;
+    }
     uint64_t kernelWaveSize = 0;
     kernel->get().getWorkGroupInfo(*mFirstGPUDevicePtr, CL_KERNEL_WAVE_SIZE_QCOM, &kernelWaveSize);
     return kernelWaveSize;

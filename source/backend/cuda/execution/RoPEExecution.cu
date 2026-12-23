@@ -99,6 +99,99 @@ __global__ void ropeC4Kernel(const T* q, const T* k, const T* cos, const T* sin,
     }
 }
 
+// One warp owns a full 128-element rotary head. Combine lanes in the
+// same order as the 128-thread RMS reduction before applying the rotation.
+__global__ void ropeWarp128(const half* q, const half* k, const half* cosine, const half* sine,
+                            half* qOut, half* kOut, const float* qGamma, const float* kGamma,
+                            int seqLen, int heads, int kvHeads, float qEps, float kEps) {
+    const int idx = blockIdx.x * 8 + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int token = idx / (heads + kvHeads);
+    if (token >= seqLen) return;
+    const int h = idx % (heads + kvHeads);
+    const bool query = h < heads;
+    const int row = query ? token * heads + h : token * kvHeads + h - heads;
+    const half* src = (query ? q : k) + row * 128 + lane;
+    half* dst = (query ? qOut : kOut) + row * 128 + lane;
+    const float* gamma = query ? qGamma : kGamma;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = float(src[i * 32]);
+    float s = __fadd_rn(__fmul_rn(v[0], v[0]), __fmul_rn(v[2], v[2])) +
+              __fadd_rn(__fmul_rn(v[1], v[1]), __fmul_rn(v[3], v[3]));
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1) s += __shfl_down_sync(0xffffffff, s, offset);
+    const float scale = rsqrtf(__shfl_sync(0xffffffff, s, 0) / 128.0f + (query ? qEps : kEps));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= scale * gamma[i * 32 + lane];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int t = token * 128 + i * 32 + lane;
+        dst[i * 32] = half(v[i] * float(cosine[t]) - v[i + 2] * float(sine[t]));
+        dst[i * 32 + 64] = half(v[i + 2] * float(cosine[t + 64]) + v[i] * float(sine[t + 64]));
+    }
+}
+
+template <typename T, int Width> struct alignas(sizeof(T) * Width) RotaryVector {
+    T v[Width];
+};
+
+// Four adjacent channels per lane retain the scalar warp's reduction tree using eight lanes per head.
+static __global__ void ropePacked128(const half* q, const half* k, const half* cosine, const half* sine,
+                                     half* qOut, half* kOut, const float* qGamma, const float* kGamma,
+                                     int heads, int kvHeads, float qEps, float kEps) {
+    const int token = blockIdx.y, head = blockIdx.x * 8 + threadIdx.x / 8, lane = threadIdx.x % 8;
+    const bool query = head < heads;
+    const int base = ((query ? token * heads + head : token * kvHeads + head - heads) * 128) + lane * 4;
+    const half* src = (query ? q : k) + base;
+    half* dst = (query ? qOut : kOut) + base;
+    const float* gamma = (query ? qGamma : kGamma) + lane * 4;
+    using H = RotaryVector<half, 4>;
+    using F = RotaryVector<float, 4>;
+    F values[4], sum;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        H input = *reinterpret_cast<const H*>(src + j * 32);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) values[j].v[c] = float(input.v[c]);
+    }
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        float squares[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) squares[j] = __fmul_rn(values[j].v[c], values[j].v[c]);
+        sum.v[c] = __fadd_rn(squares[0], squares[2]) + __fadd_rn(squares[1], squares[3]);
+    }
+#pragma unroll
+    for (int offset = 4; offset; offset >>= 1) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) sum.v[c] += __shfl_down_sync(0xffffffff, sum.v[c], offset, 8);
+    }
+    const float total = (sum.v[0] + sum.v[2]) + (sum.v[1] + sum.v[3]);
+    const float scale = rsqrtf(__shfl_sync(0xffffffff, total, 0, 8) / 128.f + (query ? qEps : kEps));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        F g = *reinterpret_cast<const F*>(gamma + j * 32);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) values[j].v[c] *= scale * g.v[c];
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int t = token * 128 + j * 32 + lane * 4;
+        H ca = *reinterpret_cast<const H*>(cosine + t), cb = *reinterpret_cast<const H*>(cosine + t + 64);
+        H sa = *reinterpret_cast<const H*>(sine + t), sb = *reinterpret_cast<const H*>(sine + t + 64);
+        H low, high;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            low.v[c] = half(values[j].v[c] * float(ca.v[c]) - values[j + 2].v[c] * float(sa.v[c]));
+            high.v[c] = half(values[j + 2].v[c] * float(cb.v[c]) + values[j].v[c] * float(sb.v[c]));
+        }
+        *reinterpret_cast<H*>(dst + j * 32) = low;
+        *reinterpret_cast<H*>(dst + j * 32 + 64) = high;
+    }
+}
+
+
 class RoPEExecution : public Execution {
 public:
     RoPEExecution(const RoPEParam* param, Backend* backend) : Execution(backend) {
@@ -221,8 +314,29 @@ public:
 
     ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
         constexpr int threads = 128;
-        const int blocks = UP_DIV(mSeqLen * (mNumHead + mKvNumHead), threads / 32);
-        if (mUseFP16) {
+        const int tokenHeads = mSeqLen * (mNumHead + mKvNumHead);
+        const int blocks = UP_DIV(tokenHeads, threads / 32);
+        if (mUseFP16 && mSeqLen >= 32 && mHeadDim == 128 && mRopeHalfDim == 64 && !mInterleaved && mQGamma && mKGamma) {
+            const auto* q = reinterpret_cast<const half*>(inputs[0]->deviceId());
+            const auto* k = reinterpret_cast<const half*>(inputs[1]->deviceId());
+            const auto* cosine = reinterpret_cast<const half*>(inputs[2]->deviceId());
+            const auto* sine = reinterpret_cast<const half*>(inputs[3]->deviceId());
+            auto* outQ = reinterpret_cast<half*>(outputs[0]->deviceId());
+            auto* outK = reinterpret_cast<half*>(outputs[1]->deviceId());
+            const auto* qGamma = gammaPtr(mQGamma);
+            const auto* kGamma = gammaPtr(mKGamma);
+            const uintptr_t tensors = inputs[0]->deviceId() | inputs[1]->deviceId() | inputs[2]->deviceId() |
+                                      inputs[3]->deviceId() | outputs[0]->deviceId() | outputs[1]->deviceId();
+            const uintptr_t gammas = reinterpret_cast<uintptr_t>(qGamma) | reinterpret_cast<uintptr_t>(kGamma);
+            if ((mNumHead + mKvNumHead) % 8 == 0 && mSeqLen <= 65535 && (tensors & 7) == 0 && (gammas & 15) == 0 &&
+                static_cast<CUDABackend*>(backend())->getCUDARuntime()->compute_capability() >= 80) {
+                ropePacked128<<<dim3((mNumHead + mKvNumHead) / 8, mSeqLen), 64>>>(
+                    q, k, cosine, sine, outQ, outK, qGamma, kGamma, mNumHead, mKvNumHead, mQEps, mKEps);
+            } else {
+                ropeWarp128<<<UP_DIV(tokenHeads, 8), 256>>>(
+                    q, k, cosine, sine, outQ, outK, qGamma, kGamma, mSeqLen, mNumHead, mKvNumHead, mQEps, mKEps);
+            }
+        } else if (mUseFP16) {
             ropeC4Kernel<half><<<blocks, threads>>>(
                 reinterpret_cast<const half*>(inputs[0]->deviceId()),
                 reinterpret_cast<const half*>(inputs[1]->deviceId()),
@@ -292,9 +406,9 @@ class RoPECreator : public CUDABackend::Creator {
 public:
     Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs, const Op* op,
                         Backend* backend) const override {
-        if (inputs.size() != 4 || outputs.size() != 2 ||
-            TensorUtils::getDescribe(inputs[0])->dimensionFormat != MNN_DATA_FORMAT_NC4HW4 ||
-            TensorUtils::getDescribe(inputs[1])->dimensionFormat != MNN_DATA_FORMAT_NC4HW4) {
+        // Module pre-creation can run before input shapes and formats are inferred.
+        // Validate the C4 contract in onResize once the descriptors are available.
+        if (inputs.size() != 4 || outputs.size() != 2) {
             return nullptr;
         }
         auto param = op->main_as_RoPEParam();

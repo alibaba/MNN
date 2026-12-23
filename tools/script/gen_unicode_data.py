@@ -102,7 +102,13 @@ def write_hpp(out_dir):
         f.write(f"    CAT_COUNT = {len(CATEGORIES)}\n")
         f.write("};\n\n")
 
-        f.write("struct CategoryRange {\n    uint32_t start;\n    uint32_t end;\n    uint8_t category;\n};\n\n")
+        f.write("struct CategoryRange {\n")
+        f.write("    // The ranges cover the full Unicode space, so start is previous end + 1.\n")
+        f.write("    uint32_t end : 21;\n    uint32_t category : 5;\n\n")
+        f.write("    constexpr CategoryRange(uint32_t /* rangeStart */, uint32_t rangeEnd, uint8_t rangeCategory)\n")
+        f.write("        : end(rangeEnd), category(rangeCategory) {}\n")
+        f.write("};\n\n")
+        f.write('static_assert(sizeof(CategoryRange) == 4, "Unicode ranges should fit in one word");\n\n')
         f.write("struct CaseMapping {\n    uint32_t from;\n    uint32_t to;\n};\n\n")
 
         f.write("extern const CategoryRange kCategoryRanges[];\n")

@@ -2,6 +2,7 @@
 
 #include "VulkanAttention.hpp"
 #include "core/Macro.h"
+#include "core/AttentionCommon.hpp"
 #include "core/TensorUtils.hpp"
 #include "backend/vulkan/vulkan/vulkan_wrapper.h"
 #include <climits>
@@ -471,34 +472,6 @@ VulkanAttention::VulkanAttention(const Op* op, Backend* bn) : VulkanBasicExecuti
 
 VulkanAttention::~VulkanAttention() {
     auto vkBn = static_cast<VulkanBackend*>(backend());
-    if (mTempQuery) {
-        vkBn->onReleaseBuffer(mTempQuery.get(), Backend::DYNAMIC);
-        mTempQuery.reset();
-    }
-    if (mTempQKBlock) {
-        vkBn->onReleaseBuffer(mTempQKBlock.get(), Backend::DYNAMIC);
-        mTempQKBlock.reset();
-    }
-    if (mTempWBlock) {
-        vkBn->onReleaseBuffer(mTempWBlock.get(), Backend::DYNAMIC);
-        mTempWBlock.reset();
-    }
-    if (mTempM) {
-        vkBn->onReleaseBuffer(mTempM.get(), Backend::DYNAMIC);
-        mTempM.reset();
-    }
-    if (mTempL) {
-        vkBn->onReleaseBuffer(mTempL.get(), Backend::DYNAMIC);
-        mTempL.reset();
-    }
-    if (mTempAlpha) {
-        vkBn->onReleaseBuffer(mTempAlpha.get(), Backend::DYNAMIC);
-        mTempAlpha.reset();
-    }
-    if (mTempOAcc) {
-        vkBn->onReleaseBuffer(mTempOAcc.get(), Backend::DYNAMIC);
-        mTempOAcc.reset();
-    }
     vkBn->recycleUniform(mParam);
 }
 
@@ -517,6 +490,12 @@ bool VulkanAttention::onClone(Backend* bn, const Op* op, VulkanBasicExecution** 
 
 ErrorCode VulkanAttention::onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                     const VulkanCommandPool::Buffer* cmdBuffer) {
+    mPrefillCmd = needsSeparateSegment(inputs) ? cmdBuffer : nullptr;
+    return encode(inputs, outputs, cmdBuffer, false);
+}
+
+ErrorCode VulkanAttention::encode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                                  const VulkanCommandPool::Buffer* cmdBuffer, bool reuseWorkspace) {
     MNN_ASSERT(!inputs.empty());
     MNN_ASSERT(!outputs.empty());
     auto query = inputs[0];
@@ -578,9 +557,6 @@ ErrorCode VulkanAttention::onEncode(const std::vector<Tensor*>& inputs, const st
     };
 #endif
 
-    const bool usePrefill = mNeedKvCache && mQueryLen > 1;
-    mUsePrefill = usePrefill;
-
     if (mNeedKvCache && !mIsKVShared) {
         MNN_ASSERT(nullptr != mUpdatePipeline);
         MNN_ASSERT(nullptr != mUpdateSet);
@@ -600,7 +576,7 @@ ErrorCode VulkanAttention::onEncode(const std::vector<Tensor*>& inputs, const st
         }
     }
 
-    if (usePrefill) {
+    if (mPrefillCmd) {
         constexpr int K_BLOCK = kAttentionPrefillKBlock;
         int pastLenForPrefill = 0;
         if (mNeedKvCache) {
@@ -647,23 +623,35 @@ ErrorCode VulkanAttention::onEncode(const std::vector<Tensor*>& inputs, const st
         MNN_ASSERT(oaccElementsI64 > 0 && oaccElementsI64 <= (int64_t)INT_MAX);
         const int oaccElements = (int)oaccElementsI64;
 
-        // Acquire workspace tensors fresh each onEncode (Backend::DYNAMIC). They are released at the end of this
-        // call so other ops within the same resize can reuse the pool chunks. Descriptor sets capture
-        // (VkBuffer, offset) below; the underlying GPU memory stays alive past release because the parent
-        // VkBuffer is owned by the pool, and command-buffer order + barriers serialize cross-op access.
-        // M / L / Alpha / OAcc must be FP32 even when the backend runs FP16 -> int tensor forces 4-byte storage.
-        auto acquireTemp = [&](std::shared_ptr<Tensor>& t, Tensor* dev) -> bool {
-            t.reset(dev);
-            return vkBn->onAcquireBuffer(t.get(), Backend::DYNAMIC);
-        };
-        if (!acquireTemp(mTempQuery, Tensor::createDevice<float>({queryElements}))) return OUT_OF_MEMORY;
-        if (!acquireTemp(mTempQKBlock, Tensor::createDevice<float>({qkElements}))) return OUT_OF_MEMORY;
-        if (!acquireTemp(mTempWBlock, Tensor::createDevice<float>({wElements})))
-            return OUT_OF_MEMORY;
-        if (!acquireTemp(mTempM, Tensor::createDevice<int>({rowCount}))) return OUT_OF_MEMORY;
-        if (!acquireTemp(mTempL, Tensor::createDevice<int>({rowCount}))) return OUT_OF_MEMORY;
-        if (!acquireTemp(mTempAlpha, Tensor::createDevice<int>({rowCount}))) return OUT_OF_MEMORY;
-        if (!acquireTemp(mTempOAcc, Tensor::createDevice<int>({oaccElements}))) return OUT_OF_MEMORY;
+        // Workspace depends on the query shape and fixed K block size, not the cached prefix.
+        // Keep the recorded buffer offsets across replays. Integer tensors force FP32-sized storage.
+        if (!reuseWorkspace) {
+            auto acquireTemp = [&](std::shared_ptr<Tensor>& t, Tensor* dev) -> bool {
+                t.reset(dev);
+                return vkBn->onAcquireBuffer(t.get(), Backend::DYNAMIC);
+            };
+            if (!acquireTemp(mTempQuery, Tensor::createDevice<float>({queryElements}))) {
+                return OUT_OF_MEMORY;
+            }
+            if (!acquireTemp(mTempQKBlock, Tensor::createDevice<float>({qkElements}))) {
+                return OUT_OF_MEMORY;
+            }
+            if (!acquireTemp(mTempWBlock, Tensor::createDevice<float>({wElements}))) {
+                return OUT_OF_MEMORY;
+            }
+            if (!acquireTemp(mTempM, Tensor::createDevice<int>({rowCount}))) {
+                return OUT_OF_MEMORY;
+            }
+            if (!acquireTemp(mTempL, Tensor::createDevice<int>({rowCount}))) {
+                return OUT_OF_MEMORY;
+            }
+            if (!acquireTemp(mTempAlpha, Tensor::createDevice<int>({rowCount}))) {
+                return OUT_OF_MEMORY;
+            }
+            if (!acquireTemp(mTempOAcc, Tensor::createDevice<int>({oaccElements}))) {
+                return OUT_OF_MEMORY;
+            }
+        }
 
         MNN_ASSERT(nullptr != mRearrangeQPipeline);
         MNN_ASSERT(nullptr != mRearrangeQSet);
@@ -912,52 +900,17 @@ ErrorCode VulkanAttention::onEncode(const std::vector<Tensor*>& inputs, const st
                             mFinalizePipeline, mFinalizeSet, UP_DIV((uint32_t)(mHeadDim / 4), 8),
                             UP_DIV((uint32_t)UP_DIV(mQueryLen, 2), 8), (uint32_t)mHeadNum);
 
-        auto releaseTemp = [&](std::shared_ptr<Tensor>& t) {
-            if (t) {
-                vkBn->onReleaseBuffer(t.get(), Backend::DYNAMIC);
-                t.reset();
+        if (!reuseWorkspace) {
+            for (auto t : {mTempQuery.get(), mTempQKBlock.get(), mTempWBlock.get(), mTempM.get(),
+                           mTempL.get(), mTempAlpha.get(), mTempOAcc.get()}) {
+                vkBn->onReleaseBuffer(t, Backend::DYNAMIC);
             }
-        };
-        releaseTemp(mTempQuery);
-        releaseTemp(mTempQKBlock);
-        releaseTemp(mTempWBlock);
-        releaseTemp(mTempM);
-        releaseTemp(mTempL);
-        releaseTemp(mTempAlpha);
-        releaseTemp(mTempOAcc);
+        }
         return NO_ERROR;
     }
 
     // Decode (or kv_cache disabled): keep fused shader.
     mQueryLen4 = 0;
-    if (mTempQuery) {
-        vkBn->onReleaseBuffer(mTempQuery.get(), Backend::DYNAMIC);
-        mTempQuery.reset();
-    }
-    if (mTempQKBlock) {
-        vkBn->onReleaseBuffer(mTempQKBlock.get(), Backend::DYNAMIC);
-        mTempQKBlock.reset();
-    }
-    if (mTempWBlock) {
-        vkBn->onReleaseBuffer(mTempWBlock.get(), Backend::DYNAMIC);
-        mTempWBlock.reset();
-    }
-    if (mTempM) {
-        vkBn->onReleaseBuffer(mTempM.get(), Backend::DYNAMIC);
-        mTempM.reset();
-    }
-    if (mTempL) {
-        vkBn->onReleaseBuffer(mTempL.get(), Backend::DYNAMIC);
-        mTempL.reset();
-    }
-    if (mTempAlpha) {
-        vkBn->onReleaseBuffer(mTempAlpha.get(), Backend::DYNAMIC);
-        mTempAlpha.reset();
-    }
-    if (mTempOAcc) {
-        vkBn->onReleaseBuffer(mTempOAcc.get(), Backend::DYNAMIC);
-        mTempOAcc.reset();
-    }
     mPrefillTotalLen = 0;
 
     if (mNeedKvCache) {
@@ -1122,8 +1075,17 @@ ErrorCode VulkanAttention::onBeforeExecute(const std::vector<Tensor*>& inputs, c
         mUpdateSet->writeBuffer(mParam->buffer(), 4, mParam->size());
     }
 
-    if (mUsePrefill) {
-        MNN_ASSERT(totalLenForCompute == mPrefillTotalLen);
+    if (mPrefillCmd) {
+        // K-block lengths are push constants. Equal input shapes can still have different KV lengths.
+        if (totalLenForCompute != mPrefillTotalLen) {
+            mPrefillCmd->begin(0);
+            barrierInputs(inputs, mPrefillCmd);
+            auto code = encode(inputs, outputs, mPrefillCmd, true);
+            mPrefillCmd->end();
+            if (code != NO_ERROR) {
+                return code;
+            }
+        }
         MNN_ASSERT(mQueryLen4 == UP_DIV(mQueryLen, 4) * 4);
         auto sinks = inputs.size() > 4 ? inputs[4] : inputs[0];
         auto sinkBuffer = vkBn->getTensorBuffer(sinks);
@@ -1208,12 +1170,225 @@ ErrorCode VulkanAttention::onBeforeExecute(const std::vector<Tensor*>& inputs, c
     return NO_ERROR;
 }
 
+class VulkanSparseAttention : public VulkanBasicExecution {
+    struct Cache {
+        int length = 0;
+        std::shared_ptr<VulkanBuffer> tokens;
+        int capacity = 0;
+        int kvDim = 0;
+        size_t elemBytes = 0;
+    };
+    struct Dispatch {
+        std::shared_ptr<VulkanLayout::DescriptorSet> descriptor;
+        std::shared_ptr<VulkanBuffer> uniform;
+    };
+    struct Params {
+        int p0[4]; // stage, length, heads, headDim
+        int p1[4]; // kvHeads, retained, total, stride
+        int p2[4]; // maskMode, maskStride, maskGap, intMask
+        int p3[4]; // rowStride, 0, 0, 0
+    };
+
+public:
+    VulkanSparseAttention(const Op* op, Backend* backend) : VulkanBasicExecution(backend), mOp(op) {
+        auto vkBn = static_cast<VulkanBackend*>(backend);
+        bindSparseAttentionState(mKVCache, backend, op, &vkBn->getMemoryPool(), vkBn->stateOwner());
+        std::vector<VkDescriptorType> types(10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        types.push_back(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        mPipeline = vkBn->getPipeline(vkBn->useFP16() ? "glsl_sparse_attention_FP16_comp"
+                                                  : "glsl_sparse_attention_comp",
+                                    types);
+    }
+
+    bool onClone(Backend* bn, const Op* op, VulkanBasicExecution** dst) override {
+        if (!dst) {
+            return true;
+        }
+        auto execution = new VulkanSparseAttention(op, bn);
+        execution->mKVCache.shareFrom(mKVCache);
+        *dst = execution;
+        return true;
+    }
+
+    ErrorCode onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                       const VulkanCommandPool::Buffer* cmdBuffer) override {
+        if (!mPipeline) {
+            return NOT_SUPPORT;
+        }
+        if (outputs.size() != 1 || !validateIndexedSparseAttention(mOp, inputs)) {
+            return INPUT_DATA_ERROR;
+        }
+        if (inputs[0]->length(3) > 1024) {
+            return NOT_SUPPORT;
+        }
+
+        auto vkBn = static_cast<VulkanBackend*>(backend());
+        const int length = inputs[0]->length(1);
+        const int heads = inputs[0]->length(2);
+        const int headDim = inputs[0]->length(3);
+        const int kvHeads = inputs[1]->length(2);
+        const int stride = 2 * kvHeads * headDim;
+
+        mDispatches.clear();
+        const int grids[3][2] = {
+            {(length * stride + 63) / 64, 1}, // slot 0: append K/V
+            {(length + 63) / 64, 1},          // slot 1: mask compaction (no-op if maskMode != 0)
+            {heads, length},                  // slot 2: sparse attention
+        };
+        for (int s = 0; s < 3; ++s) {
+            Params zero{};
+            auto uniform = vkBn->allocUniform(&zero, sizeof(zero));
+            if (!uniform || !uniform->valid()) {
+                return OUT_OF_MEMORY;
+            }
+            std::shared_ptr<VulkanLayout::DescriptorSet> desc(mPipeline->createSet());
+            mPipeline->bind(cmdBuffer->get(), desc->get());
+            vkCmdDispatch(cmdBuffer->get(), static_cast<uint32_t>(grids[s][0]), static_cast<uint32_t>(grids[s][1]), 1);
+            VkMemoryBarrier barrier{};
+            barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(cmdBuffer->get(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier,
+                                 0, nullptr, 0, nullptr);
+            mDispatches.push_back({std::move(desc), std::move(uniform)});
+        }
+        return NO_ERROR;
+    }
+
+    ErrorCode onBeforeExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        if (!mPipeline || mDispatches.size() != 3) {
+            return NOT_SUPPORT;
+        }
+        auto vkBn = static_cast<VulkanBackend*>(backend());
+        const int length = inputs[0]->length(1);
+        const int heads = inputs[0]->length(2);
+        const int headDim = inputs[0]->length(3);
+        const int kvHeads = inputs[1]->length(2);
+        const int kvDim = kvHeads * headDim;
+        const int stride = 2 * kvDim;
+        const int rowStride = inputs[4]->length(2);
+        const bool intMask = inputs[3]->getType().code == halide_type_int;
+
+        const size_t elemBytes = vkBn->useFP16() ? sizeof(uint16_t) : sizeof(float);
+        SparseAttentionStep step;
+        auto code = planSparseAttention(mKVCache.meta(), mKVCache.length(), length, step);
+        if (code != NO_ERROR) {
+            return code;
+        }
+        const int retained = step.keptLen;
+        const int total = step.committedLen;
+        int maskMode = 0, maskStride = total, maskGap = 0;
+        code = parseSparseAttentionMaskDims(inputs[3], length, total, maskMode, maskStride, maskGap);
+        if (code != NO_ERROR) {
+            return code;
+        }
+        if (int64_t(stride) > INT_MAX / total) {
+            return NOT_SUPPORT;
+        }
+        const bool differentShape = mKVCache->kvDim != kvDim || mKVCache->elemBytes != elemBytes;
+        if (retained > 0 && differentShape) {
+            return INPUT_DATA_ERROR;
+        }
+
+        std::shared_ptr<VulkanBuffer> nextTokens = mKVCache->tokens;
+        int capacity = differentShape ? 0 : mKVCache->capacity;
+        if (!nextTokens || capacity < total || step.hasCompaction() || differentShape) {
+            capacity = step.tokenCapacity(capacity, stride);
+            nextTokens.reset(new VulkanBuffer(vkBn->getMemoryPool(), false, size_t(capacity) * stride * elemBytes, nullptr,
+                                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+            if (!nextTokens || !nextTokens->valid()) {
+                return OUT_OF_MEMORY;
+            }
+            if (retained > 0 && mKVCache->tokens) {
+                std::vector<VkBufferCopy> regions;
+                regions.reserve(step.reserves.size() + (step.unchangedPrefixLen > 0));
+                step.copyRetained([&](int src, int dst, int count) {
+                    regions.push_back({VkDeviceSize(src) * stride * elemBytes, VkDeviceSize(dst) * stride * elemBytes,
+                                       VkDeviceSize(count) * stride * elemBytes});
+                });
+                if (!regions.empty()) {
+                    vkBn->copyGPUToGPUBufferRegions(mKVCache->tokens->buffer(), nextTokens->buffer(),
+                                                  regions.data(), static_cast<uint32_t>(regions.size()));
+                }
+            }
+        }
+        mKVCache->tokens = nextTokens;
+        mKVCache->capacity = capacity;
+        mKVCache->kvDim = kvDim;
+        mKVCache->elemBytes = elemBytes;
+
+        const size_t visBytes = maskMode == 0 ? size_t(length) * total * sizeof(int) : 64;
+        const size_t cntBytes = std::max<size_t>(size_t(length) * sizeof(int), 64);
+        if (!mVisibleBuf || mVisibleBuf->size() < visBytes) {
+            const size_t grown = std::max(visBytes, mVisibleBuf ? mVisibleBuf->size() + std::max<size_t>(mVisibleBuf->size() / 2, 4096) : visBytes);
+            mVisibleBuf.reset(new VulkanBuffer(vkBn->getMemoryPool(), false, grown, nullptr, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+            if (!mVisibleBuf || !mVisibleBuf->valid()) {
+                return OUT_OF_MEMORY;
+            }
+        }
+        if (!mCountsBuf || mCountsBuf->size() < cntBytes) {
+            const size_t grown = std::max(cntBytes, mCountsBuf ? mCountsBuf->size() + std::max<size_t>(mCountsBuf->size() / 2, 4096) : cntBytes);
+            mCountsBuf.reset(new VulkanBuffer(vkBn->getMemoryPool(), false, grown, nullptr, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+            if (!mCountsBuf || !mCountsBuf->valid()) {
+                return OUT_OF_MEMORY;
+            }
+        }
+
+        auto maskBuf = vkBn->getBuffer(inputs[3]);
+        for (int s = 0; s < 3; ++s) {
+            Params p{};
+            p.p0[0] = s; p.p0[1] = length; p.p0[2] = heads; p.p0[3] = headDim;
+            p.p1[0] = kvHeads; p.p1[1] = retained; p.p1[2] = total; p.p1[3] = stride;
+            p.p2[0] = maskMode; p.p2[1] = maskStride; p.p2[2] = maskGap; p.p2[3] = intMask ? 1 : 0;
+            p.p3[0] = rowStride;
+            auto& disp = mDispatches[s];
+            auto* dst = disp.uniform->map();
+            ::memcpy(dst, &p, sizeof(p));
+            disp.uniform->unmap();
+
+            disp.descriptor->writeBuffer(vkBn->getBuffer(inputs[0]), 0);
+            disp.descriptor->writeBuffer(vkBn->getBuffer(inputs[1]), 1);
+            disp.descriptor->writeBuffer(vkBn->getBuffer(inputs[2]), 2);
+            disp.descriptor->writeBuffer(maskBuf, 3);
+            disp.descriptor->writeBuffer(maskBuf, 4);
+            disp.descriptor->writeBuffer(vkBn->getBuffer(inputs[4]), 5);
+            disp.descriptor->writeBuffer(mKVCache->tokens->buffer(), 6, mKVCache->tokens->size());
+            disp.descriptor->writeBuffer(mVisibleBuf->buffer(), 7, mVisibleBuf->size());
+            disp.descriptor->writeBuffer(mCountsBuf->buffer(), 8, mCountsBuf->size());
+            disp.descriptor->writeBuffer(vkBn->getBuffer(outputs[0]), 9);
+            disp.descriptor->writeBuffer(disp.uniform->buffer(), 10, sizeof(p));
+        }
+
+        mKVCache.stage(total);
+        return NO_ERROR;
+    }
+
+private:
+    const Op* mOp;
+    RuntimeStateBinding<Cache> mKVCache;
+    const VulkanPipeline* mPipeline = nullptr;
+    std::shared_ptr<VulkanBuffer> mVisibleBuf;
+    std::shared_ptr<VulkanBuffer> mCountsBuf;
+    std::vector<Dispatch> mDispatches;
+};
+
 class VulkanAttentionCreator : public VulkanBackend::Creator {
 public:
     VulkanBasicExecution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                    const MNN::Op* op, Backend* backend) const override {
         // attention_fused.comp, the kv_cache=false shader, still caps headDim at 256.
         auto param = op->main_as_AttentionParam();
+        if (param && param->has_token_indices()) {
+            if (inputs.size() == 6) {
+                return nullptr;
+            }
+            if (backend->getRuntime()->hint().attention.quantizedKVCache()) {
+                MNN_PRINT("Sparse attention: using native KV precision for quantized cache request.\n");
+            }
+            return new VulkanSparseAttention(op, backend);
+        }
         const bool kvCache = nullptr != param && param->kv_cache();
         if (!kvCache && !inputs.empty() && inputs[0]->dimensions() == 4 && inputs[0]->length(3) > 256) {
             return nullptr;

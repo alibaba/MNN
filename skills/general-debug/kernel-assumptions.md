@@ -6,7 +6,7 @@
 > 假设成立但数值不够用（fp16 动态范围）见 [`fp16-range.md`](fp16-range.md)；
 > 假设成立但读到脏内存见 [`memory-aliasing.md`](memory-aliasing.md)。
 >
-> **边界**：不读不改 `schema/private/`、`source/internal/`。
+> 遵守[仓库访问限制](../../AGENTS.md#restricted-access)，不得读取、修改或引用受限文件。
 
 **触发**（满足以下之一强烈怀疑本类）：
 - 加载**非标准 causal LLM**（Mistral SWA、Gemma-2 SWA、prefix LM、encoder-decoder cross-attn、BERT-family bidirectional 等）时**静默输出乱码或语义偏移**，Qwen/Llama/Phi 等纯 causal LLM 完全正常；
@@ -17,6 +17,8 @@
 > **2026-07-31 更新**：Metal 的 causal 假设已改为**数据驱动**（`AttnFacts::causal`，见 `MetalAttention.mm` `_collectFacts`）——真实 mask 张量（`mHasTensorMask=true`）自动关掉 causal-tri/bound 与两条融合 prefill 并逐元素 honor mask，标量哨兵/无 mask + kvcache 才走 causal 优化。CPU/hexagon 早已如此。**因此 Metal 上的非 causal 模型不再需要手动设 env**（`MNN_METAL_QK_CAUSAL_TRI` 已删除）。本册的 Metal 部分主要作为历史方法论保留；若仍遇非 causal 乱码，先确认 `gen_attention_mask` 是否给该模型正确产出了**真实 mask 张量**（而非误走标量分支），根因多在导出/mask 生成侧而非 kernel。
 
 ## 7.1 核心心法
+
+**验证 KV 复用时，以编辑后的完整序列重新 Prefill 为基准。** 让相同输入分别走完整计算和增量路径，用真实 Attention 比较下一步 logits。Token、缓存长度和元数据一致仍可能漏掉位置变化、旧上下文或后端未保留的 KV。覆盖头部、中间、尾部删除及普通和量化 KV，另测只查询 embedding、分块失败和投机拒绝后继续生成。
 
 **"kernel 逻辑正确，只是它假设的模型语义与实际模型不符" ≈ 隐式假设违反。**
 

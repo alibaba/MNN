@@ -15,32 +15,53 @@
 
 namespace MNN {
 
+namespace {
+bool convShapeValid(const Convolution2DCommon* c) {
+    return c->inputCount() > 0 && c->outputCount() > 0 && c->outputCount() <= INT_MAX / 2;
+}
+
+bool convIs1x1(const Convolution2DCommon* c) {
+    return c->kernelX() == 1 && c->kernelY() == 1 && c->strideX() == 1 && c->strideY() == 1 &&
+           c->dilateX() == 1 && c->dilateY() == 1 && c->padX() == 0 && c->padY() == 0 &&
+           !(c->pads() && c->pads()->size()) && c->group() == 1;
+}
+
+bool convHasNoActivation(const Convolution2DCommon* c) {
+    return !c->relu() && !c->relu6() && !c->hasOutputShape();
+}
+
+bool convQuantIsPlain(const Convolution2D* conv) {
+    return !conv->symmetricQuan() && !(conv->quanParameter() && conv->quanParameter()->has_scaleInt());
+}
+
+bool denseGateUpDims(const FusedLinearParam* param, int& inputChannels, int& outputChannels) {
+    if (!param || param->row_mul() || !param->convs() || param->convs()->size() != 2) {
+        return false;
+    }
+    inputChannels = outputChannels = 0;
+    for (auto conv : *param->convs()) {
+        auto c = conv ? conv->common() : nullptr;
+        if (!c || !convShapeValid(c) || !convIs1x1(c) || !convHasNoActivation(c) || !convQuantIsPlain(conv)) {
+            return false;
+        }
+        if (inputChannels && (inputChannels != c->inputCount() || outputChannels != 2 * c->outputCount())) {
+            return false;
+        }
+        inputChannels = c->inputCount();
+        outputChannels = 2 * c->outputCount();
+    }
+    return true;
+}
+} // namespace
+
 bool IndexedLinearCommon::dimensions(const Op* op, int& experts, int& inputChannels, int& outputChannels) {
     if (!op) {
         return false;
     }
     if (op->main_type() == OpParameter_FusedLinearParam) {
         auto param = op->main_as_FusedLinearParam();
-        if (!param || !param->act_silu_mul() || param->row_mul() || !param->convs() ||
-            param->convs()->size() != 2) {
+        if (!param || !param->act_silu_mul() || !denseGateUpDims(param, inputChannels, outputChannels)) {
             return false;
-        }
-        inputChannels = outputChannels = 0;
-        for (auto conv : *param->convs()) {
-            auto c = conv ? conv->common() : nullptr;
-            if (!c || c->inputCount() <= 0 || c->outputCount() <= 0 || c->outputCount() > INT_MAX / 2 ||
-                c->kernelX() != 1 || c->kernelY() != 1 || c->strideX() != 1 || c->strideY() != 1 ||
-                c->dilateX() != 1 || c->dilateY() != 1 || c->padX() != 0 || c->padY() != 0 ||
-                (c->pads() && c->pads()->size()) || c->group() != 1 || c->relu() || c->relu6() ||
-                c->hasOutputShape() || conv->symmetricQuan() ||
-                (conv->quanParameter() && conv->quanParameter()->has_scaleInt())) {
-                return false;
-            }
-            if (inputChannels && (inputChannels != c->inputCount() || outputChannels != 2 * c->outputCount())) {
-                return false;
-            }
-            inputChannels = c->inputCount();
-            outputChannels = 2 * c->outputCount();
         }
         experts = 1;
         return true;

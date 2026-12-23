@@ -97,6 +97,8 @@ public:
         result.path = path;
         return result;
     }
+    // Path of a model file named in the config, like embedding_file() but for names only known at runtime.
+    std::string modelFile(const std::string& name) const { return base_dir_ + name; }
 
     Express::Module* loadModule(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs,
                                 const std::string& path,
@@ -209,12 +211,35 @@ public:
     }
 
     // < model file config start
+    static bool isQualifiedPath(const std::string& path) {
+        if (path.empty()) {
+            return false;
+        }
+        if (path[0] == '/') {
+            return true;
+        }
+#ifdef _WIN32
+        if (path[0] == '\\') {
+            return true;
+        }
+        if (path.size() >= 2 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+            path[1] == ':') {
+            return true;
+        }
+#endif
+        return false;
+    }
+
+    std::string joinBaseDir(const std::string& path) const {
+        return isQualifiedPath(path) ? path : base_dir_ + path;
+    }
+
     std::string llm_config() const {
         return base_dir_ + config_.value("llm_config", "llm_config.json");
     }
 
     std::string llm_model() const {
-        return base_dir_ + config_.value("llm_model", "llm.mnn");
+        return joinBaseDir(config_.value("llm_model", "llm.mnn"));
     }
 
     std::string llm_weight() const {
@@ -270,6 +295,12 @@ public:
     // Fixed-length generation for benchmarks; normal responses still stop at EOS.
     bool ignore_eos() const {
         return config_.value("ignore_eos", false);
+    }
+
+    int attention_mode() const {
+        const int mode = config_.value("attention_mode", config_.value("quant_qkv", 8));
+        // Reused KV supports quantizing keys only in the legacy int8 flash mode.
+        return reuse_kv() && mode == 10 ? 9 : mode;
     }
 
     bool reuse_kv() const {
@@ -557,14 +588,6 @@ public:
 
     std::string attention_mask() const {
         return config_.value("attention_mask", "int");
-    }
-
-    std::string attention_type() const {
-        return config_.value("attention_type", "full");
-    }
-
-    int sliding_window() const {
-        return config_.value("sliding_window", 0);
     }
 
     bool attention_fused() const {

@@ -112,6 +112,7 @@ ErrorCode MatMulBufExecution::onEncode(const std::vector<Tensor *> &inputs, cons
         }
 
         unit.kernel       = runtime->buildKernel("matmul_params_buf", "Xgemm", buildOptions, mOpenCLBackend->getPrecision());
+        OPENCL_CHECK_KERNEL(unit.kernel);
 
      } else if(canUseTile) {
         if(mTransposeA) {
@@ -124,6 +125,7 @@ ErrorCode MatMulBufExecution::onEncode(const std::vector<Tensor *> &inputs, cons
         buildOptions.emplace(" -DOPWM=64 -DOPWN=128 -DCPWK=8 -DOPTM=4 -DOPTN=8");
         
         unit.kernel       = runtime->buildKernel("matmul_local_buf", "matmul_local_buf", buildOptions, mOpenCLBackend->getPrecision());
+        OPENCL_CHECK_KERNEL(unit.kernel);
     } else {
         if(mTransposeA) {
             buildOptions.emplace(" -DTRANSPOSE_A");
@@ -143,6 +145,7 @@ ErrorCode MatMulBufExecution::onEncode(const std::vector<Tensor *> &inputs, cons
             buildOptions.emplace(" -DK_LEAVE");
         }
         unit.kernel       = runtime->buildKernel("matmul_buf", "matmul_buf", buildOptions, mOpenCLBackend->getPrecision());
+        OPENCL_CHECK_KERNEL(unit.kernel);
     }
     
     mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));

@@ -32,6 +32,7 @@
 #include "core/MNNFileUtils.h"
 #import "backend/metal/MetalConvolution1x1.hpp"
 #import "backend/metal/MetalRaster.hpp"
+#include "MetalShaderSource.hpp"
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
 #endif
@@ -192,6 +193,7 @@ static std::vector<id<MTLCounterSampleBuffer>> gProfileSampleBufferPool;
 static constexpr int kProfileSampleBufferCapacity = 1024;  // 512 encoders per command buffer
 } // namespace
 #endif
+
 
 namespace MNN {
 
@@ -527,6 +529,13 @@ bool MetalBackend::onClearBuffer() {
         mRuntime->mStaticAllocator->sync();
         mRuntime->mStaticAllocator = mRuntime->mStaticAllocatorRaw;
         mRuntime->mStaticAllocatorRaw = nullptr;
+        // The weight-mmap pool is sealed from here on: STATIC buffers acquired
+        // later come from the raw allocator and are not backed by the cache
+        // files, so executions created later (e.g. cloned FusedProj LN or resize
+        // re-creations) must load their weights instead of trusting the cache.
+        if (mRuntime->hint().useCachedMmap > 1) {
+            const_cast<RuntimeHint&>(mRuntime->hint()).useCachedMmap = 1;
+        }
     }
     return true;
 }
@@ -833,7 +842,7 @@ MTLSize getTensorShape(id<MTLBuffer> shape, const Tensor *tensor) {
     MTLSize threads = {(NSUInteger)s * b * z, 1, 1};
     return threads;
 }
-static const char* gTranspose = R"metal(
+static inline MNN_METAL_SHADER(gTranspose, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -852,9 +861,9 @@ kernel void main0(const device IType* in [[buffer(0)]], device OType* out [[buff
         int inPos = b * uConstant.size.y * uConstant.size.z + c + x * uConstant.size.y;
         out[outPos] = (OType)(in[inPos]);
     }
-})metal";
+})metal");
 
-static const char* gNC4HW4Convert = R"metal(
+static inline MNN_METAL_SHADER(gNC4HW4Convert, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -955,9 +964,9 @@ kernel void main0(const device IType* in [[buffer(0)]], device OType* out [[buff
 #endif
     }
 }
-)metal";
+)metal");
 
-static const char* gCopy = R"metal(
+static inline MNN_METAL_SHADER(gCopy, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -965,7 +974,79 @@ kernel void main0(const device IType *in [[buffer(0)]], device OType *out [[buff
     if (gid < limit.x) {
         out[int(gid)] = (OType)in[int(gid)];
     }
-})metal";
+})metal");
+
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+static inline MNN_METAL_SHADER(gSparseCacheUtilities, R"metal(
+#include <metal_stdlib>
+using namespace metal;
+
+struct SparseMaskParams {
+    int total, retained, queryOffset, maskStride, maskGap, maskMode;
+};
+
+kernel void sparse_copy(const device ftype* source [[buffer(0)]], device ftype* destination [[buffer(1)]],
+                     constant int4& offsets [[buffer(2)]], uint element [[thread_position_in_grid]]) {
+    if (element < uint(offsets.z)) {
+        destination[size_t(offsets.y) + element] = source[size_t(offsets.x) + element];
+    }
+}
+
+kernel void sparse_visible(const device masktype* mask [[buffer(0)]], device int* visible [[buffer(1)]],
+                        device int* counts [[buffer(2)]], constant SparseMaskParams& params [[buffer(3)]],
+                        uint query [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const int absoluteQuery = params.queryOffset + query;
+    int count = 0;
+    bool invalid = false;
+    for (int begin = 0; begin < params.total; begin += 32) {
+        const int token = begin + lane;
+        bool keep = false;
+        if (token < params.total) {
+            if (params.maskMode == 1) {
+                keep = token <= params.retained + absoluteQuery;
+            } else if (params.maskMode == 2 || token < params.maskGap) {
+                keep = true;
+            } else {
+                const size_t off = size_t(absoluteQuery) * params.maskStride + (token - params.maskGap);
+#if INTEGER_MASK
+                keep = mask[off] != 0;
+#else
+                keep = mask[off] == masktype(0);
+#endif
+            }
+        }
+        invalid = invalid || simd_any(keep && token > params.retained + absoluteQuery);
+        const int offset = simd_prefix_exclusive_sum(int(keep));
+        if (keep) {
+            visible[size_t(query) * params.total + count + offset] = token;
+        }
+        count += simd_sum(int(keep));
+    }
+    if (lane == 0) {
+        counts[query] = invalid || count == 0 ? 0 : count;
+    }
+}
+
+)metal");
+
+id<MTLComputePipelineState> MetalBackend::sparseCacheUtilityPipeline(const char* name, bool integerMask) const {
+    const char* scalar = useFp16InsteadFp32() ? "half" : "float";
+    const char* maskType = integerMask ? "int" : scalar;
+    const std::vector<std::string> keys = {name, scalar, maskType};
+    auto pipeline = mRuntime->findPipeline(keys);
+    if (pipeline == nil && !mRuntime->pipelineCompileFailed(keys)) {
+        auto options = [[MTLCompileOptions alloc] init];
+        options.preprocessorMacros = @{
+            @"ftype" : @(scalar),
+            @"masktype" : @(maskType),
+            @"INTEGER_MASK" : @(integerMask ? 1 : 0)
+        };
+        pipeline = makeComputePipelineWithSourceOption(gSparseCacheUtilities(), name, options);
+        mRuntime->insertPipeline(keys, pipeline);
+    }
+    return pipeline;
+}
+#endif
 
 void MetalBackend::onResizeBegin() {    
     // Abort last inference task if needed
@@ -1122,7 +1203,7 @@ MetalBackend::CopyPipeline MetalBackend::_makeCopyInfo(const Tensor *src, const 
             [dic setValue:@(keys[1].c_str()) forKey:@"IType"];
             [dic setValue:@(keys[2].c_str()) forKey:@"OType"];
             option.preprocessorMacros = dic;
-            pipeline = makeComputePipelineWithSourceOption(gCopy, "main0", option);
+            pipeline = makeComputePipelineWithSourceOption(gCopy(), "main0", option);
             mRuntime->insertPipeline(keys, pipeline);
         }
         res.groupSize = MTLSizeMake(UP_DIV(size, 256), 1, 1);
@@ -1156,7 +1237,7 @@ MetalBackend::CopyPipeline MetalBackend::_makeCopyInfo(const Tensor *src, const 
                 [dic setValue:@"1" forKey:@"MNN_OUTPUT_C4"];
             }
             option.preprocessorMacros = dic;
-            pipeline = makeComputePipelineWithSourceOption(gNC4HW4Convert, "main0", option);
+            pipeline = makeComputePipelineWithSourceOption(gNC4HW4Convert(), "main0", option);
             mRuntime->insertPipeline(keys, pipeline);
         }
         res.pipeline = pipeline;
@@ -1179,7 +1260,7 @@ MetalBackend::CopyPipeline MetalBackend::_makeCopyInfo(const Tensor *src, const 
         [dic setValue:@(keys[1].c_str()) forKey:@"IType"];
         [dic setValue:@(keys[2].c_str()) forKey:@"OType"];
         option.preprocessorMacros = dic;
-        pipeline = makeComputePipelineWithSourceOption(gTranspose, "main0", option);
+        pipeline = makeComputePipelineWithSourceOption(gTranspose(), "main0", option);
         mRuntime->insertPipeline(keys, pipeline);
     }
     res.pipeline = pipeline;
@@ -2067,6 +2148,7 @@ public:
         delete mem;
     }
 };
+
 Backend* MetalRuntime::onCreate(const BackendConfig* config, Backend* origin) const {
     if (hint().weightMemoryPath.size() > 0 && mStaticAllocatorMMap.get() == nullptr) {
         // Only support set weightmap dir once
@@ -2074,15 +2156,15 @@ Backend* MetalRuntime::onCreate(const BackendConfig* config, Backend* origin) co
         // forward_type, precision_type, memory_type, power_type
         std::string prefix = "1_0_0_0_";
         std::string posfix = "metal.weight";
-        auto syncPath = prefix + "sync." + posfix;
         bool autoRemove = true;
+        bool syncValid = false;
         if (hint().useCachedMmap) {
             autoRemove = false;
-            std::string fileName = MNNFilePathConcat(hint().weightMemoryPath, syncPath);
-            const_cast<RuntimeHint&>(hint()).useCachedMmap += MNNFileExist(fileName.c_str());
+            syncValid = BufferAllocator::Allocator::validateMmapSync(hint().weightMemoryPath.c_str(), prefix.c_str(), posfix.c_str());
+            const_cast<RuntimeHint&>(hint()).useCachedMmap += syncValid;
         }
         auto ctx = (__bridge MNNMetalContext *)mContext;
-        auto mmap = BufferAllocator::Allocator::createMmap(hint().weightMemoryPath.c_str(), prefix.c_str(), posfix.c_str(), autoRemove);
+        auto mmap = BufferAllocator::Allocator::createMmap(hint().weightMemoryPath.c_str(), prefix.c_str(), posfix.c_str(), autoRemove, syncValid);
         std::shared_ptr<BufferAllocator::Allocator> mmapMem(new MetalWrapAllocator(mmap, [ctx device]));
         mStaticAllocator.reset(new EagerBufferAllocator(mmapMem, 64, 1024 * 1024 * 1024));
         mStaticAllocatorMMap = mStaticAllocator;

@@ -20,18 +20,21 @@ public:
     LoopExecution(const LoopParam *loop, const MNN::Op *op, Backend *bn);
     virtual ~LoopExecution() = default;
     virtual ErrorCode onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
-    void ImageToBufferAllTensor();
-    void BufferToImageOutputTensor(const std::vector<Tensor *> &outputs);
+    ErrorCode ImageToBufferAllTensor();
+    ErrorCode BufferToImageOutputTensor(const std::vector<Tensor*>& outputs);
     ErrorCode InitCommandOnEncode();
     ErrorCode LoopGather(int cmdIndex, int iter);
     ErrorCode LoopBatchMatMul(int cmdIndex, int iter);
     ErrorCode LoopBinary(int cmdIndex, int iter);
     ErrorCode LoopCumsum();
     ErrorCode FuseOutput(int iter, int* inputStride, int sizeZ, int sizeY, int SizeX, int n, int n_offset);
+
 private:
+    void recycleTmpBuffers(OpenCLBackend* backend);
+
     const LoopParam *mLoop;
-    std::vector<Tensor *> mTensors;
-    cl::Buffer* mFuseBuffer;
+    std::vector<Tensor*> mTensors;
+    cl::Buffer* mFuseBuffer = nullptr;
     std::map<const Tensor*, cl::Buffer*> mTmpBuffers;
 };
 

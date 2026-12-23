@@ -364,6 +364,7 @@ namespace MNN {
 
     private:
         shared_ptr<hiai::AiModelMngerClient> mMgrClient;
+        std::map<int, std::string> mCacheInputDescriptors;
         vector<string> mModelName;
 
         vector<hiai::TensorDimension> mInputDimension;

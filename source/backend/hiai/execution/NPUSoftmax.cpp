@@ -20,11 +20,22 @@ ErrorCode NPUSoftmax::onResize(const std::vector<Tensor *> &inputs, const std::v
 
     auto opName = mOp->name()->str();
     auto param  = mOp->main_as_Axis();
+    if (param == nullptr) {
+        return INVALID_VALUE;
+    }
+    int dimensions = inputs[0]->dimensions();
+    int axis = param->axis();
+    if (axis < 0) {
+        axis += dimensions;
+    }
+    if (axis < 0 || axis >= dimensions) {
+        return INVALID_VALUE;
+    }
 
     auto xOp = mNpuBackend->getInputOps(mOp);
     shared_ptr<hiai::op::Softmax> softmax(new hiai::op::Softmax(opName));
 
-    (*softmax).set_input_x(*xOp.get()).set_attr_axis(param->axis());
+    (*softmax).set_input_x(*xOp.get()).set_attr_axis(axis);
 
     mNpuBackend->setOutputOps(mOp, {softmax}, outputs);
     return NO_ERROR;

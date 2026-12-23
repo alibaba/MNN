@@ -29,7 +29,9 @@ HexagonScale::HexagonScale(const Op* op, Backend* bn) : HexagonExecution(bn) {
     HexagonBackend::fp32ToFp16(scale->scaleData()->data(), (int16_t*)(HexagonBackend::getPtr(mScaleBias.get())), outputCount);
 
     if (nullptr != scale->biasData() && nullptr != scale->biasData()->data()) {
-        auto biasPtr = mScaleBias->host<int16_t>() + mScaleBias->length(1);
+        // mScaleBias is a device tensor: host<T>() is null for it, the mapped rpcmem pointer
+        // comes from HexagonBackend::getPtr (same as the scale half above).
+        auto biasPtr = (int16_t*)HexagonBackend::getPtr(mScaleBias.get()) + mScaleBias->length(1);
         HexagonBackend::fp32ToFp16(scale->biasData()->data(), biasPtr, outputCount);
         mHasBias = true;
     }

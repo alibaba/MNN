@@ -92,7 +92,7 @@ public:
                 @"ftype4" : @(ftype4.c_str()),
                 @"SGS_PER_TG" : @(std::to_string(sgsPerTG).c_str()),
             };
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedNorm,
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gLinearAttnGatedNorm(),
                                                                  "linear_attn_gated_norm", option);
             if (nil == pipeline) {
                 return NOT_SUPPORT;

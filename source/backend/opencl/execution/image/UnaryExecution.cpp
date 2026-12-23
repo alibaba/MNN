@@ -43,6 +43,7 @@ ErrorCode UnaryExecution::onEncode(const std::vector<Tensor*>& inputs, const std
         buildOptions.emplace("-DOPENCL_INPUT_INT");
     }
     unit.kernel = runtime->buildKernel("unary", "unary", buildOptions, openCLBackend->getPrecision(), inputs[0], outputs[0]);
+    OPENCL_CHECK_KERNEL(unit.kernel);
     mMaxWorkGroupSize = static_cast<uint32_t>(runtime->getMaxWorkGroupSize(unit.kernel));
 
     uint32_t idx = 0;

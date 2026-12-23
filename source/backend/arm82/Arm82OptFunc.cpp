@@ -9,6 +9,7 @@
 
 #include "Arm82OptFunc.hpp"
 #include "Arm82Vec.hpp"
+#include "backend/cpu/compute/CommonOptFunction.h"
 #include "core/Macro.h"
 #include "half.hpp"
 
@@ -72,6 +73,9 @@ void MNNQuantizeFP16(const float* src, int16_t* dst, size_t size) {
 }
 
 void MNNDequantizeFP16(const int16_t* srcint, float* dst, size_t size) {
+#if defined(MNN_USE_NEON) && defined(__aarch64__)
+    MNNFp16ToFp32(srcint, dst, size);
+#else
     auto src = (const FLOAT16*)srcint;
     int sizeDiv4 = size / 4;
     int remain   = size - sizeDiv4 * 4;
@@ -91,6 +95,7 @@ void MNNDequantizeFP16(const int16_t* srcint, float* dst, size_t size) {
         vst1q_f32(tempDst, D);
         ::memcpy(dst, tempDst, remain * sizeof(float));
     }
+#endif
 }
 
 extern "C" {

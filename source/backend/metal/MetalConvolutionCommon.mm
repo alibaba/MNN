@@ -13,11 +13,12 @@
 #import "backend/metal/MetalConvolutionWinograd.hpp"
 #import "core/TensorUtils.hpp"
 #include "core/OpCommonUtils.hpp"
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 namespace MNN {
-    
-static const char* gWeightTrans = R"metal(
+
+static inline MNN_METAL_SHADER(gWeightTrans, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -77,7 +78,7 @@ kernel void weight_transform_common(const device IType* src [[buffer(0)]],
         dst[dx] = (OType)src[sx];
     }
 }
-)metal";
+)metal");
     
 static std::shared_ptr<MNN::Tensor> biasForConv(Backend *bn, const Op* op, const Convolution2D *conv, bool fp16) {
     auto bias   = conv->bias();
@@ -168,6 +169,10 @@ template <typename FType, typename TType>
     auto context = (__bridge MNNMetalContext *)static_cast<MetalBackend *>(backend)->context();
     if(srcGpuBuffer == nil) {
         srcGpuBuffer  = [context newDeviceBuffer:group * goc * gic * kh * kw * sizeof(FType) access:CPUReadWrite];
+        if (!srcGpuBuffer.contents) {
+            mValid = false;
+            return;
+        }
         ::memcpy((void *)srcGpuBuffer.contents, (void *)src, group * goc * gic * kh * kw * sizeof(FType));
     }
     std::string IType = "float";
@@ -194,10 +199,14 @@ template <typename FType, typename TType>
                        kh,
                        kw};
     auto constBuffer = backend->getConstBuffer(sizeof(constants));
+    if (!constBuffer.contents) {
+        mValid = false;
+        return;
+    }
     ::memcpy(constBuffer.contents, constants, sizeof(constants));
     
     auto encoder = [backend->getCommandBufferForBufferCopy() computeCommandEncoder];
-    auto pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans, "weight_transform_common", option);
+    auto pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans(), "weight_transform_common", option);
     [encoder setComputePipelineState:pipeline];
     [encoder setBuffer:srcGpuBuffer offset:0 atIndex:0];
     MetalBackend::setTensor(dstTensor, encoder, 1);
@@ -352,31 +361,59 @@ void MetalConvolutionCommon::loadWeight(const MNN::Op *op, bool loadWeightInt8) 
         auto context = (__bridge MNNMetalContext *)static_cast<MetalBackend *>(backend)->context();
         
         srcGpuBuffer = [context newDeviceBuffer:size access:CPUReadWrite];
+        if (srcGpuBuffer && !srcGpuBuffer.contents) {
+            // Let the decoder allocate its own storage when preallocation is unavailable.
+            srcGpuBuffer = nil;
+        }
     }
 
     std::shared_ptr<ConvolutionCommon::Int8Common> qnt = NULL;
     if (loadWeightInt8) {
         qnt = ConvolutionCommon::load(op, backend(), false, true, (void *)srcGpuBuffer.contents, true);
+        // Cached mmap loads the converted scales without reading either source array.
+        if (!qnt || (!useOriginMmap && !qnt->alpha.get() && !qnt->alphaHalf.get())) {
+            mValid = false;
+            return;
+        }
     } else if (conv->quanParameter()) {
         qnt = ConvolutionCommon::load(op, backend(), true, false, (void *)srcGpuBuffer.contents);
+        if (!qnt) {
+            mValid = false;
+            return;
+        }
     }
     // param
     size_t size = 0;
     if (ic > 0) {
         size = oc * ic * kh * kw / group;
     } else {
-        size   = qnt ? MAX(qnt->weight.size(), qnt->weightFloat.size()) : conv->weight()->size();
+        if (qnt) {
+            size = MAX(qnt->weight.size(), qnt->weightFloat.size());
+        } else if (nullptr != conv->weight()) {
+            size = conv->weight()->size();
+        } else {
+            mValid = false;
+            return;
+        }
         ic = size / kw / kh / (oc / group);
     }
     // convert
     if (loadWeightInt8) {
         auto backend = static_cast<MetalBackend *>(this->backend());
-        bool useInt2 = qnt->canUseInt2;
-        bool useInt3 = qnt->canUseInt3;
+        bool useInt2 = false;
+        bool useInt3 = false;
+#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
+        useInt2 = qnt->canUseInt2;
+        useInt3 = qnt->canUseInt3;
+#endif
         bool int4Path = qnt->canUseInt4 && !useInt2 && !useInt3;
         bool int8Path = !int4Path && !useInt2 && !useInt3;
         int subBits = useInt2 ? 2 : (useInt3 ? 3 : 0);
         mWeight = weightTransform(group, oc, ic, kh, kw, (float*)qnt->weight.get(), int8Path, int4Path, srcGpuBuffer, subBits);
+        if (!mValid || !mWeight) {
+            mValid = false;
+            return;
+        }
         const bool directHalf = qnt->alpha.get() == nullptr && qnt->alphaHalf.get() != nullptr;
         std::pair<std::shared_ptr<MNN::Tensor>, float> dequantParams;
         if (backend->useFp16InsteadFp32()) {
@@ -389,10 +426,16 @@ void MetalConvolutionCommon::loadWeight(const MNN::Op *op, bool loadWeightInt8) 
                 : getDequantScale<float>(qnt->alpha.get(), qnt->alphaSize, backend, qnt->asymmetric, oc);
         }
         mDequantScaleBias = dequantParams.first;
+        if (!mDequantScaleBias) {
+            mValid = false;
+            return;
+        }
         mScaleCoef = dequantParams.second;
 
         mDequantBits = useInt2 ? 2 : (useInt3 ? 3 : (int4Path ? 4 : 8));
-    } else if (qnt && qnt->weightFloat.get()) {
+        return;
+    }
+    if (qnt && qnt->weightFloat.get()) {
         mWeight = weightTransform(group, oc, ic, kh, kw, qnt->weightFloat.get(), false, false, srcGpuBuffer);
     } else {
         const float* src = nullptr;
@@ -418,6 +461,9 @@ void MetalConvolutionCommon::loadWeight(const MNN::Op *op, bool loadWeightInt8) 
         }
         mWeight = weightTransform(group, oc, ic, kh, kw, src, false, false, srcGpuBuffer);
     }
+    if (!mWeight) {
+        mValid = false;
+    }
 }
 
 std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, int oc, int ic, int kh, int kw, const float *src, bool int8Weight, bool int4Weight, id<MTLBuffer> srcGpuBuffer, int subBits) {
@@ -435,6 +481,7 @@ std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, 
     auto ori_len = group * goc * gic * kh * kw;
     bool needMemset = (goc % 4 != 0 || gic % 4 != 0);
 #ifdef MNN_LOW_MEMORY
+#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
     if (subBits == 3) {
         // 3-bit packed: 6 bytes / (4 OC, 4 IC) tile.
         size_t weight_bytes = (size_t)group * goc_4 * gic_4 * kh * kw * 6;
@@ -504,6 +551,7 @@ std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, 
         }
         return weightLow;
     }
+#endif
     if (int4Weight) {
         weight_len = UP_DIV(weight_len, 2);
         std::shared_ptr<MNN::Tensor> weightLow(MNN::Tensor::createDevice<int8_t>({weight_len}));
@@ -530,6 +578,9 @@ std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, 
         if (fastBlit) {
             if(srcGpuBuffer == nil) {
                 srcGpuBuffer  = [context newDeviceBuffer:UP_DIV(ori_len, 2) access:CPUReadWrite];
+                if (!srcGpuBuffer.contents) {
+                    return nullptr;
+                }
                 ::memcpy((void *)srcGpuBuffer.contents, (void *)src, UP_DIV(ori_len, 2));
             }
 
@@ -547,15 +598,18 @@ std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, 
                                kh,
                                kw};
             auto constBuffer = backend->getConstBuffer(sizeof(constants));
+            if (!constBuffer.contents) {
+                return nullptr;
+            }
             ::memcpy(constBuffer.contents, constants, sizeof(constants));
             
             auto encoder = [backend->getCommandBufferForBufferCopy() computeCommandEncoder];
             id<MTLComputePipelineState> pipeline;
             bool c4_fast = ic % 4 == 0;
             if(c4_fast) {
-                pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans, "int4_weight_transform_c4_fast", option);
+                pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans(), "int4_weight_transform_c4_fast", option);
             } else {
-                pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans, "int4_weight_transform_fast", option);
+                pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans(), "int4_weight_transform_fast", option);
             }
             [encoder setComputePipelineState:pipeline];
             [encoder setBuffer:srcGpuBuffer offset:0 atIndex:0];

@@ -22,6 +22,9 @@
 #include "core/Session.hpp"
 
 #ifdef MNN_INTERNAL_ENABLED
+#ifdef __aarch64__
+#include "backend/cpu/CPUBackend.hpp"
+#endif
 #include "internal/logging/Log.hpp"
 #include "internal/logging/LogHelper.hpp"
 #endif // MNN_INTERNAL_ENABLED
@@ -256,13 +259,22 @@ Session* Interpreter::createMultiPathSession(const std::vector<ScheduleConfig>& 
 }
 
 Session* Interpreter::createMultiPathSession(const std::vector<ScheduleConfig>& configs, const RuntimeInfo& runtime) {
+    bool backupIsPrimary = false;
     for (auto& iter : runtime.first) {
         iter.second->setRuntimeHint(mNet->modes.runtimeHint);
+        if (iter.second.get() == runtime.second.get()) {
+            backupIsPrimary = true;
+        }
         if (!mNet->cacheFile.empty()) {
             iter.second->onSetCachePath(mNet->cacheFile.c_str(), 0);
         }
     }
-    runtime.second->setRuntimeHint(mNet->modes.runtimeHint);
+    if (!backupIsPrimary) {
+        RuntimeHint backupHint = mNet->modes.runtimeHint;
+        backupHint.useCachedMmap = 0;
+        backupHint.weightMemoryPath.clear();
+        runtime.second->setRuntimeHint(backupHint);
+    }
 
     if (nullptr == mNet->buffer.get()) {
         MNN_ERROR("The model buffer has been released. Can't create session\n");
@@ -403,6 +415,9 @@ void Interpreter::logForRunSession(const Session* session, float timeInMs, const
     metrics.emplace("Backend", std::to_string(backendType[0])); // "Precision" is not logged here. Don't need it.
     metrics.emplace("Time", std::to_string(timeInMs));
     metrics.emplace("API", api);
+#ifdef __aarch64__
+    appendCpuIsaMetrics(backendType[0], metrics);
+#endif
     metrics.emplace("Flops", std::to_string(flops));
     metrics.emplace("Memory", std::to_string(memory));
     auto iter = mNet->sessionInfo.find(session);

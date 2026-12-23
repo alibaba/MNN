@@ -123,6 +123,8 @@ class Vision(torch.nn.Module):
             'qwen3_vl_moe': Qwen3Vision,
             'qwen3_5': Qwen3_5Vision,
             'qwen3_5_moe': Qwen3_5Vision,
+            'qwen4_exp': Qwen4ExpVision,
+            'qwen4_moe': Qwen4ExpVision,
             'gemma3': Gemma3Vision,
             'gemma4': Gemma4Vision,
             'idefics3': Idefics3Vision,
@@ -1641,6 +1643,12 @@ class Qwen3_5Vision(Qwen2Vision):
 
 
 # SmolVLM & SmolVLM2
+class Qwen4ExpVision(Qwen3_5Vision):
+    # Same tower as Qwen3.5 (axial RoPE, bilinear pos_embed resample, Conv3d patch
+    # embed, GELU merger) and the same Qwen3VL image processor.
+    processor_family = "qwen3_5"
+
+
 class Idefics3Vision(Vision):
     processor_family = "idefics3"
     output_axes = (1, 0, 2)

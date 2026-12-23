@@ -10,10 +10,11 @@
 #import "backend/metal/MNNMetalContext.h"
 #import "core/Macro.h"
 #import "backend/metal/MetalBackend.hpp"
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 namespace MNN {
-static const char* shader_MetalScale_metal =
+static inline MNN_METAL_SHADER(shader_MetalScale_metal,
 "struct scale_shape {\n"
 " int size;\n"
 " int steps;\n"
@@ -36,7 +37,7 @@ static const char* shader_MetalScale_metal =
 " out[int(gid.y)*s.size+int(gid.x)] = (M4)((float4)in[int(gid.y)*s.size+int(gid.x)]*scale);\n"
 "#endif \n"
 "}\n"
-;
+);
 
 MetalScale::MetalScale(Backend *backend, const Scale *scale) : MetalExecution(backend) {
     auto mtbn = static_cast<MetalBackend *>(backend);
@@ -65,7 +66,7 @@ MetalScale::MetalScale(Backend *backend, const Scale *scale) : MetalExecution(ba
     auto pipeline = rt->findPipeline(keys);
     if (nil == pipeline) {
         // Rebuild Pipeline
-        pipeline = mtbn->makeComputePipelineWithSourceOption(shader_MetalScale_metal, "scale_ca", option);
+        pipeline = mtbn->makeComputePipelineWithSourceOption(shader_MetalScale_metal(), "scale_ca", option);
         rt->insertPipeline(keys, pipeline);
     }
     mPipeline = pipeline;

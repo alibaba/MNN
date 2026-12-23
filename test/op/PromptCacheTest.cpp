@@ -74,6 +74,31 @@ public:
 };
 MNNTestSuiteRegister(PromptCacheStripThinkTest, "op/prompt_cache");
 
+class EditedPromptCacheTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        using MNN::Transformer::matchEditedPromptPrefix;
+        MNN::KVMeta meta;
+        meta.previous = 5;
+        const std::vector<int> history = {1, 2, 3, 4, 5, 99}; // 99 was sampled but has no KV entry.
+        meta.eraseHistory(1, 3);
+        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {1, 4, 5, 99, 6}, meta, 3) == 1);
+        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {1, 2, 3, 4, 5, 6}, meta, 3) == 1);
+        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {2, 4, 5, 6}, meta, 3) == 0);
+        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {1, 4, 5}, meta, 3) == 1);
+        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {1}, meta, 3) == 0);
+        MNNTEST_ASSERT(matchEditedPromptPrefix({1, 2}, {1, 4, 5, 6}, meta, 3) == 0);
+        meta.eraseHistory(2, 5);
+        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {1, 2, 7}, meta, 5) == 2);
+        meta.eraseHistory(0, 3);
+        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {4, 5, 7}, meta, 3) == 0);
+        meta.eraseHistory(0, 5);
+        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {1, 2, 3, 4, 5, 6}, meta, 5) == 0);
+        return true;
+    }
+};
+MNNTestSuiteRegister(EditedPromptCacheTest, "op/prompt_cache/edited_prefix");
+
 #if defined(__unix__) || defined(__APPLE__)
 namespace {
 
@@ -145,8 +170,17 @@ public:
         return write("model.mnn", builder.GetBufferPointer(), builder.GetSize());
     }
 
-    bool valid(int layerCount = 3) const {
-        return MNN::Transformer::validatePrefixCacheFiles(path("model.mnn"), path("prefix"), layerCount);
+    bool valid(int layerCount = 3, bool* graphValid = nullptr) const {
+        std::vector<uint8_t> buffer;
+        std::vector<bool> needsValue;
+        bool linear, sparse;
+        auto net = MNN::Transformer::loadVerifiedNet(path("model.mnn"), buffer);
+        bool valid = MNN::Transformer::inspectAttentionLayout(net, linear, sparse, needsValue) &&
+                     layerCount > 0 && needsValue.size() == static_cast<size_t>(layerCount);
+        if (graphValid) {
+            *graphValid = valid;
+        }
+        return valid && MNN::Transformer::validatePrefixCacheFiles(path("prefix"), needsValue);
     }
 
 private:
@@ -206,6 +240,27 @@ public:
             }
         }
         MNNTEST_ASSERT(files.valid());
+
+        // Even a complete dense prefix cannot supply the history for a cached sparse layer.
+        bool graphValid = true;
+        addCacheAttention(mixed);
+        mixed.oplists.back()->main.AsAttentionParam()->has_token_indices = true;
+        MNNTEST_ASSERT(files.writeModel(mixed));
+        MNNTEST_ASSERT(!files.valid(4, &graphValid) && !graphValid);
+        mixed.oplists.pop_back();
+        std::unique_ptr<MNN::OpT> indexer(new MNN::OpT);
+        indexer->type = MNN::OpType_SparseAttentionIndexer;
+        indexer->main.type = MNN::OpParameter_SparseAttentionIndexerParam;
+        indexer->main.value = new MNN::SparseAttentionIndexerParamT;
+        indexer->main.AsSparseAttentionIndexerParam()->kv_cache = true;
+        mixed.oplists.emplace_back(std::move(indexer));
+        MNNTEST_ASSERT(files.writeModel(mixed));
+        MNNTEST_ASSERT(!files.valid(3, &graphValid) && !graphValid);
+        mixed.oplists.back()->main.AsSparseAttentionIndexerParam()->kv_cache = false;
+        MNNTEST_ASSERT(files.writeModel(mixed));
+        MNNTEST_ASSERT(files.valid(3, &graphValid) && graphValid);
+        mixed.oplists.pop_back();
+        MNNTEST_ASSERT(files.writeModel(mixed));
 
         // Both files absent must fail independently for Attention and gated_delta_rule.
         // Restoring either one alone still leaves an invalid marker/data pair.

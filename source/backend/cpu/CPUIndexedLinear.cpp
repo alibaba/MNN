@@ -271,15 +271,13 @@ CPUIndexedLinear::CPUIndexedLinear(Backend* backend, const Op* op) : Execution(b
             int mainChannels = ROUND_UP(
                 UP_DIV(outputChannels * smeCores * ratio, smeCores * ratio + threads - smeCores), resource.hPack);
             if (mDenseGateUp) {
-                auto split = [&](int r, int workers) {
+                auto split = [&](int r) {
                     const int width = outputChannels / 2;
-                    int unit = UP_DIV(UP_DIV(width, resource.pack), r * smeCores + workers - smeCores);
+                    int unit = UP_DIV(UP_DIV(width, resource.pack), r * smeCores + threads - smeCores);
                     return 2 * std::min(width, ROUND_UP(unit * resource.pack * smeCores * r, GEMM_INT8_UNIT_SME2_128));
                 };
-                resource.denseMainDecode = split(ratio, threads);
-                const int prefillThreads = std::max(4, static_cast<CPUBackend*>(backend)->computeThreadNumber(2));
-                resource.denseMainPrefill = std::max(resource.denseMainDecode,
-                                                    split(prefillRatio ? prefillRatio : 6, prefillThreads));
+                resource.denseMainDecode = split(ratio);
+                resource.denseMainPrefill = std::max(resource.denseMainDecode, split(prefillRatio ? prefillRatio : 6));
                 resource.denseDecodeGemm = resource.bytes == 2 ?
                     (w4 ? resource.quantFunctions.MNNGemmInt8AddBiasScale_w4_Unit_FP16_DecodeMax :
                           resource.quantFunctions.MNNGemmInt8AddBiasScale_Unit_FP16_DecodeMax) :
@@ -561,32 +559,27 @@ bool CPUIndexedLinear::onClone(Backend* backend, const Op* op, Execution** dst) 
     if (!dst && !backend) {
         return true;
     }
+    if (mDenseGateUp) {
+        return false;
+    }
     if (!backend || (backend->type() != MNN_FORWARD_CPU && backend->type() != MNN_FORWARD_CPU_EXTENSION)) {
         return false;
     }
     int experts, inputChannels, outputChannels;
-    const bool dense = op->main_type() == OpParameter_FusedLinearParam;
     if (!IndexedLinearCommon::dimensions(op, experts, inputChannels, outputChannels) ||
-        experts != mResource->experts.size() || inputChannels != mResource->inputChannels ||
-        outputChannels != mResource->outputChannels || dense != mDenseGateUp ||
-        (!dense && (op->main_as_IndexedLinearParam()->inputMode() != mInputMode ||
-        (op->main_as_IndexedLinearParam()->fusedActivation() == UnaryOpOperation_SILU) != mFuseSwiGLU))) {
+        op->main_as_IndexedLinearParam()->inputMode() != mInputMode ||
+        (op->main_as_IndexedLinearParam()->fusedActivation() == UnaryOpOperation_SILU) != mFuseSwiGLU ||
+        op->main_as_IndexedLinearParam()->routeWeight() != mRouteWeight ||
+        op->main_as_IndexedLinearParam()->routeEps() != mRouteEps ||
+        op->main_as_IndexedLinearParam()->routeScale() != mRouteScale) {
         return false;
     }
-    if (!dense && (op->main_as_IndexedLinearParam()->routeWeight() != mRouteWeight ||
-        op->main_as_IndexedLinearParam()->routeEps() != mRouteEps ||
-        op->main_as_IndexedLinearParam()->routeScale() != mRouteScale)) {
+    if (experts != mResource->experts.size() || inputChannels != mResource->inputChannels ||
+        outputChannels != mResource->outputChannels) {
         return false;
     }
     auto core = indexedLinearCore(backend);
-    if (!mValid || core != mResource->core || core->bytes != mResource->bytes || core->pack != mResource->pack) {
-        return false;
-    }
-    if (mDenseGateUp && (static_cast<CPUBackend*>(backend)->threadNumber() != mResource->denseThreads ||
-        static_cast<CPUBackend*>(backend)->memoryMode() != mResource->denseMemory ||
-        backend->getRuntime()->hint().divisionRatio != mResource->denseDivisionRatio ||
-        backend->getRuntime()->hint().dynamicQuantOption != mResource->denseDynamicOption ||
-        (backend->getRuntime()->hint().useCachedMmap > 0 && !backend->getRuntime()->hint().weightMemoryPath.empty()))) {
+    if (core != mResource->core || core->bytes != mResource->bytes || core->pack != mResource->pack) {
         return false;
     }
     int ePack, lPack, hPack;
@@ -600,21 +593,62 @@ bool CPUIndexedLinear::onClone(Backend* backend, const Op* op, Execution** dst) 
     }
     if (dst) {
         auto clone = new CPUIndexedLinear(backend, mResource, mInputMode, mFuseSwiGLU, mRouteWeight, mRouteEps, mRouteScale);
-        clone->mDenseGateUp = mDenseGateUp;
+        clone->mDenseGateUp = false;
+        *dst = clone;
+    }
+    return true;
+}
+
+bool CPUIndexedLinear::cloneDenseGateUp(Backend* backend, bool rawOutputs, Execution** dst) {
+    if (!mValid || !mDenseGateUp) {
+        return false;
+    }
+    if (!dst && !backend) {
+        return true;
+    }
+    if (!backend || (backend->type() != MNN_FORWARD_CPU && backend->type() != MNN_FORWARD_CPU_EXTENSION)) {
+        return false;
+    }
+    auto core = indexedLinearCore(backend);
+    if (core != mResource->core || core->bytes != mResource->bytes || core->pack != mResource->pack) {
+        return false;
+    }
+    if (static_cast<CPUBackend*>(backend)->threadNumber() != mResource->denseThreads ||
+        static_cast<CPUBackend*>(backend)->memoryMode() != mResource->denseMemory ||
+        backend->getRuntime()->hint().divisionRatio != mResource->denseDivisionRatio ||
+        backend->getRuntime()->hint().dynamicQuantOption != mResource->denseDynamicOption ||
+        (backend->getRuntime()->hint().useCachedMmap > 0 && !backend->getRuntime()->hint().weightMemoryPath.empty())) {
+        return false;
+    }
+    int ePack, lPack, hPack;
+    if (mResource->quantized) {
+        static_cast<CPUBackend*>(backend)->int8GemmFunctions()->MNNGetGemmUnit(&hPack, &lPack, &ePack);
+    } else {
+        core->MNNGetMatMulPackMode(&ePack, &lPack, &hPack);
+    }
+    if (ePack != mResource->ePack || lPack != mResource->lPack || hPack != mResource->hPack) {
+        return false;
+    }
+    if (dst) {
+        auto clone = new CPUIndexedLinear(backend, mResource, mInputMode, mFuseSwiGLU, mRouteWeight, mRouteEps, mRouteScale);
+        clone->mDenseGateUp = true;
+        clone->mDenseRawOutputs = rawOutputs;
         *dst = clone;
     }
     return true;
 }
 
 ErrorCode CPUIndexedLinear::onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
-    if ((int)inputs.size() != (mDenseGateUp ? 1 : (mRouteWeight ? 3 : 2)) || outputs.size() != 1) {
+    const int denseOutCount = (mDenseGateUp && mDenseRawOutputs) ? 2 : 1;
+    if ((int)inputs.size() != (mDenseGateUp ? 1 : (mRouteWeight ? 3 : 2)) ||
+        (int)outputs.size() != (mDenseGateUp ? denseOutCount : 1)) {
         return INPUT_DATA_ERROR;
     }
     const auto& resource = *mResource;
     const auto x = inputs[0];
     const auto y = outputs[0];
     if (mDenseGateUp) {
-        for (auto tensor : {x, y}) {
+        for (auto tensor : {x, y, mDenseRawOutputs ? outputs[1] : y}) {
             if (tensor->dimensions() != 4 || tensor->length(2) != 1 || tensor->length(3) != 1 ||
                 tensor->getType() != halide_type_of<float>() || tensor->length(0) <= 0 ||
                 TensorUtils::getDescribe(tensor)->dimensionFormat != MNN_DATA_FORMAT_NC4HW4 ||
@@ -623,7 +657,9 @@ ErrorCode CPUIndexedLinear::onResize(const std::vector<Tensor*>& inputs, const s
             }
         }
         if (x->length(0) != y->length(0) || x->length(1) != resource.inputChannels ||
-            y->length(1) * 2 != resource.outputChannels || y->length(1) % resource.pack) {
+            y->length(1) * 2 != resource.outputChannels || y->length(1) % resource.pack ||
+            (mDenseRawOutputs && (outputs[1]->length(0) != x->length(0) ||
+                                  outputs[1]->length(1) != y->length(1)))) {
             return INPUT_DATA_ERROR;
         }
         mTokens = x->length(0);
@@ -692,7 +728,7 @@ ErrorCode CPUIndexedLinear::onResize(const std::vector<Tensor*>& inputs, const s
                                    ? routes
                                    : std::min<int64_t>(routes, UP_DIV((int64_t)routes, resource.ePack) +
                                                                    std::min<int64_t>(routes, resource.experts.size()));
-    mThreads = static_cast<CPUBackend*>(backend())->computeThreadNumber(mTokens);
+    mThreads = static_cast<CPUBackend*>(backend())->threadNumber();
     const int channelTile = mDenseGateUp ? 4096 / resource.bytes : 512;
     mChannelTile = ROUND_UP(channelTile, std::max(resource.pack, resource.hPack));
     mRouteParallel = mTokens == 1 && mThreads > 0 && !resource.branchGemm && mTopK % mThreads == 0;
@@ -821,6 +857,7 @@ ErrorCode CPUIndexedLinear::onExecute(const std::vector<Tensor*>& inputs, const 
     }
     const auto input = inputs[0]->host<uint8_t>();
     auto output = mRouteWeight ? mRouteTmp.host<uint8_t>() : outputs[0]->host<uint8_t>();
+    auto outputUp = mDenseRawOutputs ? outputs[1]->host<uint8_t>() : nullptr;
     const bool xC4 = TensorUtils::getDescribe(inputs[0])->dimensionFormat == MNN_DATA_FORMAT_NC4HW4;
     const bool sharedDecodeInput = mTokens == 1 && mInputMode == 0;
     const int inputTiles = sharedDecodeInput ? std::min<size_t>(1, mTiles.size()) : mTiles.size();
@@ -953,7 +990,8 @@ ErrorCode CPUIndexedLinear::onExecute(const std::vector<Tensor*>& inputs, const 
                                    &source, info, extent);
     };
     const int prepThreads = std::min(mThreads, inputTiles);
-    const bool denseTileParallel = mDenseGateUp && mTiles.size() >= mThreads && mTokens > 1;
+    // Mixed GEMM uses the channel queues below so only mainWorkers issue SME work.
+    const bool denseTileParallel = mDenseGateUp && !resource.branchGemm && mTiles.size() >= mThreads && mTokens > 1;
     if ((!mRouteParallel || sharedDecodeInput) && !denseTileParallel) {
         if (prepThreads <= 1) {
             for (int tileIndex = 0; tileIndex < inputTiles; ++tileIndex) {
@@ -1083,6 +1121,14 @@ ErrorCode CPUIndexedLinear::onExecute(const std::vector<Tensor*>& inputs, const 
                 } else {
                     unpackGateUpTile<uint32_t>(temporaryOutput, gatesBytes, upsBytes, halfChannels, tile.rows, pack);
                 }
+                if (mDenseRawOutputs) {
+                    for (int c = 0; c < halfChannels; c += pack) {
+                        const int64_t dstOffset = ((int64_t)(channel / 2 + c) / pack * mTokens + tile.firstRoute) * pack * bytes;
+                        ::memcpy(output + dstOffset, gatesBytes + c * tile.rows * bytes, tile.rows * pack * bytes);
+                        ::memcpy(outputUp + dstOffset, upsBytes + c * tile.rows * bytes, tile.rows * pack * bytes);
+                    }
+                    return;
+                }
                 resource.siluFunction(siluBytes, gatesBytes, halfTotal);
                 resource.mulFunction(upsBytes, siluBytes, upsBytes, halfTotal, -1);
                 for (int c = 0; c < halfChannels; c += pack) {
@@ -1148,15 +1194,9 @@ ErrorCode CPUIndexedLinear::onExecute(const std::vector<Tensor*>& inputs, const 
                 if (denseTileParallel || !sharedDecodeInput) {
                     prepareTile(tileIndex, mScratch.host<uint8_t>() + thread * mScratchBytes);
                 }
-                const int endChannel = denseTileParallel ? mainChannels : outputChannels;
-                for (int channel = 0; channel < endChannel; channel += mChannelTile) {
+                for (int channel = 0; channel < outputChannels; channel += mChannelTile) {
                     runTask(thread, tileIndex, channel,
-                            std::min(mChannelTile, endChannel - channel), false);
-                }
-                if (denseTileParallel) {
-                    for (int channel = mainChannels; channel < outputChannels; channel += mChannelTile) {
-                        runTask(thread, tileIndex, channel, std::min(mChannelTile, outputChannels - channel), true);
-                    }
+                            std::min(mChannelTile, outputChannels - channel), false);
                 }
             }
         }

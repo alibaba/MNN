@@ -11,10 +11,11 @@
 #import "MetalBackend.hpp"
 #import "MNNMetalContext.h"
 #include "MNN_generated.h"
+#include "MetalShaderSource.hpp"
 
 #if MNN_METAL_ENABLED
 namespace MNN {
-static const char* gArgMaxTemplate = R"metal(
+static inline MNN_METAL_SHADER(gArgMaxTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -125,11 +126,11 @@ kernel void main0(device destbuffer& uOutput [[buffer(0)]], const device sourceB
         uOutput.data[index] = maxIndex_1;
     }
 }
-)metal";
+)metal");
 
 // Two-pass multi-threadgroup simdgroup ArgMax/ArgMin for wide contiguous rows
 // (e.g. LLM vocab logits). Preserves exact first-index tie-breaking.
-static const char* gArgMaxFastTemplate = R"metal(
+static inline MNN_METAL_SHADER(gArgMaxFastTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;
@@ -291,7 +292,7 @@ kernel void argmax_stage2(device int* outIndex [[buffer(0)]],
         outIndex[row] = outIdx;
     }
 }
-)metal";
+)metal");
 
 class MetalArgMax : public MetalExecution {
 private:
@@ -348,13 +349,13 @@ private:
             MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
             opts.preprocessorMacros = dic;
             if (p1 == nil) {
-                p1 = mtbn->makeComputePipelineWithSourceOption(gArgMaxFastTemplate, "argmax_stage1", opts);
+                p1 = mtbn->makeComputePipelineWithSourceOption(gArgMaxFastTemplate(), "argmax_stage1", opts);
                 if (p1 != nil) {
                     rt->insertPipeline(k1, p1);
                 }
             }
             if (p2 == nil) {
-                p2 = mtbn->makeComputePipelineWithSourceOption(gArgMaxFastTemplate, "argmax_stage2", opts);
+                p2 = mtbn->makeComputePipelineWithSourceOption(gArgMaxFastTemplate(), "argmax_stage2", opts);
                 if (p2 != nil) {
                     rt->insertPipeline(k2, p2);
                 }
@@ -540,7 +541,7 @@ public:
                     @"ARGMIN": @"1"
                 };
             }
-            pipeline = mtbn->makeComputePipelineWithSourceOption(gArgMaxTemplate, "main0", compileOptions);
+            pipeline = mtbn->makeComputePipelineWithSourceOption(gArgMaxTemplate(), "main0", compileOptions);
             mtbn->runtime()->insertPipeline(keys, pipeline);
         }
         if (nil == pipeline) {

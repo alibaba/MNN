@@ -1,6 +1,9 @@
 #include <random>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
 #include <numeric>
 #include <unordered_map>
 #include <limits>
@@ -21,20 +24,107 @@
 namespace MNN {
 namespace Transformer {
 
+// Fast-math can fold floating-point classification to constants. Inspect IEEE 754
+// bits instead so NaNs cannot break the strict weak ordering required by sort.
+static constexpr uint32_t kPositiveInfinity = 0x7f800000U;
+
+static inline uint32_t floatBits(const float& value) {
+    static_assert(sizeof(float) == sizeof(uint32_t) && std::numeric_limits<float>::is_iec559,
+                  "Sampler requires IEEE 754 binary32");
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+static inline bool isNanBits(const float& value) {
+    return (floatBits(value) & 0x7fffffffU) > kPositiveInfinity;
+}
+
+static inline bool isFiniteBits(const float& value) {
+    return (floatBits(value) & 0x7fffffffU) < kPositiveInfinity;
+}
+
+template <typename Compare>
+static inline bool compareNaNLast(float a, float b) {
+    return !isNanBits(a) && (isNanBits(b) || Compare{}(a, b));
+}
+
 // SamplerState methods
 void SamplerState::ensureProbs(float temperature) {
-    if (!probs.empty()) return;
+    if (!probs.empty() || logits.empty()) {
+        return;
+    }
+    const size_t n = logits.size();
+    probs.assign(n, 0.0f);
+
+    bool hasFinite = false;
+    size_t posInfCount = 0;
+    float maxLogit = std::numeric_limits<float>::lowest();
+    size_t bestIdx = 0;
+    for (size_t i = 0; i < n; ++i) {
+        float v = logits[i];
+        if (!isFiniteBits(v)) {
+            if (floatBits(v) == kPositiveInfinity) {
+                if (posInfCount == 0) {
+                    bestIdx = i;
+                }
+                ++posInfCount;
+            }
+            continue;
+        }
+        if (!hasFinite || v > maxLogit) {
+            maxLogit = v;
+            if (posInfCount == 0) {
+                bestIdx = i;
+            }
+            hasFinite = true;
+        }
+    }
+
+    // Degenerate temperature (<= 0 or NaN): fall back to one-hot on best token
+    // to avoid 1/0 = +Inf producing 0 * Inf = NaN.
+    if (isNanBits(temperature) || !(temperature > 0.0f)) {
+        probs[bestIdx] = 1.0f;
+        return;
+    }
+    if (!isFiniteBits(temperature) || (!hasFinite && posInfCount == 0)) {
+        const float uniform = 1.0f / static_cast<float>(n);
+        probs.assign(n, uniform);
+        return;
+    }
+    if (posInfCount > 0) {
+        const float invCount = 1.0f / static_cast<float>(posInfCount);
+        for (size_t i = 0; i < n; ++i) {
+            if (floatBits(logits[i]) == kPositiveInfinity) {
+                probs[i] = invCount;
+            }
+        }
+        return;
+    }
+
     float invTemp = 1.0f / temperature;
-    // find max for numerical stability
-    float maxLogit = *std::max_element(logits.begin(), logits.end());
-    probs.resize(logits.size());
     float sum = 0.0f;
-    for (size_t i = 0; i < logits.size(); ++i) {
-        probs[i] = std::exp((logits[i] - maxLogit) * invTemp);
-        sum += probs[i];
+    for (size_t i = 0; i < n; ++i) {
+        float v = logits[i];
+        if (!isFiniteBits(v)) {
+            continue;
+        }
+        float p = std::exp((v - maxLogit) * invTemp);
+        if (!isFiniteBits(p) || p < 0.0f) {
+            p = 0.0f;
+        }
+        probs[i] = p;
+        sum += p;
+    }
+    if (!isFiniteBits(sum) || !(sum > 0.0f)) {
+        const float uniform = 1.0f / static_cast<float>(n);
+        probs.assign(n, uniform);
+        return;
     }
     float invSum = 1.0f / sum;
-    for (auto& p : probs) p *= invSum;
+    for (auto& p : probs) {
+        p *= invSum;
+    }
 }
 
 void SamplerState::invalidateProbs() {
@@ -678,13 +768,15 @@ void Sampler::stepPenalty(SamplerState& state) {
 void Sampler::stepTopK(SamplerState& state) {
     int K = mConfig.topK;
     int size = (int)state.logits.size();
-    if (K >= size) return;
+    if (K <= 0 || K >= size) {
+        return;
+    }
 
     // Use nth_element for O(n) average
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     std::nth_element(idx.begin(), idx.begin() + K, idx.end(),
-        [&](int a, int b) { return state.logits[a] > state.logits[b]; });
+        [&](int a, int b) { return compareNaNLast<std::greater<float>>(state.logits[a], state.logits[b]); });
 
     std::vector<int> newIndices(K);
     std::vector<float> newLogits(K);
@@ -702,12 +794,15 @@ void Sampler::stepTopP(SamplerState& state) {
     float p = mConfig.topP;
     state.ensureProbs(mConfig.temperature);
     int size = (int)state.probs.size();
+    if (size == 0) {
+        return;
+    }
 
     // sort by prob descending
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     std::sort(idx.begin(), idx.end(),
-        [&](int a, int b) { return state.probs[a] > state.probs[b]; });
+        [&](int a, int b) { return compareNaNLast<std::greater<float>>(state.probs[a], state.probs[b]); });
 
     std::vector<int> newIndices;
     std::vector<float> newLogits;
@@ -729,12 +824,15 @@ void Sampler::stepMinP(SamplerState& state) {
     float p = mConfig.minP;
     state.ensureProbs(mConfig.temperature);
     int size = (int)state.probs.size();
+    if (size == 0) {
+        return;
+    }
 
     // sort by prob descending
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     std::sort(idx.begin(), idx.end(),
-        [&](int a, int b) { return state.probs[a] > state.probs[b]; });
+        [&](int a, int b) { return compareNaNLast<std::greater<float>>(state.probs[a], state.probs[b]); });
 
     std::vector<int> newIndices;
     std::vector<float> newLogits;
@@ -764,7 +862,7 @@ void Sampler::stepTfs(SamplerState& state) {
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     std::sort(idx.begin(), idx.end(),
-        [&](int a, int b) { return state.probs[a] > state.probs[b]; });
+        [&](int a, int b) { return compareNaNLast<std::greater<float>>(state.probs[a], state.probs[b]); });
 
     // second derivatives
     std::vector<float> derivatives(size - 2);
@@ -805,8 +903,15 @@ void Sampler::stepTfs(SamplerState& state) {
 
 void Sampler::stepTypical(SamplerState& state) {
     float p = mConfig.typical;
+    // p >= 1 means no trimming.
+    if (p >= 1.0f) {
+        return;
+    }
     state.ensureProbs(mConfig.temperature);
     int size = (int)state.probs.size();
+    if (size <= 1) {
+        return;
+    }
 
     // entropy
     float entropy = 0.0f;
@@ -817,13 +922,20 @@ void Sampler::stepTypical(SamplerState& state) {
     }
 
     // distance from entropy for each token
+    std::vector<float> distances(size);
+    for (int i = 0; i < size; ++i) {
+        float prob = state.probs[i];
+        if (prob > 0.0f) {
+            distances[i] = std::fabs(entropy + std::log(prob));
+        } else {
+            distances[i] = std::numeric_limits<float>::max();
+        }
+    }
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     // sort by distance ascending (closest to entropy first)
     std::sort(idx.begin(), idx.end(), [&](int a, int b) {
-        float da = std::fabs(entropy + std::log(state.probs[a]));
-        float db = std::fabs(entropy + std::log(state.probs[b]));
-        return da < db;
+        return compareNaNLast<std::less<float>>(distances[a], distances[b]);
     });
 
     std::vector<int> newIndices;
@@ -884,12 +996,16 @@ void Sampler::stepBannedTokens(SamplerState& state) {
 }
 
 void Sampler::stepSelect(SamplerState& state) {
+    if (state.logits.empty()) {
+        state.selected_token = -1;
+        return;
+    }
     if (mConfig.select_type == "greedy") {
         // argmax
         int bestIdx = 0;
         float bestScore = state.logits[0];
         for (int i = 1; i < (int)state.logits.size(); ++i) {
-            if (state.logits[i] > bestScore) {
+            if (compareNaNLast<std::greater<float>>(state.logits[i], bestScore)) {
                 bestScore = state.logits[i];
                 bestIdx = i;
             }

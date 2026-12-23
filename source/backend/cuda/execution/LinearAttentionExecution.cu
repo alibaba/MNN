@@ -4,6 +4,9 @@
 #include "MNNCUDADefine.hpp"
 #include <cuda_fp16.h>
 #include <float.h>
+#include <cstdlib>
+#include <limits>
+#include "backend/cuda/core/runtime/CUDASharedWorkspace.hpp"
 
 namespace MNN {
 namespace CUDA {
@@ -72,6 +75,15 @@ __device__ __forceinline__ float linear_attn_gate_fold(float a, int h, const flo
 template <typename T>
 __device__ __forceinline__ float linear_attn_beta_fold(float b) {
     return (float)(T)(1.0f / (1.0f + expf(fminf(fmaxf(-b, -87.0f), 87.0f))));
+}
+
+#include "GatedDeltaChunk.cuh"
+#include "GatedDeltaWarp.cuh"
+
+// Chunked GDN prefill is the default for the shapes it covers; MNN_CUDA_GDN_CHUNK=0 falls back.
+static bool gdnChunkEnabled() {
+    static const bool on = []() { const char* e = getenv("MNN_CUDA_GDN_CHUNK"); return !(e && e[0] == '0'); }();
+    return on;
 }
 
 // ============================================================================
@@ -233,17 +245,12 @@ __global__ void gated_delta_rule_decode_kernel(
     extern __shared__ float shared[];
     float* q_s = shared;
     float* k_s = q_s + d_k;
-    float* v_s = k_s + d_k;
-    float* vpred_s = v_s + d_v;
-    float* delta_s = vpred_s + d_v;
 
     const float* convBase = convOut + b * D;
     for (int i = threadIdx.x; i < d_k; i += blockDim.x) {
         q_s[i] = convBase[k_head * d_k + i];
         k_s[i] = convBase[key_dim + k_head * d_k + i];
     }
-    for (int i = threadIdx.x; i < d_v; i += blockDim.x)
-        v_s[i] = convBase[2 * key_dim + h * d_v + i];
     __syncthreads();
 
     if (useL2Norm) {
@@ -284,49 +291,22 @@ __global__ void gated_delta_rule_decode_kernel(
     float decay = expf(gRaw);
     float beta_t = bRaw;
     float* state = recurrentState + (b * H_v + h) * d_k * d_v;
-    int stateSize = d_k * d_v;
-    int stateSize4 = stateSize / 4;
-    int dv4 = d_v / 4;
-    float4* state4 = reinterpret_cast<float4*>(state);
-
-    for (int i = threadIdx.x; i < stateSize4; i += blockDim.x) {
-        float4 s = state4[i];
-        s.x *= decay; s.y *= decay; s.z *= decay; s.w *= decay;
-        state4[i] = s;
-    }
-    for (int i = stateSize4 * 4 + threadIdx.x; i < stateSize; i += blockDim.x)
-        state[i] *= decay;
-    __syncthreads();
-
+    // Each lane owns a column, including its update and readback. Adjacent lanes
+    // access adjacent values even when the row stride is not float4-aligned.
     for (int j = threadIdx.x; j < d_v; j += blockDim.x) {
-        float sum = 0.0f;
-        for (int i = 0; i < d_k; i++) sum += state[i * d_v + j] * k_s[i];
-        vpred_s[j] = sum;
-    }
-    __syncthreads();
-
-    for (int j = threadIdx.x; j < d_v; j += blockDim.x)
-        delta_s[j] = beta_t * (v_s[j] - vpred_s[j]);
-    __syncthreads();
-
-    for (int i = threadIdx.x; i < d_k; i += blockDim.x) {
-        float k_val = k_s[i];
-        float4* delta4 = reinterpret_cast<float4*>(delta_s);
-        float4* row4 = reinterpret_cast<float4*>(state + i * d_v);
-        for (int j4 = 0; j4 < dv4; j4++) {
-            float4 d4 = delta4[j4], s4 = row4[j4];
-            s4.x += k_val * d4.x; s4.y += k_val * d4.y;
-            s4.z += k_val * d4.z; s4.w += k_val * d4.w;
-            row4[j4] = s4;
+        float prediction = 0.0f;
+        for (int i = 0; i < d_k; ++i) {
+            float& value = state[i * d_v + j];
+            value *= decay;
+            prediction += value * k_s[i];
         }
-        for (int j = dv4 * 4; j < d_v; j++)
-            state[i * d_v + j] += k_val * delta_s[j];
-    }
-    __syncthreads();
-
-    for (int j = threadIdx.x; j < d_v; j += blockDim.x) {
+        const float delta = beta_t * (convBase[2 * key_dim + h * d_v + j] - prediction);
         float sum = 0.0f;
-        for (int i = 0; i < d_k; i++) sum += state[i * d_v + j] * q_s[i];
+        for (int i = 0; i < d_k; ++i) {
+            float& value = state[i * d_v + j];
+            value += k_s[i] * delta;
+            sum += value * q_s[i];
+        }
         write_token_channel(output, b * H_v + h, j, d_v, outputC4, sum);
     }
 }
@@ -342,6 +322,8 @@ __global__ void gated_delta_rule_decode_kernel(
 // Requires: d_k <= 128 (so d_k/2 <= 64 register floats per thread).
 // ============================================================================
 #define MAX_HALF_DK 64
+// Two threads per value column share the even and odd rows in the 256-thread prefill CTA.
+constexpr int kDeltaValueTile = 128;
 
 template<typename T>
 __global__ __launch_bounds__(256, 1)
@@ -364,9 +346,11 @@ void gated_delta_rule_prefill_kernel(
     int h = idx % H_v;
     int k_head = h / gqa_factor;
 
-    const bool stateThread = threadIdx.x < 2 * d_v;
-    int myJ = stateThread ? threadIdx.x % d_v : 0;    // my column in state matrix
-    int myPart = stateThread ? threadIdx.x / d_v : 0; // 0 = even rows, 1 = odd rows
+    const int firstCol = blockIdx.y * kDeltaValueTile;
+    const int cols = min(d_v - firstCol, kDeltaValueTile);
+    const bool stateThread = threadIdx.x < 2 * cols;
+    int myJ = stateThread ? threadIdx.x % cols : 0;    // my column in state matrix
+    int myPart = stateThread ? threadIdx.x / cols : 0; // 0 = even rows, 1 = odd rows
 
     // Shared memory: partial[blockDim] + q[dk] + k[dk] + v[dv] + delta[dv]
     extern __shared__ float smem[];
@@ -374,7 +358,7 @@ void gated_delta_rule_prefill_kernel(
     float* q_s = partial_buf + blockDim.x;
     float* k_s = q_s + d_k;
     float* v_s = k_s + d_k;
-    float* delta_s = v_s + d_v;
+    float* delta_s = v_s + cols;
 
     // Load state into registers: thread holds state[myPart+0*2..myPart+63*2][myJ]
     float* globalState = recurrentState + (b * H_v + h) * d_k * d_v;
@@ -382,7 +366,7 @@ void gated_delta_rule_prefill_kernel(
     #pragma unroll
     for (int e = 0; e < MAX_HALF_DK; e++) {
         int myI = myPart + e * 2;
-        S[e] = (stateThread && myI < d_k) ? globalState[myI * d_v + myJ] : 0.0f;
+        S[e] = (stateThread && myI < d_k) ? globalState[myI * d_v + firstCol + myJ] : 0.0f;
     }
 
     const float* convBase = convOutTransposed + b * L * D;
@@ -394,8 +378,8 @@ void gated_delta_rule_prefill_kernel(
             q_s[i] = convT[k_head * d_k + i];
             k_s[i] = convT[key_dim + k_head * d_k + i];
         }
-        for (int i = threadIdx.x; i < d_v; i += blockDim.x)
-            v_s[i] = convT[2 * key_dim + h * d_v + i];
+        for (int i = threadIdx.x; i < cols; i += blockDim.x)
+            v_s[i] = convT[2 * key_dim + h * d_v + firstCol + i];
         __syncthreads();
 
         // L2 normalization
@@ -461,9 +445,9 @@ void gated_delta_rule_prefill_kernel(
 
         // Combine + delta
         float vpred;
-        if (threadIdx.x < d_v)
-            vpred = partial_buf[threadIdx.x] + partial_buf[threadIdx.x + d_v];
-        if (threadIdx.x < d_v)
+        if (threadIdx.x < cols)
+            vpred = partial_buf[threadIdx.x] + partial_buf[threadIdx.x + cols];
+        if (threadIdx.x < cols)
             delta_s[threadIdx.x] = beta_t * (v_s[threadIdx.x] - vpred);
         __syncthreads();
 
@@ -490,10 +474,10 @@ void gated_delta_rule_prefill_kernel(
         partial_buf[threadIdx.x] = partial_query;
         __syncthreads();
 
-        if (threadIdx.x < d_v) {
-            float result = partial_buf[threadIdx.x] + partial_buf[threadIdx.x + d_v];
+        if (threadIdx.x < cols) {
+            float result = partial_buf[threadIdx.x] + partial_buf[threadIdx.x + cols];
             const int outputToken = (b * L + t) * H_v + h;
-            write_token_channel(output, outputToken, threadIdx.x, d_v, outputC4, result);
+            write_token_channel(output, outputToken, firstCol + threadIdx.x, d_v, outputC4, result);
         }
         __syncthreads();
     }
@@ -503,7 +487,7 @@ void gated_delta_rule_prefill_kernel(
     for (int e = 0; e < MAX_HALF_DK; e++) {
         int myI = myPart + e * 2;
         if (stateThread && myI < d_k)
-            globalState[myI * d_v + myJ] = S[e];
+            globalState[myI * d_v + firstCol + myJ] = S[e];
     }
 }
 
@@ -549,6 +533,8 @@ ErrorCode CUDALinearAttention::onResize(const std::vector<Tensor*>& inputs, cons
     const int weightIndex = linearAttentionWeightIndex(mAttentionType == "short_conv", inputs.size());
     if (weightIndex < 0 || outputs.empty())
         return INVALID_VALUE;
+    mUseSharedWorkspace = false;
+    mConvWorkspaceBytes = 0;
     auto qkv = inputs[0];
     auto convWeight = inputs[weightIndex];
 
@@ -565,7 +551,7 @@ ErrorCode CUDALinearAttention::onResize(const std::vector<Tensor*>& inputs, cons
     const int convChannels = shortConv ? convDim / 3 : convDim;
 
     if ((!shortConv && !gatedDelta) || batch <= 0 || convDim <= 0 || seqLen <= 0 || K_conv <= 0 || H <= 0 || dk <= 0 ||
-        dv <= 0 || (gatedDelta && (dk > 128 || dv > 128)) ||
+        dv <= 0 || (gatedDelta && dk > 2 * MAX_HALF_DK) ||
         (shortConv && (mNumKHeads != 1 || mNumVHeads != 1 || convDim % 3 != 0 || convDim / 3 != dv))) {
         MNN_ERROR("CUDA LinearAttention: invalid type, shape, or head configuration.\n");
         return INVALID_VALUE;
@@ -621,13 +607,43 @@ ErrorCode CUDALinearAttention::onResize(const std::vector<Tensor*>& inputs, cons
         }
     }
 
-    int convOutSize = batch * convChannels * seqLen;
+    mChunkWorkspace.reset();
+    if (gdnChunkEnabled() && gatedDelta && gdnchunk::eligible(batch, seqLen, dk, dv, mCudaBackend->getCUDARuntime()->compute_capability())) {
+        const int nt = (seqLen + gdnchunk::BT - 1) / gdnchunk::BT;
+        const size_t bytes = gdnchunk::workspaceBytes(mNumKHeads, H, nt, seqLen);
+        mChunkWorkspace.reset(Tensor::createDevice<int32_t>({int(bytes / sizeof(int32_t))}));
+        if (backend()->onAcquireBuffer(mChunkWorkspace.get(), Backend::DYNAMIC)) {
+            backend()->onReleaseBuffer(mChunkWorkspace.get(), Backend::DYNAMIC);
+        } else {
+            mChunkWorkspace.reset();
+        }
+    }
+
+    const char* lowMemoryEnv = std::getenv("MNN_CUDA_LOW_MEMORY_GEMM");
+    const bool lowMemory = lowMemoryEnv ? lowMemoryEnv[0] == '1' :
+        static_cast<CUDABackend*>(backend())->getMemoryMode() == BackendConfig::Memory_Low;
+    if (lowMemory && gatedDelta && seqLen > 1 &&
+        (dk == 64 || dk == 128) && dv % 32 == 0) {
+        const size_t channels = size_t(convDim) + 2 * size_t(H);
+        const size_t maxElements = (std::numeric_limits<size_t>::max() / 2 - 255) / sizeof(float);
+        if (size_t(batch) > maxElements / size_t(seqLen) / channels) {
+            return OUT_OF_MEMORY;
+        }
+        const size_t bytes = size_t(batch) * size_t(seqLen) * channels * sizeof(float);
+        mConvWorkspaceBytes = (bytes + 255) & ~size_t(255);
+        mConvOut.reset();
+        mConvOutTransposed.reset();
+        mUseSharedWorkspace = true;
+        return NO_ERROR;
+    }
+
+    int convOutSize = batch * seqLen * (convChannels + (gatedDelta ? 2 * H : 0));
     mConvOut.reset(Tensor::createDevice<int32_t>({convOutSize}));
     bool success = backend()->onAcquireBuffer(mConvOut.get(), Backend::DYNAMIC);
     if (!success) { MNN_ERROR("LinearAttention: convOut DYNAMIC alloc failed\n"); return OUT_OF_MEMORY; }
 
     if (gatedDelta && seqLen > 1) {
-        mConvOutTransposed.reset(Tensor::createDevice<int32_t>({batch * convDim * seqLen}));
+        mConvOutTransposed.reset(Tensor::createDevice<int32_t>({batch * seqLen * (convDim + 2 * H)}));
         success = backend()->onAcquireBuffer(mConvOutTransposed.get(), Backend::DYNAMIC);
         if (!success) return OUT_OF_MEMORY;
         backend()->onReleaseBuffer(mConvOutTransposed.get(), Backend::DYNAMIC);
@@ -686,6 +702,17 @@ ErrorCode CUDALinearAttention::onExecute(const std::vector<Tensor*>& inputs, con
     float qScale = 1.0f / sqrtf((float)dk);
 
     cudaStream_t stream = 0;
+    CUDASharedWorkspace::Lease scratch(mUseSharedWorkspace ? mCudaBackend->sharedWorkspace() : nullptr,
+                                       2 * mConvWorkspaceBytes, stream);
+    if (scratch.status() != cudaSuccess) {
+        MNN_ERROR("CUDA LinearAttention shared workspace failed: %s\n", cudaGetErrorString(scratch.status()));
+        return scratch.status() == cudaErrorMemoryAllocation ? OUT_OF_MEMORY : INVALID_VALUE;
+    }
+    float* convBuffer =
+        mUseSharedWorkspace ? static_cast<float*>(scratch.data()) : getDevPtr<float>(mConvOut.get());
+    float* transposedBuffer = mUseSharedWorkspace
+        ? reinterpret_cast<float*>(static_cast<uint8_t*>(scratch.data()) + mConvWorkspaceBytes)
+        : getDevPtr<float>(mConvOutTransposed.get());
     bool useFp16 = (mPrecision == 2);
     const bool inputC4 = isC4Tensor(qkvTensor);
     const bool gateC4 = !shortConv && isC4Tensor(gateTensor);
@@ -698,7 +725,7 @@ ErrorCode CUDALinearAttention::onExecute(const std::vector<Tensor*>& inputs, con
         const int sharedBytes = (convStateSize + L) * sizeof(float);
         float* convStatePtr =
             mStateCache->mConvState.get() != nullptr ? getDevPtr<float>(mStateCache->mConvState.get()) : nullptr;
-        float* convOutPtr = getDevPtr<float>(mConvOut.get());
+        float* convOutPtr = convBuffer;
         if (useFp16) {
             short_conv_kernel<half><<<B * shortHeads, blockSize, sharedBytes, stream>>>(
                 getDevPtr<half>(qkvTensor), getDevPtr<half>(convWTensor), convStatePtr, convOutPtr, B, D, L, shortHeads,
@@ -733,9 +760,20 @@ ErrorCode CUDALinearAttention::onExecute(const std::vector<Tensor*>& inputs, con
 
         float* convStatePtr = (mStateCache->mConvState.get() != nullptr) ?
                                getDevPtr<float>(mStateCache->mConvState.get()) : nullptr;
-        float* convOutPtr = getDevPtr<float>(mConvOut.get());
+        float* convOutPtr = convBuffer;
 
-        if (useFp16) {
+        if (L == 1 && (dk == 64 || dk == 128) && dv % 32 == 0) {
+            const int blocks = UP_DIV(B * D, 128);
+            if (useFp16) {
+                gated_delta_conv_decode<half><<<blocks, 128, 0, stream>>>(
+                    getDevPtr<half>(qkvTensor), getDevPtr<half>(convWTensor), convStatePtr, convOutPtr,
+                    B, D, K_conv, inputC4);
+            } else {
+                gated_delta_conv_decode<float><<<blocks, 128, 0, stream>>>(
+                    getDevPtr<float>(qkvTensor), getDevPtr<float>(convWTensor), convStatePtr, convOutPtr,
+                    B, D, K_conv, inputC4);
+            }
+        } else if (useFp16) {
             conv1d_silu_kernel<half><<<totalChannels, blockSize, smemSize, stream>>>(
                 getDevPtr<half>(qkvTensor), getDevPtr<half>(convWTensor), convStatePtr, convOutPtr, B, D, L, K_conv,
                 convStateSize, inputC4);
@@ -750,13 +788,49 @@ ErrorCode CUDALinearAttention::onExecute(const std::vector<Tensor*>& inputs, con
     // Steps 2-5: Gated Delta Rule
     {
         int totalHeads = B * H_v;
-        float* convOutPtr = getDevPtr<float>(mConvOut.get());
+        float* convOutPtr = convBuffer;
         float* rnnStatePtr = getDevPtr<float>(mStateCache->mRecurrentState.get());
+
+        if ((dk == 64 || dk == 128) && dv % 32 == 0) {
+            float* prepared = convOutPtr;
+            if (L > 1) {
+                prepared = transposedBuffer;
+                dim3 block(TILE_DIM, BLOCK_ROWS);
+                dim3 grid(UP_DIV(D, TILE_DIM), UP_DIV(L, TILE_DIM), B);
+                transpose_BDL_to_BLD<<<grid, block, 0, stream>>>(convOutPtr, prepared, B, D, L);
+            }
+            const float* fold = mGateFold ? getDevPtr<float>(mGateFoldConst.get()) : nullptr;
+            if (useFp16 && dk == 128) {
+                launch_gated_delta_warp<half, 128>(
+                    prepared, getDevPtr<half>(gateTensor), getDevPtr<half>(betaTensor), rnnStatePtr,
+                    getDevPtr<half>(outTensor), B, L, H_k, H_v, dv, D, mUseQKL2Norm, qScale,
+                    gateC4, betaC4, outputC4, fold, stream, mCudaBackend->getCUDARuntime()->compute_capability(),
+                    mChunkWorkspace.get() ? getDevPtr<void>(mChunkWorkspace.get()) : nullptr);
+            } else if (useFp16) {
+                launch_gated_delta_warp<half, 64>(
+                    prepared, getDevPtr<half>(gateTensor), getDevPtr<half>(betaTensor), rnnStatePtr,
+                    getDevPtr<half>(outTensor), B, L, H_k, H_v, dv, D, mUseQKL2Norm, qScale,
+                    gateC4, betaC4, outputC4, fold, stream);
+            } else if (dk == 128) {
+                launch_gated_delta_warp<float, 128>(
+                    prepared, getDevPtr<float>(gateTensor), getDevPtr<float>(betaTensor), rnnStatePtr,
+                    getDevPtr<float>(outTensor), B, L, H_k, H_v, dv, D, mUseQKL2Norm, qScale,
+                    gateC4, betaC4, outputC4, fold, stream, mCudaBackend->getCUDARuntime()->compute_capability(),
+                    mChunkWorkspace.get() ? getDevPtr<void>(mChunkWorkspace.get()) : nullptr);
+            } else {
+                launch_gated_delta_warp<float, 64>(
+                    prepared, getDevPtr<float>(gateTensor), getDevPtr<float>(betaTensor), rnnStatePtr,
+                    getDevPtr<float>(outTensor), B, L, H_k, H_v, dv, D, mUseQKL2Norm, qScale,
+                    gateC4, betaC4, outputC4, fold, stream);
+            }
+            checkKernelErrors;
+            const auto workspaceStatus = scratch.finish();
+            return workspaceStatus == cudaSuccess ? NO_ERROR : INVALID_VALUE;
+        }
 
         if (L == 1) {
             // Decode: state in global memory
-            int smemSize = (2 * dk + 3 * dv) * sizeof(float);
-            if (mUseQKL2Norm) smemSize += (32 + 32 + 2) * sizeof(float);
+            const int smemSize = 2 * dk * sizeof(float);
             int blockSize = (max(dk, dv) <= 64) ? 64 : 128;
 
             if (useFp16) {
@@ -776,7 +850,7 @@ ErrorCode CUDALinearAttention::onExecute(const std::vector<Tensor*>& inputs, con
             }
         } else {
             // Prefill: transpose + register-tiled kernel
-            float* convOutTransPtr = getDevPtr<float>(mConvOutTransposed.get());
+            float* convOutTransPtr = transposedBuffer;
             {
                 dim3 block(TILE_DIM, BLOCK_ROWS);
                 dim3 grid((D + TILE_DIM - 1) / TILE_DIM, (L + TILE_DIM - 1) / TILE_DIM, B);
@@ -784,19 +858,20 @@ ErrorCode CUDALinearAttention::onExecute(const std::vector<Tensor*>& inputs, con
             }
 
             // smem: partial[blockSize] + q[dk] + k[dk] + v[dv] + delta[dv]
-            int blockSize = UP_DIV(2 * dv, 32) * 32;
-            int smemSize = (blockSize + 2 * dk + 2 * dv) * sizeof(float);
-            if (mUseQKL2Norm) smemSize += (8 + 8 + 2) * sizeof(float);
+            const int cols = std::min(dv, kDeltaValueTile);
+            const int blockSize = UP_DIV(2 * cols, 32) * 32;
+            const int smemSize = (blockSize + 2 * dk + 2 * cols) * sizeof(float);
+            const dim3 grid(totalHeads, UP_DIV(dv, kDeltaValueTile));
 
             if (useFp16) {
-                gated_delta_rule_prefill_kernel<half><<<totalHeads, blockSize, smemSize, stream>>>(
+                gated_delta_rule_prefill_kernel<half><<<grid, blockSize, smemSize, stream>>>(
                     convOutTransPtr, getDevPtr<half>(gateTensor), getDevPtr<half>(betaTensor),
                     rnnStatePtr, getDevPtr<half>(outTensor),
                     B, L, H_k, H_v, dk, dv, key_dim, val_dim, D,
                     gqa_factor, mUseQKL2Norm, qScale, gateC4, betaC4, outputC4,
                     mGateFold ? getDevPtr<float>(mGateFoldConst.get()) : nullptr);
             } else {
-                gated_delta_rule_prefill_kernel<float><<<totalHeads, blockSize, smemSize, stream>>>(
+                gated_delta_rule_prefill_kernel<float><<<grid, blockSize, smemSize, stream>>>(
                     convOutTransPtr, getDevPtr<float>(gateTensor), getDevPtr<float>(betaTensor),
                     rnnStatePtr, getDevPtr<float>(outTensor),
                     B, L, H_k, H_v, dk, dv, key_dim, val_dim, D,

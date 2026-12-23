@@ -33,6 +33,7 @@ private:
     struct TopKV2Params {
         int mLengthRow;
         int mNumRow;
+        bool mUseWarpTopK = false;
         int mDescendFlag = 1;
         void * mBufferIndices;
         void * mBufferValues;

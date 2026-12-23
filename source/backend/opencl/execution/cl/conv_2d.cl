@@ -47,16 +47,14 @@ __kernel
 __attribute__((work_group_size_hint(16, 16, 1)))
 #endif
 void conv_2d_1x1_mali(GLOBAL_SIZE_2_DIMS __private const int out_w_blocks, __read_only image2d_t input,
-                          #ifdef BUFFER_INP_FP32
-                          __global const float *kernel_ptr,
-                          __global const float *bias_ptr,
-                          #else
                           __global const FLOAT *kernel_ptr,
-                          __global const FLOAT *bias_ptr,
-                          #endif
+                          __read_only image2d_t bias,
                           __write_only image2d_t output,
                           __private const int in_c_block, __private const int out_h,
                           __private const int out_w
+                          #ifdef HAS_PAD
+                          ,__private const int4 pad_info
+                          #endif
                           #ifdef PRELU
                           ,__read_only image2d_t slope
                           #endif
@@ -72,11 +70,31 @@ void conv_2d_1x1_mali(GLOBAL_SIZE_2_DIMS __private const int out_w_blocks, __rea
 
     const int out_w4_idx = mul24(out_w_idx, 4);
 
-    #ifdef BUFFER_INP_FP32
-    FLOAT4 out0 = CONVERT_FLOAT4(vload4(out_c_idx, (__global float *)bias_ptr));
-    #else
-    FLOAT4 out0 = vload4(out_c_idx, (__global FLOAT *)bias_ptr);
-    #endif
+#ifdef HAS_PAD
+    const int in_w = pad_info.w;
+    const int oh = out_b_h_idx % out_h;
+    const int b_idx = out_b_h_idx / out_h;
+    const int ih = oh - pad_info.x;
+    const bool pad_h_ok = (ih >= 0 && ih < pad_info.z);
+    const int input_row = pad_h_ok ? mad24(b_idx, pad_info.z, ih) : 0;
+    int intput_width_idx0 = out_w4_idx + 0 - pad_info.y;
+    int intput_width_idx1 = out_w4_idx + 1 - pad_info.y;
+    int intput_width_idx2 = out_w4_idx + 2 - pad_info.y;
+    int intput_width_idx3 = out_w4_idx + 3 - pad_info.y;
+    const bool pad_w_ok0 = (intput_width_idx0 >= 0 && intput_width_idx0 < in_w);
+    const bool pad_w_ok1 = (intput_width_idx1 >= 0 && intput_width_idx1 < in_w);
+    const bool pad_w_ok2 = (intput_width_idx2 >= 0 && intput_width_idx2 < in_w);
+    const bool pad_w_ok3 = (intput_width_idx3 >= 0 && intput_width_idx3 < in_w);
+#else
+    const int in_w = out_w;
+    const int input_row = out_b_h_idx;
+    const int intput_width_idx0 = out_w4_idx;
+    const int intput_width_idx1 = out_w4_idx + 1;
+    const int intput_width_idx2 = out_w4_idx + 2;
+    const int intput_width_idx3 = out_w4_idx + 3;
+#endif
+
+    FLOAT4 out0 = RI_F(bias, SAMPLER, (int2)(out_c_idx, 0));
     FLOAT4 out1 = out0;
     FLOAT4 out2 = out0;
     FLOAT4 out3 = out0;
@@ -91,33 +109,27 @@ void conv_2d_1x1_mali(GLOBAL_SIZE_2_DIMS __private const int out_w_blocks, __rea
     FLOAT4 in2;
     FLOAT4 in3; 
 
-    FLOAT16 weight16;
-
-    const int intput_width_idx0 = out_w4_idx;
-    const int intput_width_idx1 = out_w4_idx + 1;
-    const int intput_width_idx2 = out_w4_idx + 2;
-    const int intput_width_idx3 = out_w4_idx + 3;
 
     for (int in_channel_block_idx = 0; in_channel_block_idx < in_c_block; ++in_channel_block_idx) {
-        int input_width_base  = mul24(in_channel_block_idx, out_w);
+        int input_width_base  = mul24(in_channel_block_idx, in_w);
 
         int offset = mad24(out_c_idx, in_c_block, in_channel_block_idx)*4;
-        in0 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx0, out_b_h_idx));
-        in1 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx1, out_b_h_idx));
-        in2 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx2, out_b_h_idx));
-        in3 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx3, out_b_h_idx));
+#ifdef HAS_PAD
+        in0 = (pad_h_ok && pad_w_ok0) ? RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx0, input_row)) : (FLOAT4)0;
+        in1 = (pad_h_ok && pad_w_ok1) ? RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx1, input_row)) : (FLOAT4)0;
+        in2 = (pad_h_ok && pad_w_ok2) ? RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx2, input_row)) : (FLOAT4)0;
+        in3 = (pad_h_ok && pad_w_ok3) ? RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx3, input_row)) : (FLOAT4)0;
+#else
+        in0 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx0, input_row));
+        in1 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx1, input_row));
+        in2 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx2, input_row));
+        in3 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx3, input_row));
+#endif
 
-        #ifdef BUFFER_INP_FP32
-        weights0 = CONVERT_FLOAT4(vload4(offset, (__global float *)kernel_ptr));
-        weights1 = CONVERT_FLOAT4(vload4(offset + 1, (__global float *)kernel_ptr));
-        weights2 = CONVERT_FLOAT4(vload4(offset + 2, (__global float *)kernel_ptr));
-        weights3 = CONVERT_FLOAT4(vload4(offset + 3, (__global float *)kernel_ptr));
-        #else
         weights0 = vload4(offset, (__global FLOAT *)kernel_ptr);
         weights1 = vload4(offset + 1, (__global FLOAT *)kernel_ptr);
         weights2 = vload4(offset + 2, (__global FLOAT *)kernel_ptr);
         weights3 = vload4(offset + 3, (__global FLOAT *)kernel_ptr);
-        #endif
         
         out0.x += dot(weights0, in0);
         out0.y += dot(weights1, in0);
@@ -203,6 +215,9 @@ void conv_2d_1x1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
                           __private const int2 stride_shape,
                           __private const int output_width_4,
                           __private const int out_channel_blocks
+                          #ifdef HAS_PAD
+                          ,__private const int2 pad_shape
+                          #endif
                           #ifdef PRELU
                           ,__read_only image2d_t slope
                           #endif
@@ -215,8 +230,6 @@ void conv_2d_1x1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
     const int output_channel_block_idx = output_channel_width_idx / output_width_4;
     const int output_width_block_idx   = output_channel_width_idx % output_width_4;
 
-    int weight_ic_offset = output_channel_block_idx * 16;
-    int weight_oc_offset = out_channel_blocks * 16;
 
     FLOAT4 out0 = RI_F(bias, SAMPLER, (int2)(output_channel_block_idx, 0));
     FLOAT4 out1 = out0;
@@ -234,14 +247,34 @@ void conv_2d_1x1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
     int intput_width_idx2 = intput_width_idx1 + stride_shape.y;
     int intput_width_idx3 = intput_width_idx2 + stride_shape.y;
 
-    intput_width_idx0 = select(intput_width_idx0, INT_MIN, intput_width_idx0 >= input_shape.y);
-    intput_width_idx1 = select(intput_width_idx1, INT_MIN, intput_width_idx1 >= input_shape.y);
-    intput_width_idx2 = select(intput_width_idx2, INT_MIN, intput_width_idx2 >= input_shape.y);
-    intput_width_idx3 = select(intput_width_idx3, INT_MIN, intput_width_idx3 >= input_shape.y);
+#ifndef HAS_PAD
+    intput_width_idx0 = select(intput_width_idx0, -1, intput_width_idx0 >= input_shape.y);
+    intput_width_idx1 = select(intput_width_idx1, -1, intput_width_idx1 >= input_shape.y);
+    intput_width_idx2 = select(intput_width_idx2, -1, intput_width_idx2 >= input_shape.y);
+    intput_width_idx3 = select(intput_width_idx3, -1, intput_width_idx3 >= input_shape.y);
+#endif
+#endif
+
+#ifdef HAS_PAD
+    intput_width_idx0 -= pad_shape.y;
+    intput_width_idx1 -= pad_shape.y;
+    intput_width_idx2 -= pad_shape.y;
+    intput_width_idx3 -= pad_shape.y;
+    // Skip the sample when out of range; Adreno 840 returns wrong data for far-out coords in real kernels.
+    const bool pad_w_ok0 = (intput_width_idx0 >= 0 && intput_width_idx0 < input_shape.y);
+    const bool pad_w_ok1 = (intput_width_idx1 >= 0 && intput_width_idx1 < input_shape.y);
+    const bool pad_w_ok2 = (intput_width_idx2 >= 0 && intput_width_idx2 < input_shape.y);
+    const bool pad_w_ok3 = (intput_width_idx3 >= 0 && intput_width_idx3 < input_shape.y);
 #endif
 
     int batch_index            = output_batch_height_idx / output_shape.x;
+#ifdef HAS_PAD
+    const int pad_in_h = mul24((output_batch_height_idx % output_shape.x), stride_shape.x) - pad_shape.x;
+    const bool pad_h_ok = (pad_in_h >= 0 && pad_in_h < input_shape.x);
+    int input_height_block_idx = pad_h_ok ? mad24(batch_index, input_shape.x, pad_in_h) : 0;
+#else
     int input_height_block_idx = mul24((output_batch_height_idx % output_shape.x), stride_shape.x) + batch_index * input_shape.x;
+#endif
 
     FLOAT4 in0;
     FLOAT4 in1;
@@ -267,10 +300,17 @@ void conv_2d_1x1(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
         weights2 = RI_F(weights, SAMPLER, (int2)(weights_width_base + 2, output_channel_block_idx));
         weights3 = RI_F(weights, SAMPLER, (int2)(weights_width_base + 3, output_channel_block_idx));
 #endif
+#ifdef HAS_PAD
+        in0 = (pad_h_ok && pad_w_ok0) ? RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx0, input_height_block_idx)) : (FLOAT4)0;
+        in1 = (pad_h_ok && pad_w_ok1) ? RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx1, input_height_block_idx)) : (FLOAT4)0;
+        in2 = (pad_h_ok && pad_w_ok2) ? RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx2, input_height_block_idx)) : (FLOAT4)0;
+        in3 = (pad_h_ok && pad_w_ok3) ? RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx3, input_height_block_idx)) : (FLOAT4)0;
+#else
         in0 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx0, input_height_block_idx));
         in1 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx1, input_height_block_idx));
         in2 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx2, input_height_block_idx));
         in3 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx3, input_height_block_idx));
+#endif
 
         CALCULATE_OUTPUT(0);
         CALCULATE_OUTPUT(1);
@@ -339,6 +379,9 @@ void conv_2d_1x1_c8h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
                           __private const int2 stride_shape,
                           __private const int output_width_4,
                           __private const int out_channel_blocks
+                          #ifdef HAS_PAD
+                          ,__private const int2 pad_shape
+                          #endif
                           #ifdef PRELU
                           ,__read_only image2d_t slope
                           #endif
@@ -352,8 +395,6 @@ void conv_2d_1x1_c8h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
     const int output_width_block_idx   = output_channel_width_idx % output_width_4;
     const int output_channel_idx = output_channel_block_idx << 1;
 
-    int weight_ic_offset = output_channel_block_idx * 32;
-    int weight_oc_offset = out_channel_blocks * 16;
     FLOAT4 out0 = RI_F(bias, SAMPLER, (int2)(output_channel_idx, 0));
     FLOAT4 out1 = out0;
     FLOAT4 out2 = out0;
@@ -375,14 +416,33 @@ void conv_2d_1x1_c8h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
     int intput_width_idx2 = intput_width_idx1 + stride_shape.y;
     int intput_width_idx3 = intput_width_idx2 + stride_shape.y;
 
-    intput_width_idx0 = select(intput_width_idx0, INT_MIN, intput_width_idx0 >= input_shape.y);
-    intput_width_idx1 = select(intput_width_idx1, INT_MIN, intput_width_idx1 >= input_shape.y);
-    intput_width_idx2 = select(intput_width_idx2, INT_MIN, intput_width_idx2 >= input_shape.y);
-    intput_width_idx3 = select(intput_width_idx3, INT_MIN, intput_width_idx3 >= input_shape.y);
+#ifndef HAS_PAD
+    intput_width_idx0 = select(intput_width_idx0, -1, intput_width_idx0 >= input_shape.y);
+    intput_width_idx1 = select(intput_width_idx1, -1, intput_width_idx1 >= input_shape.y);
+    intput_width_idx2 = select(intput_width_idx2, -1, intput_width_idx2 >= input_shape.y);
+    intput_width_idx3 = select(intput_width_idx3, -1, intput_width_idx3 >= input_shape.y);
+#endif
+#endif
+
+#ifdef HAS_PAD
+    intput_width_idx0 -= pad_shape.y;
+    intput_width_idx1 -= pad_shape.y;
+    intput_width_idx2 -= pad_shape.y;
+    intput_width_idx3 -= pad_shape.y;
+    const bool pad_w_ok0 = (intput_width_idx0 >= 0 && intput_width_idx0 < input_shape.y);
+    const bool pad_w_ok1 = (intput_width_idx1 >= 0 && intput_width_idx1 < input_shape.y);
+    const bool pad_w_ok2 = (intput_width_idx2 >= 0 && intput_width_idx2 < input_shape.y);
+    const bool pad_w_ok3 = (intput_width_idx3 >= 0 && intput_width_idx3 < input_shape.y);
 #endif
 
     int batch_index            = output_batch_height_idx / output_shape.x;
+#ifdef HAS_PAD
+    const int pad_in_h = mul24((output_batch_height_idx % output_shape.x), stride_shape.x) - pad_shape.x;
+    const bool pad_h_ok = (pad_in_h >= 0 && pad_in_h < input_shape.x);
+    int input_height_block_idx = pad_h_ok ? mad24(batch_index, input_shape.x, pad_in_h) : 0;
+#else
     int input_height_block_idx = mul24((output_batch_height_idx % output_shape.x), stride_shape.x) + batch_index * input_shape.x;
+#endif
 
     FLOAT4 in0;
     FLOAT4 in1;
@@ -403,10 +463,17 @@ void conv_2d_1x1_c8h1w4(GLOBAL_SIZE_2_DIMS __read_only image2d_t input,
         
         int input_width_base  = in_channel_block_idx * input_shape.y;
         int weights_width_base = in_channel_block_idx << 2;
+#ifdef HAS_PAD
+        in0 = (pad_h_ok && pad_w_ok0) ? RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx0, input_height_block_idx)) : (FLOAT4)0;
+        in1 = (pad_h_ok && pad_w_ok1) ? RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx1, input_height_block_idx)) : (FLOAT4)0;
+        in2 = (pad_h_ok && pad_w_ok2) ? RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx2, input_height_block_idx)) : (FLOAT4)0;
+        in3 = (pad_h_ok && pad_w_ok3) ? RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx3, input_height_block_idx)) : (FLOAT4)0;
+#else
         in0 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx0, input_height_block_idx));
         in1 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx1, input_height_block_idx));
         in2 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx2, input_height_block_idx));
         in3 = RI_F(input, SAMPLER, (int2)(input_width_base + intput_width_idx3, input_height_block_idx));
+#endif
 
 #ifdef USE_BUFFER
         weights0 = vload4(weights_width_base, weights + weight_offset);

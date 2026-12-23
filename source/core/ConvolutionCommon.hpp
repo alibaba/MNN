@@ -71,6 +71,8 @@ public:
         int32_t destICStride;
         int32_t ic; // ic packed by LP, used by im2col dst data.
         int32_t icup4; // ic packed by LP, used by im2col src data.
+        int32_t srcZeroInsert2 = 0; // Hexagon-only: stride-2 deconv as conv over a 2x zero-inserted view.
+        int32_t denseKSmallIc = 0;  // Hexagon-only: small-ic conv over dense-K NCHW staging; see dsp/ops.h.
     };
 };
 } // namespace MNN

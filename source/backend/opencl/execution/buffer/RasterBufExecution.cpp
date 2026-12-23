@@ -121,6 +121,7 @@ ErrorCode RasterBufExecution::onEncode(const std::vector<Tensor *> &____inputs, 
         }
         Unit &unit          = mUnits[kernel_idx++];
         unit.kernel         = runtime->buildKernel("raster_buf", "buffer_set_zero", {}, mOpenCLBackend->getPrecision(), output, output);
+        OPENCL_CHECK_KERNEL(unit.kernel);
         unit.localWorkSize  = {8, 8};
         unit.globalWorkSize = {(uint32_t)UP_DIV((region[2] * region[3]), 8)*8,
                                    (uint32_t)UP_DIV((region[0] * region[1]), 8)*8};
@@ -151,6 +152,7 @@ ErrorCode RasterBufExecution::onEncode(const std::vector<Tensor *> &____inputs, 
             OpCommonUtils::turnToPackRegion(slice, C4Region, output, 4, true);
             Unit &unit          = mUnits[kernel_idx++];
             unit.kernel         = runtime->buildKernel("raster_buf", "raster_nc4hw4_buffer", {}, mOpenCLBackend->getPrecision(), origin, output);
+            OPENCL_CHECK_KERNEL(unit.kernel);
 
             const std::vector<uint32_t> gws =  {(uint32_t)C4Region.size[2],
                                                     (uint32_t)C4Region.size[1],
@@ -240,6 +242,7 @@ ErrorCode RasterBufExecution::onEncode(const std::vector<Tensor *> &____inputs, 
 
         Unit &unit          = mUnits[kernel_idx++];
         unit.kernel         = runtime->buildKernel("raster_buf", "raster_direct_buffer", buildOptions, mOpenCLBackend->getPrecision(), origin, output);
+        OPENCL_CHECK_KERNEL(unit.kernel);
 
         if (needTranspose) {
             // 2D traversal: x=batch(N), y=channel(C)

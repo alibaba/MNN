@@ -7,6 +7,7 @@
 #include "MNN_generated.h"
 #include "core/TensorUtils.hpp"
 #include "core/OpCommonUtils.hpp"
+#include "core/AttentionCommon.hpp"
 #include "backend/hexagon/htp-ops-lib/include/htp_command.h"
 #include "backend/hexagon/htp-ops-lib/include/htp_attn_params.h"
 #include <algorithm>
@@ -18,9 +19,62 @@
 #define HEXAGON_ATTN_FIXED_WORKSPACE_KV 4096
 #define HEXAGON_ATTN_ONLINE_WORKSPACE_KV 2048
 #define HEXAGON_ATTN_PREFILL_SEGMENT_Q 64
+// Per-oy V-weight DMA descriptor budget in the skel; must equal ATTN_HMX_MAX_WEIGHT_DESCS in
+// htp-ops-lib/src/dsp/attention_private.hpp.
+#define HEXAGON_ATTN_MAX_WEIGHT_DESCS 128
+// SV reduction tiles must fit the skel's pair-pack bound: ceil(tokens/64) <= 64.
+#define HEXAGON_ATTN_MAX_VISION_TOKENS 4096
 namespace MNN {
 
 static constexpr int kFlashAttnPageTableInputIndex = 4;
+
+// Descriptors the non-paged SV matmul needs: ceil(kp/8) k-tile blocks per output-tile chunk, chunks
+// capped at 8 tiles. paddedDim is the 64-aligned head dim the skel actually computes with.
+static int svWeightDescs(int columns, int paddedDim) {
+    const int kp = (columns + 31) / 32;
+    const int np = std::min(paddedDim / 32, 8);
+    return ((kp + 7) / 8) * np;
+}
+
+// Mirror skel DMA/VTCM bounds (uint16 QK roi_width/row stride, SV pair-packs/descs, and
+// DSP_CAP_ATTN_VFIX for causal / kv>=993 / partial q blocks / unaligned headDim).
+static bool visionFlashShapeOk(const HexagonRuntime* runtime, int tokens, int heads, int headDim, bool causal) {
+    const int paddedDim = (headDim + 63) & ~63;
+    if (headDim <= 0 || heads <= 0 || paddedDim > 960 || tokens <= 0 || tokens > HEXAGON_ATTN_MAX_VISION_TOKENS) {
+        return false;
+    }
+    if ((size_t)heads * paddedDim * sizeof(int16_t) > 65535) {
+        return false;
+    }
+    if (svWeightDescs(tokens, paddedDim) > HEXAGON_ATTN_MAX_WEIGHT_DESCS) {
+        return false;
+    }
+    // Bound attn_hmx_matmul VTCM scratch against device VTCM so smaller devices fall back to CPU.
+    if (runtime != nullptr && runtime->info().vtcmSize > 0) {
+        const int maxK = std::max(tokens, paddedDim);
+        const size_t maxKp = (size_t)(maxK + 31) / 32;
+        const size_t maxPairPacks = (size_t)(maxK + 63) / 64;
+        const size_t kernelVtcmBytes = maxKp * 34816 + maxPairPacks * 4096 + 16640;
+        if (kernelVtcmBytes > (size_t)runtime->info().vtcmSize) {
+            return false;
+        }
+    }
+    if ((runtime == nullptr || (runtime->info().capabilities & DSP_CAP_ATTN_VFIX) == 0) &&
+        (causal || tokens > 992 || (tokens % 64) != 0 || (headDim % 64) != 0)) {
+        return false;
+    }
+    return true;
+}
+
+static bool attentionOpKvCache(const Op* op) {
+    if (op != nullptr) {
+        auto param = op->main_as_AttentionParam();
+        if (param != nullptr) {
+            return param->kv_cache();
+        }
+    }
+    return true;  // schema default, matches CPUAttention
+}
 
 static int groupedCausalWorkspaceRows(int qoLen, int nHeads, int nKvHeads, int headDim, bool hasExplicitMask) {
     if (hasExplicitMask || qoLen <= 8 || headDim % 64 != 0 ||
@@ -117,8 +171,12 @@ static size_t flashAttentionBlockWorkspaceBytes(int batch, int heads, int chunk,
 static size_t visionFlashAttentionWorkspaceBytes(int tokens, int heads, int headDim, int maskStride, int maxThreads) {
     constexpr int kHmxKvBlock = 256;
     constexpr int kHmxKvBlockTiles = kHmxKvBlock / 32;
+    // Must mirror htp_ops_vision_flash_attention_fp16: head dims that are not 64-aligned are padded
+    // (zero lanes) so the HMX flash path can serve them, and the padded Q/K/V staging lives at the
+    // tail of the same workspace.
+    const int paddedDim = (headDim + 63) & ~63;
     const int seqBlocks = (tokens + kHmxKvBlock - 1) / kHmxKvBlock;
-    const int dimTiles = flashAttentionBlockAlignUp(headDim, 32) / 32;
+    const int dimTiles = flashAttentionBlockAlignUp(paddedDim, 32) / 32;
     const int queryBlock = std::min(tokens, 64);
     const int tokensPadded = flashAttentionBlockAlignUp(tokens, 32);
     const int workerSlots = visionAttentionWorkerSlots(maxThreads);
@@ -133,15 +191,110 @@ static size_t visionFlashAttentionWorkspaceBytes(int tokens, int heads, int head
     offset = flashAttentionBlockAlignUpSize(offset, 128);
     offset = flashAttentionBlockAlignUpSize(offset + packedVBytes, 128);
     offset = flashAttentionBlockAlignUpSize(
-        offset + (size_t)queryBlock * heads * headDim * sizeof(int16_t), 128);
+        offset + (size_t)queryBlock * heads * paddedDim * sizeof(int16_t), 128);
     offset = flashAttentionBlockAlignUpSize(offset + (size_t)workerSlots * workerBytes, 128);
-    if (maskStride > 0) {
-        offset = flashAttentionBlockAlignUpSize(offset + (size_t)queryBlock * maskStride * sizeof(float), 128);
+    // Always sized: mask-less calls run with a synthesized all-zero mask of `tokens` columns
+    // (mirrors effMaskStride in htp_ops_vision_flash_attention_fp16).
+    const int effMaskStride = maskStride > 0 ? maskStride : tokens;
+    offset = flashAttentionBlockAlignUpSize(offset + (size_t)queryBlock * effMaskStride * sizeof(float), 128);
+    if (paddedDim != headDim) {
+        const size_t padTensorBytes = flashAttentionBlockAlignUpSize(
+            (size_t)tokens * heads * paddedDim * sizeof(int16_t), 128);
+        offset += 3 * padTensorBytes;
     }
     return offset + 127;
 }
 
+static bool isVisionAttentionShape(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+    return (inputs.size() == 3 || inputs.size() == 4) && outputs.size() == 1 && inputs[0] != nullptr &&
+           inputs[1] != nullptr && inputs[2] != nullptr && inputs[0]->dimensions() == 4 &&
+           inputs[1]->dimensions() == 4 && inputs[2]->dimensions() == 4 &&
+           TensorUtils::getDescribe(inputs[2])->dimensionFormat != MNN_DATA_FORMAT_NC4HW4;
+}
+
+// Shared validation for create() and onBuildCmd() so unsupported shapes/masks fall back to CPU.
+static bool validateVisionAttention(const HexagonRuntime* runtime, bool kvCache, bool hasMeta,
+                                    const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                                    int* outMaskStride = nullptr, Tensor** outValidMask = nullptr,
+                                    size_t* outWorkspaceBytes = nullptr) {
+    auto Q = inputs[0];
+    auto K = inputs[1];
+    auto V = inputs[2];
+    auto mask = inputs.size() > 3 ? inputs[3] : nullptr;
+    auto output = outputs[0];
+    if (output == nullptr ||
+        TensorUtils::getDescribe(Q)->dimensionFormat != MNN_DATA_FORMAT_NCHW ||
+        TensorUtils::getDescribe(K)->dimensionFormat != MNN_DATA_FORMAT_NCHW ||
+        TensorUtils::getDescribe(V)->dimensionFormat != MNN_DATA_FORMAT_NCHW ||
+        TensorUtils::getDescribe(output)->dimensionFormat != MNN_DATA_FORMAT_NCHW ||
+        Q->length(0) <= 0 ||
+        Q->length(0) != K->length(0) || Q->length(0) != V->length(0) ||
+        Q->length(1) != K->length(1) || Q->length(1) != V->length(1) ||
+        Q->length(2) != K->length(2) || Q->length(2) != V->length(2) ||
+        Q->length(3) != K->length(3) || Q->length(3) != V->length(3) ||
+        HexagonBackend::getBytes(Q) != 2 || HexagonBackend::getBytes(K) != 2 ||
+        HexagonBackend::getBytes(V) != 2 || HexagonBackend::getBytes(output) != 2 ||
+        (mask != nullptr && mask->dimensions() >= 2 && HexagonBackend::getBytes(mask) != 2)) {
+        return false;
+    }
+    const bool hasMask = mask != nullptr;
+    const bool causal = IsAttentionMaskCausal(hasMask, hasMask ? mask->dimensions() : 0, kvCache);
+    if (hasMask && mask->dimensions() == 1 && mask->elementSize() != 1) {
+        return false;
+    }
+    if (kvCache && hasMeta) {
+        return false;
+    }
+    const int tokens = Q->length(1);
+    int maskStride = causal ? -1 : 0;
+    Tensor* validMask = nullptr;
+    if (!causal && hasMask && mask->dimensions() >= 2) {
+        const int maskRank = mask->dimensions();
+        int maskDimensions[3] = {0, 0, 0};
+        for (int i = 0; i < maskRank && i < 3; ++i) {
+            maskDimensions[i] = mask->length(i);
+        }
+        if (!validateVisionAttentionMaskShape(Q->length(0), tokens, maskRank, maskDimensions)) {
+            return false;
+        }
+        maskStride = tokens;
+        validMask = mask;
+    }
+    if (!visionFlashShapeOk(runtime, tokens, Q->length(2), Q->length(3), causal)) {
+        return false;
+    }
+    const int maxThreads = runtime != nullptr ? runtime->info().maxThreads : 0;
+    const size_t workspaceBytes =
+        visionFlashAttentionWorkspaceBytes(tokens, Q->length(2), Q->length(3), maskStride, maxThreads);
+    if (workspaceBytes > INT_MAX) {
+        return false;
+    }
+    if (outMaskStride != nullptr) {
+        *outMaskStride = maskStride;
+    }
+    if (outValidMask != nullptr) {
+        *outValidMask = validMask;
+    }
+    if (outWorkspaceBytes != nullptr) {
+        *outWorkspaceBytes = workspaceBytes;
+    }
+    return true;
+}
+
+Execution* HexagonAttention::create(Backend* backend, const Op* op, const std::vector<Tensor*>& inputs,
+                                    const std::vector<Tensor*>& outputs) {
+    if (isVisionAttentionShape(inputs, outputs)) {
+        auto runtime = static_cast<const HexagonRuntime*>(static_cast<HexagonBackend*>(backend)->getRuntime());
+        if (!validateVisionAttention(runtime, attentionOpKvCache(op), backend->getMetaPtr() != nullptr,
+                                     inputs, outputs)) {
+            return nullptr;
+        }
+    }
+    return new HexagonAttention(backend, op);
+}
+
 HexagonAttention::HexagonAttention(Backend *backend, const Op *op) : HexagonExecution(backend) {
+    mKvCache = attentionOpKvCache(op);
     MNN::KVCacheManager::KVCacheConfig kvconfig;
     mKVCacheManager.reset(new HexagonKVCacheManager(backend, kvconfig));
     mMeta = (KVMeta*)(backend->getMetaPtr());
@@ -158,6 +311,10 @@ float HexagonAttention::attentionScale(int headDim) const {
 }
 
 bool HexagonAttention::onClone(Backend* bn, const Op* op, Execution** dst) {
+    // Opt stateless vision Attention out of StaticModule pre-caching so Pipeline re-creates with real shapes.
+    if (!mKvCache) {
+        return false;
+    }
     if (nullptr == dst) {
         return true;
     }
@@ -220,83 +377,39 @@ ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, cons
                                        std::vector<HexagonCommand>& dst) {
     mVisionState = false;
     const bool streamingState = inputs.size() == 7 && outputs.size() == 3;
-    const bool visionState = inputs.size() == 4 && outputs.size() == 1 && inputs[0] != nullptr &&
-                             inputs[1] != nullptr && inputs[2] != nullptr && inputs[0]->dimensions() == 4 &&
-                             inputs[1]->dimensions() == 4 && inputs[2]->dimensions() == 4 &&
-                             TensorUtils::getDescribe(inputs[2])->dimensionFormat != MNN_DATA_FORMAT_NC4HW4;
+    const bool visionState = isVisionAttentionShape(inputs, outputs);
     if (visionState) {
         mVisionState = true;
+        auto runtime = static_cast<const HexagonRuntime*>(backend()->getRuntime());
+        int maskStride = 0;
+        Tensor* validMask = nullptr;
+        size_t workspaceBytes = 0;
+        if (!validateVisionAttention(runtime, mKvCache, mMeta != nullptr, inputs, outputs,
+                                     &maskStride, &validMask, &workspaceBytes)) {
+            return NOT_SUPPORT;
+        }
         auto Q = inputs[0];
         auto K = inputs[1];
         auto V = inputs[2];
-        auto mask = inputs[3];
         auto output = outputs[0];
-        if (TensorUtils::getDescribe(Q)->dimensionFormat != MNN_DATA_FORMAT_NCHW ||
-            TensorUtils::getDescribe(K)->dimensionFormat != MNN_DATA_FORMAT_NCHW ||
-            TensorUtils::getDescribe(V)->dimensionFormat != MNN_DATA_FORMAT_NCHW ||
-            TensorUtils::getDescribe(output)->dimensionFormat != MNN_DATA_FORMAT_NCHW ||
-            Q->length(0) != K->length(0) || Q->length(0) != V->length(0) || Q->length(1) != K->length(1) ||
-            Q->length(1) != V->length(1) || Q->length(2) != K->length(2) || Q->length(2) != V->length(2) ||
-            Q->length(3) != K->length(3) || Q->length(3) != V->length(3) || HexagonBackend::getBytes(Q) != 2 ||
-            HexagonBackend::getBytes(K) != 2 || HexagonBackend::getBytes(V) != 2 ||
-            HexagonBackend::getBytes(output) != 2 ||
-            (mask != nullptr && mask->dimensions() >= 2 && HexagonBackend::getBytes(mask) != 2)) {
-            return NOT_SUPPORT;
-        }
         const int tokens = Q->length(1);
-        int maskStride = 0;
-        Tensor* validMask = nullptr;
-        if (mask != nullptr && mask->dimensions() >= 2) {
-            const int maskRank = mask->dimensions();
-            int maskDimensions[3] = {0, 0, 0};
-            for (int i = 0; i < maskRank && i < 3; ++i) {
-                maskDimensions[i] = mask->length(i);
-            }
-            if (!validateVisionAttentionMaskShape(Q->length(0), tokens, maskRank, maskDimensions)) {
-                return NOT_SUPPORT;
-            }
-            maskStride = tokens;
-            validMask = mask;
-        }
         const int headDim = Q->length(3);
         const float scale = attentionScale(headDim);
-        VisionAttentionParam params = {Q->length(0), tokens, Q->length(2), headDim, scale, maskStride, 0};
-        const int dspOp = headDim % 64 == 0 ? DSP_OP_VISION_FLASH_ATTENTION_FP16 : DSP_OP_VISION_ATTENTION_FP16;
+        VisionAttentionParam params = {Q->length(0), tokens, Q->length(2), headDim, scale, maskStride, (int)workspaceBytes};
+        const int dspOp = DSP_OP_VISION_FLASH_ATTENTION_FP16;
         std::vector<std::pair<int, int>> inputFds = {
             HexagonBackend::getDevicePtr(Q), HexagonBackend::getDevicePtr(K), HexagonBackend::getDevicePtr(V),
             validMask != nullptr ? HexagonBackend::getDevicePtr(validMask) : std::make_pair(-1, 0)};
         mWorkspace.reset();
         std::vector<std::pair<int, int>> outputFds = {HexagonBackend::getDevicePtr(output)};
         std::vector<Tensor*> commandOutputs = {output};
-        if (dspOp == DSP_OP_VISION_FLASH_ATTENTION_FP16) {
-            const int maxThreads = static_cast<const HexagonRuntime*>(backend()->getRuntime())->info().maxThreads;
-            const size_t workspaceBytes =
-                visionFlashAttentionWorkspaceBytes(tokens, Q->length(2), headDim, maskStride, maxThreads);
-            if (workspaceBytes > INT_MAX) {
-                return NOT_SUPPORT;
-            }
-            params.workspaceBytes = (int)workspaceBytes;
-            mWorkspace.reset(Tensor::createDevice<int8_t>({(int)workspaceBytes}));
-            if (!backend()->onAcquireBuffer(mWorkspace.get(), Backend::DYNAMIC)) {
-                mWorkspace.reset();
-                return OUT_OF_MEMORY;
-            }
-            outputFds.emplace_back(HexagonBackend::getDevicePtr(mWorkspace.get()));
-            commandOutputs.emplace_back(mWorkspace.get());
-        } else {
-            const size_t workspaceBytes = (size_t)tokens * sizeof(float) + 127;
-            if (workspaceBytes > INT_MAX) {
-                return NOT_SUPPORT;
-            }
-            params.workspaceBytes = (int)workspaceBytes;
-            mWorkspace.reset(Tensor::createDevice<int8_t>({(int)workspaceBytes}));
-            if (!backend()->onAcquireBuffer(mWorkspace.get(), Backend::DYNAMIC)) {
-                mWorkspace.reset();
-                return OUT_OF_MEMORY;
-            }
-            outputFds.emplace_back(HexagonBackend::getDevicePtr(mWorkspace.get()));
-            commandOutputs.emplace_back(mWorkspace.get());
+        mWorkspace.reset(Tensor::createDevice<int8_t>({(int)workspaceBytes}));
+        if (!backend()->onAcquireBuffer(mWorkspace.get(), Backend::DYNAMIC)) {
+            mWorkspace.reset();
+            return OUT_OF_MEMORY;
         }
+        outputFds.emplace_back(HexagonBackend::getDevicePtr(mWorkspace.get()));
+        commandOutputs.emplace_back(mWorkspace.get());
         dst.emplace_back();
         dst.back().build(static_cast<HexagonBackend*>(backend()), dspOp, &params, sizeof(params), inputFds, outputFds,
                          {Q, K, V, validMask}, commandOutputs);
@@ -574,7 +687,16 @@ ErrorCode HexagonAttention::onExecute(const std::vector<Tensor*>& inputs, const 
     if (!mValid) {
         return NOT_SUPPORT;
     }
-    if (mVisionState || mMeta == nullptr) {
+    if (mVisionState) {
+        // Build-time gate rejects this combination; re-check because a cached command could outlive
+        // a meta attachment. Silent current-only attention would violate the kv_cache contract.
+        if (mKvCache && mMeta != nullptr && mMeta->previous > mMeta->remove) {
+            MNN_ERROR("[Hexagon] vision attention cannot serve accumulated KV history\n");
+            return NOT_SUPPORT;
+        }
+        return HexagonExecution::onExecute(inputs, outputs);
+    }
+    if (mMeta == nullptr) {
         return HexagonExecution::onExecute(inputs, outputs);
     }
     const int seq_current = (int)mMeta->previous - (int)mMeta->remove;

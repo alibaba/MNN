@@ -9,7 +9,9 @@ import torch.nn.functional as F
 from typing import Optional, Tuple
 
 from .model_mapper import ModelMapper
-from .custom_op import FusedAttention, FusedRoPE, IndexedLinear, FusedLinearAttention
+from .custom_op import (
+    FusedAttention, FusedRoPE, IndexedLinear, FusedLinearAttention, FusedQSAIndexer, FusedSparseAttentionIndexerOp, HyperConnectionOp,
+)
 from .qat import copy_qat_source
 
 class Embedding(torch.nn.Module):
@@ -39,13 +41,16 @@ class Embedding(torch.nn.Module):
         return inputs_embeds
 
 class RMSNorm(torch.nn.Module):
-    def __init__(self, hidden_size, eps=1e-6):
+    def __init__(self, hidden_size, eps=1e-6, gate_activation='silu'):
         """
         LlamaRMSNorm is equivalent to T5LayerNorm
         """
         super().__init__()
         self.weight = torch.nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
+        if gate_activation not in ('silu', 'sigmoid'):
+            raise ValueError(f'Unsupported RMSNorm gate activation: {gate_activation}')
+        self.gate_activation = gate_activation
 
     def forward(self, hidden_states, gate=None):
         input_dtype = hidden_states.dtype
@@ -54,7 +59,8 @@ class RMSNorm(torch.nn.Module):
         hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
         hidden_states = self.weight * hidden_states.to(input_dtype)
         if gate is not None:
-            hidden_states = hidden_states * F.silu(gate.to(torch.float32))
+            gate = gate.to(torch.float32)
+            hidden_states = hidden_states * (torch.sigmoid(gate) if self.gate_activation == 'sigmoid' else F.silu(gate))
         return hidden_states.to(input_dtype)
 
 def canonical_rms_norm(norm, weight_offset=0.0):
@@ -68,6 +74,148 @@ def canonical_rms_norm(norm, weight_offset=0.0):
         gamma = gamma + weight_offset
     canonical.weight = torch.nn.Parameter(gamma, requires_grad=norm.weight.requires_grad)
     return canonical
+
+class HyperConnection(torch.nn.Module):
+    """Qwen4-Exp gated residual over hc_count parallel streams: mixes them into one
+    input for the block, and returns per-stream injection weights for its output."""
+    def __init__(self, module, config, use_combine=True, name='HyperConnection'):
+        super().__init__()
+        self.name = name
+        self.export_native = getattr(getattr(config, 'export_args', None), 'transformer_c4', True)
+        self.hc_count = config.hc_count
+        self.hidden_size = config.hidden_size
+        self.eps = float(config.rms_norm_eps)
+        # hc_norm is grouped (one RMS over each hidden_size slice) with gamma=(1+weight).
+        self.gamma = torch.nn.Parameter(module.hc_norm.weight.detach().float() + 1.0)
+        self.input_mix_weight_up = module.input_mix_weight_up
+        inject = module.block_inject_weight if use_combine else None
+        down = module.input_mix_weight_down
+        self.mix_rank = down.out_features
+        if inject is not None:
+            # The inject projection is only hc_count wide, so its own dispatch costs
+            # more than appending those rows to the mix projection. One matmul, sliced.
+            merged = torch.nn.Linear(down.in_features, self.mix_rank + inject.out_features, bias=False)
+            merged.weight = torch.nn.Parameter(torch.cat([down.weight, inject.weight], dim=0))
+            down = merged
+        self.input_mix_weight_down = down
+        self.has_inject = inject is not None
+
+    def use_native_export(self):
+        return self.export_native and torch.onnx.is_in_onnx_export()
+
+    def native_phase(self, phase, input, auxiliary=None, injection=None):
+        suffix = ('normalize', 'prepare', 'mix', 'combine')[phase]
+        return HyperConnectionOp.apply(input, auxiliary, injection, phase, self.hc_count, self.hidden_size,
+                                       self.mix_rank, self.eps, self.has_inject, f'{self.name}/{suffix}')
+
+    def forward(self, hyper_input):
+        if self.use_native_export():
+            normed = self.native_phase(0, hyper_input, self.gamma)
+            down = self.input_mix_weight_down(normed)
+            prepared = self.native_phase(1, down)
+            act, injection = prepared if self.has_inject else (prepared, None)
+            mix = self.input_mix_weight_up(act)
+            mixed = self.native_phase(2, normed, mix)
+            return (mixed, hyper_input, injection) if self.has_inject else mixed
+
+        # The LLM export uses batch one. Keep only sequence length inferred so
+        # the converter can fold the reshape descriptors for every HC block.
+        exporting = torch.onnx.is_in_onnx_export()
+        shape = (1, -1) if exporting else hyper_input.shape[:-1]
+        grouped_shape = (*shape, self.hc_count, self.hidden_size)
+        flat_shape = (*shape, self.hc_count * self.hidden_size)
+        grouped = hyper_input.reshape(grouped_shape).float()
+        grouped = grouped * torch.rsqrt(grouped.square().mean(-1, keepdim=True) + self.eps)
+        normed = (grouped.reshape(flat_shape) * self.gamma).to(hyper_input.dtype)
+        down = self.input_mix_weight_down(normed)
+        mix = self.input_mix_weight_up(F.silu(down[..., :self.mix_rank] / self.hc_count))
+        mix = torch.sigmoid(mix).reshape(grouped_shape)
+        mixed = (mix * normed.reshape(grouped_shape)).mean(dim=-2)
+        if not self.has_inject:
+            return mixed
+        injection = 2 * torch.sigmoid(down[..., self.mix_rank:] / self.hc_count)
+        return mixed, hyper_input, injection
+
+    def combine(self, residual, block_output, injection):
+        if self.use_native_export():
+            return self.native_phase(3, residual, block_output, injection)
+        delta = block_output.unsqueeze(-2) * injection.unsqueeze(-1)
+        if torch.onnx.is_in_onnx_export():
+            delta = delta.reshape(1, -1, self.hc_count * self.hidden_size)
+        else:
+            delta = delta.flatten(-2)
+        return residual + delta
+
+class GroupedRMSNorm(torch.nn.Module):
+    """RMSNorm over each hidden_size slice with gamma=(1+weight)."""
+    def __init__(self, norm, hidden_size):
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.eps = float(getattr(norm, 'eps', 1e-6))
+        self.gamma = torch.nn.Parameter(norm.weight.detach().float() + 1.0)
+
+    def forward(self, x):
+        shape = x.shape[:-1]
+        grouped = x.view(*shape, -1, self.hidden_size).float()
+        grouped = grouped * torch.rsqrt(grouped.square().mean(-1, keepdim=True) + self.eps)
+        return (grouped.flatten(-2) * self.gamma).to(x.dtype)
+
+class QwenPle(torch.nn.Module):
+    """Qwen4 PLE: gates the n-gram embeddings with the residual streams and adds a dilated
+    causal conv. The runtime looks up the n-gram rows into the `ple_embeddings` input and
+    feeds the conv state back through `ple_conv_state` between steps."""
+    def __init__(self, module, config):
+        super().__init__()
+        self.hidden_size = config.hidden_size
+        self.hc_count = config.hc_count
+        self.dilation = module.conv1d.dilation[0]
+        self.state_len = (module.conv1d.kernel_size[0] - 1) * self.dilation
+        self.key_proj = module.key_proj
+        self.value_proj = module.value_proj
+        self.norm_key = GroupedRMSNorm(module.norm_key, self.hidden_size)
+        self.norm_query = GroupedRMSNorm(module.norm_query, self.hidden_size)
+        self.norm_conv = GroupedRMSNorm(module.norm_conv, self.hidden_size)
+        # [1, 1, channels, taps], newest tap first (F.conv1d stores the oldest first)
+        weight = module.conv1d.weight.squeeze(1).flip(-1)
+        self.register_buffer('conv_weight', weight[None, None].float().contiguous())
+        embedding = module.ple_embedding
+        self.ngram_size = embedding.ngram_size
+        self.heads_per_ngram = embedding.heads_per_ngram
+        self.eos_token_id = int(embedding.eos_token_id)
+        self.ngram_multipliers = [int(v) for v in embedding.layer_multipliers]
+        self.ngram_vocab_sizes = [int(v) for v in embedding.head_vocab_sizes]
+        self.ngram_offsets = [int(v) for v in embedding.head_offsets]
+
+    def forward(self, hidden_states, ple_embeddings, conv_state):
+        shape = hidden_states.shape[:-1]
+        groups = (self.hc_count, self.hidden_size)
+        key = self.norm_key(self.key_proj(ple_embeddings)).view(*shape, *groups)
+        value = self.value_proj(ple_embeddings)
+        query = self.norm_query(hidden_states).view(*shape, *groups)
+        gate = (key * query).sum(-1, keepdim=True) * (self.hidden_size ** -0.5)
+        gate = torch.sqrt(torch.clamp(torch.abs(gate), min=1e-6)) * torch.sign(gate)
+        gated = (torch.sigmoid(gate) * value.unsqueeze(-2)).flatten(-2)
+        # HF applies silu to the conv output, so the state holds raw conv inputs.
+        frames = torch.cat([conv_state, self.norm_conv(gated)], dim=1)
+        seq_len = hidden_states.shape[1]
+        conv = frames.narrow(1, self.state_len, seq_len) * self.conv_weight[..., 0]
+        for tap in range(1, self.conv_weight.shape[-1]):
+            start = self.state_len - tap * self.dilation
+            conv = conv + frames.narrow(1, start, seq_len) * self.conv_weight[..., tap]
+        return hidden_states + gated + F.silu(conv), frames[:, -self.state_len:]
+
+    def get_config(self):
+        return {'ple_ngram': {
+            'eos_token_id': self.eos_token_id,
+            'ngram_size': self.ngram_size,
+            'heads_per_ngram': self.heads_per_ngram,
+            'multipliers': self.ngram_multipliers,
+            'vocab_sizes': self.ngram_vocab_sizes,
+            'offsets': self.ngram_offsets,
+            'embed_dim': self.key_proj.in_features,
+            'conv_channels': self.key_proj.out_features,
+            'conv_state_len': self.state_len,
+        }}
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     batch, num_key_value_heads, slen, head_dim = hidden_states.shape
@@ -107,6 +255,25 @@ def kv_shared_owner(config, layer_id):
             return index
     return None
 
+def _qsa_norm(tensor, gamma, epsilon):
+    values = tensor.float()
+    values = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + epsilon)
+    return (values * gamma).to(tensor.dtype)
+
+
+def _index_query_key(projection, hidden_states, heads, dim):
+    query, key = projection(hidden_states).split([heads * dim, dim], dim=-1)
+    # Infer the traced sequence length from the projection rather than the example input.
+    return query.reshape(hidden_states.shape[0], -1, heads, dim), key
+
+
+def _qsa_ops(config, layer_id, output_dim, kv_cache):
+    name = f'/layers.{layer_id}/self_attn/QwenSparseAttention'
+    indexer = FusedQSAIndexer(config.indexer_compress_ratio, config.indexer_budget,
+                              float(config.rms_norm_eps), kv_cache, f'{name}/Indexer')
+    return indexer, FusedAttention(output_dim, kv_cache, name)
+
+
 class Attention(torch.nn.Module):
     def __init__(self, attn, layer_id, config, rotary, mapper):
         super().__init__()
@@ -135,7 +302,7 @@ class Attention(torch.nn.Module):
         if config.model_type == 'mobilemoe' and attn.attn_temperature_tuning and not attn.use_rope:
             raise ValueError('MobileMoE attention temperature tuning is not supported')
         if config.model_type in ['qwen3_5', 'qwen3_5_moe', 'qwen3_5_text', 'minicpmv4_7', 'minicpm_ocr',
-                                 'gemma3', 'gemma3_text']:
+                                 'gemma3', 'gemma3_text', 'qwen4_exp', 'qwen4_moe']:
             # FusedRoPE reads gamma directly; these attention norms use gamma=(1+weight).
             self.q_norm = canonical_rms_norm(getattr(self, 'q_norm', None), 1.0)
             self.k_norm = canonical_rms_norm(getattr(self, 'k_norm', None), 1.0)
@@ -183,14 +350,6 @@ class Attention(torch.nn.Module):
                                    'and the layer has no key / value of its own')
         self.store_full_length_kv = getattr(attn, 'store_full_length_kv', False)
 
-        # Create FusedAttention with KV sharing info
-        kv_shared_idx = -1
-        if self.is_kv_shared_layer and self.kv_shared_layer_index is not None:
-            kv_shared_idx = self.kv_shared_layer_index
-        self.fused_attn = FusedAttention(
-            self.num_heads * self.head_dim, self.kv_cache,
-            f'/layers.{layer_id}/self_attn/FusedAttention', layer_id, kv_shared_idx,
-            self.head_dim)
         self.rope_cut_head_dim = min(int(getattr(self.rotary, 'rotary_dim', self.head_dim)), self.head_dim)
         self.fused_rope = FusedRoPE(
             self.rope_cut_head_dim,
@@ -286,6 +445,82 @@ class Attention(torch.nn.Module):
         # exported graph; MNNConvert's FuseTransformerC4 groups them into one
         # FusedLinear at convert time (--transformerFuseQkvProj).
         self.past_key_value = None
+
+        # Qwen4-Exp indexed (sparse) attention: an indexer scores compressed key
+        # blocks and selects a token budget that the fused op attends over.
+        self.fused_indexer = None
+        self.window_size = 0
+        self.past_index_key = None
+        self.past_index_rope = None
+        indexer = getattr(attn, 'indexer', None)
+        if indexer is not None and getattr(config, 'indexer_n_heads', 0):
+            if config.indexer_kv_heads != 1:
+                raise ValueError('QwenSparseAttention requires one shared indexer key head')
+            self.index_heads = config.indexer_n_heads
+            self.index_dim = config.indexer_head_dim
+            self.index_eps = float(config.rms_norm_eps)
+            self.index_qk_proj = indexer.index_qk_proj
+            self.index_q_gamma = torch.nn.Parameter(indexer.q_layernorm.weight.detach().float() + 1.0)
+            self.index_k_gamma = torch.nn.Parameter(indexer.k_layernorm.weight.detach().float() + 1.0)
+            self.fused_indexer, self.fused_attn = _qsa_ops(config, layer_id, query_size, self.kv_cache)
+        else:
+            if (getattr(config, 'attention_type', 'full') == 'sliding' or
+                    layer_id in getattr(config, 'sliding_attn_layers', [])):
+                self.window_size = config.sliding_window
+                if self.window_size <= 0:
+                    raise ValueError('Sliding attention requires a positive window size')
+            # Create FusedAttention with KV sharing info
+            kv_shared_idx = -1
+            if self.is_kv_shared_layer and self.kv_shared_layer_index is not None:
+                kv_shared_idx = self.kv_shared_layer_index
+            self.fused_attn = FusedAttention(
+                query_size, self.kv_cache,
+                f'/layers.{layer_id}/self_attn/FusedAttention', layer_id, kv_shared_idx,
+                self.head_dim)
+
+    def index_query_key(self, hidden_states, cos, sin):
+        query, key = _index_query_key(self.index_qk_proj, hidden_states, self.index_heads, self.index_dim)
+        query = _qsa_norm(query, self.index_q_gamma, self.index_eps)
+        return self.rotary.apply_rotary_pos(query, cos, sin), key
+
+    def indexer_mask(self, index_query, index_key, cos, sin, attention_mask):
+        """Eager reference for the fused op's block selection (Python --test path)."""
+        bsz, q_len = index_query.shape[:2]
+        cos, sin = cos.squeeze(2), sin.squeeze(2)
+        if self.past_index_key is not None:
+            index_key = torch.cat((self.past_index_key, index_key), dim=1)
+            cos = torch.cat((self.past_index_rope[0], cos), dim=1)
+            sin = torch.cat((self.past_index_rope[1], sin), dim=1)
+        self.past_index_key = index_key
+        self.past_index_rope = (cos, sin)
+        total = index_key.shape[1]
+        ratio = self.fused_indexer.compress_ratio
+        block_topk = self.fused_indexer.token_budget // ratio
+        visible = attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0
+        selected = torch.zeros(bsz, 1, q_len, total, dtype=torch.bool)
+        for batch in range(bsz):
+            for query in range(q_len):
+                tokens = torch.nonzero(visible[batch, 0, query]).flatten()
+                blocks = tokens.shape[0] // ratio
+                chosen = []
+                if blocks > 0:
+                    block_tokens = tokens[:blocks * ratio].view(blocks, ratio)
+                    keys = index_key[batch].index_select(0, block_tokens.flatten()).view(blocks, ratio, self.index_dim)
+                    pooled = _qsa_norm(keys.float().mean(dim=1), self.index_k_gamma, self.index_eps)
+                    starts = block_tokens[:, 0]
+                    block_cos = cos[batch].index_select(0, starts).unsqueeze(1)
+                    block_sin = sin[batch].index_select(0, starts).unsqueeze(1)
+                    rotated = self.rotary.apply_rotary_pos(pooled.unsqueeze(1), block_cos, block_sin).squeeze(1)
+                    scores = torch.matmul(index_query[batch, query].float(), rotated.float().transpose(-1, -2))
+                    scores = torch.relu(scores.transpose(-1, -2)).sum(dim=-1) / math.sqrt(self.index_dim)
+                    top = scores.topk(min(block_topk, blocks), dim=0).indices
+                    chosen.append(block_tokens.index_select(0, top).flatten())
+                chosen.append(tokens[blocks * ratio:])
+                chosen = torch.cat(chosen)
+                selected[batch, 0, query, chosen] = True
+        if attention_mask.dtype == torch.bool:
+            return attention_mask & selected
+        return attention_mask.masked_fill(~selected, torch.finfo(attention_mask.dtype).min)
 
     def forward(
         self,
@@ -408,10 +643,32 @@ class Attention(torch.nn.Module):
             key_states = self.qk_norm(key_states)
 
         if self.export_fused_attn and torch.onnx.is_in_onnx_export():
-            attention_sink = getattr(self, 'sinks', None)
-            if attention_sink is not None:
-                attention_sink = attention_sink.float()
-            attn_output = self.fused_attn(query_states, key_states, value_states, attention_mask, attention_sink)
+            sparse_indices = None
+            if self.fused_indexer is not None:
+                index_query, index_key = self.index_query_key(hidden_states, cos, sin)
+                sparse_indices = self.fused_indexer(index_query, index_key, self.index_k_gamma,
+                                                    cos.squeeze(2), sin.squeeze(2), attention_mask)
+            elif self.window_size:
+                # All layers of the same window share one selection for this forward.
+                cache = shared_kv_cache if shared_kv_cache is not None else {}
+                window_key = ('window', self.window_size, self.kv_cache)
+                if window_key not in cache:
+                    cache[window_key] = FusedSparseAttentionIndexerOp.apply(
+                        query_states, self.window_size + 1, self.kv_cache,
+                        f'/SlidingWindow/{self.window_size}', 'SlidingWindow')
+                sparse_indices = cache[window_key]
+                if self.is_kv_shared_layer:
+                    key_states, value_states = cache[self.kv_shared_layer_index]
+                elif self.store_full_length_kv:
+                    cache[self.layer_id] = (key_states, value_states)
+                if getattr(self.config, 'attention_type', 'full') == 'mix':
+                    attention_mask = torch.zeros((), dtype=torch.float32, device=query_states.device)
+                scale = getattr(self, 'attn_scaling', 1.0 / math.sqrt(self.head_dim))
+                if scale != 1.0 / math.sqrt(self.head_dim):
+                    query_states = query_states * (scale * math.sqrt(self.head_dim))
+            sink = getattr(self, 'sinks', None)
+            attn_output = self.fused_attn(query_states, key_states, value_states, attention_mask,
+                                          sink.float() if sink is not None else None, sparse_indices=sparse_indices)
             if gate is not None:
                 attn_output = attn_output * torch.sigmoid(gate)
             attn_output = self.apply_head_gate(attn_output, hidden_states)
@@ -446,26 +703,45 @@ class Attention(torch.nn.Module):
         #------- attention ----------
         # query_states @ key_states
         attn_scaling = getattr(self, 'attn_scaling', 1.0 / math.sqrt(self.head_dim))
-        attn_weights = torch.matmul(query_states, key_states) * attn_scaling
-        # attention_mask
-        if attention_mask.dtype in (torch.bool, torch.int32):
-            # chatglm
-            attn_weights.masked_fill_(attention_mask, -10000.0)
+        if self.window_size:
+            # Eager reference: visit only the causal keys in each query's window.
+            past = key_states.shape[-1] - q_len
+            attn_output = torch.empty_like(query_states)
+            sink = getattr(self, 'sinks', None)
+            if sink is not None:
+                sink = sink.view(1, -1, 1, 1).expand(bsz, -1, 1, 1)
+            for q in range(q_len):
+                end = past + q + 1
+                begin = max(0, end - self.window_size)
+                scores = query_states[:, :, q:q + 1] @ key_states[..., begin:end] * attn_scaling
+                if sink is not None:
+                    scores = torch.cat((scores, sink), dim=-1)
+                weights = F.softmax(scores, dim=-1, dtype=torch.float32)[..., :end - begin]
+                attn_output[:, :, q:q + 1] = weights.to(value_states.dtype) @ value_states[:, :, begin:end]
         else:
-            attn_weights = attn_weights + attention_mask
+            attn_weights = torch.matmul(query_states, key_states) * attn_scaling
+            # attention_mask
+            if self.fused_indexer is not None:
+                index_query, index_key = self.index_query_key(hidden_states, cos, sin)
+                attention_mask = self.indexer_mask(index_query, index_key, cos, sin, attention_mask)
+            if attention_mask.dtype in (torch.bool, torch.int32):
+                # chatglm
+                attn_weights.masked_fill_(attention_mask, -10000.0)
+            else:
+                attn_weights = attn_weights + attention_mask
 
-        if hasattr(self, 'sinks'):
-            sinks = self.sinks.reshape(1, -1, 1, 1).to(torch.float32).expand(query_states.shape[0], -1, query_states.shape[-2], -1)
-            combined_logits = torch.cat([attn_weights, sinks], dim=-1)
-            combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values
-            probs = F.softmax(combined_logits, dim=-1, dtype=torch.float32).to(query_states.dtype)
-            attn_weights = probs[..., :-1]  # we drop the sink here
-        else:
-            # upcast softmax to fp32
-            attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
+            if hasattr(self, 'sinks'):
+                sinks = self.sinks.reshape(1, -1, 1, 1).to(torch.float32).expand(query_states.shape[0], -1, query_states.shape[-2], -1)
+                combined_logits = torch.cat([attn_weights, sinks], dim=-1)
+                combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values
+                probs = F.softmax(combined_logits, dim=-1, dtype=torch.float32).to(query_states.dtype)
+                attn_weights = probs[..., :-1]  # we drop the sink here
+            else:
+                # upcast softmax to fp32
+                attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
 
-        # attn_weights @ value_states
-        attn_output = torch.matmul(attn_weights, value_states)
+            # attn_weights @ value_states
+            attn_output = torch.matmul(attn_weights, value_states)
 
         attn_output = attn_output.transpose(1, 2).contiguous()
         attn_output = attn_output.reshape(bsz, q_len, -1)
@@ -812,7 +1088,8 @@ class LinearAttention(torch.nn.Module):
         ModelMapper.do_map(self, attn, mapper['linear_attention'])
 
         original_norm = self.norm
-        self.norm = RMSNorm(self.head_v_dim, eps=config.rms_norm_eps)
+        self.norm = RMSNorm(self.head_v_dim, eps=config.rms_norm_eps,
+                            gate_activation=getattr(original_norm, 'activation', 'silu'))
         self.norm.weight.data = original_norm.weight.data
 
         export_args = getattr(config, 'export_args', None)
@@ -953,6 +1230,76 @@ def create_linear_attention(attn, layer_id, config, rotary, mapper):
     if hasattr(config, 'conv_L_cache') and config.conv_L_cache > 0:
         return ShortConvAttention(attn, layer_id, config, mapper)
     return LinearAttention(attn, layer_id, config, rotary, mapper)
+
+
+def qwen38_attention(attention, config, layer_id, kv_cache=True):
+    """Attention-only Qwen3.8-Flash-Next adapter; not a whole-model registration.
+
+    The caller supplies current-token partial MRoPE cos/sin [1, L, R] and a
+    causal mask [1, 1, L, past+L] (int32 keep-mask or float additive mask).
+    KVMeta controls the fused operator's cache, including the raw indexer keys
+    and block-start rotary embeddings. Indexer RMSNorm gamma is canonical (1+w).
+    Equal block scores prefer lower block IDs; torch.topk does not specify tie order.
+    """
+    layer_type = config.layer_types[layer_id]
+    if layer_type == 'indexed_attention':
+        return QwenSparseAttention(attention, config, layer_id, kv_cache)
+    if layer_type != 'linear_attention':
+        raise ValueError(f'Unsupported Qwen3.8 attention layer: {layer_type}')
+    if not kv_cache:
+        raise ValueError('The GDN adapter requires a stateful cache')
+    if config.hidden_act != 'silu':
+        raise ValueError('The GDN convolution currently requires SiLU')
+    fields = ('in_proj_qkv', 'in_proj_z', 'in_proj_b', 'in_proj_a', 'out_proj', 'conv1d', 'norm', 'dt_bias', 'A_log')
+    return LinearAttention(attention, layer_id, config, None, {'linear_attention': {name: name for name in fields}})
+
+
+class QwenSparseAttention(torch.nn.Module):
+    def __init__(self, attention, config, layer_id=0, kv_cache=True):
+        super().__init__()
+        if config.indexer_kv_heads != 1:
+            raise ValueError('QSA requires one shared indexer key head')
+        self.head_dim = config.head_dim
+        self.num_heads = config.num_attention_heads
+        self.kv_heads = config.num_key_value_heads
+        self.index_heads = config.indexer_n_heads
+        self.index_dim = config.indexer_head_dim
+        self.epsilon = config.rms_norm_eps
+        self.q_proj = attention.q_proj
+        self.k_proj = attention.k_proj
+        self.v_proj = attention.v_proj
+        self.o_proj = attention.o_proj
+        self.index_qk_proj = attention.indexer.index_qk_proj
+        for name, norm in (('q_gamma', attention.q_norm), ('k_gamma', attention.k_norm),
+                           ('index_q_gamma', attention.indexer.q_layernorm),
+                           ('index_k_gamma', attention.indexer.k_layernorm)):
+            if getattr(norm, 'group_size', None) is not None:
+                raise ValueError('Grouped QSA RMSNorm is not supported')
+            self.register_buffer(name, 1.0 + norm.weight.detach().float())
+        self.fused_indexer, self.fused_attn = _qsa_ops(config, layer_id, self.num_heads * self.head_dim, kv_cache)
+
+    def _norm_rotate(self, tensor, gamma, cosine, sine):
+        return Rotary.phi_rotary_pos(_qsa_norm(tensor, gamma, self.epsilon), cosine.unsqueeze(2), sine.unsqueeze(2))
+
+    def forward(self, hidden_states, cosine, sine, attention_mask):
+        if not torch.onnx.is_in_onnx_export():
+            raise RuntimeError('QwenSparseAttention is an export adapter; use the HuggingFace module for eager inference')
+        batch = hidden_states.shape[0]
+        # Infer sequence length from each projection so legacy ONNX tracing of
+        # FakeLinear cannot freeze the prefill length to the example input.
+        query, gate = self.q_proj(hidden_states).reshape(batch, -1, self.num_heads, 2 * self.head_dim).chunk(2, -1)
+        query = self._norm_rotate(query, self.q_gamma, cosine, sine)
+        key = self.k_proj(hidden_states).reshape(batch, -1, self.kv_heads, self.head_dim)
+        key = self._norm_rotate(key, self.k_gamma, cosine, sine)
+        value = self.v_proj(hidden_states).reshape(batch, -1, self.kv_heads, self.head_dim)
+        index_query, index_key = _index_query_key(self.index_qk_proj, hidden_states, self.index_heads, self.index_dim)
+        index_query = self._norm_rotate(index_query, self.index_q_gamma, cosine, sine)
+        if attention_mask.dtype == torch.bool:
+            attention_mask = attention_mask.to(torch.int32)
+        indices = self.fused_indexer(index_query, index_key, self.index_k_gamma, cosine, sine, attention_mask)
+        output = self.fused_attn(query, key, value, attention_mask, sparse_indices=indices)
+        output = output * torch.sigmoid(gate.reshape(batch, -1, self.num_heads * self.head_dim))
+        return self.o_proj(output)
 
 
 def rotate_half(x):
@@ -1291,7 +1638,8 @@ class Rotary(torch.nn.Module):
         x = (x * cos) + (rotate_half_x * sin)
         return x
 
-    def phi_rotary_pos(self, x, cos, sin):
+    @staticmethod
+    def phi_rotary_pos(x, cos, sin):
         # Use cos dim to determine rotary_dim (handles per-layer different rotary_dim)
         rotary_dim = cos.shape[-1]
         x, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
@@ -1714,6 +2062,15 @@ class Decoder(torch.nn.Module):
             self.layer_type = 'linear_attention'
 
         self.hidden_size = config.hidden_size
+        self.hyper_connection = getattr(self, 'attn_hyper_connection', None) is not None
+        if self.hyper_connection:
+            self.attn_hyper_connection = HyperConnection(self.attn_hyper_connection, config,
+                                                       name=f'/layers.{layer_id}/attn_hyper_connection')
+            self.mlp_hyper_connection = HyperConnection(self.mlp_hyper_connection, config,
+                                                      name=f'/layers.{layer_id}/mlp_hyper_connection')
+            self.hc_hidden_size = config.hc_count * config.hidden_size
+        if getattr(self, 'ple', None) is not None:
+            self.ple = QwenPle(self.ple, config)
         if hasattr(config, 'num_hidden_layers'):
             # minicpm
             self.num_hidden_layers = config.num_hidden_layers
@@ -1726,6 +2083,8 @@ class Decoder(torch.nn.Module):
         rotary_pos_emb: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]]:
+        if self.hyper_connection:
+            return self.forward_hyper_connection(hidden_states, rotary_pos_emb, attention_mask)
         hidden_states = hidden_states.view(1, -1, self.hidden_size)
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -1831,6 +2190,22 @@ class Decoder(torch.nn.Module):
         if hasattr(self, 'layer_scalar') and self.layer_scalar is not None:
             hidden_states = hidden_states * self.layer_scalar
 
+        return hidden_states
+
+    def forward_hyper_connection(self, hidden_states, rotary_pos_emb, attention_mask):
+        hidden_states = hidden_states.view(1, -1, self.hc_hidden_size)
+        if getattr(self, 'ple', None) is not None:
+            hidden_states, self.ple.conv_state_out = self.ple(hidden_states, self._ple_embeddings, self._ple_conv_state)
+        mixed, hyper_input, injection = self.attn_hyper_connection(hidden_states)
+        if self.layer_type == 'linear_attention':
+            block_output = self.self_attn(hidden_states=mixed, attention_mask=attention_mask)
+        else:
+            block_output = self.self_attn(hidden_states=mixed, rotary_pos_emb=rotary_pos_emb,
+                                          attention_mask=attention_mask)
+        hidden_states = self.attn_hyper_connection.combine(hyper_input, block_output, injection)
+        mixed, hyper_input, injection = self.mlp_hyper_connection(hidden_states)
+        block_output = self.mlp(mixed)
+        hidden_states = self.mlp_hyper_connection.combine(hyper_input, block_output, injection)
         return hidden_states
 
 class Lm(torch.nn.Module):

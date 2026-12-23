@@ -351,6 +351,12 @@
     "attention_fused.comp": {
         "useFP16": true
     },
+    "sparse_attention_indexer.comp": {
+        "useFP16": true
+    },
+    "sparse_attention.comp": {
+        "useFP16": true
+    },
     "attention_fused_packed.comp": {
         "useFP16": true
     },

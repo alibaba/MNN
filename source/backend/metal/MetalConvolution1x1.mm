@@ -141,9 +141,9 @@ ErrorCode MetalConvolution1x1::prepareFloatConv(const std::vector<Tensor*>& inpu
     const bool fp16 = backend->useFp16InsteadFp32();
     auto baseDic = conv1x1Macros(fp16);
     std::vector<std::string> baseKeys = {fp16 ? "half4" : "float4", "MNN_METAL_FLOAT32_COMPUTER"};
-    const std::string basicShaderPrefix = gBasicConvPrefix;
-    const std::string sgmWfpShader = std::string(gConv1x1WfpSgMatrix) + gConv1x1WfpSgMatrixM64;
-    const std::string sgrWfpShader = gConv1x1WfpSgReduce;
+    const std::string basicShaderPrefix = gBasicConvPrefix();
+    const std::string sgmWfpShader = std::string(gConv1x1WfpSgMatrix()) + gConv1x1WfpSgMatrixM64();
+    const std::string sgrWfpShader = gConv1x1WfpSgReduce();
     MTLCompileOptions *option = [[MTLCompileOptions alloc] init];
     option.preprocessorMacros = baseDic;
 

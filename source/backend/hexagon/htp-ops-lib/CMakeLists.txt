@@ -64,6 +64,8 @@ else()
         ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/conv1x1_w8a16_sym_per_channel.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/im2col_convolution_fp16.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/pool_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/interp_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/concat_ops.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/conv_depthwise_ops.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/attention_ops.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/attention_hmx.cc
@@ -127,6 +129,10 @@ else()
     set(HTP_OPS_MM_PHASE_PROFILE OFF CACHE BOOL "Enable fp16 HMX matmul phase profiling")
     if(HTP_OPS_MM_PHASE_PROFILE)
         target_compile_definitions(htp_ops_skel PRIVATE HTP_MM_PHASE_PROFILE=1)
+    endif()
+    set(HTP_OPS_IM2COL_PHASE_PROFILE OFF CACHE BOOL "Enable fp16 im2col convolution phase profiling")
+    if(HTP_OPS_IM2COL_PHASE_PROFILE)
+        target_compile_definitions(htp_ops_skel PRIVATE HTP_IM2COL_PHASE_PROFILE=1)
     endif()
     if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
         target_compile_definitions(htp_ops_skel PRIVATE $<$<COMPILE_LANGUAGE:CXX>:_Alignas=alignas>)
