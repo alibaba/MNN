@@ -346,6 +346,13 @@ public:
         }
         mPastLen += seq_len;
     }
+    void rollback(int remove) {
+        if (remove > 0 && remove <= mPastLen) {
+            mPastLen -= remove;
+            mPastKey.resize(mPastLen);
+            mPastValue.resize(mPastLen);
+        }
+    }
     int pastLen() const { return mPastLen; }
     std::vector<std::vector<std::vector<float>>> onExecute(std::vector<std::vector<std::vector<float>>>& query,
                                                            std::vector<std::vector<std::vector<float>>>& key,
@@ -1859,7 +1866,7 @@ static inline uint32_t _kvbHash(uint32_t a, uint32_t b, uint32_t c) {
 }
 
 class AttentionKvBlockBoundaryTest : public AttentionTest {
-private:
+protected:
     struct ShapeGuard {
         int n, kv, d;
         ShapeGuard() : n(NumHead), kv(KvNumHead), d(HeadDim) {}
@@ -1871,14 +1878,14 @@ private:
     };
     typedef std::vector<std::vector<std::vector<float>>> Tensor3;
 
-    static Tensor3 genKeyRows(int len) {
+    static Tensor3 genKeyRows(int len, int startId = 0) {
         Tensor3 k(len);
         for (int j = 0; j < len; ++j) {
             k[j].resize(KvNumHead);
             for (int h = 0; h < KvNumHead; ++h) {
                 k[j][h].resize(HeadDim);
                 for (int d = 0; d < HeadDim; ++d) {
-                    k[j][h][d] = (_kvbHash(j, h, d) & 1u) ? 1.0f : -1.0f;
+                    k[j][h][d] = (_kvbHash((uint32_t)(startId + j), h, d) & 1u) ? 1.0f : -1.0f;
                 }
             }
         }
@@ -3136,4 +3143,298 @@ public:
     }
 };
 MNNTestSuiteRegister(AttentionMetalDecodeEdgeTest, "op/attention_decode_edge_metal");
+
+// CPU FlashAttention INT8 Value KV cache (ATTENTION_OPTION = 10) expansion and rollback coverage.
+// Unlike AttentionKvBlockBoundaryTest::runFlashOnOffDiff (which compares flash on/off for unanchored
+// inputs), anchoring the first two rows to [0.2, 2.2] fixes the per-channel quantization step at
+// ~0.0078 (error <= ~0.005), making direct comparison against the fp32 NaiveAttention reference tight
+// while keeping both per-channel scale and bias strongly non-zero.
+class AttentionInt8ValueKVCacheTest : public AttentionKvBlockBoundaryTest {
+    static Tensor3 genPositiveValueRows(int startId, int len, bool anchorRange = true) {
+        Tensor3 v(len, std::vector<std::vector<float>>(KvNumHead, std::vector<float>(HeadDim)));
+        for (int j = 0; j < len; ++j) {
+            for (int h = 0; h < KvNumHead; ++h) {
+                for (int d = 0; d < HeadDim; ++d) {
+                    if (anchorRange && j == 0) {
+                        v[j][h][d] = 0.2f;
+                    } else if (anchorRange && j == 1) {
+                        v[j][h][d] = 2.2f;
+                    } else {
+                        uint32_t hval = _kvbHash((uint32_t)(startId + j) + 7919u, (uint32_t)h + 31u, (uint32_t)d);
+                        v[j][h][d] = 0.2f + (float)(hval % 2001u) / 1000.0f;
+                    }
+                }
+            }
+        }
+        return v;
+    }
+
+    static VARP forwardStep(const std::shared_ptr<Module>& module, KVMeta& meta, Tensor3& q, Tensor3& k, Tensor3& v,
+                            int removeLen = 0, bool valueC4 = false) {
+        meta.remove = removeLen;
+        meta.add = (int)k.size();
+        VARP vVar = valueC4 ? vector_to_c4_value(v) : vector_to_var(v);
+        auto outs = module->onForward({vector_to_var(q), vector_to_var(k), vVar, scalarMask()});
+        if (outs.empty() || !outs[0].get()) {
+            return nullptr;
+        }
+        meta.sync();
+        return outs[0];
+    }
+
+    static bool checkRowAgainstRef(VARP outVar, int rowIdx, const std::vector<std::vector<float>>& expectedRow,
+                                   const char* tag, int stepOrProbe) {
+        const float* gotPtr = outVar->readMap<float>();
+        if (gotPtr == nullptr) {
+            MNN_ERROR("Error: %s failed to map output\n", tag);
+            return false;
+        }
+        const size_t base = (size_t)rowIdx * NumHead * HeadDim;
+        for (int h = 0; h < NumHead; ++h) {
+            for (int d = 0; d < HeadDim; ++d) {
+                const float got = gotPtr[base + (size_t)h * HeadDim + d];
+                const float exp = expectedRow[h][d];
+                const float diff = fabsf(got - exp);
+                if (!std::isfinite(got) || (diff > 0.03f && diff > 0.12f * fabsf(exp))) {
+                    MNN_ERROR("Error: %s mismatch at step/probe=%d [h=%d][d=%d]: got=%f exp=%f\n", tag, stepOrProbe, h,
+                              d, got, exp);
+                    outVar->unMap();
+                    return false;
+                }
+            }
+        }
+        outVar->unMap();
+        return true;
+    }
+
+    static bool runDecodeProbes(const std::shared_ptr<Module>& module, KVMeta& meta, NaiveAttention& ref,
+                                const Tensor3& liveKey, const Tensor3& nextK, const Tensor3& nextV, int startIdx,
+                                const std::vector<int>& probes, bool valueC4, const char* tag) {
+        std::vector<std::vector<int>> noMask;
+        for (size_t i = 0; i < probes.size(); ++i) {
+            auto q1 = genProbeQuery(liveKey, probes[i]);
+            Tensor3 k1(nextK.begin() + startIdx + (int)i, nextK.begin() + startIdx + (int)i + 1);
+            Tensor3 v1(nextV.begin() + startIdx + (int)i, nextV.begin() + startIdx + (int)i + 1);
+            auto exp = ref.onExecute(q1, k1, v1, noMask, 1);
+            auto out = forwardStep(module, meta, q1, k1, v1, 0, valueC4);
+            if (!out.get() || !checkRowAgainstRef(out, 0, exp[0], tag, probes[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool runRollbackCase(int initLen, int removeLen, int addLen, int seedBase, const std::vector<int>& probes,
+                                const char* tag) {
+        auto kInit = genKeyRows(initLen, seedBase);
+        auto vInit = genPositiveValueRows(seedBase, initLen);
+        auto kNew = genKeyRows(addLen + (int)probes.size(), seedBase + 6000);
+        auto vNew = genPositiveValueRows(seedBase + 6000, addLen + (int)probes.size(), false);
+
+        KVMeta meta;
+        auto module = _makeAttentionModule(10, false, false, -1, &meta);
+        if (!module) {
+            MNN_ERROR("Error: %s failed to build module\n", tag);
+            return false;
+        }
+        NaiveAttention ref;
+        auto pq = genPrefillQuery(initLen);
+        ref.appendHistory(kInit, vInit, initLen);
+        if (!forwardStep(module, meta, pq, kInit, vInit).get()) {
+            MNN_ERROR("Error: %s prefill failed\n", tag);
+            return false;
+        }
+        auto qAdd = genPrefillQuery(addLen);
+        Tensor3 kAdd(kNew.begin(), kNew.begin() + addLen);
+        Tensor3 vAdd(vNew.begin(), vNew.begin() + addLen);
+        ref.rollback(removeLen);
+        ref.appendHistory(kAdd, vAdd, addLen);
+        if (!forwardStep(module, meta, qAdd, kAdd, vAdd, removeLen).get()) {
+            MNN_ERROR("Error: %s rollback+add failed\n", tag);
+            return false;
+        }
+        Tensor3 liveKey(kInit.begin(), kInit.begin() + (initLen - removeLen));
+        liveKey.insert(liveKey.end(), kNew.begin(), kNew.end());
+        return runDecodeProbes(module, meta, ref, liveKey, kNew, vNew, addLen, probes, false, tag);
+    }
+
+    // Bug A: valueC4 multi-turn expansion {10, 130} plus non-64-aligned +3 stepping (never self-heals).
+    bool testAppend() {
+        bool ok = true;
+        // 1. valueC4 path: {10, 130} probing Block 2 (130) and Block 0 (5).
+        {
+            const std::vector<int> turns = {10, 130};
+            const std::vector<int> probes = {130, 5};
+            auto allK = genKeyRows(140 + (int)probes.size(), 0);
+            auto allV = genPositiveValueRows(0, 140 + (int)probes.size());
+            KVMeta meta;
+            auto module = _makeAttentionModule(10, false, false, -1, &meta);
+            if (!module) {
+                MNN_ERROR("Error: int8v append {10,130} valueC4 failed to build module\n");
+                ok = false;
+            } else {
+                NaiveAttention ref;
+                int offset = 0;
+                bool stepOk = true;
+                for (int len : turns) {
+                    auto pq = genPrefillQuery(len);
+                    Tensor3 kSlice(allK.begin() + offset, allK.begin() + offset + len);
+                    Tensor3 vSlice(allV.begin() + offset, allV.begin() + offset + len);
+                    ref.appendHistory(kSlice, vSlice, len);
+                    if (!forwardStep(module, meta, pq, kSlice, vSlice, 0, true).get()) {
+                        MNN_ERROR("Error: int8v append {10,130} valueC4 forward failed\n");
+                        stepOk = false;
+                        break;
+                    }
+                    offset += len;
+                }
+                if (!stepOk || !runDecodeProbes(module, meta, ref, allK, allK, allV, offset, probes, true,
+                                                "int8v append {10,130} valueC4")) {
+                    ok = false;
+                }
+            }
+        }
+        // 2. Non-aligned +3 multi-token stepping across blocks 0..3 (kv = 10 -> 220).
+        const int initLen = 10;
+        const int stepLen = 3;
+        const int numSteps = 70;
+        const int total = initLen + numSteps * stepLen;
+        auto allK = genKeyRows(total, 1000);
+        auto allV = genPositiveValueRows(1000, total);
+        KVMeta meta;
+        auto module = _makeAttentionModule(10, false, false, -1, &meta);
+        if (!module) {
+            MNN_ERROR("Error: int8v append +3 stepping failed to build module\n");
+            return false;
+        }
+        NaiveAttention ref;
+        {
+            auto pq = genPrefillQuery(initLen);
+            Tensor3 k0(allK.begin(), allK.begin() + initLen);
+            Tensor3 v0(allV.begin(), allV.begin() + initLen);
+            ref.appendHistory(k0, v0, initLen);
+            if (!forwardStep(module, meta, pq, k0, v0).get()) {
+                MNN_ERROR("Error: int8v append +3 stepping prefill failed\n");
+                return false;
+            }
+        }
+        int offset = initLen;
+        for (int step = 0; step < numSteps; ++step) {
+            Tensor3 kStep(allK.begin() + offset, allK.begin() + offset + stepLen);
+            Tensor3 vStep(allV.begin() + offset, allV.begin() + offset + stepLen);
+            auto qStep = genPrefillQuery(stepLen);
+            const int kvAfter = offset + stepLen;
+            const bool verifyStep = (kvAfter >= 130) && (step % 5 == 0 || kvAfter == total);
+            if (verifyStep) {
+                const int probeTarget = (step % 2 == 0) ? (kvAfter - 1) : 5;
+                qStep[stepLen - 1] = genProbeQuery(allK, probeTarget)[0];
+            }
+            auto out = forwardStep(module, meta, qStep, kStep, vStep);
+            if (!out.get()) {
+                MNN_ERROR("Error: int8v append +3 stepping forward failed at step=%d\n", step);
+                return false;
+            }
+            if (verifyStep) {
+                std::vector<std::vector<int>> causalMask(stepLen, std::vector<int>(kvAfter, 1));
+                for (int i = 0; i < stepLen; ++i) {
+                    for (int j = offset + i + 1; j < kvAfter; ++j) {
+                        causalMask[i][j] = 0;
+                    }
+                }
+                auto exp = ref.onExecute(qStep, kStep, vStep, causalMask, stepLen);
+                if (!checkRowAgainstRef(out, stepLen - 1, exp[stepLen - 1], "int8v append +3 stepping", kvAfter)) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                ref.appendHistory(kStep, vStep, stepLen);
+            }
+            offset += stepLen;
+        }
+        return ok;
+    }
+
+    // Bug B: same-block, cross-block, and exact block-boundary rollbacks without buffer expansion.
+    bool testRollback() {
+        bool ok = runRollbackCase(40, 20, 10, 2000, {5, 25}, "int8v rollback same-block");
+        ok = runRollbackCase(130, 65, 10, 2200, {5, 68}, "int8v rollback cross-block") && ok;
+        ok = runRollbackCase(130, 66, 10, 2400, {5, 66}, "int8v rollback block-boundary") && ok;
+        return ok;
+    }
+
+    // Combined Bug A + B: simultaneous expand+rollback in one onRealloc, plus speculative +4/-2+1 loop.
+    bool testSpeculative() {
+        bool ok = runRollbackCase(40, 20, 120, 3000, {5, 135}, "int8v expand+rollback same realloc");
+        const int initLen = 10;
+        const int cycles = 55; // net +3 per cycle -> kv grows from 10 to 175
+        KVMeta meta;
+        auto module = _makeAttentionModule(10, false, false, -1, &meta);
+        if (!module) {
+            return false;
+        }
+        NaiveAttention ref;
+        Tensor3 liveKey;
+        int seedCounter = 20000;
+        {
+            auto k0 = genKeyRows(initLen, seedCounter);
+            auto v0 = genPositiveValueRows(seedCounter, initLen);
+            seedCounter += initLen;
+            auto pq = genPrefillQuery(initLen);
+            ref.appendHistory(k0, v0, initLen);
+            liveKey.insert(liveKey.end(), k0.begin(), k0.end());
+            if (!forwardStep(module, meta, pq, k0, v0).get()) {
+                return false;
+            }
+        }
+        std::vector<std::vector<int>> noMask;
+        for (int c = 0; c < cycles; ++c) {
+            auto kDraft = genKeyRows(4, seedCounter);
+            auto vDraft = genPositiveValueRows(seedCounter, 4, false);
+            seedCounter += 4;
+            auto qDraft = genPrefillQuery(4);
+            ref.appendHistory(kDraft, vDraft, 4);
+            liveKey.insert(liveKey.end(), kDraft.begin(), kDraft.end());
+            if (!forwardStep(module, meta, qDraft, kDraft, vDraft).get()) {
+                return false;
+            }
+            auto kCommit = genKeyRows(1, seedCounter);
+            auto vCommit = genPositiveValueRows(seedCounter, 1, false);
+            seedCounter += 1;
+            ref.rollback(2);
+            liveKey.resize(liveKey.size() - 2);
+            liveKey.push_back(kCommit[0]);
+            const int probeTarget = (c % 2 == 0) ? ((int)liveKey.size() - 1) : 5;
+            auto qCommit = genProbeQuery(liveKey, probeTarget);
+            auto commitOut = forwardStep(module, meta, qCommit, kCommit, vCommit, 2);
+            if (!commitOut.get()) {
+                return false;
+            }
+            if (c % 5 == 0 || c == cycles - 1) {
+                auto exp = ref.onExecute(qCommit, kCommit, vCommit, noMask, 1);
+                if (!checkRowAgainstRef(commitOut, 0, exp[0], "int8v speculative +4/-2+1 loop", (int)liveKey.size())) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                ref.appendHistory(kCommit, vCommit, 1);
+            }
+        }
+        return ok;
+    }
+
+public:
+    virtual ~AttentionInt8ValueKVCacheTest() = default;
+    virtual bool run(int precision) override {
+        MNNTEST_CPU_ONLY();
+        ShapeGuard guard;
+        NumHead = 8;
+        KvNumHead = 2;
+        HeadDim = 128;
+        bool ok = testAppend();
+        ok = testRollback() && ok;
+        ok = testSpeculative() && ok;
+        return ok;
+    }
+};
+MNNTestSuiteRegister(AttentionInt8ValueKVCacheTest, "op/attention_int8_v_kvcache");
 #endif
