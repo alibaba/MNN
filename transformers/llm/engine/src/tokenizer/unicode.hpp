@@ -53,6 +53,9 @@ bool is_whitespace(int32_t cp);
 bool is_mark(int32_t cp);
 int32_t to_lower(int32_t cp);
 
+// Finish NFC after applying the tokenizer's single-code-point mappings.
+void composeNFC(std::string& text);
+
 // Universal pre-tokenizer scanner: split text into tokens using any pretokenize regex pattern.
 // Uses text folding (Unicode → single-byte) + lightweight byte-regex engine (no std::regex).
 std::vector<std::string> regex_scanner(const std::string& text, const std::string& pattern);

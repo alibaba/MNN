@@ -2,7 +2,8 @@
 """
 Generate unicode_data.hpp and unicode_data.cpp from Python's unicodedata module.
 Usage: python gen_unicode_data.py [output_dir]
-       Default output_dir: ../../transformers/llm/engine/src/
+       Default output_dir: ../../transformers/llm/engine/src/tokenizer/
+Use Python 3.12 (Unicode 15.0.0) and clang-format the changed lines to reproduce the checked-in tables.
 """
 
 import sys
@@ -86,6 +87,28 @@ def get_tolower_map():
 
 
 
+def get_nfc_data():
+    """Build reversible canonical pairs and runs of combining classes."""
+    pairs = []
+    classes = []
+    for cp in range(MAX_CP):
+        ch = chr(cp)
+        ccc = unicodedata.combining(ch)
+        if ccc:
+            if classes and classes[-1][1:] == (cp - 1, ccc):
+                classes[-1] = (classes[-1][0], cp, ccc)
+            else:
+                classes.append((cp, cp, ccc))
+        parts = unicodedata.decomposition(ch).split()
+        if len(parts) == 2 and not parts[0].startswith('<'):
+            a, b = (int(part, 16) for part in parts)
+            # Exclude one-way decompositions. The mtok table already applies
+            # NFC to individual scalars, including composition exclusions.
+            if unicodedata.normalize("NFC", chr(a) + chr(b)) == ch:
+                pairs.append((cp, a, b))
+    return pairs, classes
+
+
 def write_hpp(out_dir):
     path = os.path.join(out_dir, "unicode_data.hpp")
     with open(path, 'w') as f:
@@ -115,6 +138,14 @@ def write_hpp(out_dir):
         f.write("extern const size_t kCategoryRangesSize;\n\n")
         f.write("extern const CaseMapping kToLower[];\n")
         f.write("extern const size_t kToLowerSize;\n\n")
+
+        f.write("struct CanonicalPair {\n    uint32_t composed, first, second;\n};\n")
+        f.write("struct CombiningRange {\n    uint32_t first, last;\n    uint8_t ccc;\n};\n\n")
+        f.write("extern const CanonicalPair kNfcPairs[];\n")
+        f.write("extern const size_t kNfcPairsSize;\n")
+        f.write("extern const uint16_t kNfcByParts[];\n")
+        f.write("extern const CombiningRange kCombiningClasses[];\n")
+        f.write("extern const size_t kCombiningClassesSize;\n\n")
 
         f.write("} // namespace Unicode\n} // namespace MNN\n\n")
         f.write("#endif // UNICODE_DATA_HPP\n")
@@ -151,12 +182,33 @@ def write_cpp(out_dir):
         f.write("};\n")
         f.write(f"const size_t kToLowerSize = {len(tolower)};\n\n")
 
+        pairs, classes = get_nfc_data()
+        f.write(f"// Unicode {unicodedata.unidata_version}: reversible canonical decompositions, sorted by composite.\n")
+        f.write("const CanonicalPair kNfcPairs[] = {\n")
+        for cp, first, second in pairs:
+            f.write(f"    {{0x{cp:X}, 0x{first:X}, 0x{second:X}}},\n")
+        f.write("};\n")
+        f.write(f"const size_t kNfcPairsSize = {len(pairs)};\n\n")
+
+        indices = sorted(range(len(pairs)), key=lambda i: pairs[i][1:])
+        assert len(indices) <= 65536
+        f.write("const uint16_t kNfcByParts[] = {\n")
+        for i in range(0, len(indices), 16):
+            f.write("    " + ", ".join(map(str, indices[i:i + 16])) + ",\n")
+        f.write("};\n\n")
+
+        f.write("const CombiningRange kCombiningClasses[] = {\n")
+        for first, last, ccc in classes:
+            f.write(f"    {{0x{first:X}, 0x{last:X}, {ccc}}},\n")
+        f.write("};\n")
+        f.write(f"const size_t kCombiningClassesSize = {len(classes)};\n\n")
+
         f.write("} // namespace Unicode\n} // namespace MNN\n")
     print(f"  wrote {path}")
 
 
 def main():
-    out_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "..", "transformers", "llm", "engine", "src")
+    out_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "..", "transformers", "llm", "engine", "src", "tokenizer")
     out_dir = os.path.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
     print(f"Output directory: {out_dir}")

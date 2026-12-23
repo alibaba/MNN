@@ -1153,15 +1153,22 @@ static std::vector<std::string> create_bytes_char_map() {
 // Normalizer Implementations
 // ==========================================
 
-class NFKCNormalizer : public Normalizer {
-    std::vector<std::pair<uint32_t, std::string>> table_;
-    bool clean_controls_ = true;
+class TableNormalizer : public Normalizer {
 public:
-    NFKCNormalizer() = default;
-    NFKCNormalizer(std::vector<std::pair<uint32_t, std::string>>&& t, bool clean_controls = true)
-        : table_(std::move(t)), clean_controls_(clean_controls) {}
+    enum class Mode { NFKC, NFC };
+
+private:
+    std::vector<std::pair<uint32_t, std::string>> table_;
+    Mode mode_ = Mode::NFKC;
+
+public:
+    TableNormalizer() = default;
+    TableNormalizer(std::vector<std::pair<uint32_t, std::string>>&& t, Mode mode = Mode::NFKC)
+        : table_(std::move(t)), mode_(mode) {}
     std::string normalize(const std::string& text) const override {
-        if (table_.empty()) return text;
+        if (table_.empty() && mode_ == Mode::NFKC) {
+            return text;
+        }
         std::string out;
         out.reserve(text.size());
         const uint8_t* ptr = (const uint8_t*)text.data();
@@ -1171,15 +1178,15 @@ public:
             int r = Unicode::utf8_decode(ptr + i, len - i, &cp);
             // SentencePiece replaces control/format chars (Cc/Cf) with space,
             // except for common whitespace chars that are kept as-is
-            if (clean_controls_ && cp != 0 && cp != '\n' && cp != '\r' && cp != '\t' &&
-                ((cp >= 1 && cp <= 0x1F) || cp == 0x7F ||  // Cc: C0/C1 control
-                 (cp >= 0x80 && cp <= 0x9F) ||              // Cc: C1 control
-                 cp == 0x200D || cp == 0x200C ||             // Cf: ZWJ, ZWNJ
-                 cp == 0x200B || cp == 0xFEFF ||             // Cf: ZWSP, BOM
-                 (cp >= 0x200E && cp <= 0x200F) ||           // Cf: LRM, RLM
-                 (cp >= 0x202A && cp <= 0x202E) ||           // Cf: bidi controls
-                 (cp >= 0x2060 && cp <= 0x2069) ||           // Cf: word joiner etc.
-                 (cp >= 0xFFF0 && cp <= 0xFFF8))) {          // Cf: specials
+            if (mode_ == Mode::NFKC && cp != 0 && cp != '\n' && cp != '\r' && cp != '\t' &&
+                ((cp >= 1 && cp <= 0x1F) || cp == 0x7F || // Cc: C0/C1 control
+                 (cp >= 0x80 && cp <= 0x9F) ||            // Cc: C1 control
+                 cp == 0x200D || cp == 0x200C ||          // Cf: ZWJ, ZWNJ
+                 cp == 0x200B || cp == 0xFEFF ||          // Cf: ZWSP, BOM
+                 (cp >= 0x200E && cp <= 0x200F) ||        // Cf: LRM, RLM
+                 (cp >= 0x202A && cp <= 0x202E) ||        // Cf: bidi controls
+                 (cp >= 0x2060 && cp <= 0x2069) ||        // Cf: word joiner etc.
+                 (cp >= 0xFFF0 && cp <= 0xFFF8))) {       // Cf: specials
                 out += ' ';
             } else {
                 // binary search in table_
@@ -1198,6 +1205,9 @@ public:
                 }
             }
             i += r;
+        }
+        if (mode_ == Mode::NFC) {
+            Unicode::composeNFC(out);
         }
         return out;
     }
@@ -2353,7 +2363,8 @@ bool PipelineTokenizer::load_vocab(std::istream& file) {
         uint8_t type = read_u8(p);
         switch (type) {
             case 0: return nullptr;
-            case 1: return make_unique_<NFKCNormalizer>();  // old format, empty table
+            case 1:
+                return make_unique_<TableNormalizer>(); // old format, empty table
             case 2: { std::string s = read_str(p); return make_unique_<PrependNormalizer>(s); }
             case 3: { std::string pat = read_str(p); std::string content = read_str(p);
                        return make_unique_<ReplaceNormalizer>(pat, content); }
@@ -2383,11 +2394,11 @@ bool PipelineTokenizer::load_vocab(std::istream& file) {
             }
             case 6: {  // new NFKC with embedded data
                 auto table = read_norm_table(p);
-                return make_unique_<NFKCNormalizer>(std::move(table));
+                return make_unique_<TableNormalizer>(std::move(table));
             }
             case 9: { // NFC preserves control/format characters, unlike SentencePiece cleanup.
                 auto table = read_norm_table(p);
-                return make_unique_<NFKCNormalizer>(std::move(table), false);
+                return make_unique_<TableNormalizer>(std::move(table), TableNormalizer::Mode::NFC);
             }
             case 7: {  // new BertNormalizer with embedded NFD
                 uint8_t clean = read_u8(p);

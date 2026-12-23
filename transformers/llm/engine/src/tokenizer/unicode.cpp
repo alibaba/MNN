@@ -6,6 +6,7 @@
 //
 
 #include "unicode.hpp"
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <regex>
@@ -67,6 +68,124 @@ int32_t to_lower(int32_t cp) {
         else return (int32_t)kToLower[mid].to;
     }
     return cp;
+}
+
+// The mtok table maps individual scalars to NFC. A boundary between those
+// mappings can still split a combining sequence (or a Hangul syllable).
+static uint8_t combiningClass(uint32_t cp) {
+    const auto end = kCombiningClasses + kCombiningClassesSize;
+    const auto range = std::lower_bound(kCombiningClasses, end, cp,
+                                        [](const CombiningRange& r, uint32_t value) { return r.last < value; });
+    return range != end && range->first <= cp ? range->ccc : 0;
+}
+
+static void expandPair(uint32_t cp, std::vector<uint32_t>& result) {
+    const auto end = kNfcPairs + kNfcPairsSize;
+    const auto pair =
+        std::lower_bound(kNfcPairs, end, cp, [](const CanonicalPair& p, uint32_t value) { return p.composed < value; });
+    if (pair == end || pair->composed != cp) {
+        result.push_back(cp);
+        return;
+    }
+    expandPair(pair->first, result);
+    expandPair(pair->second, result);
+}
+
+static uint32_t composePair(uint32_t first, uint32_t second) {
+    // Hangul uses the algorithmic L + V -> LV and LV + T -> LVT rules.
+    constexpr uint32_t lBase = 0x1100, vBase = 0x1161, tBase = 0x11A7, sBase = 0xAC00;
+    constexpr uint32_t lCount = 19, vCount = 21, tCount = 28;
+    if (first - lBase < lCount && second - vBase < vCount) {
+        return sBase + ((first - lBase) * vCount + second - vBase) * tCount;
+    }
+    if (first - sBase < lCount * vCount * tCount && (first - sBase) % tCount == 0 && second > tBase &&
+        second - tBase < tCount) {
+        return first + second - tBase;
+    }
+    const auto end = kNfcByParts + kNfcPairsSize;
+    const auto it = std::lower_bound(kNfcByParts, end, std::make_pair(first, second),
+                                     [](uint16_t index, const std::pair<uint32_t, uint32_t>& key) {
+                                         const auto& p = kNfcPairs[index];
+                                         return std::make_pair(p.first, p.second) < key;
+                                     });
+    if (it != end && kNfcPairs[*it].first == first && kNfcPairs[*it].second == second) {
+        return kNfcPairs[*it].composed;
+    }
+    return 0;
+}
+
+void composeNFC(std::string& text) {
+    // Avoid allocating a code point buffer for text without marks or Jamo.
+    const auto data = reinterpret_cast<const uint8_t*>(text.data());
+    size_t i = 0;
+    while (i < text.size()) {
+        int32_t cp;
+        int bytes = utf8_decode(data + i, text.size() - i, &cp);
+        if (cp >= 0x300 && (is_mark(cp) || (cp >= 0x1161 && cp <= 0x11C2))) {
+            break;
+        }
+        i += bytes;
+    }
+    if (i == text.size()) {
+        return;
+    }
+
+    std::vector<uint32_t> chars;
+    chars.reserve(text.size());
+    for (i = 0; i < text.size();) {
+        int32_t cp;
+        int bytes = utf8_decode(data + i, text.size() - i, &cp);
+        // Preserve malformed bytes just as the per-scalar lookup does.
+        if (cp == 0xFFFD && bytes == 1) {
+            chars.push_back(0x110000 + data[i]);
+        } else {
+            expandPair(cp, chars);
+        }
+        i += bytes;
+    }
+
+    // Order marks stably, including any before the first starter.
+    for (size_t begin = 0; begin < chars.size();) {
+        if (combiningClass(chars[begin]) == 0) {
+            ++begin;
+            continue;
+        }
+        size_t end = begin + 1;
+        while (end < chars.size() && combiningClass(chars[end]) != 0) {
+            ++end;
+        }
+        std::stable_sort(chars.begin() + begin, chars.begin() + end,
+                         [](uint32_t a, uint32_t b) { return combiningClass(a) < combiningClass(b); });
+        begin = end;
+    }
+
+    size_t starter = 0, count = 0;
+    uint8_t lastClass = 0;
+    for (uint32_t cp : chars) {
+        const auto ccc = combiningClass(cp);
+        // An intervening mark of equal or greater class blocks composition.
+        if (count && (lastClass == 0 || lastClass < ccc)) {
+            if (auto combined = composePair(chars[starter], cp)) {
+                chars[starter] = combined;
+                continue;
+            }
+        }
+        if (ccc == 0) {
+            starter = count;
+        }
+        chars[count++] = cp;
+        lastClass = ccc;
+    }
+    text.clear();
+    for (size_t j = 0; j < count; ++j) {
+        if (chars[j] >= 0x110000) {
+            text += static_cast<char>(chars[j] - 0x110000);
+        } else {
+            char buf[4];
+            int bytes = utf8_encode(chars[j], buf);
+            text.append(buf, bytes);
+        }
+    }
 }
 
 // ==========================================
