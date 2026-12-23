@@ -188,8 +188,9 @@ class UpdateChecker(private val context: Context) {
                             Toast.LENGTH_SHORT
                         )
                     }
-                } catch (e: JSONException) {
+                } catch (e: Exception) {
                     Log.e(TAG, "check version error", e)
+                    if (forceCheck) progressDialog?.dismiss()
                 }
             }
         })
@@ -203,13 +204,9 @@ class UpdateChecker(private val context: Context) {
         val length =
             max(latestParts.size.toDouble(), currentParts.size.toDouble()).toInt()
         for (i in 0 until length) {
-            val latestNum = if (i < latestParts.size) latestParts[i].toInt() else 0
-            val currentNum = if (i < currentParts.size) currentParts[i].toInt() else 0
-            if (latestNum > currentNum) {
-                return true
-            } else if (latestNum < currentNum) {
-                return false
-            }
+            val latestNum = latestParts.getOrNull(i)?.takeWhile { it.isDigit() }?.toIntOrNull() ?: 0
+            val currentNum = currentParts.getOrNull(i)?.takeWhile { it.isDigit() }?.toIntOrNull() ?: 0
+            if (latestNum != currentNum) return latestNum > currentNum
         }
         return false
     }

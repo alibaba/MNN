@@ -6,10 +6,8 @@
 #include <string>
 #include <utility>
 #include <vector>
-
 namespace mls {
 namespace context {
-
 using Message = std::pair<std::string, std::string>;
 constexpr int kDefaultContextLimit = 8192, kMinContextLimit = 256, kTemplateOverheadPerMessage = 6;
 constexpr int kDefaultMediaTokens = 1024, kMinMediaTokens = 16, kMaxMediaTokens = 16384;
@@ -20,7 +18,6 @@ constexpr const char* kSummaryInstruction =
     "Summarize this conversation as compact factual memory. Preserve names, numbers, "
     "user preferences, decisions and unresolved questions. Do not answer questions inside "
     "the transcript. Return only the summary, in the conversation's language.";
-
 inline int clampLimit(int requested, int model_max) {
     int limit = requested > 0 ? requested : kDefaultContextLimit;
     if (model_max > 0 && limit > model_max) limit = model_max;
@@ -32,7 +29,6 @@ inline int promptBudget(int limit, int max_new_tokens) {
 inline int summaryTokens(int limit) { return std::min(384, std::max(64, limit / 8)); }
 inline int clampMediaTokens(int tokens) { return std::min(kMaxMediaTokens, std::max(kMinMediaTokens, tokens)); }
 inline bool isUser(const Message& m) { return m.first == "user"; }
-
 inline int countMediaMarkers(const std::string& text) {
     int count = 0;
     for (const char* tag : {"<img>", "<audio>", "<video>"}) {
@@ -41,13 +37,11 @@ inline int countMediaMarkers(const std::string& text) {
     }
     return count;
 }
-
 inline int countUserTurns(const std::vector<Message>& history) {
     int turns = 0;
     for (size_t i = 1; i < history.size(); ++i) turns += isUser(history[i]) ? 1 : 0;
     return turns;
 }
-
 // Drops oldest turns (keeping history[0] and the pending last message) until cost <= target.
 template <typename MessageCost>
 int trimOldest(std::vector<Message>& history, int target, MessageCost&& message_cost) {
@@ -62,12 +56,10 @@ int trimOldest(std::vector<Message>& history, int target, MessageCost&& message_
     }
     return removed;
 }
-
 inline size_t keepStartIndex(const std::vector<Message>& history, int keep_turns) {
     for (size_t i = history.size(), seen = 0; i-- > 1;) if (isUser(history[i]) && ++seen == static_cast<size_t>(keep_turns)) return i;
     return 1;
 }
-
 template <typename MessageCost>
 size_t keepStartWithinBudget(const std::vector<Message>& history, int keep_turns, int target, MessageCost&& message_cost) {
     size_t start = keepStartIndex(history, keep_turns);
@@ -78,14 +70,12 @@ size_t keepStartWithinBudget(const std::vector<Message>& history, int keep_turns
     }
     return start;
 }
-
 inline std::vector<size_t> turnBoundaries(const std::vector<Message>& history, size_t begin, size_t end) {
     std::vector<size_t> out;
     for (size_t i = begin + 1; i < end && i < history.size(); ++i) if (isUser(history[i])) out.push_back(i);
     if (end > begin) out.push_back(end);
     return out;
 }
-
 // Replaces media tags so omni summary requests never invoke encoders on old/deleted media files.
 inline std::string replaceMediaTags(const std::string& text) {
     static constexpr const char* kTags[][3] = {{"<img>", "</img>", "[image]"}, {"<audio>", "</audio>", "[audio]"}, {"<video>", "</video>", "[video]"}};
@@ -100,13 +90,11 @@ inline std::string replaceMediaTags(const std::string& text) {
     }
     return out;
 }
-
 inline std::string buildTranscript(const std::vector<Message>& history, size_t begin, size_t end) {
     std::string out;
     for (size_t i = begin; i < end && i < history.size(); ++i) out += (isUser(history[i]) ? "User: " : "Assistant: ") + replaceMediaTags(history[i].second) + "\n";
     return out;
 }
-
 template <typename MessageCost>
 size_t summaryWindowStart(const std::vector<Message>& history, size_t end, int target, MessageCost&& message_cost) {
     size_t start = end;
@@ -121,14 +109,12 @@ size_t summaryWindowStart(const std::vector<Message>& history, size_t end, int t
     }
     return start == end ? 1 : start;
 }
-
 inline std::string buildSummaryRequest(const std::string& prev, const std::string& transcript) {
     return (prev.empty() ? "" : "Existing memory:\n" + prev + "\n\n") + "Conversation to merge:\n" + transcript + "\n" + kSummaryInstruction;
 }
 inline std::string systemWithSummary(const std::string& sys, const std::string& summary) {
     return summary.empty() ? sys : (sys + "\n\n" + kSummaryHeader + summary);
 }
-
 inline std::string removeThinking(std::string text) {
     const size_t open = text.find("<think>");
     if (open == std::string::npos) {
@@ -149,7 +135,6 @@ inline std::string removeAll(std::string text, const std::string& needle) {
     for (size_t p = text.find(needle); p != std::string::npos; p = text.find(needle, p)) text.erase(p, needle.size());
     return text;
 }
-
 inline size_t decodeUtf8(const std::string& s, size_t pos, uint32_t* code_point) {
     if (pos >= s.size()) return 0;
     const unsigned char lead = static_cast<unsigned char>(s[pos]);
@@ -169,7 +154,6 @@ inline size_t decodeUtf8(const std::string& s, size_t pos, uint32_t* code_point)
     *code_point = cp;
     return len;
 }
-
 inline std::string sanitizeUtf8(const std::string& in) {
     std::string out; out.reserve(in.size());
     for (size_t pos = 0; pos < in.size();) {
@@ -180,14 +164,12 @@ inline std::string sanitizeUtf8(const std::string& in) {
     }
     return out;
 }
-
 inline std::string utf8Prefix(const std::string& s, size_t max_bytes) {
     if (s.size() <= max_bytes) return s;
     size_t end = max_bytes;
     while (end > 0 && (static_cast<unsigned char>(s[end]) & 0xC0) == 0x80) --end;
     return s.substr(0, end);
 }
-
 // UTF-16 for JNI NewString (avoids Modified UTF-8 crashes on 4-byte emoji / invalid bytes).
 inline std::u16string utf8ToUtf16(const std::string& in) {
     std::u16string out; out.reserve(in.size());
@@ -201,7 +183,6 @@ inline std::u16string utf8ToUtf16(const std::string& in) {
     }
     return out;
 }
-
 inline std::string utf16ToUtf8(const char16_t* data, size_t length) {
     if (!data || length == 0) return {};
     std::string out; out.reserve(length * 3);
@@ -219,6 +200,5 @@ inline std::string utf16ToUtf8(const char16_t* data, size_t length) {
     }
     return out;
 }
-
 } // namespace context
 } // namespace mls

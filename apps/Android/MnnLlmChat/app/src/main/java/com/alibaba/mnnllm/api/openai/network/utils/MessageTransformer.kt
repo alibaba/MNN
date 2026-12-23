@@ -10,7 +10,6 @@ import PreprocessedVideoContent
 import TextContent
 import android.util.Pair
 import com.alibaba.mnnllm.android.llm.LlmSession
-import com.alibaba.mnnllm.android.model.ModelTypeUtils
 import com.alibaba.mnnllm.api.openai.network.processors.MnnImageProcessor
 import timber.log.Timber
 import kotlin.collections.get
@@ -29,81 +28,44 @@ class MessageTransformer {
         llmSession: LlmSession
     ): List<Pair<String, String>> {
         val unifiedHistory = mutableListOf<Pair<String, String>>()
-        val isR1Model = ModelTypeUtils.isR1Model(llmSession.modelId())
-
-        val systemPromptPair = extractSystemPrompt(messages, imageProcessor, isR1Model)
+        val systemPromptPair = extractSystemPrompt(messages, imageProcessor)
         val systemPrompt = systemPromptPair.first
         val dialogMessages = systemPromptPair.second
-
         val finalSystemPrompt = buildApiSystemPrompt(
             sessionPrompt = llmSession.getSystemPrompt(),
-            rawSystemPrompt = systemPrompt,
-            isR1Model = isR1Model
+            rawSystemPrompt = systemPrompt
         )
-
         if (finalSystemPrompt.isNotEmpty()) {
             unifiedHistory.add(Pair("system", finalSystemPrompt))
         }
-
-        addDialogMessagesToHistory(dialogMessages, imageProcessor, unifiedHistory, isR1Model)
+        addDialogMessagesToHistory(dialogMessages, imageProcessor, unifiedHistory)
         return unifiedHistory
     }
 
     // extract system prompt and remaining messages
     private suspend fun extractSystemPrompt(
         messages: List<OpenAIGenericMessage>,
-        imageProcessor: MnnImageProcessor,
-        isR1Model: Boolean
+        imageProcessor: MnnImageProcessor
     ): Pair<String, List<OpenAIGenericMessage>> {
-        var systemPrompt = ""
-        var dialogMessages = messages
-
         if (messages.isNotEmpty() && messages.first().role == "system") {
-            systemPrompt = processMessageContent(messages.first(), imageProcessor)
-            if (isR1Model) {
-                systemPrompt = "<|begin_of_sentence|>$systemPrompt"
-            }
-            dialogMessages = messages.drop(1)
+            return Pair(processMessageContent(messages.first(), imageProcessor), messages.drop(1))
         }
-
-        return Pair(systemPrompt, dialogMessages)
+        return Pair("", messages)
     }
-
-        // build final system prompt
-    private fun buildFinalSystemPrompt(
-        sessionPrompt: String?,
-        rawSystemPrompt: String,
-        isR1Model: Boolean
-    ): String = buildApiSystemPrompt(sessionPrompt, rawSystemPrompt, isR1Model)
 
     //processandadddialoguehistorytoresultin
     private suspend fun addDialogMessagesToHistory(
         messages: List<OpenAIGenericMessage>,
         imageProcessor: MnnImageProcessor,
-        history: MutableList<Pair<String, String>>,
-        isR1Model: Boolean
+        history: MutableList<Pair<String, String>>
     ) {
         val lastImageIndex = findLastImageMessageIndex(messages)
-
         for ((index, message) in messages.withIndex()) {
-            val role = when (message.role) {
-                "assistant" -> "assistant"
-                else -> "user"
-            }
-
+            val role = if (message.role == "assistant") "assistant" else "user"
             var content = processMessageContent(message, imageProcessor)
             if (index != lastImageIndex) {
                 content = content.replace(IMG_TAG_REGEX.toRegex(), "").trim()
             }
-
-            if (isR1Model) {
-                content = when (role) {
-                    "user" -> "<|User|$content<|Assistant|>"
-                    "assistant" -> "$content<|end_of_sentence|>"
-                    else -> content
-                }
-            }
-
             history.add(Pair(role, content.trim()))
         }
     }
@@ -223,15 +185,5 @@ class MessageTransformer {
 
 internal fun buildApiSystemPrompt(
     sessionPrompt: String?,
-    rawSystemPrompt: String,
-    isR1Model: Boolean
-): String {
-    if (isR1Model) {
-        return rawSystemPrompt
-    }
-
-    // The runtime session already owns its configured default system prompt.
-    // Re-injecting it into the request history duplicates the instruction and can
-    // cause ResponseWithHistory() to return an empty final answer for simple API calls.
-    return rawSystemPrompt
-}
+    rawSystemPrompt: String
+): String = rawSystemPrompt

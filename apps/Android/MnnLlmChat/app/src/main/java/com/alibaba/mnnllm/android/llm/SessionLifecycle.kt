@@ -1,5 +1,7 @@
 package com.alibaba.mnnllm.android.llm
 
+import com.alibaba.mnnllm.android.chat.chatlist.ChatViewHolders
+import com.alibaba.mnnllm.android.chat.model.ChatDataItem
 import kotlinx.coroutines.CancellationException
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.write
@@ -90,5 +92,36 @@ internal class SessionLifecycle(
                 synchronized(this) { (this as Object).notifyAll() }
             }
         }
+    }
+}
+
+enum class ContextAction(val code: Int) {
+    SEND(0), COMPRESS(1), TOO_LONG(2);
+    companion object { fun fromCode(code: Int) = entries.firstOrNull { it.code == code } ?: SEND }
+}
+data class ContextCheck(val tokens: Int, val budget: Int, val limit: Int, val action: ContextAction) {
+    companion object { val NONE = ContextCheck(0, 0, 0, ContextAction.SEND) }
+}
+data class ContextCompression(val success: Boolean, val summary: String, val keptUserTurns: Int)
+data class ContextLimits(val limit: Int, val modelMax: Int)
+interface ContextAwareSession {
+    var contextSummary: String?; var contextAnchorId: Long
+    fun checkContext(prompt: String): ContextCheck
+    fun compressContext(): ContextCompression
+    fun countContextTokens(): Int
+    fun contextLimits(): ContextLimits
+    fun cancelContextWork()
+}
+object NativeHistory {
+    fun alternate(items: List<ChatDataItem>): List<String> {
+        val result = ArrayList<String>(items.size); var expectUser = true
+        for (item in items) {
+            val text = item.text ?: continue
+            when (item.type) {
+                ChatViewHolders.USER -> { if (!expectUser) result.add(""); result.add(text); expectUser = false }
+                ChatViewHolders.ASSISTANT -> if (!expectUser) { result.add(text); expectUser = true }
+            }
+        }
+        return result
     }
 }

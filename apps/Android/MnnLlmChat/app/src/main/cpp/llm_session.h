@@ -79,8 +79,6 @@ public:
 
     void setSystemPrompt(std::string system_prompt);
 
-    void SetAssistantPrompt(const std::string& assistant_prompt);
-
     void updateConfig(const std::string& config_json);
 
     void enableAudioOutput(bool b);
@@ -166,6 +164,15 @@ private:
     bool checkEngineStatusLocked();
     bool checkStreamFailedLocked(const std::stringstream& buf, const std::ostream* out, const std::function<bool()>& should_abort);
     void prefillMessagesLocked(const std::vector<PromptItem>& messages, const std::string& full_text, std::ostream& out, const char* tag);
+    bool runSteppingDecodeLocked(const std::vector<PromptItem>& messages,
+                                 const std::string& full_text,
+                                 const std::function<bool(const std::string&, bool)>& on_progress,
+                                 const std::function<bool()>& should_abort,
+                                 const std::function<int(size_t kv_before_decode)>& after_prefill,
+                                 const std::function<void(const std::string&)>& on_complete,
+                                 const char* tag,
+                                 int* decoded_tokens,
+                                 std::string* raw_response);
     void applyPendingConfigLocked();
     void applyPendingWaveformCallbackLocked();
     void applyContextKeys(const json& cfg);
@@ -179,7 +186,6 @@ private:
     bool fitHistoryToBudgetLocked(int budget, int* exact_tokens);
     bool generateSummaryLocked(const std::string& request, int max_tokens, std::string* summary);
     void samplePeakMemory();
-
     // Benchmark helper functions
     BenchmarkResult initializeBenchmarkResult(int nPrompt, int nGenerate, int nRepeat, bool kvCache);
     bool initializeLlmForBenchmark(BenchmarkResult& result, const BenchmarkCallback& callback);
@@ -202,7 +208,6 @@ private:
     std::vector<PromptItem> history_{};
     json extra_config_{};
     json config_{};
-    bool is_r1_{false};
     std::atomic<bool> stop_requested_{false};
     bool generate_text_end_{false};
     bool keep_history_{true};

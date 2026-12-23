@@ -4,6 +4,9 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.Collections
+import java.util.concurrent.*
+import java.util.concurrent.atomic.AtomicBoolean
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AgentRunnerTest {
@@ -165,5 +168,70 @@ class AgentRunnerTest {
         val retryInf = FakeInference(listOf("private reasoning", calc, "6"))
         val retryRes = AgentRunner(retryInf, FakeTools(), FakeStore(consent), consent, dispatcher = d).run(AgentRequest("Calc", expectsThinking = true))
         assertEquals("6", retryRes.answer); assertFalse(retryInf.requests[1].allowThinking); assertEquals("private reasoning", retryRes.thinking)
+    }
+
+    @Test
+    fun `blocking and session inference stream restore fail cancel and bound output`() = runTest {
+        val d = StandardTestDispatcher(testScheduler)
+        val hi = AgentInferenceRequest(listOf(AgentMessage(AgentRole.USER, "hello")), false, false)
+        val deltas = mutableListOf<String>()
+        val gen = AgentBlockingInference({ input, progress ->
+            assertEquals(listOf("user" to "hello"), input.nativeHistory())
+            assertFalse(progress("hel")); assertFalse(progress("lo")); progress(null)
+            mapOf("success" to true, "decode_len" to 2)
+        }, {}, d).generate(hi, deltas::add)
+        assertEquals(listOf("hel", "lo"), deltas); assertEquals("hello", gen.text); assertEquals(2, gen.metrics["decode_len"])
+        try { AgentBlockingInference({ _, _ -> mapOf("error" to true) }, {}, d).generate(hi) {}; fail("Native failure was ignored") } catch (_: IllegalStateException) {}
+        try { AgentBlockingInference({ _, p -> assertTrue(p("x".repeat(AgentOutputParser.MAX_OUTPUT_LENGTH + 1))); mapOf("success" to true) }, {}, d).generate(hi) {}; fail("Output limit was ignored") } catch (_: IllegalArgumentException) {}
+        val entered = CompletableDeferred<Unit>(); val stopped = AtomicBoolean(false); val latch = CountDownLatch(1); var delivered = false
+        val job = launch { AgentBlockingInference({ _, p -> entered.complete(Unit); check(latch.await(5, TimeUnit.SECONDS)); assertTrue(p("x")); mapOf("success" to true) }, { stopped.set(true); latch.countDown() }).generate(hi) { delivered = true } }
+        entered.await(); job.cancel(); job.join(); assertTrue(stopped.get() && !delivered)
+
+        data class Settings(val tokens: Int, val audio: Boolean, val thinking: Boolean)
+        class FakeAccess : AgentSessionAccess {
+            val orig = Settings(256, true, true); var cur = orig
+            val events: MutableList<String> = Collections.synchronizedList(mutableListOf())
+            var restores = 0; var throwCfg = false; var onCancel: () -> Unit = {}
+            var onSubmit: (AgentInferenceRequest, (String?) -> Boolean) -> Map<String, Any> = { _, p -> assertFalse(p("6")); mapOf("success" to true) }
+            override fun captureConfiguration(): AgentPassConfiguration {
+                events.add("capture"); val before = cur
+                return object : AgentPassConfiguration {
+                    override fun configure(request: AgentInferenceRequest) { events.add("configure"); cur = Settings(request.outputTokenLimit, false, request.allowThinking); if (throwCfg) throw IllegalArgumentException("bad") }
+                    override fun restore() { restores++; events.add("restore"); cur = before }
+                }
+            }
+            override fun submit(request: AgentInferenceRequest, onChunk: (String?) -> Boolean): Map<String, Any> {
+                events.add("submit_start"); assertEquals(Settings(request.outputTokenLimit, false, request.allowThinking), cur)
+                return try { onSubmit(request, onChunk) } finally { events.add("submit_end") }
+            }
+            override fun cancel() { events.add("cancel"); onCancel() }
+        }
+        val req = AgentInferenceRequest(listOf(AgentMessage(AgentRole.USER, "2*3")), true, false, 32)
+        val ok = FakeAccess()
+        assertEquals("6", LlmSessionAgentInference(ok, dispatcher = d).generate(req) {}.text)
+        assertEquals(ok.orig, ok.cur); assertEquals(listOf("capture", "configure", "submit_start", "submit_end", "restore"), ok.events.toList())
+        val cfgFail = FakeAccess().also { it.throwCfg = true }
+        try { LlmSessionAgentInference(cfgFail, dispatcher = d).generate(req) {}; fail() } catch (_: IllegalArgumentException) {}
+        assertEquals(cfgFail.orig, cfgFail.cur); assertEquals(listOf("capture", "configure", "restore"), cfgFail.events.toList())
+        listOf(true, false).forEach { thr ->
+            val s = FakeAccess().also { it.onSubmit = { _, _ -> if (thr) throw IllegalStateException("fail") else mapOf("error" to true) } }
+            try { LlmSessionAgentInference(s, dispatcher = d).generate(req) {}; fail() } catch (_: IllegalStateException) {}
+            assertEquals(s.orig, s.cur); assertEquals(1, s.restores); assertTrue(s.events.indexOf("restore") > s.events.indexOf("submit_end"))
+        }
+        val s = FakeAccess(); val sEnt = CompletableDeferred<Unit>(); val sLatch = CountDownLatch(1); val running = AtomicBoolean(false); var shown = false
+        s.onCancel = { sLatch.countDown() }
+        s.onSubmit = { _, p -> running.set(true); sEnt.complete(Unit); try { check(sLatch.await(5, TimeUnit.SECONDS)); assertTrue(p("x")); mapOf("success" to true) } finally { running.set(false) } }
+        val sJob = launch { LlmSessionAgentInference(s).generate(req) { shown = true } }
+        sEnt.await(); sJob.cancel(); sJob.join()
+        assertTrue(sJob.isCancelled && !running.get() && !shown && s.events.indexOf("restore") > s.events.indexOf("submit_end") && s.orig == s.cur)
+        val caller = FakeAccess(); val snap = caller.captureConfiguration()
+        try { assertEquals("6", LlmSessionAgentInference(caller, preparePass = { snap.configure(it) }, dispatcher = d).generate(req) {}.text); assertEquals(0, caller.restores); assertEquals(Settings(32, false, false), caller.cur) }
+        finally { snap.restore() }
+        assertEquals(1, caller.restores)
+        val prep = FakeAccess(); val pSnap = prep.captureConfiguration(); val pEnt = CompletableDeferred<Unit>(); val pLatch = CountDownLatch(1)
+        prep.onCancel = { pLatch.countDown() }
+        val pJob = launch { LlmSessionAgentInference(prep, preparePass = { pSnap.configure(it); pEnt.complete(Unit); check(pLatch.await(5, TimeUnit.SECONDS)) }).generate(req) {} }
+        try { pEnt.await(); pJob.cancel(); pJob.join(); assertFalse("submit_start" in prep.events) } finally { pSnap.restore() }
+        assertEquals(prep.orig, prep.cur)
     }
 }

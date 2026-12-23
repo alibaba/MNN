@@ -1,5 +1,4 @@
 package com.alibaba.mnnllm.android.chat
-
 import android.app.Activity
 import android.content.Intent
 import android.os.*
@@ -27,20 +26,17 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.*
 import java.util.concurrent.atomic.*
-
 @RunWith(AndroidJUnit4::class)
 class AgentChatDeviceTest {
     private val inst = InstrumentationRegistry.getInstrumentation()
     private val ctx = inst.targetContext
     private val device = UiDevice.getInstance(inst)
     private var origIdle = 0L; private var workDeadline = Long.MAX_VALUE; private var hardDeadline = Long.MAX_VALUE
-
     @Before fun setup() {
         workDeadline = SystemClock.elapsedRealtime() + 360_000L; hardDeadline = workDeadline + 60_000L
         origIdle = Configurator.getInstance().waitForIdleTimeout; Configurator.getInstance().waitForIdleTimeout = 0L
     }
     @After fun tearDown() { Configurator.getInstance().waitForIdleTimeout = origIdle }
-
     @Test
     fun qwen35AgentCalculatesUsingRealTool() {
         val qwen = model("qwen", "Qwen3.5-0.8B-MNN")
@@ -77,7 +73,6 @@ class AgentChatDeviceTest {
             }
         }
     }
-
     @Test
     fun hunyuanOpenclThenQwenFirstEntry() {
         val hy = model("hunyuan", "Hunyuan-0.5B-Instruct-MNN"); val qwen = model("qwen", "Qwen3.5-0.8B-MNN")
@@ -97,7 +92,6 @@ class AgentChatDeviceTest {
             withChat(qwen) { chat -> assertEquals("cpu", nativeBackend(chat.session)); chat.configure(64); assertOk(chat.send(HELLO)); assertClean(chat.displayText()); chat.requireAlive() }
         }
     }
-
     @Test
     fun hunyuanAppThenQwenFirstEntry() {
         val hy = model("hunyuan", "Hunyuan-0.5B-Instruct-MNN"); val qwen = model("qwen", "Qwen3.5-0.8B-MNN")
@@ -109,9 +103,7 @@ class AgentChatDeviceTest {
             withChat(qwen) { chat -> chat.configure(64); assertOk(chat.send(HELLO)); assertClean(chat.displayText()); chat.requireAlive() }
         }
     }
-
     private data class DeviceModel(val id: String, val name: String, val config: File)
-
     private fun model(prefix: String, name: String): DeviceModel {
         val id = InstrumentationRegistry.getArguments().getString("${prefix}ModelId") ?: "ModelScope/MNN/$name"
         assertTrue(id in setOf("ModelScope/MNN/$name", "MNN/$name"))
@@ -124,15 +116,12 @@ class AgentChatDeviceTest {
         }
         return DeviceModel(id, name, cfg)
     }
-
     private fun requireRealApp() {
         assertFalse(MainSettings.isApiServiceEnabled(ctx) || ServerEventManager.getInstance().isServerRunning() || LlmSession.mockLatex)
         assertNull(ServiceLocator.getLlmRuntimeController().getActiveModelId())
     }
-
     private fun appBackend(m: DeviceModel) = (ModelConfig.loadMergedConfig(m.config.absolutePath, ModelConfig.getExtraConfigFile(m.id))!!.backendType ?: "cpu").also { assertTrue(it in setOf("cpu", "opencl")) }
     private fun nativeBackend(s: LlmSession) = JSONObject(s.dumpConfig()).getString("backend_type").also { assertTrue(it in setOf("cpu", "opencl")) }
-
     private fun configure(s: LlmSession, tokens: Int) {
         val jinja = JSONObject(s.dumpConfig()).optJSONObject("jinja") ?: JSONObject()
         jinja.put("context", (jinja.optJSONObject("context") ?: JSONObject()).put("enable_thinking", false))
@@ -142,13 +131,11 @@ class AgentChatDeviceTest {
         assertEquals("greedy", rt.getString("sampler_type")); assertFalse(rt.getJSONObject("jinja").getJSONObject("context").getBoolean("enable_thinking"))
         assertEquals(tokens, s.captureAgentConfig().maxNewTokens)
     }
-
     private fun resumedApp(): Activity? = main {
         ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).firstOrNull {
             it.packageName == ctx.packageName && (it is MainActivity || it is ChatActivity) && !it.isFinishing && !it.isDestroyed && it.window.decorView.isShown
         }
     }
-
     private fun <T> withChat(m: DeviceModel, action: (LiveChat) -> T): T {
         requireRealApp()
         val fg = resumedApp() ?: run {
@@ -172,7 +159,6 @@ class AgentChatDeviceTest {
             return action(live)
         } finally { try { chat?.close() ?: obs.get()?.let { main { it.finish() } } } finally { main { mon.removeLifecycleCallback(cb) } } }
     }
-
     private inner class LiveChat(val activity: ChatActivity) {
         val presenter: ChatPresenter = main { field(activity, "chatPresenter") }
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -202,7 +188,6 @@ class AgentChatDeviceTest {
             } finally { scope.cancel() }
         }
     }
-
     private inner class DirectSession(m: DeviceModel) {
         val session = LlmSession("local/agent-device-${UUID.randomUUID()}/${m.name}", "agent-device-${UUID.randomUUID()}", m.config.absolutePath, null, backendType = "opencl", useCustomConfig = false)
         val stop = AtomicBoolean(false); private var done: CountDownLatch? = null
@@ -217,7 +202,6 @@ class AgentChatDeviceTest {
             session.release(); awaitCond("Native release", 60_000L, true) { nativeReleased(session) }
         }
     }
-
     private fun jobsQuiet(p: ChatPresenter) = listOf("loadJob", "activeGeneration", "agentGeneration").all { field<Job?>(p, it)?.isCompleted != false }
     private fun nativeReleased(s: LlmSession) = ChatService.provide().let { svc -> synchronized(field<Any>(svc, "loadLock")) { field<Any?>(svc, "residentSession") !== s && s.lifecycle.nativePtr == 0L } }
     private fun budget(t: Long, cleanup: Boolean = false) = ((if (cleanup) hardDeadline else workDeadline) - SystemClock.elapsedRealtime()).also { assertTrue(it > 0) }.coerceAtMost(t)
@@ -243,7 +227,6 @@ class AgentChatDeviceTest {
         var r: Result<T>? = null; inst.runOnMainSync { r = runCatching(block) }; return checkNotNull(r).getOrThrow()
     }
     @Suppress("UNCHECKED_CAST") private fun <T> field(obj: Any, name: String): T = obj.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(obj) as T
-
     companion object {
         private const val HELLO = "Say hello in one short sentence."
         private val NUM_391 = Regex("(?<![0-9])391(?![0-9])")

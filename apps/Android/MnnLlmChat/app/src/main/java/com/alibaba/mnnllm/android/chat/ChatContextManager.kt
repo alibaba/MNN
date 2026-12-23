@@ -4,6 +4,7 @@ import android.util.Log
 import com.alibaba.mnnllm.android.chat.model.*
 import com.alibaba.mnnllm.android.llm.*
 import kotlinx.coroutines.flow.*
+import java.util.Locale
 
 data class ContextUsageState(val tokens: Int = 0, val limit: Int = 0, val modelMax: Int = 0, val compressing: Boolean = false) {
     val visible: Boolean get() = limit > 0
@@ -103,5 +104,13 @@ class ChatContextManager(private val store: ContextSummaryStore) {
             val consumed = if (pendingUserRowId >= 0) userIds.filter { it != pendingUserRowId } else userIds
             return if (keptUserTurns in 0..consumed.size) consumed[consumed.size - keptUserTurns] else null
         }
+    }
+}
+
+object ContextUsageFormat {
+    fun tokens(count: Int): String = when {
+        count < 1000 -> count.coerceAtLeast(0).toString()
+        count % 1024 == 0 || count / 1024.0 >= 100 -> String.format(Locale.US, "%dK", Math.round(count / 1024.0))
+        else -> String.format(Locale.US, "%.1fK", count / 1024.0)
     }
 }

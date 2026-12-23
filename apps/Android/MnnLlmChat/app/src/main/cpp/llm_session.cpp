@@ -80,7 +80,7 @@ struct AndroidSteppingStreamState {
     bool& generate_text_end;
     std::atomic<bool>& stop_requested;
     std::string& response_string_for_debug;
-    std::function<void(const std::string&)> on_response_complete;
+    const std::function<void(const std::string&)>& on_response_complete;
     const char* result_log_tag;
     bool pending_eop = false;
 
@@ -163,45 +163,16 @@ std::string trimLeadingWhitespace(const std::string& str) {
     return {it, str.end()};
 }
 
-std::string getUserString(const char* user_content, bool for_history, bool is_r1) {
-    if (is_r1) {
-        return "<|User|>" + std::string(user_content) + "<|Assistant|>" + (for_history ? "" : "<think>\n");
-    } else {
-        return user_content;
-    }
-}
-
-std::string GetSystemPromptString(std::string system_prompt,  bool is_r1) {
-    if (is_r1) {
-        return std::string("<|begin_of_sentence|>") + system_prompt;
-    } else {
-        return system_prompt;
-    }
-}
-
 // Also handles templates that pre-open the think block (the stream then carries only
 // "</think>"); otherwise the whole reasoning trace would stay in history_.
 std::string deleteThinkPart(std::string assistant_content) {
     return context::removeThinking(std::move(assistant_content));
 }
 
-std::string getR1AssistantString(std::string assistant_content) {
-    std::size_t pos = assistant_content.find("</think>");
-    if (pos != std::string::npos) {
-        assistant_content.erase(0, pos + std::string("</think>").length());
-    }
-    return trimLeadingWhitespace(assistant_content) + "<|end_of_sentence|>";
-}
-
-void appendHistoryItems(std::vector<mls::PromptItem>& history, const std::vector<std::string>& items, bool is_r1) {
+void appendHistoryItems(std::vector<mls::PromptItem>& history, const std::vector<std::string>& items) {
     for (size_t i = 0; i < items.size(); i++) {
-        if (is_r1) {
-            history.emplace_back(i % 2 == 0 ? "user" : "assistant",
-                                 i % 2 == 0 ? getUserString(items[i].c_str(), true, true) : getR1AssistantString(items[i]));
-        } else {
-            history.emplace_back(i % 2 == 0 ? "user" : "assistant",
-                                 i % 2 == 0 ? items[i] : deleteThinkPart(items[i]));
-        }
+        history.emplace_back(i % 2 == 0 ? "user" : "assistant",
+                             i % 2 == 0 ? items[i] : deleteThinkPart(items[i]));
     }
 }
 
@@ -244,7 +215,7 @@ void LlmSession::ReplaceHistory(const std::vector<std::string>& history, const s
     applyPendingConfigLocked();
     if (!checkEngineStatusLocked()) return;
     context_summary_ = context::sanitizeUtf8(context_summary);
-    history_.clear(); rebuildSystemMessageLocked(); appendHistoryItems(history_, history, is_r1_);
+    history_.clear(); rebuildSystemMessageLocked(); appendHistoryItems(history_, history);
     prepared_valid_ = false;
     { std::lock_guard<std::mutex> sl(stats_mutex_); last_stats_ = ResponseStats(); last_stats_.context_limit = context_limit_.load(); }
     if (llm_) llm_->reset();
@@ -259,7 +230,7 @@ void LlmSession::applyContextKeys(const json& cfg) {
 
 void LlmSession::rebuildSystemMessageLocked() {
     std::string base;
-    { std::lock_guard<std::mutex> lock(pending_mutex_); base = GetSystemPromptString(system_prompt_, is_r1_); }
+    { std::lock_guard<std::mutex> lock(pending_mutex_); base = system_prompt_; }
     const std::string content = context::systemWithSummary(base, context_summary_);
     if (history_.empty()) history_.emplace_back("system", content); else history_[0] = PromptItem("system", content);
 }
@@ -295,17 +266,22 @@ LlmSession::LlmSession(std::string model_path, json config, json extra_config, s
     auto read_str = [](const json& j, const char* k, const char* fb) { auto it = j.find(k); return it != j.end() && it->is_string() ? it->get<std::string>() : std::string(fb); };
     max_new_tokens_ = std::max(1, read_int(config_, "max_new_tokens", 2048));
     keep_history_ = read_bool(extra_config_, "keep_history", true);
-    is_r1_ = read_bool(extra_config_, "is_r1", false);
     system_prompt_ = read_str(config_, "system_prompt", "You are a helpful assistant.");
     applyContextKeys(config_);
     context_summary_ = context::sanitizeUtf8(read_str(extra_config_, "context_summary", ""));
-    history_.emplace_back("system", context::systemWithSummary(GetSystemPromptString(system_prompt_, is_r1_), context_summary_));
-    appendHistoryItems(history_, history, is_r1_);
+    history_.emplace_back("system", context::systemWithSummary(system_prompt_, context_summary_));
+    appendHistoryItems(history_, history);
 }
 
 bool LlmSession::Load() {
     std::lock_guard<std::mutex> lock(session_mutex_);
     last_load_error_.clear();
+    if (model_path_.empty() || access(model_path_.c_str(), R_OK) != 0) {
+        last_load_error_ = "Config file missing or unreadable: " + model_path_;
+        MNN_ERROR("%s", last_load_error_.c_str());
+        model_loaded_ = false;
+        return false;
+    }
     auto mmap_it = extra_config_.find("mmap_dir");
     const std::string root_cache_dir_str =
         mmap_it != extra_config_.end() && mmap_it->is_string() ? mmap_it->get<std::string>() : std::string();
@@ -321,12 +297,7 @@ bool LlmSession::Load() {
     json config = config_;
     config["use_mmap"] = use_mmap;
     if (use_mmap) {
-        std::string temp_dir = root_cache_dir_str;
-        config["tmp_path"] = temp_dir;
-    }
-    if (is_r1_) {
-        config["use_template"] = false;
-        config["precision"] = "high";
+        config["tmp_path"] = root_cache_dir_str;
     }
     current_config_ = config;
     auto config_str = config.dump();
@@ -423,7 +394,7 @@ ContextCheck LlmSession::prepareContext(const std::string& prompt) {
     check.budget = context::promptBudget(check.limit, max_new_tokens_.load());
     if (!checkEngineStatusLocked()) return check;
     if (history_.empty()) rebuildSystemMessageLocked();
-    const PromptItem pending("user", getUserString(prompt.c_str(), false, is_r1_));
+    const PromptItem pending("user", prompt);
     std::vector<PromptItem> candidate = keep_history_ ? history_ : std::vector<PromptItem>{history_.front()};
     candidate.push_back(pending);
     pending_message_tokens_ = messageTokensLocked(pending) + context::countMediaMarkers(pending.second) * media_tokens_per_item_;
@@ -431,7 +402,7 @@ ContextCheck LlmSession::prepareContext(const std::string& prompt) {
     if (check.tokens > check.budget && countPromptTokensLocked({history_.front(), pending}, media_calibrated_) > check.budget) {
         check.action = ContextAction::TooLong; prepared_valid_ = false; return check;
     }
-    if (keep_history_ && !is_r1_ && auto_compress_.load() &&
+    if (keep_history_ && auto_compress_.load() &&
         check.tokens > check.budget * context::kCompressTriggerPercent / 100 && context::countUserTurns(history_) >= 1) {
         check.action = ContextAction::Compress;
     }
@@ -440,15 +411,7 @@ ContextCheck LlmSession::prepareContext(const std::string& prompt) {
 }
 
 void LlmSession::appendAssistantReplyLocked(const std::string& raw_response) {
-    std::string res = raw_response;
-    if (is_r1_) {
-        if (!history_.empty()) {
-            auto& last = history_.back().second;
-            if (auto pos = last.find("<think>\n"); pos != std::string::npos) last.erase(pos, 8);
-        }
-        res = getR1AssistantString(res);
-    }
-    res = trimLeadingWhitespace(deleteThinkPart(res));
+    std::string res = trimLeadingWhitespace(deleteThinkPart(raw_response));
     if (!res.empty()) history_.emplace_back("assistant", std::move(res));
 }
 
@@ -459,62 +422,81 @@ LlmSession::~LlmSession() {
     delete llm_;
 }
 
-const MNN::Transformer::LlmContext * LlmSession::Response(const std::string &prompt,
-                                                          const std::function<bool(const std::string&, bool is_eop)>& on_progress,
-                                                          const std::function<bool()>& should_abort) {
-    std::lock_guard<std::mutex> lock(session_mutex_);
+bool LlmSession::runSteppingDecodeLocked(const std::vector<PromptItem>& messages,
+                                         const std::string& full_text,
+                                         const std::function<bool(const std::string&, bool)>& on_progress,
+                                         const std::function<bool()>& should_abort,
+                                         const std::function<int(size_t kv_before_decode)>& after_prefill,
+                                         const std::function<void(const std::string&)>& on_complete,
+                                         const char* tag,
+                                         int* decoded_tokens,
+                                         std::string* raw_response) {
     std::stringstream response_buffer;
     const std::ostream* response_output = nullptr;
     auto failed = [&]() { return checkStreamFailedLocked(response_buffer, response_output, should_abort); };
-    if (failed()) return nullptr;
+    stop_requested_ = false;
+    generate_text_end_ = false;
+    *decoded_tokens = 0;
+    AndroidSteppingStreamState stream_state{
+        response_buffer, on_progress, generate_text_end_, stop_requested_, response_string_for_debug, on_complete, tag};
+    mls::Utf8StreamProcessor processor([&stream_state](const std::string& utf8Char) {
+        stream_state.processChunk(utf8Char);
+    });
+    LlmStreamBuffer stream_buffer{[&processor](const char* str, size_t len) { processor.processStream(str, len); }};
+    std::ostream output_ostream(&stream_buffer);
+    response_output = &output_ostream;
+    prefillMessagesLocked(messages, full_text, output_ostream, tag);
+    if (failed()) return false;
+    const int decode_limit = after_prefill(llm_->getCurrentHistory());
+    if (decode_limit < 0) return false;
+    resolveAndroidSteppingEop(llm_, stream_state, *decoded_tokens, decode_limit);
+    if (failed()) return false;
+    while (!stop_requested_ && !generate_text_end_ && *decoded_tokens < decode_limit) {
+        llm_->generate(1);
+        if (failed()) return false;
+        if (++(*decoded_tokens) % kPeakSampleInterval == 0) samplePeakMemory();
+        resolveAndroidSteppingEop(llm_, stream_state, *decoded_tokens, decode_limit);
+        if (failed()) return false;
+    }
+    samplePeakMemory();
+    if (!stop_requested_ && enable_audio_output_) {
+        llm_->generateWavform();
+        if (failed()) return false;
+    }
+    stream_state.finalizePendingEop();
+    if (failed()) return false;
+    *raw_response = response_buffer.str();
+    return true;
+}
+
+const MNN::Transformer::LlmContext* LlmSession::Response(
+    const std::string& prompt,
+    const std::function<bool(const std::string&, bool is_eop)>& on_progress,
+    const std::function<bool()>& should_abort) {
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    std::stringstream empty_buf;
+    if (checkStreamFailedLocked(empty_buf, nullptr, should_abort)) return nullptr;
     applyPendingConfigLocked();
-    if (failed()) return nullptr;
+    if (checkStreamFailedLocked(empty_buf, nullptr, should_abort)) return nullptr;
     peak_anon_kb_.store(0);
     ResponseStats stats;
     stats.context_limit = context_limit_.load();
     auto publish_stats = [&]() {
         stats.peak_anon_kb = peak_anon_kb_.load();
-        std::lock_guard<std::mutex> sl(stats_mutex_); last_stats_ = stats;
+        std::lock_guard<std::mutex> sl(stats_mutex_);
+        last_stats_ = stats;
     };
-
-    if (!keep_history_) {
-        history_.resize(1);
-    }
-    int current_size = 0;
-    stop_requested_ = false;
-    generate_text_end_ = false;
-    AndroidSteppingStreamState stream_state{
-            response_buffer,
-            on_progress,
-            generate_text_end_,
-            stop_requested_,
-            response_string_for_debug,
-            [this](const std::string& raw_response) { appendAssistantReplyLocked(raw_response); },
-            "submitNative Result"
-    };
-    mls::Utf8StreamProcessor processor([&stream_state](const std::string& utf8Char) {
-        stream_state.processChunk(utf8Char);
-    });
-    LlmStreamBuffer stream_buffer{[&processor](const char* str, size_t len){
-        processor.processStream(str, len);
-    }};
-    std::ostream output_ostream(&stream_buffer);
-    response_output = &output_ostream;
-//#define USE_DEBUG_PROMOT
-#ifdef USE_DEBUG_PROMOT
-    std::string debug_prompt = "<audio>/data/user/0/com.alibaba.mnnllm.android/files/history/1746690738111/record_1746690751335.wav</audio>";
-    history_.emplace_back("user", getUserString(debug_prompt.c_str(), false, is_r1_));
-#else
-    history_.emplace_back("user", getUserString(prompt.c_str(), false, is_r1_));
-#endif
-    MNN_DEBUG("submitNative history count %zu", history_.size());
-
+    if (!keep_history_) history_.resize(1);
+    history_.emplace_back("user", prompt);
     const int context_limit = stats.context_limit;
     const int budget = context::promptBudget(context_limit, max_new_tokens_.load());
     int prompt_tokens = (prepared_valid_ && prepared_prompt_ == prompt) ? prepared_tokens_ : countPromptTokensLocked(history_);
     prepared_valid_ = false;
     auto reject_too_long = [&]() {
-        history_.pop_back(); stats.context_too_long = true; publish_stats(); return llm_->getContext();
+        history_.pop_back();
+        stats.context_too_long = true;
+        publish_stats();
+        return llm_->getContext();
     };
     if (prompt_tokens > budget && history_.size() > 2 &&
         countPromptTokensLocked({history_.front(), history_.back()}, media_calibrated_) > budget) {
@@ -525,64 +507,52 @@ const MNN::Transformer::LlmContext * LlmSession::Response(const std::string &pro
         prompt_tokens = countPromptTokensLocked(history_, false);
     }
     if (prompt_tokens > budget) return reject_too_long();
-
     if (history_.empty()) rebuildSystemMessageLocked();
     std::string full_prompt_text;
     prompt_string_for_debug.clear();
-    for (auto & it : history_) {
+    for (const auto& it : history_) {
         full_prompt_text += it.second;
         prompt_string_for_debug += it.second;
     }
-
-    MNN_DEBUG("submitNative prompt_string_for_debug count %s max_new_tokens_:%d", prompt_string_for_debug.c_str(), max_new_tokens_.load());
-    prefillMessagesLocked(history_, full_prompt_text, output_ostream, "submitNative");
-    if (failed()) return nullptr;
-    samplePeakMemory();
-    const int prefilled = llm_->getContext() ? llm_->getContext()->all_seq_len : 0;
-    const int media_items = mediaCountLocked(history_);
-    if (media_items > 0 && prefilled > 0) {
-        int text_tokens = 0;
-        for (const auto& m : history_) text_tokens += messageTokensLocked(m);
-        if (prefilled > text_tokens) {
-            media_tokens_per_item_ = context::clampMediaTokens((prefilled - text_tokens) / media_items);
-            media_calibrated_ = true;
-        }
-    }
-    if (prefilled >= context_limit - context::kDecodeHeadroom) {
-        llm_->reset(); stats.context_tokens = 0; return reject_too_long();
-    }
-    const int decode_limit = std::max(1, std::min(max_new_tokens_.load(), context_limit - prefilled));
-    resolveAndroidSteppingEop(llm_, stream_state, current_size, decode_limit);
-    if (failed()) return nullptr;
-    while (!stop_requested_ && !generate_text_end_ && current_size < decode_limit) {
-        llm_->generate(1);
-        if (failed()) return nullptr;
-        if (++current_size % kPeakSampleInterval == 0) samplePeakMemory();
-        resolveAndroidSteppingEop(llm_, stream_state, current_size, decode_limit);
-        if (failed()) return nullptr;
-    }
-    samplePeakMemory();
-    if (!stop_requested_ && enable_audio_output_) {
-        llm_->generateWavform();
-        if (failed()) return nullptr;
-    }
+    bool rejected_after_prefill = false;
+    int current_size = 0;
+    std::string raw_response;
+    const bool ok = runSteppingDecodeLocked(
+        history_, full_prompt_text, on_progress, should_abort,
+        [&](size_t) -> int {
+            samplePeakMemory();
+            const int prefilled = llm_->getContext() ? llm_->getContext()->all_seq_len : 0;
+            const int media_items = mediaCountLocked(history_);
+            if (media_items > 0 && prefilled > 0) {
+                int text_tokens = 0;
+                for (const auto& m : history_) text_tokens += messageTokensLocked(m);
+                if (prefilled > text_tokens) {
+                    media_tokens_per_item_ = context::clampMediaTokens((prefilled - text_tokens) / media_items);
+                    media_calibrated_ = true;
+                }
+            }
+            if (prefilled >= context_limit - context::kDecodeHeadroom) {
+                llm_->reset();
+                stats.context_tokens = 0;
+                rejected_after_prefill = true;
+                return -1;
+            }
+            return std::max(1, std::min(max_new_tokens_.load(), context_limit - prefilled));
+        },
+        [this](const std::string& raw) { appendAssistantReplyLocked(raw); },
+        "submitNative Result", &current_size, &raw_response);
+    if (rejected_after_prefill) return reject_too_long();
+    if (!ok) return nullptr;
     if (llm_->getContext()) stats.context_tokens = llm_->getContext()->all_seq_len;
-    stream_state.finalizePendingEop();
-    if (failed()) return nullptr;
-    if (!generate_text_end_ && current_size > 0) appendAssistantReplyLocked(response_buffer.str());
+    if (!generate_text_end_ && current_size > 0) appendAssistantReplyLocked(raw_response);
     if (generate_text_end_ || current_size > 0) llm_->syncPromptCache(history_);
-
-    if (failed()) return nullptr;
+    if (checkStreamFailedLocked(empty_buf, nullptr, should_abort)) return nullptr;
     auto context = llm_->getContext();
     if (!context) return nullptr;
-    float prefill_s = context->prefill_us / 1e6f;
-    float decode_s = context->decode_us / 1e6f;
-    float prefill_tps = (prefill_s > 0) ? context->prompt_len / prefill_s : 0;
-    float decode_tps = (decode_s > 0) ? context->gen_seq_len / decode_s : 0;
+    const float prefill_s = context->prefill_us / 1e6f, decode_s = context->decode_us / 1e6f;
     MNN_DEBUG("PERF | prefill: %d tok in %.2fs (%.1f t/s) | decode: %d tok in %.2fs (%.1f t/s) | history: %zu msgs",
-              context->prompt_len, prefill_s, prefill_tps,
-              context->gen_seq_len, decode_s, decode_tps,
-              history_.size());
+              context->prompt_len, prefill_s, prefill_s > 0 ? context->prompt_len / prefill_s : 0,
+              context->gen_seq_len, decode_s, decode_s > 0 ? context->gen_seq_len / decode_s : 0, history_.size());
     publish_stats();
     return context;
 }
@@ -615,7 +585,7 @@ bool LlmSession::generateSummaryLocked(const std::string& request, int max_token
 CompressResult LlmSession::compressContext() {
     std::lock_guard<std::mutex> lock(session_mutex_);
     CompressResult result;
-    if (!checkEngineStatusLocked() || !keep_history_ || is_r1_) return result;
+    if (!checkEngineStatusLocked() || !keep_history_) return result;
     applyPendingConfigLocked();
     if (!checkEngineStatusLocked()) return result;
     if (history_.empty()) rebuildSystemMessageLocked();
@@ -742,12 +712,6 @@ void LlmSession::setSystemPrompt(std::string system_prompt) {
     }
 }
 
-void LlmSession::SetAssistantPrompt(const std::string& assistant_prompt) {
-    json patch = json::object();
-    patch["assistant_prompt_template"] = assistant_prompt;
-    updateConfig(patch.dump());
-}
-
 void LlmSession::updateConfig(const std::string& config_json) {
     json new_config = json::parse(config_json, nullptr, false);
     if (!new_config.is_object()) {
@@ -772,103 +736,41 @@ void LlmSession::enableAudioOutput(bool enable) {
     enable_audio_output_ = enable;
 }
 
-const MNN::Transformer::LlmContext * LlmSession::ResponseWithHistory(
-        const std::vector<PromptItem>& full_history,
-        const std::function<bool(const std::string&, bool is_eop)>& on_progress,
-        const std::function<bool()>& should_abort) {
+const MNN::Transformer::LlmContext* LlmSession::ResponseWithHistory(
+    const std::vector<PromptItem>& full_history,
+    const std::function<bool(const std::string&, bool is_eop)>& on_progress,
+    const std::function<bool()>& should_abort) {
     std::lock_guard<std::mutex> lock(session_mutex_);
-    std::stringstream response_buffer;
-    const std::ostream* response_output = nullptr;
-    auto failed = [&]() { return checkStreamFailedLocked(response_buffer, response_output, should_abort); };
-    if (failed()) return nullptr;
+    std::stringstream empty_buf;
+    if (checkStreamFailedLocked(empty_buf, nullptr, should_abort)) return nullptr;
     applyPendingConfigLocked();
-    if (failed()) return nullptr;
-
-    // Create temporary history without modifying member variables
-    std::vector<PromptItem> temp_history;
-
-    // Directly use the provided full history without saving to member variables
-    temp_history.insert(temp_history.end(), full_history.begin(), full_history.end());
-
-    int current_size = 0;
-    stop_requested_ = false;
-    generate_text_end_ = false;
-
-    // Stream processing logic without modifying history_ member
-    AndroidSteppingStreamState stream_state{
-            response_buffer,
-            on_progress,
-            generate_text_end_,
-            stop_requested_,
-            response_string_for_debug,
-            nullptr,
-            "ResponseWithHistory Result"
-    };
-    mls::Utf8StreamProcessor processor([&stream_state](const std::string& utf8Char) {
-        stream_state.processChunk(utf8Char);
-    });
-
-    LlmStreamBuffer stream_buffer{[&processor](const char* str, size_t len){
-        processor.processStream(str, len);
-    }};
-    std::ostream output_ostream(&stream_buffer);
-    response_output = &output_ostream;
-
-
-
-    MNN_DEBUG("submitNative history count %zu", temp_history.size());
-    prompt_string_for_debug.clear(); // Clear old data to avoid duplicate appending
-    
-    // Generate full prompt text from history
+    if (checkStreamFailedLocked(empty_buf, nullptr, should_abort)) return nullptr;
+    std::vector<PromptItem> temp_history = full_history;
+    prompt_string_for_debug.clear();
     std::string full_prompt_text;
     for (const auto& it : temp_history) {
         prompt_string_for_debug += "[" + it.first + "]: " + it.second + "\n";
         full_prompt_text += it.second;
     }
-
-    MNN_DEBUG("submitNative prompt_string_for_debug:\n%s\nmax_new_tokens_:%d", prompt_string_for_debug.c_str(), max_new_tokens_.load());
-    prefillMessagesLocked(temp_history, full_prompt_text, output_ostream, "ResponseWithHistory");
-    if (failed()) return nullptr;
-    size_t kv_before_decode = llm_->getCurrentHistory();
-    resolveAndroidSteppingEop(llm_, stream_state, current_size, max_new_tokens_);
-    if (failed()) return nullptr;
-
-    while (!stop_requested_ && !generate_text_end_ && current_size < max_new_tokens_) {
-        llm_->generate(1);
-        if (failed()) return nullptr;
-        current_size++;
-        resolveAndroidSteppingEop(llm_, stream_state, current_size, max_new_tokens_);
-        if (failed()) return nullptr;
-    }
-
-    if (!stop_requested_ && enable_audio_output_) {
-        llm_->generateWavform();
-        if (failed()) return nullptr;
-    }
-
-    // Sync prompt cache if generation completed normally: either by <eop>
-    // (generate_text_end_) or by reaching max_new_tokens. Only skip sync
-    // when explicitly stopped (disconnect/cancel) since the caller typically
-    // won't include that partial reply in the next request.
-    stream_state.finalizePendingEop();  // flush any pending eop
-    if (failed()) return nullptr;
+    size_t kv_before_decode = 0;
+    int current_size = 0;
+    std::string raw_response;
+    const bool ok = runSteppingDecodeLocked(
+        temp_history, full_prompt_text, on_progress, should_abort,
+        [&](size_t kv) -> int {
+            kv_before_decode = kv;
+            return max_new_tokens_.load();
+        },
+        nullptr, "ResponseWithHistory Result", &current_size, &raw_response);
+    if (!ok) return nullptr;
     if (!stop_requested_) {
-        std::string response_result = response_buffer.str();
-        if (is_r1_) {
-            response_result = getR1AssistantString(response_result);
-        }
-        response_result = trimLeadingWhitespace(deleteThinkPart(response_result));
-        if (!response_result.empty()) {
-            temp_history.emplace_back("assistant", response_result);
-        }
+        std::string response_result = trimLeadingWhitespace(deleteThinkPart(raw_response));
+        if (!response_result.empty()) temp_history.emplace_back("assistant", response_result);
         llm_->syncPromptCache(temp_history);
     } else if (current_size > 0) {
-        // Cancelled — engine's KV/history is ahead of what the caller will
-        // include in the next request. Roll back to pre-decode state.
         llm_->eraseHistory(kv_before_decode, 0);
     }
-
-    return failed() ? nullptr : llm_->getContext();
+    return checkStreamFailedLocked(empty_buf, nullptr, should_abort) ? nullptr : llm_->getContext();
 }
 
 void LlmSession::clearHistory(int numToKeep) {

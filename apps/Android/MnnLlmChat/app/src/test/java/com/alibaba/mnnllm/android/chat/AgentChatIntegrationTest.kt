@@ -1,5 +1,4 @@
 package com.alibaba.mnnllm.android.chat
-
 import android.app.Application
 import android.content.Intent
 import android.database.sqlite.*
@@ -33,7 +32,6 @@ import org.robolectric.annotation.*
 import java.util.UUID
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicBoolean
-
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [28])
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -41,20 +39,17 @@ class AgentChatIntegrationTest {
     private val stores = mutableListOf<SqliteAgentStore>()
     private val activities = mutableListOf<ActivityController<ChatActivity>>()
     private val noTools = AgentToolExecutor { _, _ -> throw AssertionError("Unexpected tool execution") }
-
     @After fun tearDown() {
         activities.forEach { it.destroy() }
         runBlocking { stores.forEach { it.close() } }
         unmockkAll(); Dispatchers.resetMain()
     }
-
     private fun integration(dispatcher: CoroutineDispatcher): AgentChatIntegration {
         val consent = AgentConsentController(dispatcher)
         val store = SqliteAgentStore(ApplicationProvider.getApplicationContext(), consent,
             "agent-int-${UUID.randomUUID()}.sqlite3", Dispatchers.IO).also(stores::add)
         return AgentChatIntegration({ store }, consent, dispatcher)
     }
-
     private class FakeInference(private vararg val outputs: String) : AgentInference {
         val requests = mutableListOf<AgentInferenceRequest>()
         override suspend fun countTokens(messages: List<AgentMessage>) = 100
@@ -62,7 +57,6 @@ class AgentChatIntegrationTest {
             val text = outputs[requests.size]; requests.add(request); text.chunked(7).forEach(onDelta); return AgentGeneration(text)
         }
     }
-
     private class FakeSession(
         override val sessionId: String,
         private val history: List<ChatDataItem> = emptyList(),
@@ -81,16 +75,13 @@ class AgentChatIntegrationTest {
         override fun updateThinking(thinking: Boolean) {}
         override fun generate(prompt: String, params: Map<String, Any>, progressListener: GenerateProgressListener): HashMap<String, Any> = throw AssertionError()
     }
-
     private fun presenterActivity() = mockk<ChatActivity>(relaxed = true).also {
         every { it.intent } returns Intent(); every { it.modelId } returns "Qwen3.5-0.8B"
         mockkObject(ChatDataManager.Companion); every { ChatDataManager.getInstance(any()) } returns mockk(relaxed = true)
     }
-
     private fun user(t: String) = ChatDataItem(ChatViewHolders.USER).apply { text = t }
     private fun assistant(t: String) = ChatDataItem(ChatViewHolders.ASSISTANT).apply { text = t }
     private suspend fun rejected(block: suspend () -> Unit) { try { block(); fail("Expected rejection") } catch (_: IllegalStateException) {} }
-
     private fun ui(chat: AgentChatIntegration): Pair<ChatActivity, ChatPresenter> {
         val act = Robolectric.buildActivity(ChatActivity::class.java).create().also(activities::add).get()
         act.modelName = "Qwen3.5-0.8B"
@@ -104,11 +95,9 @@ class AgentChatIntegrationTest {
         act.chatListComponent = mockk<ChatListComponent>(relaxed = true).also { every { it.recentItem } returns item }
         return act to p
     }
-
     private fun field(target: Any, name: String, value: Any) =
         (if (target is ChatPresenter) ChatPresenter::class.java else ChatActivity::class.java)
             .getDeclaredField(name).apply { isAccessible = true }.set(target, value)
-
     @Test
     fun modeConsentHistoryIncarnationAndLocalDataLifecycle() = runTest {
         val chat = integration(StandardTestDispatcher(testScheduler))
@@ -116,17 +105,14 @@ class AgentChatIntegrationTest {
         val unused = FakeInference("must not run")
         assertFalse(chat.mode.value.agent || chat.consent.state.value.enabled)
         rejected { chat.run(unused, AgentRequest("hello"), noTools) }; assertTrue(unused.requests.isEmpty())
-
         chat.changeMode("history", true); assertTrue(chat.store.isAgentSession("history") && chat.mode.value.authorized)
         chat.changeMode("history", false); assertFalse(chat.store.isAgentSession("history") || chat.consent.state.value.networkAllowed)
-
         chat.changeMode("history", true)
         val grant = chat.consent.state.value.revision
         chat.store.saveMemory("likes tea", "preference", grant); chat.store.saveMemory("likes coffee", "preference", grant)
         chat.store.saveSkill(AgentSkill("release", listOf("release"), "test then release"), grant)
         chat.store.deleteMemory("likes coffee"); assertEquals("likes tea", chat.store.allMemories().single().content)
         chat.store.clearSkills(); assertTrue(chat.store.allSkills().isEmpty())
-
         chat.restore("history", listOf(user("earlier")))
         assertTrue(chat.mode.value.agent && !chat.mode.value.authorized && !chat.mode.value.canChange)
         val inf = FakeInference("<answer>new answer</answer>")
@@ -139,11 +125,9 @@ class AgentChatIntegrationTest {
         assertEquals(listOf(AgentRole.SYSTEM, AgentRole.USER, AgentRole.ASSISTANT, AgentRole.USER), msgs.map { it.role })
         assertEquals("older answer", msgs[2].content); assertEquals(1, msgs.count { it.content.contains("UNIQUE_CURRENT_USER") })
         assertFalse(msgs.any { it.content.contains("hidden") || it.content.contains("TOOL_RESULT") })
-
         chat.restore("ordinary", listOf(user("hello"), assistant("hi")))
         rejected { chat.changeMode("ordinary", true) }; assertFalse(chat.mode.value.agent)
         chat.store.clearAll(); assertTrue(chat.store.allMemories().isEmpty() && chat.store.isAgentSession("history"))
-
         val p = ChatPresenter(presenterActivity(), "Qwen3.5-0.8B", "test")
         val incF = ChatPresenter::class.java.getDeclaredField("incarnation").apply { isAccessible = true }
         val bumpM = ChatPresenter::class.java.getDeclaredMethod("bumpIncarnation").apply { isAccessible = true }
@@ -151,7 +135,6 @@ class AgentChatIntegrationTest {
         val c0 = incF.getInt(p); assertTrue(isCurrM.invoke(p, c0) as Boolean); bumpM.invoke(p); assertFalse(isCurrM.invoke(p, c0) as Boolean)
         val c1 = incF.getInt(p); assertTrue(isCurrM.invoke(p, c1) as Boolean); p.destroy(); assertTrue(incF.getInt(p) > c1 && !(isCurrM.invoke(p, c1) as Boolean))
     }
-
     @Test
     fun uiStreamsToolStepsThinkingFilterAndHandlesFailureOrCancel() = runTest {
         Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
@@ -169,7 +152,6 @@ class AgentChatIntegrationTest {
         assertEquals(ChatViewHolders.THINKING_COMPLETE_WITHOUT_TIMING, item.thinkingFinishedTime)
         val steps = act.findViewById<TextView>(R.id.tv_agent_steps).text.toString()
         assertTrue(steps.contains(act.getString(R.string.agent_tool_calculator)) && steps.contains(act.getString(R.string.agent_step_done)))
-
         act.onGenerateStart(user("literal"))
         act.onGenerateFinished(hashMapOf("agent" to true, "agent_state" to AgentRunState(phase = AgentPhase.COMPLETED, answer = "<answer><answer>literal</answer></answer>")))
         assertEquals("<answer>literal</answer>", item.displayText); assertEquals("<answer>literal</answer>", AgentChatIntegration.history(listOf(item)).single().content)
@@ -178,7 +160,6 @@ class AgentChatIntegrationTest {
         act.onGenerateStart(user("fail")); act.onGenerateFinished(hashMapOf("agent" to true, "error" to true))
         assertEquals(act.getString(R.string.agent_failed), item.displayText); verify(exactly = 0) { p.saveResponseToDatabase(any()) }
     }
-
     @Test
     fun cancellationRevocationPresenterExitAndStaleLoaderSafety() = runBlocking {
         Dispatchers.setMain(UnconfinedTestDispatcher())
@@ -191,7 +172,6 @@ class AgentChatIntegrationTest {
         val revokeJob = launch { chat.run(inf, AgentRequest("记住：我喜欢茶", sessionId = "history"), noTools) }
         entered.await(); chat.close(); revokeJob.join()
         assertTrue(revokeJob.isCancelled && chat.state.value.phase == AgentPhase.CANCELLED && !chat.mode.value.authorized)
-
         val chat2 = integration(Dispatchers.IO).also { it.changeMode("history", true) }
         val p = ChatPresenter(presenterActivity(), "test", "test", chat2)
         val session = mockk<ChatSession>(relaxed = true).also { field(p, "chatSession", it) }
@@ -203,7 +183,6 @@ class AgentChatIntegrationTest {
             assertTrue(bEntered.await(3, TimeUnit.SECONDS)); p.destroy(); assertTrue(bCancelled.await(3, TimeUnit.SECONDS))
             verify(exactly = 0) { session.release() }; bExit.countDown(); job.join(); verify(timeout = 3000, exactly = 1) { session.release() }
         } finally { bExit.countDown(); job.cancelAndJoin() }
-
         val service = ChatService(); val oldRel = CountDownLatch(1); val stopped = CountDownLatch(1); val marker = CountDownLatch(1); val newRel = AtomicBoolean(false)
         val prev = FakeSession("previous", releaser = { oldRel.countDown() }); val next = FakeSession("new-resident", releaser = { newRel.set(true) })
         val stale = FakeSession("stale", loader = { s -> try { service.beforeLoad(s) { s.releaseRequested.get() } } finally { stopped.countDown() } },
@@ -218,7 +197,6 @@ class AgentChatIntegrationTest {
             assertTrue(stopped.await(3, TimeUnit.SECONDS)); assertFalse(newRel.get())
         } finally { service.onNativeReleased(prev, true); service.onNativeReleased(next, true) }
     }
-
     @Test
     fun textOnlyGateOrdinaryPathAndRuntimeRestoreSafety() = runTest {
         Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
@@ -234,7 +212,6 @@ class AgentChatIntegrationTest {
         chat.restore("history", emptyList())
         assertEquals(R.string.agent_consent_required, p.requestGenerate(user("unauth"), listener)["agent_rejected"])
         verify(exactly = 0) { data.addChatData(any(), any()); listener.onGenerateStart() }
-
         val ordinary = integration(StandardTestDispatcher(testScheduler))
         val ordP = ChatPresenter(act, "test", "test", ordinary)
         val session = mockk<ChatSession>(relaxed = true).also { every { it.generate(any(), any(), any()) } returns hashMapOf("response" to "normal") }
@@ -243,19 +220,16 @@ class AgentChatIntegrationTest {
         verify(exactly = 1) { session.generate("normal", any(), any()) }
         assertTrue(!ordinary.mode.value.agent && ordinary.mode.value.locked)
         lc.currentState = Lifecycle.State.DESTROYED
-
         val rtHistory = listOf(user("existing"), assistant("answer"))
         val rt = FakeSession("rt-id", rtHistory); val c1 = integration(StandardTestDispatcher(testScheduler))
         val p1 = ChatPresenter(presenterActivity(), "Qwen3.5-0.8B", "test", c1, sessionFactory = { a, _, _, _ -> assertFalse(a); rt })
         p1.restoreAgentMode(); assertTrue(c1.mode.value.canChange); assertSame(rt, p1.createSession()); assertFalse(c1.mode.value.canChange)
         assertSame(rt, p1.restoreCreatedSessionMode()); assertEquals(rtHistory, p1.getChatHistory()); rejected { p1.changeAgentMode(true) }
-
         val c2 = integration(StandardTestDispatcher(testScheduler)).also { it.changeMode("agent-id", true) }
         val reused = FakeSession("agent-id", rtHistory)
         val p2 = ChatPresenter(presenterActivity(), "Qwen3.5-0.8B", "test", c2, sessionFactory = { a, id, items, _ -> if (a) FakeSession(id!!, items.orEmpty()) else reused })
         p2.restoreAgentMode(); p2.createSession()
         assertNotSame(reused, p2.restoreCreatedSessionMode()); assertTrue(reused.releaseRequested.get() && p2.isAgentMode)
-
         val c3 = integration(StandardTestDispatcher(testScheduler)).also { it.changeMode("s", true) }
         val old = FakeSession("s"); val act3 = presenterActivity().also { it.intent.putExtra("chatSessionId", "s") }
         val p3 = ChatPresenter(act3, "Qwen3.5-0.8B", "test", c3, sessionFactory = { a, _, _, _ -> if (!a) throw IllegalStateException("fail") else old })
@@ -263,10 +237,8 @@ class AgentChatIntegrationTest {
         val l3 = mockk<ChatPresenter.GenerateListener>(relaxed = true)
         assertEquals(true, p3.requestGenerate(user("blocked"), l3)["session_unavailable"]); verify(exactly = 0) { l3.onGenerateStart() }
     }
-
     @Implements(LlmSession::class, isInAndroidSdk = false)
     class NativeFreeLlmSession { companion object { @JvmStatic @Implementation fun __staticInitializer__() {} } }
-
     @Test
     @Config(shadows = [NativeFreeLlmSession::class])
     fun oldPresenterDestroyCannotReleaseSharedSessionAfterRuntimeOwnerTransfer() = runBlocking {
@@ -299,7 +271,6 @@ class AgentChatIntegrationTest {
             next.destroy(); assertTrue(released.await(3, TimeUnit.SECONDS)); verify(exactly = 1) { session.release() }
         } finally { finish.countDown(); loading?.join(); fields.forEach { (n, f) -> f.set(runtime, saved[n]) } }
     }
-
     @Test
     fun leavingAgentRestoresContextUsageFailureUiAndToolStepPersistence() = runTest {
         Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
@@ -319,12 +290,10 @@ class AgentChatIntegrationTest {
         every { normP.isAgentMode } returns false; coEvery { normP.changeAgentMode(false) } throws IllegalStateException("fail")
         ChatActivity::class.java.getDeclaredMethod("changeAgentMode", java.lang.Boolean.TYPE).apply { isAccessible = true }.invoke(normAct, false)
         verify { normAct.finish() }; assertTrue(normAct.isLoading && !normAct.findViewById<View>(R.id.btn_send).isEnabled)
-
         val agentAct = spyk(ui(integration(disp)).first)
         agentAct.onModelLoadFailed("fail"); assertTrue(agentAct.isLoading && !agentAct.findViewById<View>(R.id.btn_send).isEnabled)
         val menu = MenuBuilder(agentAct).also { agentAct.menuInflater.inflate(R.menu.menu_chat, it); agentAct.onPrepareOptionsMenu(it) }
         assertTrue(menu.findItem(R.id.agent_retry).isVisible); verify(exactly = 0) { agentAct.finish() }
-
         val chat2 = integration(disp).also { it.changeMode("orig", true) }
         val pAct = presenterActivity()
         val data = mockk<ChatDataManager>(relaxed = true).also { every { ChatDataManager.getInstance(any()) } returns it; every { it.getChatDataBySession(any()) } returns emptyList() }
@@ -338,7 +307,6 @@ class AgentChatIntegrationTest {
         verify(exactly = 1) { data.addChatData("orig", any()) }
         val rec = chat2.store.toolStepsForSession("orig").single()
         assertEquals(42L, rec.assistantId); assertFalse(rec.toString().contains("secret query") || rec.toString().contains("secret body"))
-
         val ctx = ApplicationProvider.getApplicationContext<Application>(); val dbName = "agent-mig-${UUID.randomUUID()}.sqlite3"
         object : SQLiteOpenHelper(ctx, dbName, null, 1) {
             override fun onCreate(db: SQLiteDatabase) {
@@ -361,5 +329,50 @@ class AgentChatIntegrationTest {
         assertEquals("read_webpage", restored.steps.single().tool); assertFalse(restored.toString().contains("private"))
         reopened.clearToolSteps("conv"); assertTrue(reopened.toolStepsForSession("conv").isEmpty())
         assertEquals("keep tea", reopened.allMemories().single().content)
+    }
+    @Test
+    fun sqliteStorePersistenceLimitsEvictionSqlSafetyAndConsent() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Application>()
+        val consent = AgentConsentController(); val rev = consent.confirmEnable().revision
+        val name = "agent-test-${UUID.randomUUID()}.sqlite3"; val disp = StandardTestDispatcher(testScheduler)
+        var store = SqliteAgentStore(ctx, consent, name, disp, now = { 1234L })
+        assertFalse(store.isAgentSession("first")); assertTrue(store.setAgentSession("first", true, rev)); assertFalse(store.isAgentSession("second"))
+        assertTrue(store.saveMemory("我喜欢茶", "preference", rev))
+        assertTrue(store.saveSkill(AgentSkill("发布", listOf("发布"), "先测试再发布"), rev)); store.close()
+        store = SqliteAgentStore(ctx, consent, name, disp)
+        assertTrue(store.isAgentSession("first")); assertEquals(AgentMemory("我喜欢茶", "preference", 1234), store.allMemories().single())
+        assertEquals("先测试再发布", store.allSkills().single().actionTemplate)
+        store.deleteMemory("我喜欢茶"); assertTrue(store.allMemories().isEmpty()); assertEquals(1, store.allSkills().size)
+        store.deleteSkill("发布"); assertTrue(store.allSkills().isEmpty())
+        store.setAgentSession("first", false, rev); assertFalse(store.isAgentSession("first")); store.close()
+        var time = 0L
+        val s2 = SqliteAgentStore(ctx, consent, "agent-test-${UUID.randomUUID()}.sqlite3", disp, now = { ++time })
+        for (i in 0..34) { s2.saveMemory("memory $i", "fact", rev); s2.saveSkill(AgentSkill("skill $i", listOf("trigger"), "action $i"), rev) }
+        assertEquals(30, s2.allMemories().size); assertEquals(30, s2.allSkills().size)
+        assertFalse(s2.allMemories().any { it.content == "memory 0" }); assertFalse(s2.allSkills().any { it.name == "skill 0" })
+        s2.saveMemory("memory 20", "preference", rev)
+        assertEquals("memory 20", s2.allMemories().first().content); assertEquals("preference", s2.allMemories().first().category); assertEquals(30, s2.allMemories().size)
+        s2.saveMemory("x".repeat(500), "", rev)
+        s2.saveSkill(AgentSkill("y".repeat(100), (1..20).map { "trigger $it" }, "z".repeat(600)), rev)
+        assertEquals(168, s2.allMemories().first().content.length); assertEquals(64, s2.allSkills().first().name.length)
+        assertEquals(350, s2.allSkills().first().actionTemplate.length); assertEquals(8, s2.allSkills().first().triggers.size)
+        s2.clearMemories(); assertTrue(s2.allMemories().isEmpty()); assertFalse(s2.allSkills().isEmpty())
+        s2.clearSkills(); assertTrue(s2.allSkills().isEmpty())
+        val inject = "'); DROP TABLE agentSkills; --"
+        assertTrue(s2.saveMemory(inject, "fact", rev)); assertTrue(s2.saveSkill(AgentSkill("name'", listOf("a\nb", "a\nb"), "action"), rev))
+        assertEquals(inject, s2.allMemories().single().content); assertEquals(listOf("a b"), s2.allSkills().single().triggers)
+        s2.deleteMemory(inject); assertTrue(s2.allMemories().isEmpty()); assertEquals(1, s2.allSkills().size); s2.close()
+        val c2 = AgentConsentController()
+        val s3 = SqliteAgentStore(ctx, c2, "agent-test-${UUID.randomUUID()}.sqlite3", disp)
+        val skill = AgentSkill("name", listOf("trigger"), "action")
+        assertFalse(s3.saveMemory("no", "fact", 0)); assertFalse(s3.saveSkill(skill, 0)); assertFalse(s3.setAgentSession("first", true, 0))
+        val noPersist = c2.confirmEnable(persistenceAllowed = false).revision
+        assertFalse(s3.saveMemory("no", "fact", noPersist)); assertFalse(s3.saveSkill(skill, noPersist))
+        val r2 = c2.confirmEnable().revision
+        assertTrue(s3.saveMemory("saved", "fact", r2)); assertTrue(s3.saveSkill(skill, r2))
+        c2.disable(); assertFalse(s3.saveMemory("no", "fact", r2)); assertFalse(s3.saveSkill(skill, r2))
+        c2.confirmEnable(); assertFalse(s3.saveMemory("stale", "fact", r2))
+        assertEquals(listOf("saved"), s3.allMemories().map { it.content })
+        s3.clearAll(); assertTrue(s3.allMemories().isEmpty() && s3.allSkills().isEmpty()); s3.close()
     }
 }

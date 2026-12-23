@@ -126,10 +126,10 @@ class ChatPresenter(
         return session.also { ownedAgentSession = it }
     }
 
-    private fun ensureOrdinarySession(id: String?, history: List<ChatDataItem>?, configPath: String?, forceReload: Boolean = false): ChatSession {
+    private fun ensureOrdinarySession(id: String?, history: List<ChatDataItem>?, configPath: String?, forceReload: Boolean = false, modelIdOverride: String? = null): ChatSession {
         sessionFactory?.let { return it(false, id, history, forceReload) }
         val r = ServiceLocator.getLlmRuntimeController().ensureSession(
-            modelId = chatActivity.modelId ?: modelId, forceReload = forceReload, useAppConfig = true,
+            modelId = modelIdOverride ?: chatActivity.modelId ?: modelId, forceReload = forceReload, useAppConfig = true,
             configPath = configPath, sessionId = id, historyList = history, deferLoad = true, owner = sessionOwner
         )
         check(r.success) { r.reason ?: "Failed to ensure LLM session" }
@@ -320,8 +320,10 @@ class ChatPresenter(
             chatActivity,
             sessionId!!
         )
-        val imageInputPath = userData.imageUris?.firstOrNull()?.let { 
-            FileUtils.getPathForUri(it)
+        val imageInputPath = userData.imageUris?.firstOrNull()?.let { uri ->
+            FileUtils.getPathForUri(uri) ?: runCatching {
+                FileUtils.copyFileUriToPath(chatActivity, uri, FileUtils.generateDestImageFilePath(chatActivity, sessionId!!)).absolutePath
+            }.onFailure { Log.w(TAG, "Failed to materialize diffusion input image: $uri", it) }.getOrNull()
         } ?: ""
 
         val config = ModelConfig.loadConfig(modelId)
@@ -696,37 +698,13 @@ class ChatPresenter(
         bumpIncarnation()
         val newModelId = requireNotNull(newModelItem.modelId) { "Model ID is missing" }
         val newModelName = newModelItem.modelName ?: ModelUtils.getModelName(newModelId) ?: newModelId
-        if (ModelTypeUtils.isDiffusionModel(newModelName) || ModelTypeUtils.isSanaModel(newModelName)) {
-            val chatService = ChatService.provide()
-            val newConfigPath = ModelUtils.getConfigPathForModel(newModelItem)
-            val newSession = chatService.createSession(
-                newModelId, newModelName,
-                null, currentChatHistory,
-                newConfigPath, true
-            )
-            chatSession = newSession
-            sessionId = newSession.sessionId
-            restoredHistory = currentChatHistory.toList()
-            chatSession.setKeepHistory(true)
-            return newSession
-        }
         val newConfigPath = ModelUtils.getConfigPathForModel(newModelItem)
-        // Keep the conversation's id: minting a fresh one orphans the DB rows written so far
-        // and drops the per-session agent state on the next restore.
-        val result = ServiceLocator.getLlmRuntimeController().ensureSession(
-            modelId = newModelId,
-            forceReload = true,
-            useAppConfig = true,
-            configPath = newConfigPath,
-            sessionId = sessionId,
-            historyList = currentChatHistory,
-            deferLoad = true,
-            owner = sessionOwner
-        )
-        if (!result.success || result.session == null) {
-            throw IllegalStateException(result.reason ?: "Failed to ensure LLM session for model switch")
+        val newSession = if (ModelTypeUtils.isDiffusionModel(newModelName) || ModelTypeUtils.isSanaModel(newModelName)) {
+            ChatService.provide().createSession(newModelId, newModelName, null, currentChatHistory, newConfigPath, true)
+        } else {
+            // Keep the conversation's id so DB rows and per-session agent state stay linked.
+            ensureOrdinarySession(sessionId, currentChatHistory, newConfigPath, forceReload = true, modelIdOverride = newModelId)
         }
-        val newSession = result.session!!
         chatSession = newSession
         sessionId = newSession.sessionId
         restoredHistory = currentChatHistory.toList()

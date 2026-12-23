@@ -1,5 +1,4 @@
 package com.alibaba.mnnllm.android.chat
-
 import android.app.Dialog
 import android.content.Context
 import android.os.Bundle
@@ -16,7 +15,6 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlinx.coroutines.*
-
 class AgentManagementFragment : DialogFragment() {
     private val consent = AgentConsentController()
     private lateinit var store: SqliteAgentStore; private lateinit var root: View
@@ -24,7 +22,6 @@ class AgentManagementFragment : DialogFragment() {
     private lateinit var toolHistorySection: LinearLayout; private lateinit var toolHistoryColumn: LinearLayout
     private lateinit var clearToolHistoryButton: MaterialButton
     private var busy = false; private var childDialog: AlertDialog? = null
-
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
         store = SqliteAgentStore(requireContext(), consent)
         root = layoutInflater.inflate(R.layout.dialog_agent_manage, null)
@@ -41,9 +38,7 @@ class AgentManagementFragment : DialogFragment() {
         }
         return MaterialAlertDialogBuilder(requireContext()).setTitle(R.string.agent_manage).setView(root).setPositiveButton(android.R.string.ok, null).create()
     }
-
     override fun onStart() { super.onStart(); reload() }
-
     private fun rowText(ctx: Context, text: String, onClick: (() -> Unit)? = null) = TextView(ctx).apply {
         this.text = text
         setTextAppearance(if (onClick != null) com.google.android.material.R.style.TextAppearance_Material3_BodyMedium
@@ -59,13 +54,11 @@ class AgentManagementFragment : DialogFragment() {
             setOnClickListener { if (!busy) onClick() }
         }
     }
-
     private fun <T> populate(ctx: Context, col: LinearLayout, items: List<T>, emptyRes: Int, label: (T) -> String, onClick: (T) -> Unit) {
         col.removeAllViews()
         if (items.isEmpty()) col.addView(rowText(ctx, getString(emptyRes)))
         else items.forEach { e -> col.addView(rowText(ctx, label(e)) { onClick(e) }) }
     }
-
     private fun reload() = operation {
         val memories = store.allMemories(); val skills = store.allSkills(); val sid = arguments?.getString(ARG_SESSION_ID)
         val history = sid?.let { store.toolStepsForSession(it) }.orEmpty()
@@ -82,20 +75,17 @@ class AgentManagementFragment : DialogFragment() {
         root.findViewById<MaterialButton>(R.id.btn_agent_clear_skills).isEnabled = skills.isNotEmpty()
         root.findViewById<MaterialButton>(R.id.btn_agent_clear_all).isEnabled = memories.isNotEmpty() || skills.isNotEmpty()
     }
-
     private fun showToolRecord(title: String, record: AgentToolStepRecord) {
         val ctx = context?.takeIf { isAdded } ?: return
         val text = record.steps.joinToString("\n\n") { "${getString(AgentStepUi.title(it.kind))} · ${getString(AgentStepUi.status(it.status))}\n${it.tool}" }
         childDialog = MaterialAlertDialogBuilder(ctx).setTitle(title).setMessage(text).setPositiveButton(android.R.string.ok, null).show()
     }
-
     private fun showMemory(memory: AgentMemory) {
         val ctx = context?.takeIf { isAdded && !busy } ?: return
         childDialog = MaterialAlertDialogBuilder(ctx).setTitle(R.string.agent_memories).setMessage(memory.content)
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.agent_delete_item) { _, _ -> confirmDelete(memory.content) { store.deleteMemory(memory.content) } }.show()
     }
-
     private fun showSkill(skill: AgentSkill) {
         val ctx = context?.takeIf { isAdded && !busy } ?: return
         childDialog = MaterialAlertDialogBuilder(ctx).setTitle(skill.name)
@@ -104,19 +94,16 @@ class AgentManagementFragment : DialogFragment() {
             .setNeutralButton(R.string.agent_edit_skill) { _, _ -> editSkill(skill) }
             .setPositiveButton(R.string.agent_delete_item) { _, _ -> confirmDelete(skill.name) { store.deleteSkill(skill.name) } }.show()
     }
-
     private fun confirmDelete(title: String, delete: suspend () -> Unit) {
         val ctx = context?.takeIf { isAdded } ?: return
         childDialog = MaterialAlertDialogBuilder(ctx).setTitle(title).setMessage(R.string.agent_delete_notice)
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.agent_delete_item) { _, _ -> operation { delete(); reloadAfterOperation() } }.show()
     }
-
     private fun input(ctx: Context, hint: Int, max: Int, text: String = "") = EditText(ctx).apply {
         setHint(hint); inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         filters = arrayOf(InputFilter.LengthFilter(max)); setText(text)
     }
-
     private fun editSkill(existing: AgentSkill?) {
         val ctx = context?.takeIf { isAdded } ?: return
         val pad = (16 * resources.displayMetrics.density).toInt()
@@ -147,9 +134,7 @@ class AgentManagementFragment : DialogFragment() {
         }
         childDialog = editor; editor.show()
     }
-
     private fun reloadAfterOperation() { root.post { if (isAdded) reload() } }
-
     private fun operation(block: suspend () -> Unit) {
         if (busy || !isAdded) return
         busy = true
@@ -160,17 +145,14 @@ class AgentManagementFragment : DialogFragment() {
             finally { busy = false }
         }
     }
-
     override fun onDestroy() {
         childDialog?.dismiss(); childDialog = null; super.onDestroy()
         if (::store.isInitialized) CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             runCatching { consent.disable() }; runCatching { store.close() }
         }
     }
-
     companion object { const val TAG = "AgentManagement"; const val ARG_SESSION_ID = "agent_session_id" }
 }
-
 internal object AgentStepUi {
     fun title(kind: AgentStepKind) = when (kind) {
         AgentStepKind.PREPARING -> R.string.agent_tool_preparing; AgentStepKind.TIME -> R.string.agent_tool_time

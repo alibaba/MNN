@@ -26,6 +26,8 @@ public:
              float cfg_scale,
              const std::function<void(int)>& progressCallback);
 
+    const std::string& lastError() const { return last_error_; }
+
 private:
     std::string resource_path_;
     int memory_mode_;
@@ -34,7 +36,8 @@ private:
     int height_;
     int grid_size_;
     bool loaded_{false};
-    
+    std::string last_error_;
+
     std::unique_ptr<SanaLlm> sana_llm_{nullptr};
     std::unique_ptr<Diffusion> diffusion_{nullptr};
 };
