@@ -1,6 +1,9 @@
 #include <random>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
 #include <numeric>
 #include <unordered_map>
 #include <limits>
@@ -21,28 +24,29 @@
 namespace MNN {
 namespace Transformer {
 
-static inline bool greaterFiniteFirst(float a, float b) {
-    const bool aNan = std::isnan(a);
-    const bool bNan = std::isnan(b);
-    if (aNan != bNan) {
-        return !aNan;
-    }
-    if (aNan) {
-        return false;
-    }
-    return a > b;
+// Fast-math can fold floating-point classification to constants. Inspect IEEE 754
+// bits instead so NaNs cannot break the strict weak ordering required by sort.
+static constexpr uint32_t kPositiveInfinity = 0x7f800000U;
+
+static inline uint32_t floatBits(const float& value) {
+    static_assert(sizeof(float) == sizeof(uint32_t) && std::numeric_limits<float>::is_iec559,
+                  "Sampler requires IEEE 754 binary32");
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
 }
 
-static inline bool lessFiniteFirst(float a, float b) {
-    const bool aNan = std::isnan(a);
-    const bool bNan = std::isnan(b);
-    if (aNan != bNan) {
-        return !aNan;
-    }
-    if (aNan) {
-        return false;
-    }
-    return a < b;
+static inline bool isNanBits(const float& value) {
+    return (floatBits(value) & 0x7fffffffU) > kPositiveInfinity;
+}
+
+static inline bool isFiniteBits(const float& value) {
+    return (floatBits(value) & 0x7fffffffU) < kPositiveInfinity;
+}
+
+template <typename Compare>
+static inline bool compareNaNLast(float a, float b) {
+    return !isNanBits(a) && (isNanBits(b) || Compare{}(a, b));
 }
 
 // SamplerState methods
@@ -54,24 +58,23 @@ void SamplerState::ensureProbs(float temperature) {
     probs.assign(n, 0.0f);
 
     bool hasFinite = false;
-    bool hasPosInf = false;
-    float maxLogit = -std::numeric_limits<float>::infinity();
+    size_t posInfCount = 0;
+    float maxLogit = std::numeric_limits<float>::lowest();
     size_t bestIdx = 0;
     for (size_t i = 0; i < n; ++i) {
         float v = logits[i];
-        if (std::isnan(v)) {
-            continue;
-        }
-        if (std::isinf(v)) {
-            if (v > 0.0f && !hasPosInf) {
-                hasPosInf = true;
-                bestIdx = i;
+        if (!isFiniteBits(v)) {
+            if (floatBits(v) == kPositiveInfinity) {
+                if (posInfCount == 0) {
+                    bestIdx = i;
+                }
+                ++posInfCount;
             }
             continue;
         }
         if (!hasFinite || v > maxLogit) {
             maxLogit = v;
-            if (!hasPosInf) {
+            if (posInfCount == 0) {
                 bestIdx = i;
             }
             hasFinite = true;
@@ -80,26 +83,21 @@ void SamplerState::ensureProbs(float temperature) {
 
     // Degenerate temperature (<= 0 or NaN): fall back to one-hot on best token
     // to avoid 1/0 = +Inf producing 0 * Inf = NaN.
-    if (!(temperature > 0.0f)) {
+    if (isNanBits(temperature) || !(temperature > 0.0f)) {
         probs[bestIdx] = 1.0f;
         return;
     }
-    if (std::isinf(temperature) || (!hasFinite && !hasPosInf)) {
+    if (!isFiniteBits(temperature) || (!hasFinite && posInfCount == 0)) {
         const float uniform = 1.0f / static_cast<float>(n);
         probs.assign(n, uniform);
         return;
     }
-    if (hasPosInf) {
-        size_t posInfCount = 0;
-        for (size_t i = 0; i < n; ++i) {
-            if (std::isinf(logits[i]) && logits[i] > 0.0f) {
-                probs[i] = 1.0f;
-                ++posInfCount;
-            }
-        }
+    if (posInfCount > 0) {
         const float invCount = 1.0f / static_cast<float>(posInfCount);
-        for (auto& p : probs) {
-            p *= invCount;
+        for (size_t i = 0; i < n; ++i) {
+            if (floatBits(logits[i]) == kPositiveInfinity) {
+                probs[i] = invCount;
+            }
         }
         return;
     }
@@ -108,18 +106,17 @@ void SamplerState::ensureProbs(float temperature) {
     float sum = 0.0f;
     for (size_t i = 0; i < n; ++i) {
         float v = logits[i];
-        if (std::isnan(v) || (std::isinf(v) && v < 0.0f)) {
-            probs[i] = 0.0f;
+        if (!isFiniteBits(v)) {
             continue;
         }
         float p = std::exp((v - maxLogit) * invTemp);
-        if (!std::isfinite(p) || p < 0.0f) {
+        if (!isFiniteBits(p) || p < 0.0f) {
             p = 0.0f;
         }
         probs[i] = p;
         sum += p;
     }
-    if (!(sum > 0.0f) || !std::isfinite(sum)) {
+    if (!isFiniteBits(sum) || !(sum > 0.0f)) {
         const float uniform = 1.0f / static_cast<float>(n);
         probs.assign(n, uniform);
         return;
@@ -760,7 +757,7 @@ void Sampler::stepTopK(SamplerState& state) {
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     std::nth_element(idx.begin(), idx.begin() + K, idx.end(),
-        [&](int a, int b) { return greaterFiniteFirst(state.logits[a], state.logits[b]); });
+        [&](int a, int b) { return compareNaNLast<std::greater<float>>(state.logits[a], state.logits[b]); });
 
     std::vector<int> newIndices(K);
     std::vector<float> newLogits(K);
@@ -786,7 +783,7 @@ void Sampler::stepTopP(SamplerState& state) {
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     std::sort(idx.begin(), idx.end(),
-        [&](int a, int b) { return greaterFiniteFirst(state.probs[a], state.probs[b]); });
+        [&](int a, int b) { return compareNaNLast<std::greater<float>>(state.probs[a], state.probs[b]); });
 
     std::vector<int> newIndices;
     std::vector<float> newLogits;
@@ -816,7 +813,7 @@ void Sampler::stepMinP(SamplerState& state) {
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     std::sort(idx.begin(), idx.end(),
-        [&](int a, int b) { return greaterFiniteFirst(state.probs[a], state.probs[b]); });
+        [&](int a, int b) { return compareNaNLast<std::greater<float>>(state.probs[a], state.probs[b]); });
 
     std::vector<int> newIndices;
     std::vector<float> newLogits;
@@ -846,7 +843,7 @@ void Sampler::stepTfs(SamplerState& state) {
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     std::sort(idx.begin(), idx.end(),
-        [&](int a, int b) { return greaterFiniteFirst(state.probs[a], state.probs[b]); });
+        [&](int a, int b) { return compareNaNLast<std::greater<float>>(state.probs[a], state.probs[b]); });
 
     // second derivatives
     std::vector<float> derivatives(size - 2);
@@ -912,14 +909,14 @@ void Sampler::stepTypical(SamplerState& state) {
         if (prob > 0.0f) {
             distances[i] = std::fabs(entropy + std::log(prob));
         } else {
-            distances[i] = std::numeric_limits<float>::infinity();
+            distances[i] = std::numeric_limits<float>::max();
         }
     }
     std::vector<int> idx(size);
     std::iota(idx.begin(), idx.end(), 0);
     // sort by distance ascending (closest to entropy first)
     std::sort(idx.begin(), idx.end(), [&](int a, int b) {
-        return lessFiniteFirst(distances[a], distances[b]);
+        return compareNaNLast<std::less<float>>(distances[a], distances[b]);
     });
 
     std::vector<int> newIndices;
@@ -989,7 +986,7 @@ void Sampler::stepSelect(SamplerState& state) {
         int bestIdx = 0;
         float bestScore = state.logits[0];
         for (int i = 1; i < (int)state.logits.size(); ++i) {
-            if (greaterFiniteFirst(state.logits[i], bestScore)) {
+            if (compareNaNLast<std::greater<float>>(state.logits[i], bestScore)) {
                 bestScore = state.logits[i];
                 bestIdx = i;
             }
