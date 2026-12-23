@@ -68,8 +68,8 @@ def convert(args):
     src_json = os.path.join(mnn_dir, "llm.mnn.json")
     dst_json = os.path.join(mnn_dir, "llm.mnn_new.json")
     mnn, opmap, convs, blockes, last = load_mnn(src_json)
-    output_norm = last.attn_norm
-    lm = last.conv[0]
+    output_norm = opmap['output_norm']
+    lm = convs[-1]
     asym = not args.sym
     conv_names = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
     quan = QuantParameter(args.quant_bit, args.quant_block, asym, scale_bit=args.scale_bit)
@@ -145,6 +145,7 @@ def convert(args):
         else:
             emb_writer = Writer(os.path.join(mnn_dir, "embeddings_bf16.bin"))
             load_embedding(embedding_key, f, emb_writer, None)
+            emb_writer.close()
 
     writer.close()
 
@@ -169,19 +170,33 @@ def convert(args):
     mnnconvert.convert(convert_args)
     os.remove(dst_json)
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='saftensors2mnn', formatter_class=argparse.RawTextHelpFormatter)    
+def str2bool(value):
+    if isinstance(value, bool):
+        return value
+    lowered = value.lower()
+    if lowered in ('yes', 'true', 't', 'y', '1'):
+        return True
+    if lowered in ('no', 'false', 'f', 'n', '0'):
+        return False
+    raise argparse.ArgumentTypeError('Boolean value expected, got %r' % value)
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description='saftensors2mnn', formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument('--path', type=str, required=True,help='src model')
     parser.add_argument('--mnn_dir', type=str, required=True,help='mnn llm dir')
     parser.add_argument('--quant_bit', type=int, default=4, help='mnn quant bit, 2-8, default is 4.')
     parser.add_argument('--quant_block', type=int, default=128, help='mnn quant block, default is 0 mean channle-wise.')
     parser.add_argument('--lm_quant_bit', type=int, default=None, help='mnn lm_head quant bit, 2-8, default is `quant_bit`.')
-    parser.add_argument('--sym', type = bool, default=True, help='Whether or not to using symmetric quant (without zeropoint), defualt is True.')
+    parser.add_argument('--sym', type=str2bool, default=True, help='Whether or not to using symmetric quant (without zeropoint), defualt is True.')
     parser.add_argument('--scale_bit', type=int, default=16, choices=[16, 32], help='Bit-width for quant scale/zero-point storage. Currently supports 16 (fp16, default) and 32 (fp32); 8/4 reserved for future.')
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.lm_quant_bit is None:
         args.lm_quant_bit = args.quant_bit
+    return args
+
+if __name__ == '__main__':
+    args = parse_args()
 
     import time
     sta = time.time()
