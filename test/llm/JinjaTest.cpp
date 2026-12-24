@@ -64,3 +64,20 @@ class JinjaTupleTest : public MNNTestCase {
 };
 
 MNNTestSuiteRegister(JinjaTupleTest, "llm/jinja_tuple");
+
+class JinjaToJsonSeparatorsTest : public MNNTestCase {
+    bool run(int precision) override {
+        auto context = jinja::json::parse("{\"tool\":{\"name\":\"get_weather\",\"required\":[\"city\",\"unit\"]}}");
+        auto render = [&](const char* source) { return jinja::Template(source).render(context); };
+        MNNTEST_ASSERT(render("{{ tool | tojson }}") == "{\"name\": \"get_weather\", \"required\": [\"city\", \"unit\"]}");
+        // Kimi-K2 declares its tools with compact separators.
+        MNNTEST_ASSERT(render("{{ tool | tojson(separators=(',', ':')) }}")
+                       == "{\"name\":\"get_weather\",\"required\":[\"city\",\"unit\"]}");
+        MNNTEST_ASSERT(render("{{ tool | tojson(separators=(';', '=')) }}")
+                       == "{\"name\"=\"get_weather\";\"required\"=[\"city\";\"unit\"]}");
+        MNNTEST_ASSERT(render("{{ [1, 2] | tojson(indent=2, separators=(',', ':')) }}") == "[\n  1,\n  2\n]");
+        return true;
+    }
+};
+
+MNNTestSuiteRegister(JinjaToJsonSeparatorsTest, "llm/jinja_tojson_separators");
