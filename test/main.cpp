@@ -20,8 +20,9 @@
 int main(int argc, char* argv[]) {
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
         MNN_PRINT("./run_test.out [test_name] [backend] [precision] [thread/mode] [flag]\n");
-        MNN_PRINT("\t backend: 0 - CPU (default), 3 - OpenCL\n");
+        MNN_PRINT("\t backend: 0 - CPU (default), 2 - CUDA, 3 - OpenCL\n");
         MNN_PRINT("\t precision: 0 - Normal, 1 - High (default), 2 - Low\n");
+        MNN_PRINT("\t thread/mode: CPU thread count, or OpenCL gpuMode (64=Buffer, 128=Image, 68=Wide|Buffer, 132=Wide|Image)\n");
         return 0;
     }
     int precision = (int)MNN::BackendConfig::Precision_High;
