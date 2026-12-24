@@ -437,7 +437,14 @@ object ChatViewHolders {
                     )
                 } else if (v.id == R.id.assistant_text_select) {
                     val intent = Intent(v.context, SelectTextActivity::class.java)
-                    intent.putExtra("content", chatDataItem.displayText ?: chatDataItem.text)
+                    val answer = chatDataItem.displayText ?: chatDataItem.text
+                    val thinking = chatDataItem.thinkingText
+                    val content = when {
+                        thinking.isNullOrEmpty() -> answer
+                        answer.isNullOrEmpty() -> thinking
+                        else -> thinking.trimEnd('\n') + "\n\n" + answer
+                    }
+                    intent.putExtra("content", content)
                     v.context.startActivity(intent)
                 } else if (v.id == R.id.assistant_text_report) {
                     val chatActivity = UiUtils.getActivity(v.context) as ChatActivity
