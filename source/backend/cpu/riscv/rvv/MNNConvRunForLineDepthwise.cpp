@@ -1,5 +1,8 @@
 #include <riscv_vector.h>
 #include <cstddef>
+#ifdef MNN_USE_TORQ_TILE
+#include "backend/cpu/riscv/xuantie/torq-tile/MNNTorqTileOps.hpp"
+#endif
 
 // Registered as CoreFunctions::MNNConvRunForLineDepthwise, and only inside the
 // supportRVV branch, so the scalar definition in compute/ConvOpt.cpp is what a CPU
@@ -11,6 +14,12 @@ void MNNConvRunForLineDepthwise_RVV(float* dst, const float* src, const float* w
                                     size_t src_w_setup, size_t fw, size_t fh, size_t dilateX_step, size_t dilateY_step,
                                     size_t height, size_t srcHStep, size_t dstHStep, const float* bias,
                                     const float* parameters) {
+#ifdef MNN_USE_TORQ_TILE
+    if (MNN::MNNTorqTileTryDepthwise(dst, src, weight, width, src_w_setup, fw, fh, dilateX_step, dilateY_step, height,
+                                     srcHStep, dstHStep, bias, parameters)) {
+        return;
+    }
+#endif
     const float minV = parameters[0];
     const float maxV = parameters[1];
     const ptrdiff_t srcByteStride = static_cast<ptrdiff_t>(src_w_setup) * sizeof(float);
