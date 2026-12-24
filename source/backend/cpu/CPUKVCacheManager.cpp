@@ -19,6 +19,100 @@ static inline int c4Offset(int token, int channel, int seqLen, int pack) {
     return (channel / pack) * seqLen * pack + token * pack + (channel % pack);
 }
 
+// Replicate Block 0's per-channel INT8 V scale/bias into newly allocated FlashAttention KV blocks.
+void CPUKVCacheManager::copyQuantValueScaleBias(int8_t* valueBase, size_t headStride, int oldMaxLength) {
+    if (!mUseFlashAttention || mValueQuantMode != KVQuantMode::Int8 || mPastLength <= 0 ||
+        mFlashAttentionUpperKv == 0) {
+        return;
+    }
+    const int32_t blockKv = (int32_t)mFlashAttentionUpperKv;
+    const int32_t oldBlocks = UP_DIV(oldMaxLength, blockKv);
+    const int32_t newBlocks = UP_DIV(mMaxLength, blockKv);
+    if (newBlocks <= oldBlocks || oldBlocks <= 0) {
+        return;
+    }
+    const size_t weightStride1 = (size_t)UP_DIV(blockKv, lP8) * lP8 * hP8;
+    const size_t scaleBiasBytes = (size_t)2 * mConfig.mBlockNum * hP8 * QUANT_INFO_BYTES;
+    const size_t packedStride1 = weightStride1 + scaleBiasBytes;
+    const int32_t headBlocks = UP_DIV(mHeadDim, hP8);
+    const size_t packedStride0 = (size_t)headBlocks * packedStride1;
+    for (int h = 0; h < mKvNumHead; ++h) {
+        int8_t* headBase = valueBase + (size_t)h * headStride;
+        for (int32_t k = oldBlocks; k < newBlocks; ++k) {
+            for (int32_t r = 0; r < headBlocks; ++r) {
+                const int8_t* src = headBase + (size_t)r * packedStride1 + weightStride1;
+                int8_t* dst = headBase + (size_t)k * packedStride0 + (size_t)r * packedStride1 + weightStride1;
+                ::memcpy(dst, src, scaleBiasBytes);
+            }
+        }
+    }
+}
+
+// Clear rolled-back INT8 V rows and rebuild mValueSum on the boundary block so neither stale int8
+// tail values nor stale/double-counted weightKernelSum corrupt subsequent PV GEMM calls.
+void CPUKVCacheManager::rollbackQuantValue(int newPastLength) {
+    if (!mUseFlashAttention || mValueQuantMode != KVQuantMode::Int8 || mFlashAttentionUpperKv == 0 ||
+        newPastLength < 0 || newPastLength >= mPastLength) {
+        return;
+    }
+    const int32_t blockKv = (int32_t)mFlashAttentionUpperKv;
+    const int32_t oldPastLength = mPastLength;
+    const int32_t oldUsedBlocks = UP_DIV(oldPastLength, blockKv);
+    const int32_t startBlock = newPastLength / blockKv;
+    const int32_t startInBlock = newPastLength % blockKv;
+    const int32_t firstFullClearBlock = (startInBlock == 0) ? startBlock : (startBlock + 1);
+
+    const size_t weightStride2 = (size_t)lP8 * hP8;
+    const size_t weightStride1 = (size_t)UP_DIV(blockKv, lP8) * weightStride2;
+    const size_t scaleBiasBytes = (size_t)2 * mConfig.mBlockNum * hP8 * QUANT_INFO_BYTES;
+    const size_t packedStride1 = weightStride1 + scaleBiasBytes;
+    const int32_t headBlocks = UP_DIV(mHeadDim, hP8);
+    const size_t packedStride0 = (size_t)headBlocks * packedStride1;
+    const size_t sumStride = (size_t)ROUND_UP(mHeadDim, hP8);
+
+    for (int h = 0; h < mKvNumHead; ++h) {
+        int8_t* valueDst = addrOfValue(h);
+        float* valueSum = reinterpret_cast<float*>(addrOfValueSum(h));
+
+        // Clear int8 payloads (keeping scale/bias intact) and valueSum for completely removed blocks.
+        for (int32_t blk = firstFullClearBlock; blk < oldUsedBlocks; ++blk) {
+            int8_t* blkDst = valueDst + (size_t)blk * packedStride0;
+            for (int32_t r = 0; r < headBlocks; ++r) {
+                ::memset(blkDst + (size_t)r * packedStride1, 0, weightStride1);
+            }
+            ::memset(valueSum + (size_t)blk * sumStride, 0, sumStride * sizeof(float));
+        }
+
+        // For a partially retained block, zero removed rows and recompute valueSum from [0, startInBlock).
+        if (startInBlock > 0 && startBlock < oldUsedBlocks) {
+            int8_t* blkDst = valueDst + (size_t)startBlock * packedStride0;
+            float* blkSum = valueSum + (size_t)startBlock * sumStride;
+            const int32_t clearEnd = ALIMIN(blockKv, oldPastLength - startBlock * blockKv);
+            ::memset(blkSum, 0, sumStride * sizeof(float));
+
+            for (int d = 0; d < mHeadDim; ++d) {
+                const int32_t r = d / hP8;
+                const int32_t c = d % hP8;
+                int8_t* chDst = blkDst + (size_t)r * packedStride1 + (size_t)c * lP8;
+                const float* scalePtr =
+                    reinterpret_cast<const float*>(valueDst + (size_t)r * packedStride1 + weightStride1) + c;
+                const float scale = scalePtr[0];
+                const float bias = scalePtr[hP8];
+
+                for (int32_t s = startInBlock; s < clearEnd; ++s) {
+                    chDst[(size_t)(s / lP8) * weightStride2 + (size_t)(s % lP8)] = 0;
+                }
+                float sum = 0.0f;
+                for (int32_t s = 0; s < startInBlock; ++s) {
+                    const int8_t xq = chDst[(size_t)(s / lP8) * weightStride2 + (size_t)(s % lP8)];
+                    sum += (float)xq * scale + bias;
+                }
+                blkSum[d] = sum;
+            }
+        }
+    }
+}
+
 /*
 **  @brief  Expand the size of kvcache and copy it from the old tensor in memory to the new tensor in memory
 **          Finally reset the pointer to the new tensor
@@ -44,6 +138,7 @@ bool CPUKVCacheManager::expandKVCacheInMem(int oldMaxLength) {
                 memcpy(newValue->host<int8_t>() + h * newValue->stride(0),
                        mPastValue->host<int8_t>() + h * mPastValue->stride(0), mPastValue->stride(0));
             }
+            copyQuantValueScaleBias(newValue->host<int8_t>(), (size_t)newValue->stride(0), oldMaxLength);
         } else {
             if (mValueQuantMode == KVQuantMode::Int8) { // [mKvNumHead, UP_DIV(mHeadDim, hP8), (UP_DIV(mMaxLength,
                                                         // lP8)*hP8*lP8+2*hP8*sizeof(float)) ]
@@ -260,6 +355,7 @@ bool CPUKVCacheManager::expandKVCacheInDisk(size_t oldMaxLength, size_t oldKeySi
             memcpy(mMapValueAddr + h * mCurrentValueSizePerHead, prevValue->host<int8_t>() + h * prevValueSizePerHead,
                    prevValueSizePerHead);
         }
+        copyQuantValueScaleBias(mMapValueAddr, mCurrentValueSizePerHead, (int)oldMaxLength);
     } else {
         if (mValueQuantMode == KVQuantMode::Int8) {
             auto currentWeightInside = ROUND_UP(mMaxLength, lP8) * hP8;
@@ -657,9 +753,12 @@ ErrorCode CPUKVCacheManager::onRealloc(KVMeta* meta) {
         }
     }
     // Remove
-    auto start = mPastLength - meta->remove;
+    auto start = (meta->remove < (size_t)mPastLength) ? (mPastLength - (int)meta->remove) : 0;
     if (0 == meta->n_reserve || mKeyQuantMode != KVQuantMode::None ||
         mValueQuantMode != KVQuantMode::None) { // n_reserve > 0 is not currently supported when K or V is quantized.
+        if (meta->remove > 0 && mValueQuantMode == KVQuantMode::Int8) {
+            rollbackQuantValue(start);
+        }
         mPastLength = start;
         return NO_ERROR;
     }
