@@ -74,6 +74,8 @@ struct GroupNormNHWCParams
     float invHWC;
     // The precomputed number of groups per block.
     int32_t groupsPerBlock;
+    // Epsilon added to the variance before normalization.
+    float epsilon;
 };
 
 } // namespace CUDA
