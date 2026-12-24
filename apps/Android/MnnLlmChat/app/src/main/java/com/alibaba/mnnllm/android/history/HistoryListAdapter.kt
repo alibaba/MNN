@@ -165,12 +165,11 @@ class HistoryListAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
                 .setTitle(R.string.delete_history_title)
                 .setMessage(R.string.delete_history_message)
                 .setPositiveButton(android.R.string.ok) { _, _ ->
-                    if (onHistoryCallback != null) {
-                        onHistoryCallback!!.onSessionHistoryDelete(sessionItem)
-                    }
-                    val index = (itemView.parent as RecyclerView).getChildAdapterPosition(itemView)
+                    onHistoryCallback?.onSessionHistoryDelete(sessionItem)
+                    val recyclerView = itemView.parent as? RecyclerView ?: return@setPositiveButton
+                    val index = recyclerView.getChildAdapterPosition(itemView)
                     if (index != RecyclerView.NO_POSITION) {
-                        (itemView.parent as RecyclerView).adapter?.notifyItemRemoved(index)
+                        recyclerView.adapter?.notifyItemRemoved(index)
                     }
                 }
                 .setNegativeButton(android.R.string.cancel, null)
