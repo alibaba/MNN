@@ -20,6 +20,8 @@ namespace Transformer {
 
 DFlashGeneration::DFlashGeneration(Llm* llm, std::shared_ptr<LlmContext> context, std::shared_ptr<LlmConfig> config)
     : Generation(llm, context) {
+    mSerialVerification = config->config_.value("speculative_verify_serial", false);
+    mTraceBlocks = config->config_.value("speculative_trace", false);
     mBlockSize = config->dflash_block_size();
     mMaskTokenId = config->dflash_mask_token_id();
     mShiftLabel = config->dflash_shift_label() ? 1 : 0;
@@ -32,6 +34,15 @@ void DFlashGeneration::reset() {
 }
 
 bool DFlashGeneration::load(Module::Config module_config) {
+    mHiddenStateIndex = mLlm->getOutputIndex("hidden_states");
+    if (mSerialVerification && mLlm->mConfig->sampler_type() != "greedy") {
+        MNN_ERROR("DFlash serial verification requires greedy sampling.\n");
+        return false;
+    }
+    if (mBlockSize < 2 || mHiddenStateIndex < 0) {
+        MNN_ERROR("DFlash requires hidden_states and a block of at least two tokens.\n");
+        return false;
+    }
     // lm_head resolution: the draft always reuses the target's lm_head.
     std::string sharedLmHeadInput = mLlm->mConfig->dflash_shared_lmhead_input();
     if (sharedLmHeadInput.empty()) {
@@ -60,6 +71,10 @@ bool DFlashGeneration::load(Module::Config module_config) {
         if (n.compare(0, 5, "kv_k_") == 0) {
             nKvLayers++;
         }
+    }
+    if (nKvLayers == 0) {
+        MNN_ERROR("DFlash: no KV outputs in the projection graph.\n");
+        return false;
     }
     mKvMatSlot.assign(2 * nKvLayers, -1);
     for (int slot = 0; slot < (int)kvOutNames.size(); slot++) {
@@ -141,7 +156,6 @@ bool DFlashGeneration::load(Module::Config module_config) {
         }
     }
 
-    mHiddenStateIndex = mLlm->getOutputIndex("hidden_states");
     MNN_PRINT("DFlash: block_size=%d shift_label=%d (draft row %s predicts slot i), draft layers=%d\n",
               mBlockSize, mShiftLabel, mShiftLabel ? "i-1" : "i", nKvLayers);
 
@@ -245,11 +259,15 @@ VARP DFlashGeneration::dflashForward(const std::vector<int>& block_ids) {
     auto outputs = mDFlashModule->onForward(inputs);
 
     // The draft has no lm_head: run outputs[0] (hidden_states) through the target's lm_head subgraph.
+    if (outputs.empty() || outputs[0] == nullptr || outputs[0]->getInfo()->dim.size() != 3) {
+        return nullptr;
+    }
     auto hidden_states_out = outputs[0];
     // The subgraph feeds the lm_head Convolution directly (4D NCHW); reshaping [1, block, hidden] to [block, hidden, 1, 1] is a numerical no-op.
     auto hsInfo = hidden_states_out->getInfo();
     VARP lm_input = _Reshape(hidden_states_out, {hsInfo->dim[0] * hsInfo->dim[1], hsInfo->dim[2], 1, 1});
-    return mLmHeadModule->onForward({lm_input})[0];
+    auto projected = mLmHeadModule->onForward({lm_input});
+    return projected.empty() ? VARP() : projected[0];
 }
 
 // Build the speculation block [current_token, mask, ..., mask].
@@ -260,6 +278,11 @@ std::vector<int> DFlashGeneration::buildBlock(int currentToken) const {
 }
 
 bool DFlashGeneration::rowArgmax(VARP logits, int rows, std::vector<int>& out) {
+    if (logits == nullptr || !logits->getInfo() || rows < 1 || logits->getInfo()->size < rows ||
+        logits->getInfo()->size % rows != 0) {
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return false;
+    }
     int vocab = logits->getInfo()->size / rows;
     out.resize(rows);
 #ifdef DUMP_PROFILE_INFO
@@ -282,50 +305,46 @@ bool DFlashGeneration::rowArgmax(VARP logits, int rows, std::vector<int>& out) {
         }
         MNN_PRINT("DFlash: on-device argmax on (vocab=%d)\n", vocab);
     }
-    auto idx = mArgmaxModule->onForward({logits})[0];
-    ::memcpy(out.data(), idx->readMap<int>(), rows * sizeof(int));
+    auto indices = mArgmaxModule->onForward({logits});
+    if (indices.empty() || indices[0] == nullptr || indices[0]->getInfo()->size != rows) {
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return false;
+    }
+    const auto idx = indices[0]->readMap<int>();
+    if (!idx) {
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return false;
+    }
+    ::memcpy(out.data(), idx, rows * sizeof(int));
 #ifdef DUMP_PROFILE_INFO
     phase_argmax_us += _t.durationInUs();
 #endif
     return true;
 }
 
-int DFlashGeneration::acceptDraftPrefix(const std::vector<int>& targetArgmax,
-                                             const std::vector<int>& block_ids, int blockSize) {
-    int acceptance_length = 0;
-    for (int i = 0; i < blockSize - 1; i++) {
-        int target_prediction = targetArgmax[i];
-        if (target_prediction != block_ids[i + 1]) {
-            mContext->current_token = target_prediction;
-            break;
-        }
-        acceptance_length++;
-        if (mLlm->is_stop(target_prediction)) {
-            mContext->current_token = target_prediction;
-            break;
-        }
-    }
-    if (acceptance_length == blockSize - 1) {
-        mContext->current_token = targetArgmax[blockSize - 1];
-    }
-    return acceptance_length;
-}
-
 DFlashGeneration::VerifyResult DFlashGeneration::verifyAcceptCommit(
-        const std::vector<int>& block_ids, int blockSize, int hiddenStateIndex) {
+        const std::vector<int>& block_ids, int budget) {
+    const int blockSize = (int)block_ids.size();
     VerifyResult vr;
+    if (mSerialVerification) {
+        std::vector<int> tokens;
+        vr.newHiddenStates = verifySerial(block_ids, budget, mHiddenStateIndex, tokens, vr.stop);
+        vr.totalAccepted = (int)tokens.size();
+        return vr;
+    }
     // Phase 4: Verify entire block with target model
 #ifdef DUMP_PROFILE_INFO
     MNN::Timer _t_verify;
 #endif
     // Defer the recurrent state update: part of this block may be rejected.
-    mLlm->mMeta->spec_block = blockSize;
+    mLlm->mMeta->spec_block = blockSize > 1 ? blockSize : 0;
     auto verify_outputs = forwardDraft(block_ids);
     mLlm->mMeta->spec_block = 0;
-    if (hiddenStateIndex < 0 || size_t(hiddenStateIndex) >= verify_outputs.size()) {
+    if (verify_outputs.size() <= size_t(mHiddenStateIndex) || !verify_outputs[mHiddenStateIndex].get()) {
         if (!verify_outputs.empty()) {
             commitDraft(blockSize, 0);
         }
+        mContext->status = LlmStatus::INTERNAL_ERROR;
         vr.stop = true;
         return vr;
     }
@@ -335,59 +354,17 @@ DFlashGeneration::VerifyResult DFlashGeneration::verifyAcceptCommit(
 #endif
 
     auto verify_logits = verify_outputs[0];
-    vr.newHiddenStates = verify_outputs[hiddenStateIndex];
-
-    // Phase 5: Greedy prefix matching - compare target model's predictions with draft
-    int acceptance_length = 0;
-    {
-        std::vector<int> targetArgmax;
-        if (!rowArgmax(verify_logits, blockSize, targetArgmax)) {
-            // The block's rows already entered the target KV cache; drop them all.
-            commitDraft(blockSize, 0);
-            vr.stop = true;
-            return vr;
-        }
-        acceptance_length = acceptDraftPrefix(targetArgmax, block_ids, blockSize);
+    vr.newHiddenStates = verify_outputs[mHiddenStateIndex];
+    std::vector<int> targetArgmax;
+    if (!rowArgmax(verify_logits, blockSize, targetArgmax)) {
+        commitDraft(blockSize, 0);
+        vr.stop = true;
+        return vr;
     }
-
 #ifdef DUMP_PROFILE_INFO
     MNN::Timer _t_match;
 #endif
-
-    // Phase 6: Accept tokens and update state.
-    // We accept block_ids[1..acceptance_length] + current_token
-    vr.totalAccepted = acceptance_length + 1;
-    for (int i = 1; i <= acceptance_length; i++) {
-        int token = block_ids[i];
-        {
-            std::lock_guard<std::mutex> _l(mContext->mutex);
-            mContext->history_tokens.push_back(token);
-            mContext->output_tokens.push_back(token);
-        }
-        if (nullptr != mContext->os) {
-            *mContext->os << mLlm->tokenizer_decode(token) << std::flush;
-        }
-        if (mLlm->is_stop(token)) {
-            vr.stop = true;
-            break;
-        }
-    }
-    if (!vr.stop) {
-        // Add the corrected/next token
-        {
-            std::lock_guard<std::mutex> _l(mContext->mutex);
-            mContext->history_tokens.push_back(mContext->current_token);
-            mContext->output_tokens.push_back(mContext->current_token);
-        }
-        if (nullptr != mContext->os) {
-            if (mLlm->is_stop(mContext->current_token)) {
-                *mContext->os << mContext->end_with << std::flush;
-                vr.stop = true;
-            } else {
-                *mContext->os << mLlm->tokenizer_decode(mContext->current_token) << std::flush;
-            }
-        }
-    }
+    vr.totalAccepted = commitBlock(block_ids, targetArgmax, budget, vr.stop);
 
 #ifdef DUMP_PROFILE_INFO
     int64_t match_elapsed = _t_match.durationInUs();
@@ -398,7 +375,7 @@ DFlashGeneration::VerifyResult DFlashGeneration::verifyAcceptCommit(
     // Phase 7: Update KV cache - remove unaccepted tokens.
     // We fed blockSize tokens but only accepted vr.totalAccepted
     commitDraft(blockSize, vr.totalAccepted);
-    mLlm->updateContext(vr.totalAccepted, vr.totalAccepted);
+    mLlm->updateContext(vr.totalAccepted, 0);
 #ifdef DUMP_PROFILE_INFO
     spl_decode += blockSize;
     spl_accept += vr.totalAccepted;
@@ -410,39 +387,21 @@ DFlashGeneration::VerifyResult DFlashGeneration::verifyAcceptCommit(
 void DFlashGeneration::generate(GenerationParams& param) {
     int max_token = param.max_new_tokens;
 
-    // First-time initialization: sample the first token and materialize the draft KV
+    if (max_token <= 0) {
+        return;
+    }
+    int len = 0;
     if (!mInitialized) {
-        VARP prev_hidden_states = param.outputs[mHiddenStateIndex];
-
-        // Sample first token from prefill logits
-        mContext->current_token = mLlm->sample(param.outputs[0], param.validLogitStart, param.validLogitSize);
-        {
-            std::lock_guard<std::mutex> _l(mContext->mutex);
-            mContext->history_tokens.push_back(mContext->current_token);
-            mContext->output_tokens.push_back(mContext->current_token);
-        }
-        mLlm->updateContext(0, 1);
-
-        if (mLlm->is_stop(mContext->current_token)) {
-            if (nullptr != mContext->os) {
-                *mContext->os << mContext->end_with << std::flush;
-            }
+        if (param.outputs.size() <= size_t(mHiddenStateIndex)) {
+            mContext->status = LlmStatus::INTERNAL_ERROR;
             return;
         }
-
-        // Output first token
-        if (nullptr != mContext->os) {
-            *mContext->os << mLlm->tokenizer_decode(mContext->current_token) << std::flush;
+        if (!emitToken(mLlm->sample(param.outputs[0], param.validLogitStart, param.validLogitSize))) {
+            return;
         }
-
-        // The only time the prompt is projected: positions are frozen from here on.
-        appendDraftKv(mFcModule->onForward({prev_hidden_states})[0], 0);
+        ++len;
+        appendDraftKv(mFcModule->onForward({param.outputs[mHiddenStateIndex]})[0], 0);
         mInitialized = true;
-
-        // If max_token is 0, just do initialization and return
-        if (max_token <= 0) {
-            return;
-        }
     }
 
 #ifdef DUMP_PROFILE_INFO
@@ -451,59 +410,48 @@ void DFlashGeneration::generate(GenerationParams& param) {
     int64_t phase_fc_fwd_us = 0, phase_kvmat_us = 0;
 #endif
 
-    int len = 0;
     while (len < max_token) {
-        if (mContext->status == LlmStatus::USER_CANCEL) {
-            break;
+        if (mContext->status == LlmStatus::USER_CANCEL || mContext->status == LlmStatus::INTERNAL_ERROR) {
+            return;
+        }
+        if (param.timeout_ms > 0 && (mContext->prefill_us + mContext->decode_us) / 1000 >= param.timeout_ms) {
+            mContext->status = LlmStatus::TIMEOUT;
+            return;
         }
         MNN::Timer _t;
 
-        // Phase 1: Build block [last_accepted_token, mask, mask, ..., mask]
-        auto block_ids = buildBlock(mContext->current_token);
-
-        // Phase 2: DFlash forward - get draft logits
-        // The draft head and lm_head are block-shaped too, so they get the same backend
-        // treatment; reset after phase 3, where the lazy draft_logits is materialized.
-        mLlm->mMeta->spec_block = mBlockSize;
+        std::vector<int> block_ids;
+        if (max_token - len == 1) {
+            block_ids.push_back(mContext->current_token);
+        } else {
+            block_ids = buildBlock(mContext->current_token);
+            mLlm->mMeta->spec_block = mBlockSize;
 #ifdef DUMP_PROFILE_INFO
-        MNN::Timer _t_draft;
+            MNN::Timer draftTimer;
 #endif
-        VARP draft_logits = dflashForward(block_ids);
-        if (draft_logits == nullptr) {
-            mLlm->mMeta->spec_block = 0;
-            break;
-        }
+            auto logits = dflashForward(block_ids);
 #ifdef DUMP_PROFILE_INFO
-        phase_draft_us += _t_draft.durationInUs();
+            phase_draft_us += draftTimer.durationInUs();
+            MNN::Timer sampleTimer;
 #endif
-
-        // Phase 3: Fast argmax for draft tokens (bypass expensive sampler)
-        // draft_logits shape: [1, block_size, vocab_size]
-#ifdef DUMP_PROFILE_INFO
-        MNN::Timer _t_sample;
-#endif
-        {
             std::vector<int> draftArgmax;
-            if (!rowArgmax(draft_logits, mBlockSize, draftArgmax)) {
-                mLlm->mMeta->spec_block = 0;
-                break;
+            const bool ok = rowArgmax(logits, mBlockSize, draftArgmax);
+            mLlm->mMeta->spec_block = 0;
+            if (!ok) {
+                return;
             }
-            // Slot 0 is the accepted token; with shift_label row i-1 predicts slot i, else row i.
-            for (int i = 1; i < mBlockSize; i++) {
+            for (int i = 1; i < mBlockSize; ++i) {
                 block_ids[i] = draftArgmax[i - mShiftLabel];
             }
-        }
-        mLlm->mMeta->spec_block = 0;
-
-        // Phase 4-7: target verify + greedy accept + emit + KV rollback
 #ifdef DUMP_PROFILE_INFO
-        phase_sample_us += _t_sample.durationInUs();
+            phase_sample_us += sampleTimer.durationInUs();
 #endif
-        auto vr = verifyAcceptCommit(block_ids, mBlockSize, mHiddenStateIndex);
+        }
+        auto vr = verifyAcceptCommit(block_ids, max_token - len);
         len += vr.totalAccepted;
         mContext->decode_us += _t.durationInUs();
         if (vr.stop) {
-            break;
+            return;
         }
 
         // Phase 8: Extend the draft KV cache with the rows just committed by the target.
@@ -512,7 +460,7 @@ void DFlashGeneration::generate(GenerationParams& param) {
 #endif
         int contextLen = mDraftKv[0]->getInfo()->dim[1];
         auto new_hidden_states = vr.newHiddenStates;
-        if (vr.totalAccepted < mBlockSize) {
+        if (!mSerialVerification && vr.totalAccepted < (int)block_ids.size()) {
             auto hsInfo = new_hidden_states->getInfo();
             int hiddenDim = hsInfo->dim[2];
             std::vector<int> starts = {0, 0, 0};
