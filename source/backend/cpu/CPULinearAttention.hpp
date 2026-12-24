@@ -12,6 +12,7 @@
 #define CPULINEARATTENTION_HPP
 
 #include <functional>
+#include "core/AutoStorage.h"
 #include "core/Execution.hpp"
 #include "core/OpCommonUtils.hpp"
 #include "CPUKVCacheManager.hpp"
@@ -24,6 +25,11 @@ namespace MNN {
 struct StateCache {
     std::shared_ptr<Tensor> mConvState;      // Conv1D padding state: [B, D, kernel_size - 1]
     std::shared_ptr<Tensor> mRecurrentState; // Gated Delta Rule recurrent state S: [B, H, d_k, d_v]
+    // Slot i contains the state after i accepted rows of the last verify block.
+    AutoStorage<int8_t> mVerifyStates;
+    int mVerifyLength = 0;
+    size_t mVerifyEnd = 0;
+
     // Prefix-cache file index captured once per session (previous == remove);
     // chunks 2..N reuse it instead of re-advancing mMeta->layer_index, which
     // would drift past Full Attention layers and cause SIGBUS in hybrid models.
