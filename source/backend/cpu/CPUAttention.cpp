@@ -410,6 +410,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
 
     if (!mIsKVShared) {
         ErrorCode kvCode = NO_ERROR;
+        int kvRows = 0;
         if (mKVCache && mMeta != nullptr) {
             if (mMeta->previous == mMeta->remove) {
                 mKVCacheManager->onClear();
@@ -419,15 +420,21 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                 kvCode = mKVCacheManager->onRealloc(mMeta);
             }
             insertLen = (int)mMeta->add;
+            kvRows = insertLen;
         } else {
+            // A stateless draft can query a short block against a longer context.
+            kvRows = key->length(1);
+            if (kvRows <= 0 || value->length(1) != kvRows) {
+                return INPUT_DATA_ERROR;
+            }
             mKVCacheManager->onClear();
-            kvCode = mKVCacheManager->onAlloc(mMeta, seqLen);
+            kvCode = mKVCacheManager->onAlloc(mMeta, kvRows);
         }
         if (NO_ERROR != kvCode) {
             return kvCode;
         }
         // Add the new kv to the kvcache
-        mKVCacheManager->onUpdateKV(key, value, (int)insertLen);
+        mKVCacheManager->onUpdateKV(key, value, kvRows);
     } else {
         // Shared layer: KV cache is shared via onClone, skip KV update
         insertLen = (int)mMeta->add;
