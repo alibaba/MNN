@@ -997,6 +997,11 @@ struct FilterExpr : Expr {
                  }
                  return s;
              }
+        } else if (name == "first" || name == "last") {
+            if (val.is_array()) {
+                if (val.empty()) return undefined_init();
+                return name == "first" ? val[0] : val[val.size() - 1];
+            }
         } else if (name == "length") {
             if (val.is_array() || val.is_object()) return val.size();
             if (val.is_string()) return val.get<std::string>().length();
@@ -2003,71 +2008,7 @@ private:
                 expr = mnn_make_unique<VarExpr>(name);
             }
 
-            while (true) { // Chain of accesses
-                if (check(Token::Punctuation) && peek().value == "[") {
-                     advance(); // [
-                     // Check for slice
-                     std::unique_ptr<Expr> start, stop, step;
-                     bool is_slice = false;
-
-                     // Parse start
-                     if (!check(Token::Punctuation) || peek().value != ":" ) {
-                         if (!check(Token::Punctuation) || peek().value != "]") { // [expr] or [expr:]
-                             start = parse_expression();
-                         }
-                     }
-
-                     if (check(Token::Punctuation) && peek().value == ":") {
-                         is_slice = true;
-                         advance(); // eat :
-                         // Parse stop
-                         if (!check(Token::Punctuation) || (peek().value != ":" && peek().value != "]")) {
-                              stop = parse_expression();
-                         }
-
-                         if (check(Token::Punctuation) && peek().value == ":") {
-                             advance(); // eat second :
-                             if (!check(Token::Punctuation) || peek().value != "]") {
-                                 step = parse_expression();
-                             }
-                         }
-                     }
-
-                     if (check(Token::Punctuation) && peek().value == "]") advance();
-
-                     if (is_slice) {
-                         auto slice_expr = mnn_make_unique<SliceExpr>(std::move(start), std::move(stop), std::move(step));
-                         expr = mnn_make_unique<GetItemExpr>(std::move(expr), std::move(slice_expr));
-                     } else {
-                         // Normal index
-                         // if start is null effectively (e.g. []) - invalid in Jinja usually but maybe empty key used?
-                         if (!start) start = mnn_make_unique<LiteralExpr>("");
-                         expr = mnn_make_unique<GetItemExpr>(std::move(expr), std::move(start));
-                     }
-                } else if (check(Token::Punctuation) && peek().value == ".") {
-                    advance(); // .
-                    if (check(Token::Identifier)) {
-                        std::string member = advance().value;
-                        if (check(Token::Punctuation) && peek().value == "(") {
-                             // Method call
-                             advance(); // (
-                             std::vector<std::unique_ptr<Expr>> method_args;
-                             while (!check(Token::Punctuation) || peek().value != ")") {
-                                 method_args.push_back(parse_expression());
-                                 if (check(Token::Punctuation) && peek().value == ",") advance();
-                                 else break;
-                             }
-                             if (check(Token::Punctuation) && peek().value == ")") advance();
-                             expr = mnn_make_unique<MethodCallExpr>(std::move(expr), member, std::move(method_args));
-                        } else {
-                            expr = mnn_make_unique<GetAttrExpr>(std::move(expr), member);
-                        }
-                    }
-                } else {
-                    break;
-                }
-            }
-            return expr;
+            return parse_postfix(std::move(expr));
         }
         if (check(Token::Number)) {
             std::string val = advance().value;
@@ -2106,9 +2047,78 @@ private:
                 return mnn_make_unique<ListExpr>(std::move(items));
             }
             if (check(Token::Punctuation) && peek().value == ")") advance();
-            return expr;
+            // (x | last)['role'] and (a ~ b).strip() index the grouped value
+            return parse_postfix(std::move(expr));
         }
         return mnn_make_unique<LiteralExpr>("");
+    }
+
+    std::unique_ptr<Expr> parse_postfix(std::unique_ptr<Expr> expr) {
+        while (true) { // Chain of accesses
+            if (check(Token::Punctuation) && peek().value == "[") {
+                 advance(); // [
+                 // Check for slice
+                 std::unique_ptr<Expr> start, stop, step;
+                 bool is_slice = false;
+
+                 // Parse start
+                 if (!check(Token::Punctuation) || peek().value != ":" ) {
+                     if (!check(Token::Punctuation) || peek().value != "]") { // [expr] or [expr:]
+                         start = parse_expression();
+                     }
+                 }
+
+                 if (check(Token::Punctuation) && peek().value == ":") {
+                     is_slice = true;
+                     advance(); // eat :
+                     // Parse stop
+                     if (!check(Token::Punctuation) || (peek().value != ":" && peek().value != "]")) {
+                          stop = parse_expression();
+                     }
+
+                     if (check(Token::Punctuation) && peek().value == ":") {
+                         advance(); // eat second :
+                         if (!check(Token::Punctuation) || peek().value != "]") {
+                             step = parse_expression();
+                         }
+                     }
+                 }
+
+                 if (check(Token::Punctuation) && peek().value == "]") advance();
+
+                 if (is_slice) {
+                     auto slice_expr = mnn_make_unique<SliceExpr>(std::move(start), std::move(stop), std::move(step));
+                     expr = mnn_make_unique<GetItemExpr>(std::move(expr), std::move(slice_expr));
+                 } else {
+                     // Normal index
+                     // if start is null effectively (e.g. []) - invalid in Jinja usually but maybe empty key used?
+                     if (!start) start = mnn_make_unique<LiteralExpr>("");
+                     expr = mnn_make_unique<GetItemExpr>(std::move(expr), std::move(start));
+                 }
+            } else if (check(Token::Punctuation) && peek().value == ".") {
+                advance(); // .
+                if (check(Token::Identifier)) {
+                    std::string member = advance().value;
+                    if (check(Token::Punctuation) && peek().value == "(") {
+                         // Method call
+                         advance(); // (
+                         std::vector<std::unique_ptr<Expr>> method_args;
+                         while (!check(Token::Punctuation) || peek().value != ")") {
+                             method_args.push_back(parse_expression());
+                             if (check(Token::Punctuation) && peek().value == ",") advance();
+                             else break;
+                         }
+                         if (check(Token::Punctuation) && peek().value == ")") advance();
+                         expr = mnn_make_unique<MethodCallExpr>(std::move(expr), member, std::move(method_args));
+                    } else {
+                        expr = mnn_make_unique<GetAttrExpr>(std::move(expr), member);
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        return expr;
     }
 
     // Helper methods

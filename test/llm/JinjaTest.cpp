@@ -64,3 +64,20 @@ class JinjaTupleTest : public MNNTestCase {
 };
 
 MNNTestSuiteRegister(JinjaTupleTest, "llm/jinja_tuple");
+
+class JinjaFirstLastTest : public MNNTestCase {
+    bool run(int precision) override {
+        auto context = jinja::json::parse(
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"tool\",\"content\":\"20C\"}]}");
+        MNNTEST_ASSERT(jinja::Template("{{ (messages | first).role }}").render(context) == "user");
+        MNNTEST_ASSERT(jinja::Template("{{ (messages | last)['content'] }}").render(context) == "20C");
+        MNNTEST_ASSERT(jinja::Template("{{ [1, 2, 3] | first }}{{ [1, 2, 3] | last }}").render(context) == "13");
+        MNNTEST_ASSERT(jinja::Template("{% if [] | first is defined %}x{% endif %}").render(context).empty());
+        // Unsloth's Mistral-Small-3.2 template checks the last message this way before placing the tools.
+        MNNTEST_ASSERT(jinja::Template("{% if (messages | last)['role'] == 'tool' %}tool{% endif %}").render(context)
+                       == "tool");
+        return true;
+    }
+};
+
+MNNTestSuiteRegister(JinjaFirstLastTest, "llm/jinja_first_last");
