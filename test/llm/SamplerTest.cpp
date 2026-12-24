@@ -289,4 +289,34 @@ class SamplerNonFiniteTest : public MNNTestCase {
 };
 MNNTestSuiteRegister(SamplerNonFiniteTest, "llm/sampler_non_finite");
 
+// --------------------------------------------------------------------------
+// Every config that ends in a temperature draw honors "temperature". topK,
+// penalty with penalty_sampler "temperature", and mixed lists without a
+// temperature-reading sampler used to draw at the 0.8 struct default.
+// --------------------------------------------------------------------------
+class SamplerConfiguredTemperatureTest : public MNNTestCase {
+    bool run(int /* precision */) override {
+        auto ctx = std::make_shared<LlmContext>();
+        const char* configs[] = {
+            R"({"sampler_type":"topK","topK":2,"temperature":0.01})",
+            R"({"sampler_type":"penalty","penalty_sampler":"temperature","temperature":0.01})",
+            R"({"sampler_type":"mixed","mixed_samplers":["topK"],"topK":2,"temperature":0.01})",
+            R"({"sampler_type":"mixed","mixed_samplers":["penalty","topK"],"topK":2,"temperature":0.01})",
+        };
+        for (auto json : configs) {
+            Sampler s(ctx, makeConfig(json));
+            // At temperature 0.01 token 1 has probability about exp(-50); at 0.8 it is about 35%.
+            for (int i = 0; i < 200; i++) {
+                int tok = s.sample(makeLogits({1.0f, 0.5f, 0.0f}));
+                if (tok != 0) {
+                    MNN_ERROR("%s drew token %d\n", json, tok);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(SamplerConfiguredTemperatureTest, "llm/sampler_configured_temperature");
+
 #endif // MNN_BUILD_LLM

@@ -229,7 +229,7 @@ The configuration file supports the following options:
 - Sampler Configuration
   - sampler_type: set the sampler type，currently support `greedy`, `temperature`, `topK`, `topP`, `minP`, `tfs`, `typical`, `penalty` 8 basic sampler types, and `mixed` (when set as `mixed`，samplers in mixed_samplers are executed one by one sequentially). Defaults to `greedy`, but `mixed`, `temperature` are suggested for output diversity, and `penalty` is suggested to avoid output repeatedness.
   - mixed_samplers: takes effect when `sampler_type` is to be `mixed`. Defaults to `["topK", "tfs", "typical", "topP", "min_p", "temperature"]`, which means the logits will be sampled by these strategies sequentially, one after another.
-  - temperature: temerature value for `temperature`, `topP`, `minP`, `tfsZ`, `typical` strategies. Defaults to 1.0
+  - temperature: temperature value for `temperature`, `topK`, `topP`, `minP`, `tfsZ`, `typical` strategies, and for `penalty` when `penalty_sampler` is `temperature`. Defaults to 1.0
   - topK: number of top K tokens selected for `topK` sampler type. Defaults to 40
   - topP: top P value for `topP` sampler type. Defaults to 0.9
   - minP: min P value for `minP` sampler type. Defaults to 0.1
