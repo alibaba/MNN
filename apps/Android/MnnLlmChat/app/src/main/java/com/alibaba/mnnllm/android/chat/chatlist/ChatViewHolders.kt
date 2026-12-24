@@ -57,7 +57,7 @@ object ChatViewHolders {
         OnLongClickListener {
         val audioLayout: View =
             itemView.findViewById(R.id.layout_audio)
-        val viewText: TextView = itemView.findViewById(R.id.tv_chat_text)
+        val viewText: TextView = itemView.findViewById(R.id.tv_user_chat_text)
 
         val chatImagesRecycler: RecyclerView =
             itemView.findViewById(R.id.rv_chat_images)
@@ -139,7 +139,7 @@ object ChatViewHolders {
 
         override fun onLongClick(v: View?): Boolean {
             val isAudio = (v?.id == R.id.layout_audio)
-            val isText = (v?.id == R.id.tv_chat_text)
+            val isText = (v?.id == R.id.tv_user_chat_text)
             val popupMenu = PopupMenu(v!!.context, viewText)
             val inflater = popupMenu.menuInflater
             inflater.inflate(R.menu.chat_context_menu_user, popupMenu.menu)

@@ -140,7 +140,7 @@ class ChatListComponent(private val context: Context,
 
     private fun setupEmptyView() {
         emptyView = binding.emptyView.root
-        emptyModelAvatarView = binding.emptyView.modelAvatarView
+        emptyModelAvatarView = binding.emptyView.emptyModelAvatarView
         emptyMessageTextView = binding.emptyView.tvEmptyMessage
     }
 

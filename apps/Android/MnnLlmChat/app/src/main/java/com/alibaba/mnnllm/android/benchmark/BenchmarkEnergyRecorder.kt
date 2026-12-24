@@ -68,10 +68,17 @@ internal class BenchmarkEnergyRecorder(context: Context) : Closeable {
                 "readings" to monitor.snapshot()
             )
             val temporary = File(directory, "${file.name}.tmp")
-            temporary.writeText(GsonBuilder().setPrettyPrinting().create().toJson(data))
-            check(temporary.renameTo(file))
-            Log.i("BenchmarkEnergy", "Saved ${file.absolutePath}")
-        } catch (error: Exception) {
+            try {
+                temporary.bufferedWriter().use { writer ->
+                    GsonBuilder().setPrettyPrinting().create().toJson(data, writer)
+                }
+                check(temporary.renameTo(file))
+                Log.i("BenchmarkEnergy", "Saved ${file.absolutePath}")
+            } catch (error: Throwable) {
+                temporary.delete()
+                throw error
+            }
+        } catch (error: Throwable) {
             Log.e("BenchmarkEnergy", "Could not save energy report", error)
         }
     }

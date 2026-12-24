@@ -67,6 +67,12 @@ class DownloadForegroundServiceCoordinator(
         }
     }
 
+    /** Clears dispatched foreground state when the system times out the service. */
+    fun onGatewayTimeout() {
+        lastDispatchedState = null
+        stopDeferred = false
+    }
+
     private fun LinkedHashMap<String, String?>.toNotificationState(): NotificationState? {
         if (isEmpty()) {
             return null
@@ -152,5 +158,11 @@ object DownloadForegroundServiceManager {
     @Synchronized
     fun onServiceReady() {
         coordinator.onGatewayReady()
+    }
+
+    /** Called by the service when the system delivers an FGS timeout callback. */
+    @Synchronized
+    fun onServiceTimeout() {
+        coordinator.onGatewayTimeout()
     }
 }

@@ -408,7 +408,7 @@
         android:visibility="gone">
 
         <com.github.ybq.android.spinkit.SpinKitView
-            android:id="@+id/model_list_loading_view"
+            android:id="@+id/chat_model_loading_view"
             style="@style/SpinKitView.Large.FadingCircle"
             android:layout_width="30dp"
             android:layout_height="30dp"

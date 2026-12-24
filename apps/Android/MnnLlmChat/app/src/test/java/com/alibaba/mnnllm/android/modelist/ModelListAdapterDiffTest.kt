@@ -49,6 +49,24 @@ class ModelListAdapterDiffTest {
         assertEquals(2, adapter.itemCount)
     }
 
+    @Test
+    fun `setFilter keeps itemCount unchanged until async diff dispatches`() {
+        val adapter = ModelListAdapter(mutableListOf())
+        adapter.updateItems(
+            listOf(
+                wrapper("ModelScope/A"),
+                wrapper("ModelScope/B"),
+                wrapper("ModelScope/C")
+            )
+        )
+
+        adapter.setFilter("B")
+        assertEquals(3, adapter.itemCount)
+
+        adapter.unfilter()
+        assertEquals(3, adapter.itemCount)
+    }
+
     private fun wrapper(modelId: String): ModelItemWrapper {
         return ModelItemWrapper(
             modelItem = ModelItem().apply {

@@ -81,26 +81,27 @@ class VoiceModelMarketViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    private fun updateDownloadInfo(modelId: String) {
-        // Update TTS models
-        allTtsModels.find { it.modelMarketItem.modelId == modelId }?.let { wrapper ->
-            wrapper.downloadInfo = downloadManager.getDownloadInfo(wrapper.modelMarketItem.modelId)
-        }
-        
-        // Update ASR models  
-        allAsrModels.find { it.modelMarketItem.modelId == modelId }?.let { wrapper ->
-            wrapper.downloadInfo = downloadManager.getDownloadInfo(wrapper.modelMarketItem.modelId)
-        }
-        
-        // Update current displayed list
-        val currentList = _models.value ?: emptyList()
-        val updatedList = currentList.map { wrapper ->
-            if (wrapper.modelMarketItem.modelId == modelId) {
-                wrapper.downloadInfo = downloadManager.getDownloadInfo(wrapper.modelMarketItem.modelId)
+    private fun updateDownloadInfo(modelId: String, onUpdated: (() -> Unit)? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val info = downloadManager.getDownloadInfo(modelId)
+            mainHandler.post {
+                allTtsModels.find { it.modelMarketItem.modelId == modelId }?.let { wrapper ->
+                    wrapper.downloadInfo = info
+                }
+                allAsrModels.find { it.modelMarketItem.modelId == modelId }?.let { wrapper ->
+                    wrapper.downloadInfo = info
+                }
+                val currentList = _models.value ?: emptyList()
+                val updatedList = currentList.map { wrapper ->
+                    if (wrapper.modelMarketItem.modelId == modelId) {
+                        wrapper.downloadInfo = info
+                    }
+                    wrapper
+                }
+                _models.postValue(updatedList)
+                onUpdated?.invoke()
             }
-            wrapper
         }
-        _models.postValue(updatedList)
     }
 
     private fun resolveModelName(modelId: String): String? {
@@ -124,7 +125,7 @@ class VoiceModelMarketViewModel(application: Application) : AndroidViewModel(app
     }
 
     fun deleteModel(item: ModelMarketItem) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             Log.d(TAG, "Deleting model: ${item.modelId}")
             downloadManager.deleteModel(item.modelId)
         }
@@ -137,24 +138,16 @@ class VoiceModelMarketViewModel(application: Application) : AndroidViewModel(app
 
     // DownloadListener implementation
     override fun onDownloadTotalSize(modelId: String, totalSize: Long) {
-        mainHandler.post {
-            updateDownloadInfo(modelId)
-            _itemUpdate.value = modelId
-        }
+        updateDownloadInfo(modelId) { _itemUpdate.value = modelId }
     }
 
     override fun onDownloadHasUpdate(modelId: String, downloadInfo: DownloadInfo) {
-        mainHandler.post {
-            updateDownloadInfo(modelId)
-            _itemUpdate.value = modelId
-        }
+        updateDownloadInfo(modelId) { _itemUpdate.value = modelId }
     }
-
 
     override fun onDownloadStart(modelId: String) {
         Log.d(TAG, "Download started for: $modelId")
-        mainHandler.post {
-            updateDownloadInfo(modelId)
+        updateDownloadInfo(modelId) {
             DownloadForegroundServiceManager.onDownloadStateChanged(
                 modelId = modelId,
                 modelName = resolveModelName(modelId),
@@ -183,9 +176,8 @@ class VoiceModelMarketViewModel(application: Application) : AndroidViewModel(app
                 modelName = resolveModelName(modelId),
                 isDownloading = false
             )
-            updateDownloadInfo(modelId)
-            _itemUpdate.value = modelId
         }
+        updateDownloadInfo(modelId) { _itemUpdate.value = modelId }
     }
 
     override fun onDownloadFinished(modelId: String, path: String) {
@@ -196,9 +188,8 @@ class VoiceModelMarketViewModel(application: Application) : AndroidViewModel(app
                 modelName = resolveModelName(modelId),
                 isDownloading = false
             )
-            updateDownloadInfo(modelId)
-            _itemUpdate.value = modelId
         }
+        updateDownloadInfo(modelId) { _itemUpdate.value = modelId }
     }
 
     override fun onDownloadPaused(modelId: String) {
@@ -209,9 +200,8 @@ class VoiceModelMarketViewModel(application: Application) : AndroidViewModel(app
                 modelName = resolveModelName(modelId),
                 isDownloading = false
             )
-            updateDownloadInfo(modelId)
-            _itemUpdate.value = modelId
         }
+        updateDownloadInfo(modelId) { _itemUpdate.value = modelId }
     }
 
     override fun onDownloadFileRemoved(modelId: String) {
@@ -222,9 +212,8 @@ class VoiceModelMarketViewModel(application: Application) : AndroidViewModel(app
                 modelName = resolveModelName(modelId),
                 isDownloading = false
             )
-            updateDownloadInfo(modelId)
-            _itemUpdate.value = modelId
         }
+        updateDownloadInfo(modelId) { _itemUpdate.value = modelId }
     }
 
     fun setDefaultTtsModel(modelId: String) {

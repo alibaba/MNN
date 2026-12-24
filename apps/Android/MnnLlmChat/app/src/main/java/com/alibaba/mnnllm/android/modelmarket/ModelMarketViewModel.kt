@@ -20,6 +20,7 @@ import com.alibaba.mnnllm.android.modelmarket.ModelMarketCache
 import com.alibaba.mnnllm.android.modelist.ModelDeletionHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 class ModelMarketViewModel(application: Application) : AndroidViewModel(application), DownloadListener {
@@ -149,7 +150,12 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
                 _loadError.postValue(null)
 
                 if (allModels.isEmpty()) {
-                    ModelRepository.loadCachedOrAssets()?.let(::applyConfig) ?: _isLoading.postValue(true)
+                    val cached = withContext(Dispatchers.IO) { ModelRepository.loadCachedOrAssets() }
+                    if (cached != null) {
+                        applyConfig(cached)
+                    } else {
+                        _isLoading.postValue(true)
+                    }
                 } else _isLoading.postValue(false)
                 ModelRepository.subscribeToMarketData().collect(::applyConfig)
             } catch (e: Exception) {
@@ -161,13 +167,16 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    private fun applyConfig(config: ModelMarketConfig) {
+    private suspend fun applyConfig(config: ModelMarketConfig) {
         modelMarketConfig = config; TagMapper.initializeFromConfig(config)
-        allModels = config.llmModels.map { item ->
-            val info = downloadManager.getDownloadInfo(item.modelId)
-            if (info.totalSize == 0L && item.fileSize > 0) info.totalSize = item.fileSize
-            ModelMarketItemWrapper(item, info)
+        val modelsWithInfo = withContext(Dispatchers.IO) {
+            config.llmModels.map { item ->
+                val info = downloadManager.getDownloadInfo(item.modelId)
+                if (info.totalSize == 0L && item.fileSize > 0) info.totalSize = item.fileSize
+                ModelMarketItemWrapper(item, info)
+            }
         }
+        allModels = modelsWithInfo
         Log.d(TAG, "applyConfig: ${allModels.size} models, version=${config.version}")
         _isLoading.postValue(false); applyCurrentFilters()
     }
@@ -260,11 +269,26 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
     // Utility to write market config JSON after download
 
     // DownloadListener implementation - reusing logic from ModelListPresenter
-    override fun onDownloadTotalSize(modelId: String, totalSize: Long) {
-        mainHandler.post {
-            allModels.find { it.modelMarketItem.modelId == modelId }?.let { updateDownloadInfo(modelId, downloadManager.getDownloadInfo(it.modelMarketItem.modelId)) }
-            _itemUpdate.value = modelId
+    private fun refreshModelDownloadInfoAsync(
+        modelId: String,
+        onComplete: ((String?) -> Unit)? = null
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = allModels.find { it.modelMarketItem.modelId == modelId }
+            val info = existing?.let { downloadManager.getDownloadInfo(it.modelMarketItem.modelId) }
+            val modelName = existing?.modelMarketItem?.modelName
+            mainHandler.post {
+                if (info != null) {
+                    updateDownloadInfo(modelId, info)
+                }
+                _itemUpdate.value = modelId
+                onComplete?.invoke(modelName)
+            }
         }
+    }
+
+    override fun onDownloadTotalSize(modelId: String, totalSize: Long) {
+        refreshModelDownloadInfoAsync(modelId)
     }
 
     override fun onDownloadHasUpdate(modelId: String, downloadInfo: DownloadInfo) {
@@ -277,12 +301,10 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
     override fun onDownloadStart(modelId: String) {
         lastDownloadProgressStage.remove(modelId)
         lastUpdateTimeMap.remove(modelId)
-        mainHandler.post {
-            allModels.find { it.modelMarketItem.modelId == modelId }?.let { updateDownloadInfo(modelId, downloadManager.getDownloadInfo(it.modelMarketItem.modelId)) }
-            _itemUpdate.value = modelId
+        refreshModelDownloadInfoAsync(modelId) { modelName ->
             DownloadForegroundServiceManager.onDownloadStateChanged(
                 modelId = modelId,
-                modelName = resolveModelName(modelId),
+                modelName = modelName ?: resolveModelName(modelId),
                 isDownloading = true
             )
         }
@@ -290,19 +312,10 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
 
     override fun onDownloadFailed(modelId: String, e: Exception) {
         Log.d(TAG, "[onDownloadFailed] Received for modelId: $modelId, error: ${e.message}")
-        mainHandler.post {
-            val wrapper = allModels.find { it.modelMarketItem.modelId == modelId }
-            if (wrapper != null) {
-                Log.d(TAG, "[onDownloadFailed] Found wrapper for $modelId. Updating info.")
-                updateDownloadInfo(modelId, downloadManager.getDownloadInfo(wrapper.modelMarketItem.modelId))
-                _itemUpdate.value = modelId
-                Log.d(TAG, "[onDownloadFailed] Fired _itemUpdate for $modelId.")
-            } else {
-                Log.e(TAG, "[onDownloadFailed] Could not find wrapper for modelId: $modelId")
-            }
+        refreshModelDownloadInfoAsync(modelId) { modelName ->
             DownloadForegroundServiceManager.onDownloadStateChanged(
                 modelId = modelId,
-                modelName = resolveModelName(modelId),
+                modelName = modelName ?: resolveModelName(modelId),
                 isDownloading = false
             )
         }
@@ -346,16 +359,10 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
 
     override fun onDownloadFinished(modelId: String, path: String) {
         recordDiffusionModelTypeIfNeeded(modelId, path)
-        mainHandler.post {
-            allModels.find { it.modelMarketItem.modelId == modelId }?.let {
-                updateDownloadInfo(modelId, downloadManager.getDownloadInfo(it.modelMarketItem.modelId))
-                // Note: Market config write is now handled automatically by ModelMarketCache
-                // which subscribes to ModelRepository changes
-            }
-            _itemUpdate.value = modelId
+        refreshModelDownloadInfoAsync(modelId) { modelName ->
             DownloadForegroundServiceManager.onDownloadStateChanged(
                 modelId = modelId,
-                modelName = resolveModelName(modelId),
+                modelName = modelName ?: resolveModelName(modelId),
                 isDownloading = false
             )
         }
@@ -388,24 +395,20 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     override fun onDownloadPaused(modelId: String) {
-        mainHandler.post {
-            allModels.find { it.modelMarketItem.modelId == modelId }?.let { updateDownloadInfo(modelId, downloadManager.getDownloadInfo(it.modelMarketItem.modelId)) }
-            _itemUpdate.value = modelId
+        refreshModelDownloadInfoAsync(modelId) { modelName ->
             DownloadForegroundServiceManager.onDownloadStateChanged(
                 modelId = modelId,
-                modelName = resolveModelName(modelId),
+                modelName = modelName ?: resolveModelName(modelId),
                 isDownloading = false
             )
         }
     }
 
     override fun onDownloadFileRemoved(modelId: String) {
-        mainHandler.post {
-            allModels.find { it.modelMarketItem.modelId == modelId }?.let { updateDownloadInfo(modelId, downloadManager.getDownloadInfo(it.modelMarketItem.modelId)) }
-            _itemUpdate.value = modelId
+        refreshModelDownloadInfoAsync(modelId) { modelName ->
             DownloadForegroundServiceManager.onDownloadStateChanged(
                 modelId = modelId,
-                modelName = resolveModelName(modelId),
+                modelName = modelName ?: resolveModelName(modelId),
                 isDownloading = false
             )
         }

@@ -23,6 +23,8 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
     var initialized = false
     private var isLoading = true  // Track loading state to prevent empty view flash
     private var filteredItems: List<ModelItemWrapper> = items.toList()
+    // Single main-thread snapshot backing RecyclerView reads so async filtering never desyncs itemCount.
+    private var displayedItems: List<ModelItemWrapper> = items.toList()
     private var modelListListener: ModelItemListener? = null
     
     // Use HashMap for O(1) lookups instead of iterating through all holders
@@ -63,10 +65,11 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
             }
             
             override fun onItemLongClicked(modelItem: ModelItem): Boolean {
-                val modelWrapper = items.find { it.modelItem.modelId == modelItem.modelId }
+                val modelId = modelItem.modelId ?: return false
+                val modelWrapper = items.find { it.modelItem.modelId == modelId }
                 if (modelWrapper != null) {
                     val newPinState = !modelWrapper.isPinned
-                    onPinToggleListener?.onPinToggle(modelItem.modelId!!, newPinState)
+                    onPinToggleListener?.onPinToggle(modelId, newPinState)
                     return true
                 }
                 return false
@@ -91,7 +94,9 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
         val modelItemHolder = holder as ModelItemHolder
         
         // Register holder in map for fast lookups
-        modelItemHoldersMap[modelWrapper.modelItem.modelId!!] = modelItemHolder
+        modelWrapper.modelItem.modelId?.let { modelId ->
+            modelItemHoldersMap[modelId] = modelItemHolder
+        }
         
         modelItemHolder.bind(modelWrapper)
     }
@@ -128,8 +133,8 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
     }
 
     fun updateItems(modelWrappers: List<ModelItemWrapper>) {
-        // Snapshot old items to avoid aliasing mutable backing lists during diff calculation.
-        val oldItems = getItems().toList()
+        filterJob?.cancel()
+        val oldDisplayed = displayedItems
         val normalizedItems = deduplicateByModelId(modelWrappers)
         
         items.clear()
@@ -137,14 +142,15 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
         initialized = true
         isLoading = false  // Mark as no longer loading
         
-        // If filters are active, apply them to update filteredItems
-        if (hasActiveFilters()) {
-            filterItemsSync()
+        val newDisplayed = if (hasActiveFilters()) {
+            applyFiltersToList(items, filterQueryMap)
+        } else {
+            items.toList()
         }
+        filteredItems = newDisplayed
+        displayedItems = newDisplayed
         
-        // Use DiffUtil for efficient updates
-        val newItems = getItems().toList()
-        val diffCallback = ModelWrapperDiffCallback(oldItems, newItems)
+        val diffCallback = ModelWrapperDiffCallback(oldDisplayed, newDisplayed)
         val diffResult = DiffUtil.calculateDiff(diffCallback)
         diffResult.dispatchUpdatesTo(this)
         checkIfEmpty()
@@ -184,10 +190,16 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
     }
 
     fun updateItemHasUpdate(modelId: String, hasUpdate: Boolean) {
-        // Find the item in the original items list and update it
+        // Find the item in the original items list and displayed snapshot and update it
         for (i in items.indices) {
             if (items[i].modelItem.modelId == modelId) {
                 items[i].hasUpdate = hasUpdate
+                break
+            }
+        }
+        for (i in displayedItems.indices) {
+            if (displayedItems[i].modelItem.modelId == modelId) {
+                displayedItems[i].hasUpdate = hasUpdate
                 break
             }
         }
@@ -213,22 +225,18 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
         }
     }
 
-    private fun getItems(): List<ModelItemWrapper> {
-        // If no filters are active, return all items directly
-        // This prevents showing empty list when filters haven't been applied yet
-        return if (hasActiveFilters()) {
-            filteredItems
-        } else {
-            items
-        }
-    }
+    private fun getItems(): List<ModelItemWrapper> = displayedItems
 
-    private fun filterItemsSync() {
-        val filtered = items.filter { modelWrapper ->
+    private fun applyFiltersToList(
+        source: List<ModelItemWrapper>,
+        queryMap: Map<String, String>
+    ): List<ModelItemWrapper> {
+        return source.filter { modelWrapper ->
             val modelItem = modelWrapper.modelItem
             val modelNameLowerCase = modelItem.modelName?.lowercase(Locale.getDefault()) ?: ""
+            val modelIdLowerCase = modelItem.modelId?.lowercase(Locale.getDefault()).orEmpty()
 
-            for ((key, value) in filterQueryMap) {
+            for ((key, value) in queryMap) {
                 if (value.isEmpty()) {
                     continue
                 }
@@ -240,15 +248,12 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
                         }
                     }
                     "modality" -> {
-                        if (!Modality.checkModality(modelItem.modelId!!.lowercase(), value)) {
+                        if (!Modality.checkModality(modelIdLowerCase, value)) {
                             return@filter false
                         }
                     }
                     "download" -> {
-                        // All models in this list are downloaded, so this filter is always true
-                        // We can remove this filter or keep it for compatibility
                         if (value == "true") {
-                            // Show all items since they're all downloaded
                             continue
                         }
                     }
@@ -261,7 +266,6 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
             }
             true
         }
-        filteredItems = filtered
     }
 
     private fun filterItems() {
@@ -273,68 +277,27 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
         
         // Cancel previous filter job
         filterJob?.cancel()
+
+        val sourceSnapshot = items.toList()
+        val querySnapshot = filterQueryMap.toMap()
         
-        // Perform filtering asynchronously
+        // Perform filtering asynchronously without changing displayedItems until DiffUtil runs on main.
         filterJob = adapterScope.launch {
             val filtered = withContext(Dispatchers.Default) {
-                items.filter { modelWrapper ->
-                    val modelItem = modelWrapper.modelItem
-                    val modelNameLowerCase = modelItem.modelName?.lowercase(Locale.getDefault()) ?: ""
-
-                    for ((key, value) in filterQueryMap) {
-                        if (value.isEmpty()) {
-                            continue
-                        }
-                        when (key) {
-                            "vendor" -> {
-                                val vendor = ModelUtils.getVendor(modelNameLowerCase)
-                                if (vendor != value) {
-                                    return@filter false
-                                }
-                            }
-                            "modality" -> {
-                                if (!Modality.checkModality(modelItem.modelId!!, value)) {
-                                    return@filter false
-                                }
-                            }
-                            "download" -> {
-                                // Filter by download status
-                                /*
-                                if (value == "ALL" || value.isEmpty()) {
-                                    continue
-                                }
-
-                                val downloadInfo = modelWrapper.modelItem.downloadInfo
-                                val matchesFilter = when (value) {
-                                    "NOT_STARTED" -> downloadInfo == null || downloadInfo.downloadState == null
-                                    "DOWNLOADING" -> downloadInfo?.downloadState?.name == "DOWNLOADING"
-                                    "PAUSED" -> downloadInfo?.downloadState?.name == "PAUSED"
-                                    "COMPLETED" -> downloadInfo?.downloadState?.name == "COMPLETED" || downloadInfo?.downloadState?.name == "FINISHED"
-                                    else -> true
-                                }
-
-                                if (!matchesFilter) {
-                                    return@filter false
-                                }
-                                */
-                            }
-                            else -> {
-                                if (!modelNameLowerCase.contains(value.lowercase(Locale.getDefault()))) {
-                                    return@filter false
-                                }
-                            }
-                        }
-                    }
-                    true
+                if (querySnapshot.any { (_, value) -> value.isNotEmpty() && value != "-1" }) {
+                    applyFiltersToList(sourceSnapshot, querySnapshot)
+                } else {
+                    sourceSnapshot
                 }
             }
             
             // Back to main thread for UI updates
             if (isActive) {
-                val oldFiltered = filteredItems
+                val oldDisplayed = displayedItems
                 filteredItems = filtered
+                displayedItems = filtered
                 
-                val diffCallback = ModelWrapperDiffCallback(oldFiltered, filteredItems)
+                val diffCallback = ModelWrapperDiffCallback(oldDisplayed, filtered)
                 val diffResult = DiffUtil.calculateDiff(diffCallback)
                 diffResult.dispatchUpdatesTo(this@ModelListAdapter)
                 
@@ -346,7 +309,7 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
     fun unfilter() {
         filterJob?.cancel()
         
-        val oldItems = getItems()
+        val oldDisplayed = displayedItems
         
         // Clear all filters
         filterQueryMap.clear()
@@ -356,10 +319,11 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
         filterQueryMap["download"] = "-1"
         filterQuery = ""
         
-        // getItems() will now return all items since no filters are active
-        val newItems = getItems()
+        val newDisplayed = items.toList()
+        filteredItems = newDisplayed
+        displayedItems = newDisplayed
         
-        val diffCallback = ModelWrapperDiffCallback(oldItems, newItems)
+        val diffCallback = ModelWrapperDiffCallback(oldDisplayed, newDisplayed)
         val diffResult = DiffUtil.calculateDiff(diffCallback)
         diffResult.dispatchUpdatesTo(this)
         checkIfEmpty()

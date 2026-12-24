@@ -5,7 +5,7 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     xmlns:tools="http://schemas.android.com/tools">
     <com.alibaba.mnnllm.android.widgets.ModelAvatarView
-        android:id="@+id/model_avatar_view"
+        android:id="@+id/empty_model_avatar_view"
         android:layout_width="65dp"
         android:layout_height="65dp"
         android:layout_centerHorizontal="true"
@@ -19,7 +19,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:textSize="18sp"
-        android:layout_below="@+id/model_avatar_view"
+        android:layout_below="@+id/empty_model_avatar_view"
         android:layout_marginTop="16dp"
         android:layout_marginStart="20dp"
         android:layout_marginEnd="20dp"
