@@ -15,7 +15,8 @@
 #include <MNN/AutoTime.hpp>
 #if MNN_METAL_ENABLED
 #include "ShaderMap.hpp"
-#include <sstream>
+#include <dispatch/dispatch.h>
+#include <vector>
 
 using namespace MNN;
 
@@ -30,53 +31,31 @@ using namespace MNN;
 
 @implementation MNNMetalContext
 
-static void createLibrary(id<MTLDevice> device, NSMutableDictionary<NSString *, id<MTLComputePipelineState>>* libraryMap, bool usefp16) {
-    AUTOTIME;
-    ShaderMap shader;
-    auto first = shader.search("shader_MetalDefine_metal");
-    auto second = shader.search("shader_MetalConvolutionActivation_metal");
-    auto& raw = shader.getRaw();
-    for (auto& iter : raw) {
-        std::ostringstream total;
-        if (iter.first == "shader_MetalDefine_metal") {
-            continue;
-        }
-        if (iter.first == "shader_MetalConvolutionActivation_metal") {
-            continue;
-        }
-        if (!usefp16) {
-            total << "#define MNN_METAL_FULL_PRECISION 1\n";
-        } else {
-            total << "#define MNN_METAL_FULL_PRECISION 0\n";
-        }
-        total << first << "\n" << second << "\n" << iter.second;
-        auto totalString = total.str();
-        auto totalNSString = [[NSString alloc] initWithUTF8String:totalString.c_str()];
-        NSError *err = nil;
-
-        auto library = [device newLibraryWithSource:totalNSString options:nil error:&err];
-        if (nil == library) {
-            if (err) {
-                printf("Error Key = %s\n", iter.first.c_str());
-                NSLog(@"Warning: Metallib Library error: %@", err);
-            }
-            [libraryMap removeAllObjects];
-            libraryMap = nil;
-            return;
-        }
-        auto functionNames = [library functionNames];
-        for(int i=0; i<functionNames.count ; i++) {
-            id<MTLFunction> function = [library newFunctionWithName:functionNames[i]];
-            if (!function) {
-                MNN_ERROR("Create Function in metal error\n");
-                continue;
-            }
-
-            NSError *error = nil;
-            auto result = [device newComputePipelineStateWithFunction:function error:&error];
-            libraryMap[functionNames[i]] = result;
-        }
+static NSDictionary* createPipelines(id<MTLDevice> device, const char* name, const char* source,
+                                     NSString* prefix) {
+    NSError *err = nil;
+    auto code = [prefix stringByAppendingString:[NSString stringWithUTF8String:source]];
+    auto library = [device newLibraryWithSource:code options:nil error:&err];
+    if (!library) {
+        NSLog(@"Warning: Metal library %s failed: %@", name, err);
+        return nil;
     }
+    auto pipelines = [NSMutableDictionary dictionary];
+    for (NSString *key in library.functionNames) {
+        auto function = [library newFunctionWithName:key];
+        if (!function) {
+            NSLog(@"Warning: Metal function %s/%@ unavailable", name, key);
+            continue;
+        }
+        NSError *pipelineError = nil;
+        auto pipeline = [device newComputePipelineStateWithFunction:function error:&pipelineError];
+        if (!pipeline) {
+            NSLog(@"Warning: Metal pipeline %s/%@ failed: %@", name, key, pipelineError);
+            continue;
+        }
+        pipelines[key] = pipeline;
+    }
+    return pipelines;
 }
 
 + (BOOL)isIphone{
@@ -95,15 +74,50 @@ static void createLibrary(id<MTLDevice> device, NSMutableDictionary<NSString *, 
 - (BOOL) initWithSharedContext:(const MNNMetalSharedContext*)context dev:(id<MTLDevice>)device {
     MNN_ASSERT(nullptr != context);
     _device = context->device;
-    NSMutableDictionary* tmp_cachesFp16   = [NSMutableDictionary dictionary];
-    NSMutableDictionary* tmp_cachesFp32   = [NSMutableDictionary dictionary];
+    if (nil == _device) {
+        return NO;
+    }
+    AUTOTIME;
     _isIphone = self.class.isIphone;
-    createLibrary(_device, tmp_cachesFp16, true);
-    createLibrary(_device, tmp_cachesFp32, false);
-    _cachesFp16 = [NSDictionary dictionaryWithDictionary:tmp_cachesFp16];
-    _cachesFp32 = [NSDictionary dictionaryWithDictionary:tmp_cachesFp32];
-    tmp_cachesFp16 = nil;
-    tmp_cachesFp32 = nil;
+    ShaderMap shader;
+    auto define = shader.search("shader_MetalDefine_metal");
+    auto activation = shader.search("shader_MetalConvolutionActivation_metal");
+    if (!define || !activation) {
+        return NO;
+    }
+    auto header = [NSString stringWithFormat:@"%@\n%@\n", [NSString stringWithUTF8String:define],
+                                                         [NSString stringWithUTF8String:activation]];
+    auto fp16 = [@"#define MNN_METAL_FULL_PRECISION 0\n" stringByAppendingString:header];
+    auto fp32 = [@"#define MNN_METAL_FULL_PRECISION 1\n" stringByAppendingString:header];
+    std::vector<std::pair<const char*, const char*>> sources;
+    for (const auto& entry : shader.getRaw()) {
+        if (entry.first != "shader_MetalDefine_metal" && entry.first != "shader_MetalConvolutionActivation_metal") {
+            sources.emplace_back(entry.first.c_str(), entry.second);
+        }
+    }
+
+    // Each job owns one result. Join before merging in the original shader order.
+    std::vector<NSDictionary*> results(2 * sources.size());
+    const auto inputs = sources.data();
+    auto outputs = results.data();
+    dispatch_apply(results.size(), DISPATCH_APPLY_AUTO, ^(size_t i) {
+        @autoreleasepool {
+            const auto& input = inputs[i / 2];
+            outputs[i] = createPipelines(context->device, input.first, input.second, i % 2 == 0 ? fp16 : fp32);
+        }
+    });
+    auto merge = [&](size_t precision) -> NSDictionary* {
+        auto cache = [NSMutableDictionary dictionary];
+        for (size_t i = precision; i < results.size(); i += 2) {
+            if (!results[i]) {
+                return @{};
+            }
+            [cache addEntriesFromDictionary:results[i]];
+        }
+        return [cache copy];
+    };
+    _cachesFp16 = merge(0);
+    _cachesFp32 = merge(1);
     return nil != _device;
 }
 

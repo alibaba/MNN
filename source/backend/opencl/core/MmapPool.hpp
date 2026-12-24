@@ -48,7 +48,6 @@ private:
     std::string mPosfix;
     int mAllocTimes = 0;
     bool mRemove;
-    bool mNewMmap = false;
     
 public:
     OpenCLMmapAllocator(const char* dirName, const char* prefix, const char* posfix, bool autoRemove);
@@ -68,7 +67,7 @@ public:
     void dropPages(const std::string& fileName, size_t offset, size_t size);
     void read(const std::string &fileName, size_t offset, size_t size, void* buffer);
     void write(const std::string &fileName, size_t offset, size_t size, void* buffer);
-    void sync();
+    void sync(bool writeMarker);
     void setRemove(bool remove){
         mRemove = remove;
     }

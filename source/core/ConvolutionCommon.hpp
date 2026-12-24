@@ -8,12 +8,14 @@
 
 #ifndef ConvolutionCommon_hpp
 #define ConvolutionCommon_hpp
+#include <functional>
 #include "AutoStorage.h"
 #include "Execution.hpp"
 #include "MNN_generated.h"
 namespace MNN {
 class MNN_PUBLIC ConvolutionCommon : public Execution {
 public:
+    using WeightAllocator = std::function<void*(size_t bytes, int bits)>;
     struct Int8Common {
         AutoStorage<int8_t> weight;
         // When present, alpha takes precedence over alphaHalf because it may include fp32 corrections.
@@ -36,6 +38,9 @@ public:
     };
     static std::shared_ptr<Int8Common> load(const Op* op, Backend* backend = nullptr, bool forceFloat = false,
                                           bool forceInt8 = false, void* weightPtr = nullptr, bool allowFp16Alpha = false);
+    static std::shared_ptr<Int8Common> load(const Op* op, Backend* backend, bool forceFloat,
+                                          bool forceInt8, void* weightPtr, bool allowFp16Alpha,
+                                          const WeightAllocator& allocWeight);
     // if can not get quant bits, return 0
     static int getQuantBitFromExternalFile(const Op* op);
     static void getConvParameters(std::shared_ptr<ConvolutionCommon::Int8Common> *quanCommon, Backend* backend, const MNN::Op *op, const float** originWeight, int* originWeightSize);
