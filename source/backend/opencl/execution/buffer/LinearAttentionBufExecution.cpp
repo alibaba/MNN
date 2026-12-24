@@ -224,7 +224,8 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
     std::set<std::string> buildOptions;
     int local_size = 16;
     buildOptions.emplace("-DLOCAL_SIZE=" + std::to_string(local_size));
-    buildOptions.emplace("-DK_SIZE=" + std::to_string(dk));
+    // short_conv models have head_k_dim == 0; clamp to 1 so unused [K_SIZE] __local arrays stay valid OpenCL C.
+    buildOptions.emplace("-DK_SIZE=" + std::to_string(ALIMAX(dk, 1)));
     addLinearAttentionLayoutOptions(inputs, outputs, buildOptions, mGateFold);
 
     if (mAttentionType == "short_conv") {
