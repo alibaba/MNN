@@ -1,6 +1,6 @@
 ---
 name: test-ci
-description: 运行或调整 MNN 静态检查、主机和 Android 回归，验证 iOS podspec，在 iPhone 或 iPad 实测 LLM 性能，审查测试覆盖与跳过项。
+description: 运行或调整 MNN 静态检查、主机和 Android 回归，从摩天轮提测单跑手淘 Android 或 iPhone 的 Walle / UniAPI 回归，验证 iOS podspec，实测 LLM 性能，审查测试覆盖与跳过项。
 ---
 
 # MNN 测试与 CI
@@ -9,6 +9,7 @@ description: 运行或调整 MNN 静态检查、主机和 Android 回归，验�
 
 | 目标 | 入口 |
 |---|---|
+| 手淘摩天轮提测单（`submitTestId`）、Android / iPhone 端侧大模型业务回归 | 按 [mtl-release](../mtl-release/SKILL.md) 进入 [Walle / UniAPI 真机回归](../mtl-release/walle-regression.md)，直接用提测包，无需本地编译 |
 | 静态检查、主机 CPU 回归 | [test.sh](../../test.sh) 的 `./test.sh static` 或 `./test.sh local` |
 | Android arm64 真机 | `adb devices` 确认授权，再跑 `./test.sh android <serial> [filter]`。默认 `all`，可选 `cpu`、`opencl`、`opencl-image`、`opencl-buffer`、`vulkan`、`gpu`、`unit`、`lowmem`、`android-ci` |
 | 配置阶段、增补用例或查日志 | [回归分册](test-suite.md) · [测试矩阵](../../test_stages.json) · [字段和示例](../../docs/testing.md) |
