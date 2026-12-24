@@ -175,8 +175,7 @@ public:
     Express::VARP gen_attention_mask(int seq_len) override;
     Express::VARP gen_position_ids(int seq_len) override;
     bool prepareHistoryReplay(const std::vector<int>& input_ids) override;
-    bool preparePromptCache(const std::string& prompt) override;
-    void syncPromptCache(const ChatMessages& chat_prompts) override;
+    size_t preparePromptCache(const std::string& prompt, const std::vector<int>& tokens) override;
     void response(const std::vector<int>& input_ids, std::ostream* os = &std::cout, const char* end_with = nullptr,
                   int max_new_tokens = -1) override;
     void setWavformCallback(std::function<bool(const float*, size_t, bool)> callback) override;

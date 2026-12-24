@@ -223,11 +223,6 @@ public:
     std::vector<int> generate(MNN::Express::VARP input_embeds, int max_tokens = -1);
     bool stoped();
     bool reuse_kv();
-    // Prompt cache: call after decode completes to sync the cached text with the
-    // full conversation (including assistant response). Optional — the cache
-    // self-updates after generate(), but this allows callers with post-processed
-    // response text (e.g. deleteThinkPart) to provide a more accurate version.
-    virtual void syncPromptCache(const ChatMessages& chat_prompts);
     // config function
     std::string dump_config();
     bool set_config(const std::string& content);
@@ -309,8 +304,8 @@ protected:
     std::vector<Express::VARP> forwardVec(const std::vector<int>& input_ids);
     std::vector<Express::VARP> forwardVec(MNN::Express::VARP input_embeds);
     bool hasPendingHistoryErase() const { return mPendingEraseEnd != 0; }
-    // Validates the evaluated prefix and drops sampled tokens that have no KV entry.
-    virtual bool preparePromptCache(const std::string& prompt);
+    // Number of leading KV tokens that equal the prompt tokens and can stay; 0 re-prefills everything.
+    virtual size_t preparePromptCache(const std::string& prompt, const std::vector<int>& tokens);
     // Readies a text-only re-prefill of input_ids; false when they cannot be embedded from token ids alone.
     virtual bool prepareHistoryReplay(const std::vector<int>& input_ids) {
         return true;
@@ -344,9 +339,6 @@ private:
     bool replayKeptHistory(size_t begin, size_t end, size_t previous, std::vector<int>* prefill = nullptr);
     bool replayPendingSuffix(std::vector<int>* prefill = nullptr);
     size_t mPendingEraseEnd = 0;
-    // Prompt cache state
-    std::string mCachedPromptText;
-    void updateCachedPromptText(const ChatMessages& chat_prompts, size_t history_before);
 };
 
 // Embedding start

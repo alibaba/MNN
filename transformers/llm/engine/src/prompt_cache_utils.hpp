@@ -13,20 +13,14 @@
 namespace MNN {
 namespace Transformer {
 
-// Only the unchanged prefix has valid positions and causal context. Re-prefill everything after it.
-inline size_t matchEditedPromptPrefix(const std::vector<int>& history, const std::vector<int>& prompt,
-                                      const KVMeta& meta, size_t end) {
-    if (meta.remove > meta.previous || end > meta.previous || meta.previous > history.size()) {
+// Longest common prefix of the prompt and the KV entries that stay, history[0, previous - remove). Only that prefix
+// has valid positions and causal context. At least one prompt token is left so the last position yields logits.
+inline size_t matchPromptPrefix(const std::vector<int>& history, const std::vector<int>& prompt, const KVMeta& meta) {
+    if (meta.remove > meta.previous || meta.previous - meta.remove > history.size() || prompt.empty()) {
         return 0;
     }
-    const size_t begin = meta.previous - meta.remove;
-    if (begin >= end) {
-        return 0;
-    }
-    if (begin >= prompt.size() || !std::equal(history.begin(), history.begin() + begin, prompt.begin())) {
-        return 0;
-    }
-    return begin;
+    const size_t limit = std::min(meta.previous - meta.remove, prompt.size() - 1);
+    return std::mismatch(history.begin(), history.begin() + limit, prompt.begin()).first - history.begin();
 }
 
 inline const Net* loadVerifiedNet(const std::string& modelPath, std::vector<uint8_t>& modelBuffer,
@@ -143,38 +137,6 @@ inline bool validatePrefixCacheFiles(const std::string& prefixPath, const std::v
         }
     }
     return true;
-}
-
-// Strip <think>...</think> blocks from cached prompt text.
-// When enable_thinking is active, the template appends <think>...</think>
-// to the last assistant message only. Since it won't be last on the next
-// turn, stripping ensures the cached text matches the next turn's rendering.
-inline void stripThinkBlocks(std::string& text) {
-    while (true) {
-        auto start = text.find("<think>");
-        if (start == std::string::npos)
-            break;
-        auto end = text.find("</think>", start);
-        if (end == std::string::npos)
-            break;
-        end += 8;
-        while (end < text.size() && (text[end] == '\n' || text[end] == '\r'))
-            end++;
-        text.erase(start, end - start);
-    }
-}
-
-template <typename Decode>
-inline std::string evaluatedPromptText(const std::string& rendered, const std::vector<int>& history,
-                                       size_t evaluatedTokens, size_t prefixTokens, Decode decode) {
-    if (evaluatedTokens == 0 || evaluatedTokens > history.size() || prefixTokens > evaluatedTokens) {
-        return {};
-    }
-    std::string text;
-    for (size_t i = prefixTokens; i < evaluatedTokens; ++i) {
-        text += decode(history[i]);
-    }
-    return rendered.compare(0, text.size(), text) == 0 ? text : std::string();
 }
 
 }  // namespace Transformer
