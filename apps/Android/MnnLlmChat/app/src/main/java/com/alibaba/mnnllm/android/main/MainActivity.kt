@@ -5,6 +5,7 @@ package com.alibaba.mnnllm.android.main
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import android.util.TypedValue
@@ -17,6 +18,7 @@ import android.view.ViewConfiguration
 import android.view.ViewTreeObserver
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SearchView
 import androidx.appcompat.widget.Toolbar
@@ -29,6 +31,7 @@ import com.alibaba.mnnllm.android.widgets.FullScreenDrawerLayout
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import com.alibaba.mls.api.download.ModelDownloadManager
 import com.alibaba.mls.api.source.ModelSources
 import com.alibaba.mnnllm.android.R
@@ -36,7 +39,9 @@ import com.alibaba.mnnllm.android.benchmark.BenchmarkFragment
 import com.alibaba.mnnllm.android.chat.ChatRouter
 import com.alibaba.mnnllm.android.history.ChatHistoryFragment
 import com.alibaba.mnnllm.android.mainsettings.MainSettingsActivity
+import com.alibaba.mnnllm.android.modelist.LocalModelImporter
 import com.alibaba.mnnllm.android.modelist.ModelListFragment
+import com.alibaba.mnnllm.android.modelist.ModelListManager
 import com.alibaba.mnnllm.android.modelmarket.ModelMarketFragment
 import com.alibaba.mnnllm.android.modelmarket.ModelRepository
 import com.alibaba.mnnllm.android.update.UpdateChecker
@@ -58,9 +63,11 @@ import com.alibaba.mnnllm.android.BuildConfig
 import com.alibaba.mnnllm.android.qnn.QnnModule
 import com.alibaba.mnnllm.android.privacy.CrashConsentGate
 import com.alibaba.mnnllm.android.privacy.PrivacyPolicyManager
+import com.alibaba.mnnllm.android.privacy.PrivacyPolicyDialogFragment
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.launch
-import com.alibaba.mnnllm.android.privacy.PrivacyPolicyDialogFragment
+import kotlinx.coroutines.withContext
 import java.lang.reflect.Method
 import kotlin.math.abs
 
@@ -528,21 +535,55 @@ class MainActivity : AppCompatActivity(), MainFragmentManager.FragmentLifecycleL
         }
     }
 
-    fun addLocalModels(view: View?) {
-        val adbCommand = "adb shell mkdir -p /data/local/tmp/mnn_models && adb push \${model_path} /data/local/tmp/mnn_models/"
-        val message = getResources().getString(R.string.add_local_models_message, adbCommand)
-        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
-            .setTitle(R.string.add_local_models_title)
-            .setMessage(message)
-            .setPositiveButton(android.R.string.ok) { dialog, _ -> dialog.dismiss() }
-            .setNeutralButton(R.string.copy_command) { _, _ ->
-                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val clip = ClipData.newPlainText("ADB Command", adbCommand)
-                clipboard.setPrimaryClip(clip)
-                Toast.makeText(this, R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show()
-            }
-            .create()
+    private val importModelFolderLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { it?.let(::importLocalModels) }
+
+    fun addLocalModels(view: View?) = LocalImportSheet().show(supportFragmentManager, "local_import")
+
+    fun launchImportFolderPicker() {
+        try { importModelFolderLauncher.launch(null) }
+        catch (_: android.content.ActivityNotFoundException) { Toast.makeText(this, R.string.file_manager_required, Toast.LENGTH_SHORT).show() }
+    }
+
+    fun copyImportText(label: String, text: String) {
+        (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(label, text))
+        Toast.makeText(this, R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun importLocalModels(treeUri: Uri) {
+        val progressView = layoutInflater.inflate(R.layout.dialog_import_progress, null)
+        val modelText = progressView.findViewById<android.widget.TextView>(R.id.tv_progress_model)
+        val progressBar = progressView.findViewById<com.google.android.material.progressindicator.LinearProgressIndicator>(R.id.progress_import)
+        val detailText = progressView.findViewById<android.widget.TextView>(R.id.tv_progress_detail)
+        modelText.text = getString(R.string.import_local_model_scanning)
+        val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.add_local_models_title).setView(progressView).setCancelable(false).create()
         dialog.show()
+        lifecycleScope.launch {
+            var lastPercent = -1
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    LocalModelImporter.import(this@MainActivity, treeUri) { p ->
+                        val pct = if (p.totalBytes > 0) (p.copiedBytes * 100 / p.totalBytes).toInt() else 0
+                        if (pct != lastPercent) {
+                            lastPercent = pct
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed) {
+                                    modelText.text = p.modelName; progressBar.progress = pct; detailText.text = "$pct%  ${p.fileName}"
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally { if (dialog.isShowing) runCatching { dialog.dismiss() } }
+            if (isFinishing || isDestroyed) return@launch
+            val (msg, len) = when {
+                result.isEmpty -> getString(R.string.import_local_model_none) to Toast.LENGTH_LONG
+                result.failedNames.isNotEmpty() -> getString(R.string.import_local_model_failed, result.failedNames.joinToString(", ")) to Toast.LENGTH_LONG
+                else -> getString(R.string.import_local_model_done, result.importedPaths.size) to Toast.LENGTH_SHORT
+            }
+            Toast.makeText(this@MainActivity, msg, len).show()
+            if (result.importedPaths.isNotEmpty()) ModelListManager.notifyModelListMayChange(ModelListManager.ChangeReason.MODEL_DOWNLOADED)
+        }
     }
 
     fun runModel(destModelDir: String?, modelIdParam: String?, sessionId: String?) {

@@ -332,4 +332,63 @@ class ModelDeletionHelperTest {
         assertTrue("configFiles should list custom_config.json", detail.configFiles.any { it.first.endsWith("custom_config.json") })
         assertEquals(64L, detail.configFiles.find { it.first.endsWith("custom_config.json") }!!.second)
     }
+
+    // ---- Local (on-device) models -------------------------------------------------------------
+
+    private fun importedModelDir(name: String): File = File(LocalModelsProvider.importedModelsDir(application), name).apply {
+        mkdirs(); File(this, "config.json").writeText("{}"); File(this, "llm.mnn").writeBytes(ByteArray(32))
+    }
+
+    @Test
+    fun deleteModelWithCleanup_deletesImportedDropInAndIdDerivedFolders() {
+        val imported = importedModelDir("Qwen-Local")
+        val r1 = ModelDeletionHelper.deleteModelWithCleanup(application, "local/${imported.absolutePath}", imported.absolutePath)
+        assertTrue(r1.modelDeleted); assertFalse(imported.exists()); assertTrue(r1.errors.isEmpty())
+
+        val dropInRoot = LocalModelsProvider.dropInModelsDir(application)!!
+        val dropped = File(dropInRoot, "Dropped-In").apply { mkdirs(); File(this, "config.json").writeText("{}") }
+        val r2 = ModelDeletionHelper.deleteModelWithCleanup(application, "local/${dropped.absolutePath}", dropped.absolutePath)
+        assertTrue(r2.modelDeleted); assertFalse(dropped.exists()); assertTrue(dropInRoot.exists())
+
+        val fromId = importedModelDir("FromId")
+        val r3 = ModelDeletionHelper.deleteModelWithCleanup(application, "local/${fromId.absolutePath}")
+        assertTrue(r3.modelDeleted); assertFalse(fromId.exists())
+    }
+
+    @Test
+    fun deleteModelWithCleanup_refusesOutsideOrRootAndHandlesMissingOrNull() {
+        val outside = File(application.filesDir, "not-a-model-root/target").apply { mkdirs(); File(this, "config.json").writeText("{}") }
+        val rOut = ModelDeletionHelper.deleteModelWithCleanup(application, "local/${outside.absolutePath}", outside.absolutePath)
+        assertFalse(rOut.modelDeleted); assertTrue(outside.exists()); assertTrue(rOut.errors.any { it.contains("Refusing") })
+
+        val root = LocalModelsProvider.importedModelsDir(application).apply { mkdirs(); File(this, "config.json").writeText("{}") }
+        val rRoot = ModelDeletionHelper.deleteModelWithCleanup(application, "local/${root.absolutePath}", root.absolutePath)
+        assertFalse(rRoot.modelDeleted); assertTrue(root.exists())
+
+        val gone = File(root, "already-gone")
+        assertTrue(ModelDeletionHelper.deleteModelWithCleanup(application, "local/${gone.absolutePath}", gone.absolutePath).modelDeleted)
+
+        val rNull = ModelDeletionHelper.deleteModelWithCleanup(application, "local/nopath", null)
+        assertFalse(rNull.modelDeleted); assertTrue(rNull.errors.isNotEmpty())
+    }
+
+    @Test
+    fun deleteModelWithCleanup_clearsDropInRootContentsAndChecksCanDelete() {
+        val dropInRoot = LocalModelsProvider.dropInModelsDir(application)!!.apply {
+            mkdirs(); File(this, "config.json").writeText("{}"); File(this, "llm.mnn").writeBytes(ByteArray(16))
+            File(this, "tokenizer").apply { mkdirs(); File(this, "tokenizer.txt").writeText("x") }
+        }
+        assertTrue(ModelDeletionHelper.canDeleteLocalModel(application, dropInRoot.absolutePath))
+        val res = ModelDeletionHelper.deleteModelWithCleanup(application, "local/${dropInRoot.absolutePath}", dropInRoot.absolutePath)
+        assertTrue(res.modelDeleted); assertTrue(dropInRoot.isDirectory); assertTrue(dropInRoot.listFiles().isNullOrEmpty())
+
+        assertTrue(ModelDeletionHelper.canDeleteLocalModel(application, importedModelDir("Writable").absolutePath))
+        assertTrue(ModelDeletionHelper.canDeleteLocalModel(application, File(LocalModelsProvider.importedModelsDir(application), "gone-away").absolutePath))
+        assertFalse(ModelDeletionHelper.canDeleteLocalModel(application, null))
+        val outside = File(application.filesDir, "elsewhere/model").apply { mkdirs() }
+        assertFalse(ModelDeletionHelper.canDeleteLocalModel(application, outside.absolutePath))
+        val locked = File(LocalModelsProvider.importedModelsDir(application), "Locked").apply { mkdirs() }
+        assertTrue(locked.setWritable(false, false))
+        try { assertFalse(ModelDeletionHelper.canDeleteLocalModel(application, locked.absolutePath)) } finally { locked.setWritable(true, false) }
+    }
 }

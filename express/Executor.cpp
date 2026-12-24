@@ -248,11 +248,16 @@ static void syncRuntimeHintToExecutor(const std::shared_ptr<Executor>& current,
                                       const RuntimeInfo& mgrRuntime,
                                       const RuntimeHint& hint) {
     for (auto& iter : mgrRuntime.first) {
-        iter.second->setRuntimeHint(hint);
+        if (nullptr != iter.second) {
+            iter.second->setRuntimeHint(hint);
+        }
     }
     auto rt = current->getRuntime();
     const bool mgrHasCpu = mgrRuntime.first.find(MNN_FORWARD_CPU) != mgrRuntime.first.end();
     for (auto& iter : rt.first) {
+        if (nullptr == iter.second) {
+            continue;
+        }
         if (iter.first == MNN_FORWARD_CPU && !mgrHasCpu) {
             RuntimeHint backupHint = hint;
             const auto& curHint = iter.second->hint();
@@ -287,7 +292,9 @@ void Executor::RuntimeManager::setHintPtr(Interpreter::HintMode mode, void* valu
 
 void Executor::RuntimeManager::applyMetaToRuntime() const {
     for (auto& iter : mInside->mRuntime.first) {
-        iter.second->pMeta = mInside->mContent->pMeta;
+        if (nullptr != iter.second) {
+            iter.second->pMeta = mInside->mContent->pMeta;
+        }
     }
 }
 
@@ -298,7 +305,7 @@ bool Executor::RuntimeManager::getInfo(Interpreter::SessionInfoCode code, void* 
             auto dst     = (float*)ptr;
             float summer = mInside->mRuntime.second->onGetMemoryInMB();
             for (auto& r : mInside->mRuntime.first) {
-                if (r.second.get() != mInside->mRuntime.second.get()) {
+                if (nullptr != r.second && r.second.get() != mInside->mRuntime.second.get()) {
                     summer += r.second->onGetMemoryInMB();
                 }
             }
@@ -361,6 +368,33 @@ Executor::RuntimeManager* Executor::RuntimeManager::createRuntimeManager(const S
         }
     }
     auto rt = glo->_getOrCreateRuntime(type, config.backendConfig, numThread, false);
+    if (nullptr == rt) {
+        // Mirror setGlobalExecutorConfig/Schedule fallback so mRuntime.first never holds a null Runtime.
+        const MNNForwardType failedType = type;
+        auto fallbackThreads = [&](MNNForwardType targetType) {
+            if (targetType == MNN_FORWARD_CPU && (numThread <= 0 || numThread > 16)) {
+                return 4;
+            }
+            return numThread;
+        };
+        if (type != config.backupType) {
+            MNN_ERROR("Can't create Runtime for type=%d, fallback to backupType=%d\n", failedType, config.backupType);
+            type = config.backupType;
+            numThread = fallbackThreads(type);
+            rt = glo->_getOrCreateRuntime(type, config.backendConfig, numThread, false);
+        }
+        if (nullptr == rt && type != MNN_FORWARD_CPU) {
+            MNN_ERROR("Can't create Runtime for type=%d, fallback to CPU\n", type);
+            type = MNN_FORWARD_CPU;
+            numThread = fallbackThreads(type);
+            rt = glo->_getOrCreateRuntime(type, config.backendConfig, numThread, false);
+        }
+        if (nullptr == rt) {
+            type = MNN_FORWARD_CPU;
+            numThread = fallbackThreads(type);
+            rt = originRt.second;
+        }
+    }
     res->mInside->mRuntime.second = originRt.second;
     res->mInside->mRuntime.first.insert(std::make_pair(type, rt));
     res->mInside->mInfo = rt;

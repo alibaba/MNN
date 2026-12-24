@@ -2,9 +2,13 @@
 // Created by ruoyi.sdj on 2025/4/18.
 //
 #pragma once
+#include <atomic>
 #include <vector>
 #include <string>
 #include <chrono>
+#include <mutex>
+#include <memory>
+#include <unordered_map>
 #include "nlohmann/json.hpp"
 #include "llm/llm.hpp"
 
@@ -24,24 +28,56 @@ using MNN::Transformer::Llm;
 namespace mls {
 using PromptItem = std::pair<std::string, std::string>;
 
+enum class ContextAction : int { Send = 0, Compress = 1, TooLong = 2 };
+
+struct ContextCheck {
+    int tokens = 0, budget = 0, limit = 0;
+    ContextAction action = ContextAction::Send;
+};
+
+struct CompressResult {
+    bool success = false;
+    std::string summary;
+    int kept_user_turns = 0;
+};
+
+struct ResponseStats {
+    int context_tokens = 0, context_limit = 0;
+    bool truncated = false, context_too_long = false;
+    long peak_anon_kb = 0;
+};
+
 class LlmSession {
 public:
     LlmSession(std::string, json config, json extra_config, std::vector<std::string> string_history);
     void Reset();
     bool Load();
-    bool isModelReady() const { return llm_ != nullptr && model_loaded_; }
+    bool isModelReady() const { return llm_ != nullptr && model_loaded_.load(); }
+    const char* lastEngineError() const { return last_engine_error_.load(); }
+    void failAudioCallback() {
+        last_engine_error_.store("Native audio callback failed");
+        model_loaded_.store(false);
+    }
     /** Last error message when Load() fails. Cleared on success. */
     const std::string& getLastLoadError() const { return last_load_error_; }
     ~LlmSession();
     std::string getDebugInfo();
     void SetWavformCallback(std::function<bool(const float*, size_t, bool)> callback);
     const MNN::Transformer::LlmContext *
-    Response(const std::string &prompt, const std::function<bool(const std::string &, bool is_eop)> &on_progress);
+    Response(const std::string &prompt, const std::function<bool(const std::string &, bool is_eop)> &on_progress,
+             const std::function<bool()>& should_abort = {});
     void SetMaxNewTokens(int i);
 
-    void setSystemPrompt(std::string system_prompt);
+    // Context budget (worker thread only; setters below never block on session_mutex_).
+    ContextCheck prepareContext(const std::string& prompt);
+    CompressResult compressContext();
+    int countContextTokens();
+    void cancelContextWork() { cancel_context_work_.store(true); }
+    ResponseStats lastResponseStats() const;
+    int contextLimit() const { return context_limit_.load(); }
+    int modelMaxContext() const { return model_max_context_.load(); }
 
-    void SetAssistantPrompt(const std::string& assistant_prompt);
+    void setSystemPrompt(std::string system_prompt);
 
     void updateConfig(const std::string& config_json);
 
@@ -50,11 +86,15 @@ public:
     // 新增：API服务历史消息推理方法
     const MNN::Transformer::LlmContext *
     ResponseWithHistory(const std::vector<PromptItem>& full_history,
-                        const std::function<bool(const std::string &, bool is_eop)> &on_progress);
+                        const std::function<bool(const std::string &, bool is_eop)> &on_progress,
+                        const std::function<bool()>& should_abort = {});
 
     std::string getSystemPrompt() const;
 
     void clearHistory(int numToKeep = 1);
+
+    // Rebinds a loaded session to another chat conversation on a worker thread.
+    void ReplaceHistory(const std::vector<std::string>& history, const std::string& context_summary);
 
     std::string dumpConfig() const;
 
@@ -111,6 +151,7 @@ public:
         std::function<void(const BenchmarkProgressInfo& progressInfo)> onProgress;
         std::function<void(const std::string& error)> onError;
         std::function<void(const std::string& detailed_stats)> onIterationComplete;
+        std::function<bool()> shouldAbort;
     };
     
     // Pure C++ benchmark method (platform-independent)
@@ -120,6 +161,31 @@ public:
                                 const BenchmarkCallback& callback);
 
 private:
+    bool checkEngineStatusLocked();
+    bool checkStreamFailedLocked(const std::stringstream& buf, const std::ostream* out, const std::function<bool()>& should_abort);
+    void prefillMessagesLocked(const std::vector<PromptItem>& messages, const std::string& full_text, std::ostream& out, const char* tag);
+    bool runSteppingDecodeLocked(const std::vector<PromptItem>& messages,
+                                 const std::string& full_text,
+                                 const std::function<bool(const std::string&, bool)>& on_progress,
+                                 const std::function<bool()>& should_abort,
+                                 const std::function<int(size_t kv_before_decode)>& after_prefill,
+                                 const std::function<void(const std::string&)>& on_complete,
+                                 const char* tag,
+                                 int* decoded_tokens,
+                                 std::string* raw_response);
+    void applyPendingConfigLocked();
+    void applyPendingWaveformCallbackLocked();
+    void applyContextKeys(const json& cfg);
+    void rebuildSystemMessageLocked();
+    void appendAssistantReplyLocked(const std::string& raw_response);
+    int messageTokensLocked(const PromptItem& message);
+    int estimateTokensLocked(const std::vector<PromptItem>& messages);
+    int countPromptTokensLocked(const std::vector<PromptItem>& messages, bool include_media = true);
+    void refreshDumpedConfigLocked();
+    int mediaCountLocked(const std::vector<PromptItem>& messages) const;
+    bool fitHistoryToBudgetLocked(int budget, int* exact_tokens);
+    bool generateSummaryLocked(const std::string& request, int max_tokens, std::string* summary);
+    void samplePeakMemory();
     // Benchmark helper functions
     BenchmarkResult initializeBenchmarkResult(int nPrompt, int nGenerate, int nRepeat, bool kvCache);
     bool initializeLlmForBenchmark(BenchmarkResult& result, const BenchmarkCallback& callback);
@@ -142,19 +208,37 @@ private:
     std::vector<PromptItem> history_{};
     json extra_config_{};
     json config_{};
-    bool is_r1_{false};
-    bool stop_requested_{false};
+    std::atomic<bool> stop_requested_{false};
     bool generate_text_end_{false};
     bool keep_history_{true};
     std::vector<float> waveform{};
     Llm* llm_{nullptr};
-    bool model_loaded_{false};
+    std::atomic<bool> model_loaded_{false};
+    std::atomic<const char*> last_engine_error_{nullptr};
     std::string prompt_string_for_debug{};
-    int max_new_tokens_{2048};
+    std::atomic<int> max_new_tokens_{2048};
     std::string system_prompt_;
     json current_config_{};
-    bool enable_audio_output_{false};
+    std::atomic<bool> enable_audio_output_{false};
     std::string last_load_error_{};
+
+    mutable std::mutex session_mutex_, pending_mutex_, dumped_config_mutex_, stats_mutex_;
+    json pending_config_ = json::object();
+    bool has_pending_system_prompt_{false};
+    std::string pending_system_prompt_;
+    using WaveformCallback = std::function<bool(const float*, size_t, bool)>;
+    std::shared_ptr<WaveformCallback> pending_waveform_callback_, waveform_callback_;
+    bool waveform_callback_installed_{false};
+
+    int requested_limit_{8192};
+    std::atomic<int> context_limit_{8192}, model_max_context_{0};
+    std::atomic<bool> auto_compress_{true}, cancel_context_work_{false};
+    std::string context_summary_, dumped_config_{"{}"}, prepared_prompt_;
+    std::unordered_map<std::string, int> token_cache_;
+    int media_tokens_per_item_{1024}, pending_message_tokens_{0}, prepared_tokens_{0};
+    bool media_calibrated_{false}, prepared_valid_{false};
+    ResponseStats last_stats_;
+    std::atomic<long> peak_anon_kb_{0};
 };
 }
 

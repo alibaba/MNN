@@ -191,6 +191,14 @@
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
                             android:text="@string/backend_opencl" />
+
+                        <RadioButton
+                            android:id="@+id/backend_hexagon"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="@string/backend_hexagon"
+                            android:visibility="gone" />
                     </RadioGroup>
                 </com.google.android.material.card.MaterialCardView>
 

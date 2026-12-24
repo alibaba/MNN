@@ -1,751 +1,396 @@
-#include <android/asset_manager_jni.h>
-#include <android/bitmap.h>
 #include <android/log.h>
 #include <jni.h>
-#include <string>
-#include <utility>
-#include <vector>
-#include <thread>
-#include <mutex>
-#include <ostream>
-#include <sstream>
-#include <chrono>
-#include "mls_log.h"
-#include "MNN/expr/ExecutorScope.hpp"
-#include "nlohmann/json.hpp"
-#include "llm_stream_buffer.hpp"
-#include "utf8_stream_processor.hpp"
+#include <memory>
+#include <limits>
 #include "llm_session.h"
+#include "mls_log.h"
+#include "jni_utils.hpp"
 
-using MNN::Transformer::Llm;
 using json = nlohmann::json;
+using namespace mls::jni;
 
 namespace {
 JavaVM* g_jvm = nullptr;
-constexpr const char* kCrashReportContextClass = "com/alibaba/mnnllm/android/utils/CrashReportContext";
-constexpr const char* kReportMethodName = "reportLlmSetConfig";
-constexpr const char* kReportMethodSignature = "(Ljava/lang/String;Ljava/lang/String;)V";
+
+json parseObjectOrEmpty(const std::string& text, const char* what) {
+    json parsed = json::parse(text, nullptr, false);
+    if (parsed.is_object()) return parsed;
+    MNN_ERROR("initNative: %s is not a JSON object, using defaults\n", what);
+    return json::object();
 }
 
-void ReportLlmSetConfigToFirebase(const std::string& stage, const std::string& config_json) {
-    if (g_jvm == nullptr) {
-        return;
+bool requireSession(JNIEnv* env, mls::LlmSession* session) {
+    if (env->ExceptionCheck()) return false;
+    if (session && session->isModelReady() && !session->lastEngineError()) return true;
+    throwException(env, "java/lang/IllegalStateException",
+                   session && session->lastEngineError() ? session->lastEngineError() : "LLM is not loaded");
+    return false;
+}
+
+void putStats(JavaMap& result, const MNN::Transformer::LlmContext* ctx) {
+    result.putLong("prompt_len", ctx->prompt_len);
+    result.putLong("decode_len", ctx->gen_seq_len);
+    result.putLong("vision_time", ctx->vision_us);
+    result.putLong("audio_time", ctx->audio_us);
+    result.putLong("prefill_time", ctx->prefill_us);
+    result.putLong("decode_time", ctx->decode_us);
+}
+
+jintArray makeIntArray(JNIEnv* env, const jint* values, jsize count) {
+    LocalRef<jintArray> arr(env, env->NewIntArray(count));
+    if (!arr.get() || env->ExceptionCheck()) return nullptr;
+    env->SetIntArrayRegion(arr.get(), 0, count, values);
+    return env->ExceptionCheck() ? nullptr : arr.release();
+}
+
+bool readPairList(JNIEnv* env, jobject list, std::vector<mls::PromptItem>& out) {
+    LocalRef<jclass> listCls(env, env->GetObjectClass(list));
+    jmethodID sizeM = listCls.get() && !env->ExceptionCheck() ? env->GetMethodID(listCls.get(), "size", "()I") : nullptr;
+    jmethodID getM = sizeM && !env->ExceptionCheck() ? env->GetMethodID(listCls.get(), "get", "(I)Ljava/lang/Object;") : nullptr;
+    LocalRef<jclass> pairCls(env, getM && !env->ExceptionCheck() ? env->FindClass("android/util/Pair") : nullptr);
+    jfieldID f1 = pairCls.get() && !env->ExceptionCheck() ? env->GetFieldID(pairCls.get(), "first", "Ljava/lang/Object;") : nullptr;
+    jfieldID f2 = f1 && !env->ExceptionCheck() ? env->GetFieldID(pairCls.get(), "second", "Ljava/lang/Object;") : nullptr;
+    if (!f2 || env->ExceptionCheck()) return false;
+    const jint size = env->CallIntMethod(list, sizeM);
+    if (env->ExceptionCheck()) return false;
+    for (jint i = 0; i < size; ++i) {
+        LocalRef<jobject> pair(env, env->CallObjectMethod(list, getM, i));
+        if (env->ExceptionCheck()) return false;
+        if (!pair.get()) continue;
+        LocalRef<jstring> role(env, static_cast<jstring>(env->GetObjectField(pair.get(), f1)));
+        LocalRef<jstring> content(env, static_cast<jstring>(env->GetObjectField(pair.get(), f2)));
+        if (env->ExceptionCheck()) return false;
+        if (!role.get() || !content.get()) continue;
+        auto r = toStdString(env, role.get()), c = toStdString(env, content.get());
+        if (env->ExceptionCheck()) return false;
+        out.emplace_back(std::move(r), std::move(c));
     }
+    return true;
+}
+
+struct AudioListener {
+    JavaVM* vm = nullptr;
+    jobject listener = nullptr;
+    jmethodID method = nullptr;
+    ~AudioListener() {
+        if (!vm || !listener) return;
+        JNIEnv* env = nullptr;
+        const bool detach = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK;
+        if (detach && vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        if (env) env->DeleteGlobalRef(listener);
+        if (detach) vm->DetachCurrentThread();
+    }
+};
+
+jobject benchmarkResult(JNIEnv* env, jobject instance, bool success, const std::string& message) {
+    if (env->ExceptionCheck()) return nullptr;
+    LocalRef<jclass> cls(env, env->FindClass("com/alibaba/mnnllm/android/benchmark/BenchmarkResult"));
+    jmethodID ctor = cls.get() && !env->ExceptionCheck()
+        ? env->GetMethodID(cls.get(), "<init>", "(Lcom/alibaba/mnnllm/android/benchmark/TestInstance;ZLjava/lang/String;)V") : nullptr;
+    if (!ctor || env->ExceptionCheck()) return nullptr;
+    LocalRef<jstring> error(env, success ? nullptr : newJString(env, message));
+    if (env->ExceptionCheck() || (!success && !error.get())) return nullptr;
+    return env->NewObject(cls.get(), ctor, instance, static_cast<jboolean>(success), error.get());
+}
+}
+
+bool ReportLlmSetConfigToFirebase(const std::string& stage, const std::string& config_json) {
+    if (!g_jvm) return true;
     JNIEnv* env = nullptr;
-    bool need_detach = false;
-    if (g_jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_4) != JNI_OK) {
-        if (g_jvm->AttachCurrentThread(&env, nullptr) != JNI_OK || env == nullptr) {
-            return;
-        }
-        need_detach = true;
-    }
-    jclass crash_class = env->FindClass(kCrashReportContextClass);
-    if (crash_class == nullptr) {
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-        }
-        if (need_detach) {
-            g_jvm->DetachCurrentThread();
-        }
-        return;
-    }
-    jmethodID report_method = env->GetStaticMethodID(
-            crash_class, kReportMethodName, kReportMethodSignature);
-    if (report_method == nullptr) {
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-        }
-        env->DeleteLocalRef(crash_class);
-        if (need_detach) {
-            g_jvm->DetachCurrentThread();
-        }
-        return;
-    }
-    jstring stage_j = env->NewStringUTF(stage.c_str());
-    jstring config_j = env->NewStringUTF(config_json.c_str());
-    env->CallStaticVoidMethod(crash_class, report_method, stage_j, config_j);
-    if (env->ExceptionCheck()) {
+    if (g_jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_4) != JNI_OK || !env) return true;
+    const bool ok = guarded(env, [&]() -> bool {
+        LocalRef<jclass> cls(env, env->FindClass("com/alibaba/mnnllm/android/utils/CrashReportContext"));
+        jmethodID m = cls.get() && !env->ExceptionCheck()
+            ? env->GetStaticMethodID(cls.get(), "reportLlmSetConfig", "(Ljava/lang/String;Ljava/lang/String;)V") : nullptr;
+        LocalRef<jstring> s(env, m ? newJString(env, stage) : nullptr);
+        LocalRef<jstring> c(env, s.get() ? newJString(env, config_json) : nullptr);
+        if (!c.get() || env->ExceptionCheck()) return false;
+        env->CallStaticVoidMethod(cls.get(), m, s.get(), c.get());
+        return !env->ExceptionCheck();
+    });
+    if (!ok && env->ExceptionCheck()) {
+        LocalRef<jthrowable> ex(env, env->ExceptionOccurred());
+        env->ExceptionClear();
+        LocalRef<jclass> oom(env, env->FindClass("java/lang/OutOfMemoryError"));
+        if (oom.get() && ex.get() && env->IsInstanceOf(ex.get(), oom.get())) { env->Throw(ex.get()); return false; }
         env->ExceptionClear();
     }
-    env->DeleteLocalRef(stage_j);
-    env->DeleteLocalRef(config_j);
-    env->DeleteLocalRef(crash_class);
-    if (need_detach) {
-        g_jvm->DetachCurrentThread();
-    }
+    return true;
 }
 
 extern "C" {
 
-JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
-    g_jvm = vm;
-    __android_log_print(ANDROID_LOG_DEBUG, "MNN_DEBUG", "JNI_OnLoad");
-    return JNI_VERSION_1_4;
-}
+JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void*) { g_jvm = vm; return JNI_VERSION_1_4; }
+JNIEXPORT void JNI_OnUnload(JavaVM*, void*) { g_jvm = nullptr; }
 
-JNIEXPORT void JNI_OnUnload(JavaVM *vm, void *reserved) {
-    g_jvm = nullptr;
-    __android_log_print(ANDROID_LOG_DEBUG, "MNN_DEBUG", "JNI_OnUnload");
-}
-
-JNIEXPORT jlong JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_initNative(JNIEnv *env,
-                                                                                  jobject thiz,
-                                                                                  jstring modelDir,
-                                                                                  jobject chat_history,
-                                                                                  jstring mergeConfigStr,
-                                                                                  jstring configJsonStr) {
-    const char *model_dir = env->GetStringUTFChars(modelDir, nullptr);
-    auto model_dir_str = std::string(model_dir);
-    const char *config_json_cstr = env->GetStringUTFChars(configJsonStr, nullptr);
-    const char *merged_config_cstr = env->GetStringUTFChars(mergeConfigStr, nullptr);
-    json merged_config = json::parse(merged_config_cstr);
-    json extra_json_config = json::parse(config_json_cstr);
-    env->ReleaseStringUTFChars(modelDir, model_dir);
-    env->ReleaseStringUTFChars(configJsonStr, config_json_cstr);
-    env->ReleaseStringUTFChars(mergeConfigStr, merged_config_cstr);
-    MNN_DEBUG("createLLM BeginLoad %s", model_dir);
-    std::vector<std::string> history;
-    history.clear();
-    if (chat_history != nullptr) {
-        jclass listClass = env->GetObjectClass(chat_history);
-        jmethodID sizeMethod = env->GetMethodID(listClass, "size", "()I");
-        jmethodID getMethod = env->GetMethodID(listClass, "get", "(I)Ljava/lang/Object;");
-        jint listSize = env->CallIntMethod(chat_history, sizeMethod);
-        for (jint i = 0; i < listSize; i++) {
-            jobject element = env->CallObjectMethod(chat_history, getMethod, i);
-            const char *elementCStr = env->GetStringUTFChars((jstring) element, nullptr);
-            history.emplace_back(elementCStr);
-            env->ReleaseStringUTFChars((jstring) element, elementCStr);
-            env->DeleteLocalRef(element);
+JNIEXPORT jlong JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_initNative(
+        JNIEnv* env, jobject, jstring modelDir, jobject chat_history, jstring mergeConfigStr, jstring configJsonStr) {
+    return guarded(env, [&]() -> jlong {
+        const std::string model = toStdString(env, modelDir), merged = toStdString(env, mergeConfigStr), extra = toStdString(env, configJsonStr);
+        std::vector<std::string> history;
+        if (env->ExceptionCheck() || !readStringList(env, chat_history, history)) return 0;
+        auto session = std::make_unique<mls::LlmSession>(model, parseObjectOrEmpty(merged, "merged config"),
+                                                         parseObjectOrEmpty(extra, "extra config"), std::move(history));
+        if (!session->Load() || !session->isModelReady()) {
+            const std::string& err = session->getLastLoadError();
+            MNN_ERROR("Model load failed: %s", err.c_str());
+            throwException(env, "java/lang/IllegalStateException", err.empty() ? "Model load failed" : err.c_str());
+            return 0;
         }
-    }
-    auto llm_session = new mls::LlmSession(model_dir_str, merged_config, extra_json_config,
-                                           history);
-    bool load_success = llm_session->Load();
-    MNN_DEBUG("LIFECYCLE: LlmSession CREATED at %p, load_success=%d", llm_session, load_success);
-    if (!load_success || !llm_session->isModelReady()) {
-        std::string err_msg = llm_session->getLastLoadError();
-        if (err_msg.empty()) {
-            err_msg = "Model load failed for config: " + model_dir_str;
-        }
-        MNN_DEBUG("Model load failed, cleaning up LlmSession: %s", err_msg.c_str());
-        delete llm_session;
-        jclass exClass = env->FindClass("java/lang/IllegalStateException");
-        if (exClass) {
-            env->ThrowNew(exClass, err_msg.c_str());
-        }
-        return 0;
-    }
-    MNN_DEBUG("createLLM EndLoad %ld ", reinterpret_cast<jlong>(llm_session));
-    return reinterpret_cast<jlong>(llm_session);
-}
-
-
-JNIEXPORT jobject JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_submitNative(JNIEnv *env,
-                                                                                      jobject thiz,
-                                                                                      jlong llmPtr,
-                                                                                      jstring inputStr,
-                                                                                      jboolean keepHistory,
-                                                                                      jobject
-                                                                                      progressListener) {
-    auto *llm = reinterpret_cast<mls::LlmSession *>(llmPtr);
-    if (!llm) {
-        // Return a HashMap with error info to match the Java signature
-        jclass hashMapClass = env->FindClass("java/util/HashMap");
-        jmethodID hashMapInit = env->GetMethodID(hashMapClass, "<init>", "()V");
-        jmethodID putMethod = env->GetMethodID(hashMapClass, "put",
-                                               "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
-        jobject hashMap = env->NewObject(hashMapClass, hashMapInit);
-        env->CallObjectMethod(hashMap, putMethod, env->NewStringUTF("error"),
-                              env->NewStringUTF("Failed, Chat is not ready!"));
-        return hashMap;
-    }
-    const char *input_str = env->GetStringUTFChars(inputStr, nullptr);
-    jclass progressListenerClass = env->GetObjectClass(progressListener);
-    jmethodID onProgressMethod = env->GetMethodID(progressListenerClass, "onProgress",
-                                                  "(Ljava/lang/String;)Z");
-    if (!onProgressMethod) {
-        MNN_DEBUG("ProgressListener onProgress method not found.");
-    }
-    auto *context = llm->Response(input_str, [&, progressListener, onProgressMethod](
-            const std::string &response, bool is_eop) {
-        if (progressListener && onProgressMethod) {
-            jstring javaString = is_eop ? nullptr : env->NewStringUTF(response.c_str());
-            jboolean user_stop_requested = env->CallBooleanMethod(progressListener,
-                                                                  onProgressMethod, javaString);
-            env->DeleteLocalRef(javaString);
-            return (bool) user_stop_requested;
-        } else {
-            return true;
-        }
+        return env->ExceptionCheck() ? 0 : reinterpret_cast<jlong>(session.release());
     });
-    int64_t prompt_len = 0;
-    int64_t decode_len = 0;
-    int64_t vision_time = 0;
-    int64_t audio_time = 0;
-    int64_t prefill_time = 0;
-    int64_t decode_time = 0;
-    prompt_len += context->prompt_len;
-    decode_len += context->gen_seq_len;
-    vision_time += context->vision_us;
-    audio_time += context->audio_us;
-    prefill_time += context->prefill_us;
-    decode_time += context->decode_us;
-    jclass hashMapClass = env->FindClass("java/util/HashMap");
-    jmethodID hashMapInit = env->GetMethodID(hashMapClass, "<init>", "()V");
-    jmethodID putMethod = env->GetMethodID(hashMapClass, "put",
-                                           "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
-    jobject hashMap = env->NewObject(hashMapClass, hashMapInit);
-
-    // Add metrics to the HashMap
-    env->CallObjectMethod(hashMap, putMethod, env->NewStringUTF("prompt_len"),
-                          env->NewObject(env->FindClass("java/lang/Long"),
-                                         env->GetMethodID(env->FindClass("java/lang/Long"),
-                                                          "<init>", "(J)V"), prompt_len));
-    env->CallObjectMethod(hashMap, putMethod, env->NewStringUTF("decode_len"),
-                          env->NewObject(env->FindClass("java/lang/Long"),
-                                         env->GetMethodID(env->FindClass("java/lang/Long"),
-                                                          "<init>", "(J)V"), decode_len));
-    env->CallObjectMethod(hashMap, putMethod, env->NewStringUTF("vision_time"),
-                          env->NewObject(env->FindClass("java/lang/Long"),
-                                         env->GetMethodID(env->FindClass("java/lang/Long"),
-                                                          "<init>", "(J)V"), vision_time));
-    env->CallObjectMethod(hashMap, putMethod, env->NewStringUTF("audio_time"),
-                          env->NewObject(env->FindClass("java/lang/Long"),
-                                         env->GetMethodID(env->FindClass("java/lang/Long"),
-                                                          "<init>", "(J)V"), audio_time));
-    env->CallObjectMethod(hashMap, putMethod, env->NewStringUTF("prefill_time"),
-                          env->NewObject(env->FindClass("java/lang/Long"),
-                                         env->GetMethodID(env->FindClass("java/lang/Long"),
-                                                          "<init>", "(J)V"), prefill_time));
-    env->CallObjectMethod(hashMap, putMethod, env->NewStringUTF("decode_time"),
-                          env->NewObject(env->FindClass("java/lang/Long"),
-                                         env->GetMethodID(env->FindClass("java/lang/Long"),
-                                                          "<init>", "(J)V"), decode_time));
-    return hashMap;
 }
 
+JNIEXPORT jobject JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_submitNative(
+        JNIEnv* env, jobject, jlong llmPtr, jstring inputStr, jboolean, jobject progressListener) {
+    return guarded(env, [&]() -> jobject {
+        auto* session = reinterpret_cast<mls::LlmSession*>(llmPtr);
+        if (!session || !session->isModelReady()) return errorMap(env, "Failed, Chat is not ready!");
+        if (!progressListener) return errorMap(env, "Progress listener is missing", false);
+        const std::string input = toStdString(env, inputStr);
+        ProgressListener progress(env, progressListener);
+        if (env->ExceptionCheck()) return nullptr;
+        const auto* ctx = session->Response(input, [&](const std::string& text, bool end) {
+            return env->ExceptionCheck() || guarded(env, [&] { return progress.onProgress(text, end); });
+        }, [&] { return env->ExceptionCheck(); });
+        if (env->ExceptionCheck()) return nullptr;
+        if (!ctx || session->lastEngineError()) {
+            return errorMap(env, session->lastEngineError() ? session->lastEngineError() : "generation_failed");
+        }
+        const auto stats = session->lastResponseStats();
+        JavaMap result(env);
+        if (stats.context_too_long) {
+            result.putBool("error", true);
+            result.putString("message", "context_too_long");
+            result.putLong("context_limit", stats.context_limit);
+            return result.release();
+        }
+        putStats(result, ctx);
+        result.putLong("context_tokens", stats.context_tokens);
+        result.putLong("context_limit", stats.context_limit);
+        result.putBool("context_truncated", stats.truncated);
+        result.putLong("peak_anon_kb", stats.peak_anon_kb);
+        return result.release();
+    });
+}
 
+JNIEXPORT jintArray JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_prepareContextNative(
+        JNIEnv* env, jobject, jlong llmPtr, jstring promptStr) {
+    return guarded(env, [&]() -> jintArray {
+        auto* session = reinterpret_cast<mls::LlmSession*>(llmPtr);
+        if (!requireSession(env, session)) return nullptr;
+        const std::string prompt = toStdString(env, promptStr);
+        if (env->ExceptionCheck()) return nullptr;
+        const auto c = session->prepareContext(prompt);
+        if (!requireSession(env, session)) return nullptr;
+        const jint v[4] = {c.tokens, c.budget, c.limit, static_cast<jint>(c.action)};
+        return makeIntArray(env, v, 4);
+    });
+}
 
-// 新增：支持完整历史消息的JNI方法
+JNIEXPORT jobject JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_compressContextNative(JNIEnv* env, jobject, jlong llmPtr) {
+    return guarded(env, [&]() -> jobject {
+        auto* session = reinterpret_cast<mls::LlmSession*>(llmPtr);
+        if (!requireSession(env, session)) return nullptr;
+        const auto c = session->compressContext();
+        if (!requireSession(env, session)) return nullptr;
+        JavaMap r(env);
+        r.putBool("success", c.success); r.putString("summary", c.summary); r.putLong("kept_user_turns", c.kept_user_turns);
+        return r.release();
+    });
+}
+
+JNIEXPORT jint JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_countContextTokensNative(JNIEnv* env, jobject, jlong llmPtr) {
+    return guarded(env, [&]() -> jint {
+        auto* session = reinterpret_cast<mls::LlmSession*>(llmPtr);
+        if (!requireSession(env, session)) return 0;
+        const int tokens = session->countContextTokens();
+        return requireSession(env, session) ? tokens : 0;
+    });
+}
+
+JNIEXPORT jintArray JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_contextLimitsNative(JNIEnv* env, jobject, jlong llmPtr) {
+    return guarded(env, [&]() -> jintArray {
+        auto* session = reinterpret_cast<mls::LlmSession*>(llmPtr);
+        const jint v[2] = {session ? session->contextLimit() : 0, session ? session->modelMaxContext() : 0};
+        return makeIntArray(env, v, 2);
+    });
+}
+
+JNIEXPORT void JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_cancelContextWorkNative(JNIEnv*, jobject, jlong llmPtr) {
+    if (auto* session = reinterpret_cast<mls::LlmSession*>(llmPtr)) session->cancelContextWork();
+}
+
 JNIEXPORT jobject JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_submitFullHistoryNative(
-        JNIEnv *env,
-        jobject thiz,
-        jlong llmPtr,
-        jobject historyList,  // List<Pair<String, String>>
-        jobject progressListener
-) {
-    auto *llm = reinterpret_cast<mls::LlmSession *>(llmPtr);
-    if (!llm) {
-        // Return a HashMap with error info to match the Java signature
-        jclass hashMapClass = env->FindClass("java/util/HashMap");
-        jmethodID hashMapInit = env->GetMethodID(hashMapClass, "<init>", "()V");
-        jmethodID putMethod = env->GetMethodID(hashMapClass, "put",
-                                               "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
-        jobject hashMap = env->NewObject(hashMapClass, hashMapInit);
-        env->CallObjectMethod(hashMap, putMethod, env->NewStringUTF("error"),
-                              env->NewStringUTF("Failed, Chat is not ready!"));
-        return hashMap;
-    }
-
-    // 解析 Java List<Pair<String, String>> 到 C++ vector
-    std::vector<mls::PromptItem> history;
-
-    // 获取List类和相关方法
-    jclass listClass = env->GetObjectClass(historyList);
-    jmethodID sizeMethod = env->GetMethodID(listClass, "size", "()I");
-    jmethodID getMethod = env->GetMethodID(listClass, "get", "(I)Ljava/lang/Object;");
-
-    jint listSize = env->CallIntMethod(historyList, sizeMethod);
-
-    // 获取 Pair 类和相关方法，修改为 android.util.Pair
-    jclass pairClass = env->FindClass("android/util/Pair");
-    if (pairClass == nullptr) {
-        MNN_DEBUG("Failed to find android.util.Pair class");
-        // Return a HashMap with error info to match the Java signature
-        jclass hashMapClass = env->FindClass("java/util/HashMap");
-        jmethodID hashMapInit = env->GetMethodID(hashMapClass, "<init>", "()V");
-        jmethodID putMethod = env->GetMethodID(hashMapClass, "put",
-                                               "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
-        jobject hashMap = env->NewObject(hashMapClass, hashMapInit);
-        env->CallObjectMethod(hashMap, putMethod, env->NewStringUTF("error"),
-                              env->NewStringUTF("Failed to find android.util.Pair class"));
-        return hashMap;
-    }
-    // 使用 GetFieldID 访问 first 字段
-    jfieldID firstField = env->GetFieldID(pairClass, "first", "Ljava/lang/Object;");
-    // 使用 GetFieldID 访问 second 字段
-    jfieldID secondField = env->GetFieldID(pairClass, "second", "Ljava/lang/Object;");
-
-    // 遍历List，提取每个Pair
-    for (jint i = 0; i < listSize; i++) {
-        jobject pairObj = env->CallObjectMethod(historyList, getMethod, i);
-        if (pairObj == nullptr) {
-            continue;
+        JNIEnv* env, jobject, jlong llmPtr, jobject historyList, jobject progressListener) {
+    return guarded(env, [&]() -> jobject {
+        auto* session = reinterpret_cast<mls::LlmSession*>(llmPtr);
+        if (!session || !session->isModelReady()) return errorMap(env, "Failed, Chat is not ready!");
+        if (!historyList || !progressListener) return errorMap(env, "History or progress listener is missing", false);
+        std::vector<mls::PromptItem> history;
+        if (!readPairList(env, historyList, history)) return nullptr;
+        ProgressListener progress(env, progressListener);
+        if (env->ExceptionCheck()) return nullptr;
+        const auto* ctx = session->ResponseWithHistory(history, [&](const std::string& text, bool end) {
+            return env->ExceptionCheck() || guarded(env, [&] { return progress.onProgress(text, end); });
+        }, [&] { return env->ExceptionCheck(); });
+        if (env->ExceptionCheck()) return nullptr;
+        if (!ctx || session->lastEngineError()) {
+            return errorMap(env, session->lastEngineError() ? session->lastEngineError() : "generation_failed");
         }
-        // 使用 GetObjectField 访问 first 字段
-        jobject roleObj = env->GetObjectField(pairObj, firstField);
-        // 使用 GetObjectField 访问 second 字段
-        jobject contentObj = env->GetObjectField(pairObj, secondField);
-
-        const char *role = nullptr;
-        const char *content = nullptr;
-        if (roleObj != nullptr) {
-            role = env->GetStringUTFChars((jstring) roleObj, nullptr);
-        }
-        if (contentObj != nullptr) {
-            content = env->GetStringUTFChars((jstring) contentObj, nullptr);
-        }
-
-        if (role && content) {
-            history.emplace_back(std::string(role), std::string(content));
-        }
-
-        if (role) {
-            env->ReleaseStringUTFChars((jstring) roleObj, role);
-        }
-        if (content) {
-            env->ReleaseStringUTFChars((jstring) contentObj, content);
-        }
-        env->DeleteLocalRef(pairObj);
-        if (roleObj) {
-            env->DeleteLocalRef(roleObj);
-        }
-        if (contentObj) {
-            env->DeleteLocalRef(contentObj);
-        }
-    }
-
-    // 设置进度回调
-    jclass progressListenerClass = env->GetObjectClass(progressListener);
-    jmethodID onProgressMethod = env->GetMethodID(progressListenerClass, "onProgress",
-                                                  "(Ljava/lang/String;)Z");
-
-    if (!onProgressMethod) {
-        MNN_DEBUG("ProgressListener onProgress method not found.");
-    }
-
-    // 调用API服务推理方法
-    auto *context = llm->ResponseWithHistory(history, [&, progressListener, onProgressMethod](
-            const std::string &response, bool is_eop) {
-        if (progressListener && onProgressMethod) {
-            jstring javaString = is_eop ? nullptr : env->NewStringUTF(response.c_str());
-            jboolean user_stop_requested = env->CallBooleanMethod(progressListener,
-                                                                  onProgressMethod, javaString);
-            if (javaString) {
-                env->DeleteLocalRef(javaString);
-            }
-            return (bool) user_stop_requested;
-        } else {
-            return true;
-        }
+        JavaMap result(env);
+        putStats(result, ctx);
+        return result.release();
     });
-
-    // 构建返回结果
-    int64_t prompt_len = 0;
-    int64_t decode_len = 0;
-    int64_t vision_time = 0;
-    int64_t audio_time = 0;
-    int64_t prefill_time = 0;
-    int64_t decode_time = 0;
-
-    if (context) {
-        prompt_len += context->prompt_len;
-        decode_len += context->gen_seq_len;
-        vision_time += context->vision_us;
-        audio_time += context->audio_us;
-        prefill_time += context->prefill_us;
-        decode_time += context->decode_us;
-    }
-
-    jclass hashMapClass = env->FindClass("java/util/HashMap");
-    jmethodID hashMapInit = env->GetMethodID(hashMapClass, "<init>", "()V");
-    jmethodID hashMapPut = env->GetMethodID(hashMapClass, "put",
-                                            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
-    jobject hashMap = env->NewObject(hashMapClass, hashMapInit);
-
-    // 添加统计信息
-    jclass longClass = env->FindClass("java/lang/Long");
-    jmethodID longInit = env->GetMethodID(longClass, "<init>", "(J)V");
-
-    env->CallObjectMethod(hashMap, hashMapPut, env->NewStringUTF("prompt_len"),
-                          env->NewObject(longClass, longInit, prompt_len));
-    env->CallObjectMethod(hashMap, hashMapPut, env->NewStringUTF("decode_len"),
-                          env->NewObject(longClass, longInit, decode_len));
-    env->CallObjectMethod(hashMap, hashMapPut, env->NewStringUTF("vision_time"),
-                          env->NewObject(longClass, longInit, vision_time));
-    env->CallObjectMethod(hashMap, hashMapPut, env->NewStringUTF("audio_time"),
-                          env->NewObject(longClass, longInit, audio_time));
-    env->CallObjectMethod(hashMap, hashMapPut, env->NewStringUTF("prefill_time"),
-                          env->NewObject(longClass, longInit, prefill_time));
-    env->CallObjectMethod(hashMap, hashMapPut, env->NewStringUTF("decode_time"),
-                          env->NewObject(longClass, longInit, decode_time));
-
-    return hashMap;
 }
 
-
-
-JNIEXPORT void JNICALL
-Java_com_alibaba_mnnllm_android_llm_LlmSession_resetNative(JNIEnv *env, jobject thiz,
-                                                           jlong object_ptr) {
-    auto *llm = reinterpret_cast<mls::LlmSession *>(object_ptr);
-    if (llm) {
-        MNN_DEBUG("RESET");
-        llm->Reset();
-    }
+JNIEXPORT void JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_resetNative(JNIEnv* env, jobject, jlong ptr) {
+    guarded(env, [&] { if (auto* s = reinterpret_cast<mls::LlmSession*>(ptr)) s->Reset(); });
 }
 
-extern "C"
-JNIEXPORT jboolean JNICALL
-Java_com_alibaba_mnnllm_android_llm_LlmSession_setWavformCallbackNative(
-        JNIEnv *env, jobject thiz, jlong instance_id, jobject listener) {
+JNIEXPORT void JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_replaceHistoryNative(
+        JNIEnv* env, jobject, jlong ptr, jobject historyList, jstring contextSummary) {
+    guarded(env, [&] {
+        auto* session = reinterpret_cast<mls::LlmSession*>(ptr);
+        if (!session) return;
+        std::vector<std::string> history;
+        if (!readStringList(env, historyList, history)) return;
+        const std::string summary = contextSummary ? toStdString(env, contextSummary) : std::string();
+        if (!env->ExceptionCheck()) session->ReplaceHistory(history, summary);
+    });
+}
 
-    if (instance_id == 0 || !listener) {
-        return JNI_FALSE;
-    }
-    auto *session = reinterpret_cast<mls::LlmSession *>(instance_id);
-    jobject global_ref = env->NewGlobalRef(listener);
-    JavaVM *jvm;
-    env->GetJavaVM(&jvm);
-    session->SetWavformCallback(
-            [jvm, global_ref](const float *data, size_t size, bool is_end) -> bool {
-                bool needDetach = false;
-                JNIEnv *env;
-                if (jvm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) {
-                    jvm->AttachCurrentThread(&env, NULL);
-                    needDetach = true;
+JNIEXPORT jboolean JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_setWavformCallbackNative(
+        JNIEnv* env, jobject, jlong ptr, jobject listener) {
+    return guarded(env, [&]() -> jboolean {
+        auto* session = reinterpret_cast<mls::LlmSession*>(ptr);
+        if (!listener || !requireSession(env, session)) return JNI_FALSE;
+        auto binding = std::make_shared<AudioListener>();
+        if (env->GetJavaVM(&binding->vm) != JNI_OK || !binding->vm) return JNI_FALSE;
+        LocalRef<jclass> cls(env, env->GetObjectClass(listener));
+        binding->method = cls.get() && !env->ExceptionCheck() ? env->GetMethodID(cls.get(), "onAudioData", "([FZ)Z") : nullptr;
+        binding->listener = binding->method && !env->ExceptionCheck() ? env->NewGlobalRef(listener) : nullptr;
+        if (!binding->listener || env->ExceptionCheck()) return JNI_FALSE;
+        session->SetWavformCallback([binding, session](const float* data, size_t size, bool end) {
+            JNIEnv* cbEnv = nullptr;
+            const bool detach = binding->vm->GetEnv(reinterpret_cast<void**>(&cbEnv), JNI_VERSION_1_6) != JNI_OK;
+            if ((detach && binding->vm->AttachCurrentThread(&cbEnv, nullptr) != JNI_OK) || !cbEnv) {
+                session->failAudioCallback(); return true;
+            }
+            bool stop = guarded(cbEnv, [&]() -> bool {
+                if (size > static_cast<size_t>(std::numeric_limits<jsize>::max()) || (!data && size)) {
+                    throwException(cbEnv, "java/lang/IllegalStateException", "Invalid native audio buffer");
+                    return true;
                 }
-                jvm->AttachCurrentThread(&env, NULL);
-                jclass listenerClass = env->GetObjectClass(global_ref);
-                jmethodID onAudioDataMethod = env->GetMethodID(listenerClass, "onAudioData",
-                                                               "([FZ)Z");
-                jfloatArray audioDataArray = env->NewFloatArray(size);
-                env->SetFloatArrayRegion(audioDataArray, 0, size, data);
-                jboolean result = env->CallBooleanMethod(global_ref, onAudioDataMethod,
-                                                         audioDataArray, is_end);
-                env->DeleteLocalRef(audioDataArray);
-                env->DeleteLocalRef(listenerClass);
-                if (needDetach) {
-                    jvm->DetachCurrentThread();
-                }
-                return result == JNI_TRUE;
+                LocalRef<jfloatArray> arr(cbEnv, cbEnv->NewFloatArray(static_cast<jsize>(size)));
+                if (!arr.get() || cbEnv->ExceptionCheck()) return true;
+                if (size) cbEnv->SetFloatArrayRegion(arr.get(), 0, static_cast<jsize>(size), data);
+                if (cbEnv->ExceptionCheck()) return true;
+                const auto res = cbEnv->CallBooleanMethod(binding->listener, binding->method, arr.get(), static_cast<jboolean>(end));
+                return cbEnv->ExceptionCheck() || res == JNI_TRUE;
             });
-
-    return JNI_TRUE;
+            if (cbEnv->ExceptionCheck()) { session->failAudioCallback(); stop = true; }
+            if (detach) binding->vm->DetachCurrentThread();
+            return stop;
+        });
+        return JNI_TRUE;
+    });
 }
 
-extern "C"
-JNIEXPORT jstring JNICALL
-Java_com_alibaba_mnnllm_android_llm_LlmSession_getDebugInfoNative(JNIEnv *env, jobject thiz,
-                                                                  jlong objecPtr) {
-    auto *llm = reinterpret_cast<mls::LlmSession *>(objecPtr);
-    if (llm == nullptr) {
-        return env->NewStringUTF("");
-    }
-    return env->NewStringUTF(llm->getDebugInfo().c_str());
+JNIEXPORT jstring JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_getDebugInfoNative(JNIEnv* env, jobject, jlong ptr) {
+    return guarded(env, [&] { auto* s = reinterpret_cast<mls::LlmSession*>(ptr); return newJString(env, s ? s->getDebugInfo() : ""); });
+}
+JNIEXPORT jstring JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_dumpConfigNative(JNIEnv* env, jobject, jlong ptr) {
+    return guarded(env, [&] { auto* s = reinterpret_cast<mls::LlmSession*>(ptr); return newJString(env, s ? s->dumpConfig() : "{}"); });
+}
+JNIEXPORT void JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_releaseNative(JNIEnv*, jobject, jlong ptr) {
+    delete reinterpret_cast<mls::LlmSession*>(ptr);
+}
+JNIEXPORT void JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_updateMaxNewTokensNative(JNIEnv*, jobject, jlong ptr, jint tokens) {
+    if (auto* s = reinterpret_cast<mls::LlmSession*>(ptr)) s->SetMaxNewTokens(tokens);
+}
+JNIEXPORT void JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_updateSystemPromptNative(JNIEnv* env, jobject, jlong ptr, jstring p) {
+    guarded(env, [&] { auto* s = reinterpret_cast<mls::LlmSession*>(ptr); auto t = toStdString(env, p); if (s && !env->ExceptionCheck()) s->setSystemPrompt(t); });
+}
+JNIEXPORT void JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_updateConfigNative(JNIEnv* env, jobject, jlong ptr, jstring c) {
+    guarded(env, [&] { auto* s = reinterpret_cast<mls::LlmSession*>(ptr); auto t = toStdString(env, c); if (s && !env->ExceptionCheck()) s->updateConfig(t); });
+}
+JNIEXPORT void JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_updateEnableAudioOutputNative(JNIEnv*, jobject, jlong ptr, jboolean en) {
+    if (auto* s = reinterpret_cast<mls::LlmSession*>(ptr)) s->enableAudioOutput(en);
+}
+JNIEXPORT jstring JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_getSystemPromptNative(JNIEnv* env, jobject, jlong ptr) {
+    return guarded(env, [&]() -> jstring { auto* s = reinterpret_cast<mls::LlmSession*>(ptr); return s ? newJString(env, s->getSystemPrompt()) : nullptr; });
+}
+JNIEXPORT void JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_clearHistoryNative(JNIEnv* env, jobject, jlong ptr) {
+    guarded(env, [&] { if (auto* s = reinterpret_cast<mls::LlmSession*>(ptr)) s->clearHistory(); });
 }
 
-extern "C"
-JNIEXPORT jstring JNICALL
-Java_com_alibaba_mnnllm_android_llm_LlmSession_dumpConfigNative(JNIEnv *env, jobject thiz,
-                                                                jlong objecPtr) {
-    auto *llm = reinterpret_cast<mls::LlmSession *>(objecPtr);
-    if (llm == nullptr) {
-        return env->NewStringUTF("{}");
-    }
-    return env->NewStringUTF(llm->dumpConfig().c_str());
-}
-
-JNIEXPORT void JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_releaseNative(JNIEnv *env,
-                                                                                    jobject thiz,
-                                                                                    jlong objecPtr) {
-    MNN_DEBUG("LIFECYCLE: About to DESTROY LlmSession at %p", reinterpret_cast<void*>(objecPtr));
-    auto *llm = reinterpret_cast<mls::LlmSession *>(objecPtr);
-    delete llm;
-    MNN_DEBUG("LIFECYCLE: LlmSessionInner DESTROYED at %p", reinterpret_cast<void*>(objecPtr));
-}
-
-extern "C"
-JNIEXPORT void JNICALL
-Java_com_alibaba_mnnllm_android_llm_LlmSession_updateMaxNewTokensNative(JNIEnv *env, jobject thiz,
-                                                                        jlong llm_ptr,
-                                                                        jint max_new_tokens) {
-    auto *llm = reinterpret_cast<mls::LlmSession *>(llm_ptr);
-    if (llm) {
-        llm->SetMaxNewTokens(max_new_tokens);
-    }
-
-}
-extern "C"
-JNIEXPORT void JNICALL
-Java_com_alibaba_mnnllm_android_llm_LlmSession_updateSystemPromptNative(JNIEnv *env, jobject thiz,
-                                                                        jlong llm_ptr,
-                                                                        jstring system_promp_j) {
-    auto *llm = reinterpret_cast<mls::LlmSession *>(llm_ptr);
-    const char *system_prompt_cstr = env->GetStringUTFChars(system_promp_j, nullptr);
-    if (llm) {
-        llm->setSystemPrompt(system_prompt_cstr);
-    }
-    env->ReleaseStringUTFChars(system_promp_j, system_prompt_cstr);
-}
-
-extern "C"
-JNIEXPORT void JNICALL
-Java_com_alibaba_mnnllm_android_llm_LlmSession_updateAssistantPromptNative(JNIEnv *env,
-                                                                           jobject thiz,
-                                                                           jlong llm_ptr,
-                                                                           jstring assistant_prompt_j) {
-    auto *llm = reinterpret_cast<mls::LlmSession *>(llm_ptr);
-    const char *assistant_prompt_cstr = env->GetStringUTFChars(assistant_prompt_j, nullptr);
-    if (llm) {
-        llm->SetAssistantPrompt(assistant_prompt_cstr);
-    }
-    env->ReleaseStringUTFChars(assistant_prompt_j, assistant_prompt_cstr);
-}
-
-extern "C"
-JNIEXPORT void JNICALL
-Java_com_alibaba_mnnllm_android_llm_LlmSession_updateConfigNative(JNIEnv *env,
-                                                                 jobject thiz,
-                                                                 jlong llm_ptr,
-                                                                 jstring config_json_j) {
-    auto *llm = reinterpret_cast<mls::LlmSession *>(llm_ptr);
-    const char *config_json_cstr = env->GetStringUTFChars(config_json_j, nullptr);
-    if (llm) {
-        llm->updateConfig(config_json_cstr);
-    }
-    env->ReleaseStringUTFChars(config_json_j, config_json_cstr);
-}
-
-extern "C"
-JNIEXPORT void JNICALL
-Java_com_alibaba_mnnllm_android_llm_LlmSession_updateEnableAudioOutputNative(JNIEnv *env,jobject thiz, jlong llm_ptr, jboolean enable) {
-    auto *llm = reinterpret_cast<mls::LlmSession *>(llm_ptr);
-    if (llm) {
-        llm->enableAudioOutput((bool)enable);
-    }
-}
-
-
-extern "C"
-JNIEXPORT jstring JNICALL
-Java_com_alibaba_mnnllm_android_llm_LlmSession_getSystemPromptNative(JNIEnv *env, jobject thiz,
-                                                                     jlong llm_ptr) {
-    auto *llm = reinterpret_cast<mls::LlmSession *>(llm_ptr);
-    if (llm) {
-        std::string system_prompt = llm->getSystemPrompt();
-        return env->NewStringUTF(system_prompt.c_str());
-    }
-    return nullptr;
-}
-
-
-extern "C"
-JNIEXPORT void JNICALL
-Java_com_alibaba_mnnllm_android_llm_LlmSession_clearHistoryNative(JNIEnv *env, jobject thiz,
-                                                                  jlong llm_ptr) {
-    auto *llm = reinterpret_cast<mls::LlmSession *>(llm_ptr);
-    if (llm) {
-        llm->clearHistory();
-    }
-}
-
-// JNI glue layer - converts Java objects and delegates to pure C++ implementation
-extern "C"
-JNIEXPORT jobject JNICALL
-Java_com_alibaba_mnnllm_android_llm_LlmSession_runBenchmarkNative(
-        JNIEnv *env,
-        jobject thiz,
-        jlong llmPtr,
-        jint backend,
-        jint threads,
-        jboolean useMmap,
-        jint power,
-        jint precision,
-        jint memory,
-        jint dynamicOption,
-        jint nPrompt,
-        jint nGenerate,
-        jint nRepeat,
-        jboolean kvCache,
-        jobject testInstance,
-        jobject callback
-) {
-    auto *llm_session = reinterpret_cast<mls::LlmSession *>(llmPtr);
-    if (!llm_session) {
-        // Return failure result
-        jclass resultClass = env->FindClass("com/alibaba/mnnllm/android/benchmark/BenchmarkResult");
-        jmethodID resultCtor = env->GetMethodID(resultClass, "<init>", 
-            "(Lcom/alibaba/mnnllm/android/benchmark/TestInstance;ZLjava/lang/String;)V");
-        return env->NewObject(resultClass, resultCtor, testInstance, JNI_FALSE, 
-            env->NewStringUTF("LLM session is not initialized"));
-    }
-
-    // Debug: Print pointer values for analysis
-    MNN_DEBUG("BENCHMARK: Attempting to use LlmSession at %p", llm_session);
-    
-    // CRITICAL: The real issue might be that llm_session object has been destroyed
-    // but the pointer still points to the freed memory. Let's add extensive logging
-    // to track the object lifecycle and try to detect use-after-free conditions.
-    
-    // Try to safely access the object - if this crashes, we know it's use-after-free
-    MNN_DEBUG("BENCHMARK: About to call getLlm() on %p", llm_session);
-    
-    auto *underlying_llm = llm_session->getLlm();
-    MNN_DEBUG("BENCHMARK: getLlm() returned %p", underlying_llm);
-    
-    // Now try to call the actual benchmark - this is where the crash likely occurs
-    MNN_DEBUG("BENCHMARK: About to call runBenchmark() - this may crash");
-    MNN_DEBUG("BENCHMARK: Parameters - nPrompt=%d, nGenerate=%d, nRepeat=%d, kvCache=%s", 
-              (int)nPrompt, (int)nGenerate, (int)nRepeat, kvCache ? "true" : "false");
-
-    // Create global references for callback usage in pure C++ code
-    jobject globalCallback = env->NewGlobalRef(callback);
-    jobject globalTestInstance = env->NewGlobalRef(testInstance);
-    
-    // Get callback method IDs
-    jclass callbackClass = env->GetObjectClass(callback);
-    jmethodID onProgressMethod = env->GetMethodID(callbackClass, "onProgress", 
-        "(Lcom/alibaba/mnnllm/android/benchmark/BenchmarkProgress;)V");
-    jmethodID onErrorMethod = env->GetMethodID(callbackClass, "onBenchmarkError", "(ILjava/lang/String;)V");
-    
-    // Get BenchmarkProgress class and constructor - updated for structured data
-    jclass progressClass = env->FindClass("com/alibaba/mnnllm/android/benchmark/BenchmarkProgress");
-    jmethodID progressCtor = env->GetMethodID(progressClass, "<init>", 
-        "(ILjava/lang/String;IIIIIFFFFF)V");
-    
-    // Get TestInstance field accessor methods for updating results
-    jclass testInstanceClass = env->GetObjectClass(testInstance);
-    jmethodID getPrefillUsMethod = env->GetMethodID(testInstanceClass, "getPrefillUs", "()Ljava/util/List;");
-    if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception: GetMethodID for getPrefillUs failed."); env->ExceptionDescribe(); env->ExceptionClear(); }
-    jmethodID getDecodeUsMethod = env->GetMethodID(testInstanceClass, "getDecodeUs", "()Ljava/util/List;");
-    if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception: GetMethodID for getDecodeUs failed."); env->ExceptionDescribe(); env->ExceptionClear(); }
-    jmethodID getSamplesUsMethod = env->GetMethodID(testInstanceClass, "getSamplesUs", "()Ljava/util/List;");
-    if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception: GetMethodID for getSamplesUs failed."); env->ExceptionDescribe(); env->ExceptionClear(); }
-
-    // Get List.add method for updating results
-    jclass listClass = env->FindClass("java/util/List");
-    if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception: FindClass for java/util/List failed."); env->ExceptionDescribe(); env->ExceptionClear(); }
-    jmethodID addMethod = env->GetMethodID(listClass, "add", "(Ljava/lang/Object;)Z");
-    if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception: GetMethodID for List.add failed."); env->ExceptionDescribe(); env->ExceptionClear(); }
-    
-    // Get the mutable lists from TestInstance
-    jobject prefillUsList = env->CallObjectMethod(testInstance, getPrefillUsMethod);
-    if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception: CallObjectMethod for getPrefillUs failed."); env->ExceptionDescribe(); env->ExceptionClear(); }
-    jobject decodeUsList = env->CallObjectMethod(testInstance, getDecodeUsMethod);
-    if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception: CallObjectMethod for getDecodeUs failed."); env->ExceptionDescribe(); env->ExceptionClear(); }
-    jobject samplesUsList = env->CallObjectMethod(testInstance, getSamplesUsMethod);
-    if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception: CallObjectMethod for getSamplesUs failed."); env->ExceptionDescribe(); env->ExceptionClear(); }
-
-    // Long class for boxing
-    jclass longClass = env->FindClass("java/lang/Long");
-    if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception: FindClass for java/lang/Long failed."); env->ExceptionDescribe(); env->ExceptionClear(); }
-    jmethodID longCtor = env->GetMethodID(longClass, "<init>", "(J)V");
-    if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception: GetMethodID for Long constructor failed."); env->ExceptionDescribe(); env->ExceptionClear(); }
-
-    // Create callback adapter for pure C++ code
-    mls::LlmSession::BenchmarkCallback cppCallback;
-    
-    cppCallback.onProgress = [env, globalCallback, onProgressMethod, progressClass, progressCtor](
-        const mls::LlmSession::BenchmarkProgressInfo& progressInfo) {
-        if (onProgressMethod && progressClass && progressCtor) {
-            jobject progressObj = env->NewObject(progressClass, progressCtor, 
-                (jint)progressInfo.progress, 
-                env->NewStringUTF(progressInfo.statusMessage.c_str()),
-                (jint)progressInfo.progressType,
-                (jint)progressInfo.currentIteration,
-                (jint)progressInfo.totalIterations,
-                (jint)progressInfo.nPrompt,
-                (jint)progressInfo.nGenerate,
-                (jfloat)progressInfo.runTimeSeconds,
-                (jfloat)progressInfo.prefillTimeSeconds,
-                (jfloat)progressInfo.decodeTimeSeconds,
-                (jfloat)progressInfo.prefillSpeed,
-                (jfloat)progressInfo.decodeSpeed);
-            env->CallVoidMethod(globalCallback, onProgressMethod, progressObj);
-            env->DeleteLocalRef(progressObj);
+JNIEXPORT jobject JNICALL Java_com_alibaba_mnnllm_android_llm_LlmSession_runBenchmarkNative(
+        JNIEnv* env, jobject, jlong ptr, jint backend, jint threads, jboolean useMmap, jint power,
+        jint precision, jint memory, jint dynamicOption, jint nPrompt, jint nGenerate, jint nRepeat,
+        jboolean kvCache, jobject testInstance, jobject callback) {
+    return guarded(env, [&]() -> jobject {
+        auto* session = reinterpret_cast<mls::LlmSession*>(ptr);
+        if (!session || !session->isModelReady() || !testInstance || !callback) {
+            return benchmarkResult(env, testInstance, false, "LLM session or benchmark callback is not initialized");
         }
-    };
-    
-    cppCallback.onError = [env, globalCallback, onErrorMethod](const std::string& error) {
-        if (onErrorMethod) {
-            env->CallVoidMethod(globalCallback, onErrorMethod, 0, env->NewStringUTF(error.c_str()));
+        LocalRef<jclass> cbCls(env, env->GetObjectClass(callback));
+        jmethodID onProgress = cbCls.get() && !env->ExceptionCheck() ? env->GetMethodID(cbCls.get(), "onProgress", "(Lcom/alibaba/mnnllm/android/benchmark/BenchmarkProgress;)V") : nullptr;
+        jmethodID onError = onProgress && !env->ExceptionCheck() ? env->GetMethodID(cbCls.get(), "onBenchmarkError", "(ILjava/lang/String;)V") : nullptr;
+        LocalRef<jclass> progCls(env, onError && !env->ExceptionCheck() ? env->FindClass("com/alibaba/mnnllm/android/benchmark/BenchmarkProgress") : nullptr);
+        jmethodID progCtor = progCls.get() && !env->ExceptionCheck() ? env->GetMethodID(progCls.get(), "<init>", "(ILjava/lang/String;IIIIIFFFFF)V") : nullptr;
+        if (!progCtor || env->ExceptionCheck()) return nullptr;
+        mls::LlmSession::BenchmarkCallback cbs;
+        cbs.shouldAbort = [&] { return env->ExceptionCheck(); };
+        cbs.onProgress = [&](const mls::LlmSession::BenchmarkProgressInfo& i) {
+            guarded(env, [&] {
+                LocalRef<jstring> text(env, newJString(env, i.statusMessage));
+                if (!text.get() || env->ExceptionCheck()) return;
+                LocalRef<jobject> p(env, env->NewObject(progCls.get(), progCtor, static_cast<jint>(i.progress), text.get(),
+                    static_cast<jint>(i.progressType), static_cast<jint>(i.currentIteration), static_cast<jint>(i.totalIterations),
+                    static_cast<jint>(i.nPrompt), static_cast<jint>(i.nGenerate), static_cast<jfloat>(i.runTimeSeconds),
+                    static_cast<jfloat>(i.prefillTimeSeconds), static_cast<jfloat>(i.decodeTimeSeconds),
+                    static_cast<jfloat>(i.prefillSpeed), static_cast<jfloat>(i.decodeSpeed)));
+                if (p.get() && !env->ExceptionCheck()) env->CallVoidMethod(callback, onProgress, p.get());
+            });
+        };
+        cbs.onError = [&](const std::string& e) {
+            guarded(env, [&] {
+                LocalRef<jstring> t(env, newJString(env, e));
+                if (t.get() && !env->ExceptionCheck()) env->CallVoidMethod(callback, onError, 0, t.get());
+            });
+        };
+        cbs.onIterationComplete = [&](const std::string& d) {
+            if (env->ExceptionCheck()) return;
+            mls::LlmSession::BenchmarkProgressInfo info; info.progress = -1; info.statusMessage = d; cbs.onProgress(info);
+        };
+        const auto result = session->runBenchmark(backend, threads, useMmap, power, precision, memory, dynamicOption, nPrompt, nGenerate, nRepeat, kvCache, cbs);
+        if (env->ExceptionCheck()) return nullptr;
+        if (result.success) {
+            LocalRef<jclass> instCls(env, env->GetObjectClass(testInstance));
+            LocalRef<jclass> listCls(env, instCls.get() && !env->ExceptionCheck() ? env->FindClass("java/util/List") : nullptr);
+            jmethodID add = listCls.get() && !env->ExceptionCheck() ? env->GetMethodID(listCls.get(), "add", "(Ljava/lang/Object;)Z") : nullptr;
+            LocalRef<jclass> longCls(env, add && !env->ExceptionCheck() ? env->FindClass("java/lang/Long") : nullptr);
+            jmethodID ctor = longCls.get() && !env->ExceptionCheck() ? env->GetMethodID(longCls.get(), "<init>", "(J)V") : nullptr;
+            if (!ctor || env->ExceptionCheck()) return nullptr;
+            auto append = [&](const char* getter, const std::vector<int64_t>& vals) -> bool {
+                jmethodID m = env->GetMethodID(instCls.get(), getter, "()Ljava/util/List;");
+                LocalRef<jobject> list(env, m && !env->ExceptionCheck() ? env->CallObjectMethod(testInstance, m) : nullptr);
+                if (env->ExceptionCheck()) return false;
+                if (!list.get()) { throwException(env, "java/lang/IllegalStateException", "Benchmark timing list is null"); return false; }
+                for (int64_t v : vals) {
+                    LocalRef<jobject> b(env, env->NewObject(longCls.get(), ctor, static_cast<jlong>(v)));
+                    if (!b.get() || env->ExceptionCheck()) return false;
+                    env->CallBooleanMethod(list.get(), add, b.get());
+                    if (env->ExceptionCheck()) return false;
+                }
+                return true;
+            };
+            if (!append("getPrefillUs", result.prefill_times_us) || !append("getDecodeUs", result.decode_times_us) ||
+                !append("getSamplesUs", result.sample_times_us)) return nullptr;
         }
-    };
-    
-    cppCallback.onIterationComplete = [env, globalCallback, onProgressMethod, progressClass, progressCtor](
-        const std::string& detailed_stats) {
-        if (onProgressMethod && progressClass && progressCtor) {
-            // Report detailed stats as progress update with minimal structured data
-            jobject progressObj = env->NewObject(progressClass, progressCtor, 
-                (jint)-1, env->NewStringUTF(detailed_stats.c_str()), // -1 indicates detailed stats
-                (jint)0, (jint)0, (jint)0, (jint)0, (jint)0, // default values for structured fields
-                (jfloat)0.0f, (jfloat)0.0f, (jfloat)0.0f, (jfloat)0.0f, (jfloat)0.0f);
-            env->CallVoidMethod(globalCallback, onProgressMethod, progressObj);
-            env->DeleteLocalRef(progressObj);
-        }
-    };
-
-    // Call pure C++ benchmark implementation
-    auto result = llm_session->runBenchmark(
-        (int)backend, (int)threads, (bool)useMmap, (int)power, (int)precision, 
-        (int)memory, (int)dynamicOption, (int)nPrompt, (int)nGenerate, 
-        (int)nRepeat, (bool)kvCache, cppCallback
-    );
-    
-    // If we reach here, runBenchmark completed without crashing
-    MNN_DEBUG("BENCHMARK: runBenchmark() completed successfully! Result success=%s", 
-              result.success ? "true" : "false");
-    
-    // Add detailed logging before returning to Kotlin
-    MNN_DEBUG("BENCHMARK_JNI: Handing off to Kotlin. Prefill times count: %d, Decode times count: %d",
-              (int)result.prefill_times_us.size(),
-              (int)result.decode_times_us.size());
-
-    // Convert C++ result to Java objects and update TestInstance
-    if (result.success) {
-        if (!prefillUsList || !decodeUsList || !samplesUsList) {
-            MNN_ERROR("JNI Error: One or more list objects are null!");
-        } else {
-            // Update TestInstance lists with timing data
-            for (long prefill_time : result.prefill_times_us) {
-                jobject prefillLong = env->NewObject(longClass, longCtor, prefill_time);
-                if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception after NewObject for prefill."); break; }
-                env->CallBooleanMethod(prefillUsList, addMethod, prefillLong);
-                if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception after add for prefill."); break; }
-                env->DeleteLocalRef(prefillLong);
-            }
-            
-            for (long decode_time : result.decode_times_us) {
-                jobject decodeLong = env->NewObject(longClass, longCtor, decode_time);
-                if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception after NewObject for decode."); break; }
-                env->CallBooleanMethod(decodeUsList, addMethod, decodeLong);
-                if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception after add for decode."); break; }
-                env->DeleteLocalRef(decodeLong);
-            }
-            
-            for (long sample_time : result.sample_times_us) {
-                jobject sampleLong = env->NewObject(longClass, longCtor, sample_time);
-                if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception after NewObject for sample."); break; }
-                env->CallBooleanMethod(samplesUsList, addMethod, sampleLong);
-                if (env->ExceptionCheck()) { MNN_ERROR("JNI Exception after add for sample."); break; }
-                env->DeleteLocalRef(sampleLong);
-            }
-        }
-    }
-    
-    // Cleanup global references
-    env->DeleteGlobalRef(globalCallback);
-    env->DeleteGlobalRef(globalTestInstance);
-    
-    // Create and return BenchmarkResult
-    jclass resultClass = env->FindClass("com/alibaba/mnnllm/android/benchmark/BenchmarkResult");
-    jmethodID resultCtor = env->GetMethodID(resultClass, "<init>", 
-        "(Lcom/alibaba/mnnllm/android/benchmark/TestInstance;ZLjava/lang/String;)V");
-    
-    jstring errorMessage = result.success ? nullptr : env->NewStringUTF(result.error_message.c_str());
-    return env->NewObject(resultClass, resultCtor, testInstance, (jboolean)result.success, errorMessage);
+        return benchmarkResult(env, testInstance, result.success, result.error_message);
+    });
 }
 
-} // extern "C"
+}

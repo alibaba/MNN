@@ -7,6 +7,7 @@ import android.content.Context
 import android.os.Build
 import android.system.Os
 import android.util.Log
+import com.alibaba.mnnllm.android.hexagon.HexagonSocPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -89,9 +90,6 @@ object QnnModule {
      * Load QNN libraries from the stored download path
      */
     suspend fun loadQnnLibs(context: Context): Boolean = withContext(Dispatchers.IO) {
-        if (qnnInit) {
-            return@withContext true
-        }
         val qnnVersion = getQnnLibVersion()
         if (qnnVersion == null) {
             Log.e(TAG, "qnn not supported for socId: ${getSocModel()}")
@@ -106,11 +104,15 @@ object QnnModule {
 
         try {
             Log.i(TAG, "loadQnnLibs nativeLibPath: $nativeLibPath")
-            Os.setenv("ADSP_LIBRARY_PATH", nativeLibPath, true)
-            Os.setenv("LD_LIBRARY_PATH", nativeLibPath, true)
+            Os.setenv("ADSP_LIBRARY_PATH", HexagonSocPolicy.prependSearchPath(Os.getenv("ADSP_LIBRARY_PATH"), nativeLibPath, ';'), true)
+            Os.setenv("LD_LIBRARY_PATH", HexagonSocPolicy.prependSearchPath(Os.getenv("LD_LIBRARY_PATH"), nativeLibPath, ':'), true)
         } catch (e: Throwable) {
             Log.e(TAG, "loadQnnLibs setenv failed", e)
             return@withContext false
+        }
+
+        if (qnnInit) {
+            return@withContext true
         }
 
         // Load QnnHtp library

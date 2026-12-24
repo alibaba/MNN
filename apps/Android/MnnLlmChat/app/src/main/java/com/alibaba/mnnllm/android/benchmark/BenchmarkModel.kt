@@ -54,8 +54,12 @@ class BenchmarkModel {
         MemoryMonitor.start()
         
         try {
-            // Map backend string to MNN backend ID (0=CPU, 3=OpenCL)
-            val backendId = if (backendType.equals("opencl", ignoreCase = true)) 3 else 0
+            // Map backend string to MNN backend ID (0=CPU, 3=OpenCL, 10=Hexagon)
+            val backendId = when {
+                backendType.equals("opencl", ignoreCase = true) -> 3
+                backendType.equals("hexagon", ignoreCase = true) -> 10
+                else -> 0
+            }
             
             // Create runtime and test parameters following llm_bench.cpp defaults
             val runtimeParams = BenchmarkService.defaultRuntimeParams.copy(

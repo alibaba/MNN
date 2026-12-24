@@ -13,6 +13,9 @@ import java.io.File
 /** Subdirs under tmps/<base> used by MmapUtils.getMmapDir() for ModelScope/Modelers; keep in sync with MmapUtils. */
 private val TMPS_SOURCE_SUBDIRS = listOf("modelscope", "modelers")
 
+/** Model ids of on-device models carry this prefix, see [LocalModelsProvider.modelsIn]. */
+private const val LOCAL_MODEL_PREFIX = "local/"
+
 /**
  * Helper class for model deletion with proper cleanup.
  *
@@ -166,9 +169,14 @@ object ModelDeletionHelper {
      *
      * @param context Android context
      * @param modelId The model ID to delete
+     * @param localPath For `local/` models, the folder the weights live in. Ignored otherwise.
      * @return DeletionResult with cleanup status
      */
-    fun deleteModelWithCleanup(context: Context, modelId: String): DeletionResult {
+    fun deleteModelWithCleanup(
+        context: Context,
+        modelId: String,
+        localPath: String? = null
+    ): DeletionResult {
         val errors = mutableListOf<String>()
 
         // 1. Clear mmap cache first (while model still exists for path calculation)
@@ -188,13 +196,12 @@ object ModelDeletionHelper {
             false
         }
 
-        // 3. Delete the model files via ModelDownloadManager
-        val modelDeleted = try {
-            ModelDownloadManager.getInstance(context).deleteModel(modelId)
-            true
-        } catch (e: Exception) {
-            errors.add("Failed to delete model: ${e.message}")
-            false
+        // 3. Delete model files: local/ models live outside ModelDownloadManager's .mnnmodels tree.
+        val modelDeleted = if (modelId.startsWith(LOCAL_MODEL_PREFIX)) {
+            deleteLocalModelFiles(context, localPath ?: modelId.removePrefix(LOCAL_MODEL_PREFIX), errors)
+        } else {
+            try { ModelDownloadManager.getInstance(context).deleteModel(modelId); true }
+            catch (e: Exception) { errors.add("Failed to delete model: ${e.message}"); false }
         }
 
         return DeletionResult(
@@ -203,6 +210,45 @@ object ModelDeletionHelper {
             chatSessionsCleared = chatSessionsCleared,
             errors = errors
         )
+    }
+
+    private fun localRoots(context: Context): List<File> = listOfNotNull(
+        LocalModelsProvider.importedModelsDir(context), LocalModelsProvider.dropInModelsDir(context), File(LocalModelsProvider.ADB_MODELS_DIR)
+    )
+
+    // Guards recursive deletion against escaping local roots or deleting a shared root itself.
+    private fun isDeletableLocalRoot(context: Context, localPath: File): Boolean = runCatching {
+        val target = localPath.canonicalFile
+        localRoots(context).any { root ->
+            val canon = root.canonicalFile
+            target != canon && target.path.startsWith(canon.path + File.separator)
+        }
+    }.getOrDefault(false)
+
+    private fun isModelAtRoot(context: Context, dir: File): Boolean = runCatching {
+        val dropIn = LocalModelsProvider.dropInModelsDir(context) ?: return false
+        dir.canonicalFile == dropIn.canonicalFile && File(dir, "config.json").isFile
+    }.getOrDefault(false)
+
+    fun canDeleteLocalModel(context: Context, localPath: String?): Boolean {
+        if (localPath.isNullOrEmpty()) return false
+        val dir = File(localPath)
+        if (!dir.exists()) return true
+        return if (isModelAtRoot(context, dir)) dir.canWrite()
+        else isDeletableLocalRoot(context, dir) && dir.canWrite() && dir.parentFile?.canWrite() == true
+    }
+
+    private fun deleteLocalModelFiles(context: Context, localPath: String?, errors: MutableList<String>): Boolean {
+        if (localPath.isNullOrEmpty() || !localPath.startsWith(File.separator)) { errors.add("Local model has no path"); return false }
+        val dir = File(localPath)
+        if (!dir.exists()) return true
+        val atRoot = isModelAtRoot(context, dir)
+        if (!atRoot && !isDeletableLocalRoot(context, dir)) { errors.add("Refusing to delete outside the local model directories: $localPath"); return false }
+        return try {
+            val deleted = if (atRoot) dir.listFiles()?.fold(true) { ok, c -> c.deleteRecursively() && ok } ?: true else dir.deleteRecursively()
+            if (!deleted) errors.add("Failed to remove some files under $localPath")
+            deleted
+        } catch (e: Exception) { errors.add("Failed to delete local model: ${e.message}"); false }
     }
 
     /**

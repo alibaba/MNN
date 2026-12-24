@@ -8,7 +8,10 @@ import android.content.Context
 import android.net.Uri
 import android.text.TextUtils
 import android.util.Log
+import com.alibaba.mnnllm.android.chat.chatlist.ChatViewHolders
 import org.json.JSONArray
+
+data class StoredContextSummary(val summary: String, val anchorId: Long)
 
 class ChatDataManager private constructor(context: Context) {
     private val dbHelper = ChatDatabaseHelper(context)
@@ -97,12 +100,14 @@ class ChatDataManager private constructor(context: Context) {
             values.put(ChatDatabaseHelper.COLUMN_DISPLAY_TEXT, chatDataItem.displayText)
             values.put(ChatDatabaseHelper.COLUMN_THINKING_TEXT, chatDataItem.thinkingText)
             values.put(ChatDatabaseHelper.COLUMN_THINKING_FINISHED_TIME, chatDataItem.thinkingFinishedTime)
-            
+            values.put(ChatDatabaseHelper.COLUMN_BENCHMARK_INFO, chatDataItem.benchmarkInfo)
+
             val rowId = db.insert(ChatDatabaseHelper.TABLE_CHAT, null, values)
             if (rowId == -1L) {
                 Log.e(TAG, "addChatData: Failed to insert chat data")
                 return
             }
+            chatDataItem.dbId = rowId
             
             // Update session's lastChatTime
             val currentTime = System.currentTimeMillis()
@@ -147,7 +152,7 @@ class ChatDataManager private constructor(context: Context) {
             ChatDatabaseHelper.TABLE_CHAT,
             null,
             ChatDatabaseHelper.COLUMN_SESSION_ID + "=?",
-            arrayOf(sessionId), null, null, null
+            arrayOf(sessionId), null, null, ChatDatabaseHelper.COLUMN_ID + " ASC"
         )
         while (cursor.moveToNext()) {
             val time = cursor.getString(cursor.getColumnIndex(ChatDatabaseHelper.COLUMN_TIME))
@@ -202,12 +207,50 @@ class ChatDataManager private constructor(context: Context) {
                 cursor.getLong(cursor.getColumnIndex(ChatDatabaseHelper.COLUMN_THINKING_FINISHED_TIME))
             chatDataItem.thinkingText = thinkingText
             chatDataItem.thinkingFinishedTime = thinkingFinishedTime
+            chatDataItem.dbId = cursor.getLong(cursor.getColumnIndex(ChatDatabaseHelper.COLUMN_ID))
+            val benchmarkIndex = cursor.getColumnIndex(ChatDatabaseHelper.COLUMN_BENCHMARK_INFO)
+            if (benchmarkIndex >= 0) {
+                chatDataItem.benchmarkInfo = cursor.getString(benchmarkIndex)
+            }
             chatDataItemList.add(chatDataItem)
         }
         cursor.close()
         db.close()
 
         return chatDataItemList
+    }
+
+    // Keep the shared SQLiteOpenHelper connection open; closing it breaks concurrent readers.
+    fun getContextSummary(sessionId: String): StoredContextSummary? = try {
+        dbHelper.readableDatabase.query(
+            ChatDatabaseHelper.TABLE_SESSION,
+            arrayOf(ChatDatabaseHelper.COLUMN_CONTEXT_SUMMARY, ChatDatabaseHelper.COLUMN_CONTEXT_SUMMARY_ANCHOR),
+            "${ChatDatabaseHelper.COLUMN_SESSION_ID}=?", arrayOf(sessionId), null, null, null
+        ).use { c ->
+            if (!c.moveToFirst() || c.isNull(0)) return null
+            val summary = c.getString(0); val anchor = if (c.isNull(1)) -1L else c.getLong(1)
+            if (summary.isNullOrEmpty() || anchor < 0) null else StoredContextSummary(summary, anchor)
+        }
+    } catch (e: Exception) { Log.e(TAG, "getContextSummary failed for sessionId=$sessionId", e); null }
+
+    fun setContextSummary(sessionId: String, summary: String?, anchorId: Long) {
+        try {
+            val values = ContentValues().apply {
+                put(ChatDatabaseHelper.COLUMN_CONTEXT_SUMMARY, summary)
+                put(ChatDatabaseHelper.COLUMN_CONTEXT_SUMMARY_ANCHOR, if (summary == null) -1L else anchorId)
+            }
+            dbHelper.writableDatabase.update(ChatDatabaseHelper.TABLE_SESSION, values, "${ChatDatabaseHelper.COLUMN_SESSION_ID}=?", arrayOf(sessionId))
+        } catch (e: Exception) { Log.e(TAG, "setContextSummary failed for sessionId=$sessionId", e) }
+    }
+
+    fun getUserMessageIds(sessionId: String): List<Long> = buildList {
+        try {
+            dbHelper.readableDatabase.query(
+                ChatDatabaseHelper.TABLE_CHAT, arrayOf(ChatDatabaseHelper.COLUMN_ID),
+                "${ChatDatabaseHelper.COLUMN_SESSION_ID}=? AND ${ChatDatabaseHelper.COLUMN_TYPE}=?",
+                arrayOf(sessionId, ChatViewHolders.USER.toString()), null, null, "${ChatDatabaseHelper.COLUMN_ID} ASC"
+            ).use { c -> while (c.moveToNext()) add(c.getLong(0)) }
+        } catch (e: Exception) { Log.e(TAG, "getUserMessageIds failed for sessionId=$sessionId", e) }
     }
 
     fun updateSessionName(sessionId: String, newName: String?) {
@@ -289,6 +332,11 @@ class ChatDataManager private constructor(context: Context) {
             db.close()
             return list
         }
+
+    fun deleteChatData(rowId: Long) {
+        try { dbHelper.writableDatabase.delete(ChatDatabaseHelper.TABLE_CHAT, "${ChatDatabaseHelper.COLUMN_ID}=?", arrayOf(rowId.toString())) }
+        catch (e: Exception) { Log.e(TAG, "deleteChatData failed for rowId=$rowId", e) }
+    }
 
     fun deleteAllChatData(sessionId: String) {
         val db = dbHelper.writableDatabase

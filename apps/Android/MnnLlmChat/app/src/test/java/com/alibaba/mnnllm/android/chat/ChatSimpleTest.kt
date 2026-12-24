@@ -30,6 +30,69 @@ class ChatSimpleTest {
     }
 
     @Test
+    fun `test assistant answer streaming legacy history and normalization`() {
+        val body = "完整回答\n保留正文。"; val input = "<answer>$body</answer>"
+        for (split in 0..input.length) {
+            val p = GenerateResultProcessor().apply { generateBegin() }
+            val item = ChatDataItem(ChatViewHolders.ASSISTANT).apply { loading = true }
+            var prev = 0
+            for (end in listOf(split, input.length)) {
+                p.process(input.substring(prev, end))
+                item.thinkingText = p.getThinkingContent(); item.displayText = p.getNormalOutput(); item.text = p.getRawResult()
+                assertEquals("split=$split end=$end", body.take((end - "<answer>".length).coerceIn(0, body.length)), item.displayText)
+                assertEquals(input.substring(0, end), item.text); prev = end
+            }
+            p.process(null); item.displayText = p.getNormalOutput(); item.loading = false
+            assertEquals(body, item.displayText); assertEquals(input, item.text)
+            val h = ChatDataItem(item.time, item.type, item.text).apply { displayText = item.displayText }
+            assertEquals(body, h.displayText); assertEquals(input, h.text)
+        }
+        val nested = "\n正文 <answer>字面标签</answer> 保留\n`<answer>代码</answer>`\n"
+        val raw = " \t<answer>$nested</answer>\r\n"; val exp = " \t$nested\r\n"
+        val legacy = ChatDataItem("2024-01-01 10:00:00", ChatViewHolders.ASSISTANT, raw)
+        assertEquals(exp, legacy.displayText); assertEquals(raw, legacy.text)
+        legacy.displayText = raw; assertEquals(exp, legacy.displayText)
+        val inner = "<answer>字面内层标签</answer>"
+        for (prefix in listOf("", "<think>已有思考内容</think>")) for (normal in listOf("<answer>$inner</answer>", " \t<answer>$inner</answer>\r\n")) {
+            val r = prefix + normal; val e = if (normal.startsWith(" \t")) " \t$inner\r\n" else inner
+            val it = ChatDataItem("2024-01-01 10:00:00", ChatViewHolders.ASSISTANT, r).apply { displayText = normal }
+            val restored = ChatDataItem(it.time, it.type, it.text).apply { displayText = it.displayText }
+            repeat(3) { assertEquals(e, restored.displayText); assertEquals(r, restored.text) }
+        }
+    }
+
+    @Test
+    fun `test partial answer literals user header and qwen thinking preservation`() {
+        for (raw in listOf("<", "<a", "<ans", "<answer", "<answer>正文</ans")) {
+            val item = ChatDataItem(ChatViewHolders.ASSISTANT).apply { loading = true; text = raw; displayText = raw }
+            assertEquals(if (raw.startsWith("<answer>")) "正文" else "", item.displayText)
+            item.loading = false
+            assertEquals(if (raw.startsWith("<answer>")) "正文</ans" else raw, item.displayText); assertEquals(raw, item.text)
+        }
+        val literal = "<answer>用户字面示例</answer>"
+        for (type in listOf(ChatViewHolders.USER, ChatViewHolders.HEADER)) {
+            val item = ChatDataItem("2024-01-01 10:00:00", type, literal)
+            for (l in listOf(true, false)) {
+                item.loading = l; assertEquals(literal, item.displayText)
+                item.displayText = "<ans"; assertEquals("<ans", item.displayText); item.displayText = literal; assertEquals(literal, item.text)
+            }
+        }
+        for (code in listOf("`<answer>字面示例</answer>`", "```xml\n<answer>字面示例</answer>\n```", "~~~xml\n<answer>字面示例</answer>\n~~~", "正文 <answer>字面示例</answer>")) {
+            val item = ChatDataItem("2024-01-01 10:00:00", ChatViewHolders.ASSISTANT, code)
+            for (l in listOf(true, false)) { item.loading = l; assertEquals(code, item.displayText); assertEquals(code, item.text) }
+        }
+        val qwen = "<think>Qwen3思考</think>正常回答 `标签 <answer>示例</answer>`"
+        val full = GenerateResultProcessor().apply { generateBegin(); process(qwen); process(null) }
+        val fullItem = ChatDataItem(ChatViewHolders.ASSISTANT).apply { thinkingText = full.getThinkingContent(); displayText = full.getNormalOutput(); text = full.getRawResult() }
+        assertEquals("Qwen3思考\n", fullItem.thinkingText); assertEquals("正常回答 `标签 <answer>示例</answer>`", fullItem.displayText); assertEquals(qwen, fullItem.text)
+        for (split in 0..qwen.length) {
+            val p = GenerateResultProcessor().apply { generateBegin(); process(qwen.substring(0, split)); process(qwen.substring(split)); process(null) }
+            val item = ChatDataItem(ChatViewHolders.ASSISTANT).apply { thinkingText = p.getThinkingContent(); displayText = p.getNormalOutput(); text = p.getRawResult() }
+            assertEquals(p.getThinkingContent(), item.thinkingText); assertEquals(p.getNormalOutput(), item.displayText); assertEquals(qwen, item.text)
+        }
+    }
+
+    @Test
     fun `test ChatDataItem with type only`() {
         // Given
         val type = ChatViewHolders.ASSISTANT

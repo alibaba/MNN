@@ -281,12 +281,48 @@ static bool validateVisionAttention(const HexagonRuntime* runtime, bool kvCache,
     return true;
 }
 
+static bool attentionOpOutputC4(const Op* op) {
+    if (op != nullptr && op->main_type() == OpParameter_AttentionParam) {
+        auto param = op->main_as_AttentionParam();
+        if (param != nullptr) {
+            return param->output_c4();
+        }
+    }
+    return false;
+}
+
 Execution* HexagonAttention::create(Backend* backend, const Op* op, const std::vector<Tensor*>& inputs,
                                     const std::vector<Tensor*>& outputs) {
+    const bool kvCache = attentionOpKvCache(op);
+    const bool outputC4 = attentionOpOutputC4(op);
+    const bool hasMeta = backend != nullptr && backend->getMetaPtr() != nullptr;
+    const bool streamingState = inputs.size() == 7 && outputs.size() == 3;
+    if (streamingState) {
+        return hasMeta ? nullptr : new HexagonAttention(backend, op);
+    }
     if (isVisionAttentionShape(inputs, outputs)) {
         auto runtime = static_cast<const HexagonRuntime*>(static_cast<HexagonBackend*>(backend)->getRuntime());
-        if (!validateVisionAttention(runtime, attentionOpKvCache(op), backend->getMetaPtr() != nullptr,
-                                     inputs, outputs)) {
+        if (!validateVisionAttention(runtime, kvCache, hasMeta, inputs, outputs)) {
+            return nullptr;
+        }
+        return new HexagonAttention(backend, op);
+    }
+    // Non-C4 kv-cache LLM Attention (legacy models) is not implemented on Hexagon; return nullptr so
+    // StaticModule/Pipeline falls back to CPU instead of failing onForward() with NOT_SUPPORT.
+    if (!outputC4 && kvCache && hasMeta) {
+        return nullptr;
+    }
+    if (!inputs.empty()) {
+        if (inputs.size() < 3 || inputs.size() > 4 || outputs.empty()) {
+            return nullptr;
+        }
+        auto Q = inputs[0];
+        auto K = inputs[1];
+        auto V = inputs[2];
+        if (Q == nullptr || K == nullptr || V == nullptr || outputs[0] == nullptr ||
+            TensorUtils::getDescribe(Q)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 ||
+            TensorUtils::getDescribe(K)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 ||
+            TensorUtils::getDescribe(V)->dimensionFormat != MNN_DATA_FORMAT_NC4HW4) {
             return nullptr;
         }
     }
@@ -295,6 +331,7 @@ Execution* HexagonAttention::create(Backend* backend, const Op* op, const std::v
 
 HexagonAttention::HexagonAttention(Backend *backend, const Op *op) : HexagonExecution(backend) {
     mKvCache = attentionOpKvCache(op);
+    mOutputC4 = attentionOpOutputC4(op);
     MNN::KVCacheManager::KVCacheConfig kvconfig;
     mKVCacheManager.reset(new HexagonKVCacheManager(backend, kvconfig));
     mMeta = (KVMeta*)(backend->getMetaPtr());
@@ -311,8 +348,9 @@ float HexagonAttention::attentionScale(int headDim) const {
 }
 
 bool HexagonAttention::onClone(Backend* bn, const Op* op, Execution** dst) {
-    // Opt stateless vision Attention out of StaticModule pre-caching so Pipeline re-creates with real shapes.
-    if (!mKvCache) {
+    // Only C4 kv-cache LLM Attention is pre-cached in StaticModule; non-C4 / stateless Attention
+    // opts out so Pipeline re-creates with real shapes and can fall back to CPU when unsupported.
+    if (!mKvCache || !mOutputC4) {
         return false;
     }
     if (nullptr == dst) {

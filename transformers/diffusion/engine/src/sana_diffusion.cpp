@@ -29,6 +29,7 @@
 #undef max
 #else
 #include <sys/time.h>
+#include <unistd.h>
 #endif
 
 using namespace CV;
@@ -37,6 +38,58 @@ namespace MNN
 {
     namespace DIFFUSION
     {
+        namespace {
+        bool waitForTensor(const VARP& value) {
+            auto* tensor = value.get() ? const_cast<Tensor*>(value->getTensor()) : nullptr;
+            return tensor && tensor->wait(Tensor::MAP_TENSOR_READ, true) == 0;
+        }
+
+        const char* sanaModuleFile(int idx) {
+            switch (idx) {
+                case 0: return "/connector.mnn";
+                case 1: return "/projector.mnn";
+                case 2: return "/transformer.mnn";
+                case 3: return "/vae_decoder.mnn";
+                default: return nullptr;
+            }
+        }
+
+        bool isReadableFile(const std::string& path) {
+#if defined(_MSC_VER)
+            std::ifstream ifs(path);
+            return ifs.good();
+#else
+            return access(path.c_str(), R_OK) == 0;
+#endif
+        }
+
+        std::shared_ptr<Module> loadSanaModule(int idx, const std::string& modelDir,
+                                               const std::shared_ptr<Executor::RuntimeManager>& runtime) {
+            const char* file = sanaModuleFile(idx);
+            if (!file || !runtime) {
+                return nullptr;
+            }
+            const std::string path = modelDir + file;
+            Module::Config module_config;
+            module_config.shapeMutable = false;
+            std::shared_ptr<Module> mod;
+            if (idx == 0) {
+                mod.reset(Module::load({"llm_out"}, {"connector_out"}, path.c_str(), runtime, &module_config));
+            } else if (idx == 1) {
+                mod.reset(Module::load({"connector_out"}, {"prompt_embeds"}, path.c_str(), runtime, &module_config));
+            } else if (idx == 2) {
+                mod.reset(Module::load(
+                    {"sample", "encoder_hidden_states", "timestep", "encoder_attention_mask", "ref_latents"},
+                    {"noise_pred"}, path.c_str(), runtime, &module_config));
+            } else if (idx == 3) {
+                mod.reset(Module::load({"latent_sample"}, {"sample"}, path.c_str(), runtime, &module_config));
+            }
+            if (!mod) {
+                MNN_ERROR("Sana: failed to load %s\n", path.c_str());
+            }
+            return mod;
+        }
+        }
 
         SanaDiffusion::SanaDiffusion(std::string modelPath, DiffusionModelType modelType, MNNForwardType backendType, int memoryMode)
             : Diffusion(modelPath, modelType, backendType, memoryMode)
@@ -46,6 +99,8 @@ namespace MNN
         bool SanaDiffusion::load()
         {
             AUTOTIME;
+            mModules.clear();
+            runtime_manager_.reset();
 
             // 配置后端
             ScheduleConfig config;
@@ -74,12 +129,20 @@ namespace MNN
             config.backendConfig = &backendConfig;
 
             auto exe = ExecutorScope::Current();
+            if (!exe) {
+                MNN_ERROR("Sana: executor is unavailable\n");
+                return false;
+            }
             exe->lazyEval = false;
             exe->setGlobalExecutorConfig(config.type, backendConfig, config.numThread);
 
             Module::Config module_config;
             module_config.shapeMutable = false;
             runtime_manager_.reset(Executor::RuntimeManager::createRuntimeManager(config));
+            if (!runtime_manager_) {
+                MNN_ERROR("Sana: runtime manager creation failed\n");
+                return false;
+            }
 
             // 内存优化配置
             if (mMemoryMode == 0)
@@ -93,56 +156,35 @@ namespace MNN
 
             if (config.type == MNN_FORWARD_OPENCL)
             {
-                const char *cacheFileName = ".tempcache";
-                runtime_manager_->setCache(cacheFileName);
+#if !defined(_MSC_VER)
+                if (access(mModelPath.c_str(), W_OK) == 0) {
+                    const std::string cacheFile = mModelPath + "/.tempcache";
+                    runtime_manager_->setCache(cacheFile.c_str());
+                }
+#else
+                const std::string cacheFile = mModelPath + "/.tempcache";
+                runtime_manager_->setCache(cacheFile.c_str());
+#endif
             }
 
-            // 加载模型组件
             // Sana架构：LLM特征 -> Connector -> Projector -> DiT Transformer -> VAE Decoder
-            mModules.resize(5);
-            {
-                // 模块0: Connector - 桥接LLM特征空间
-                {
-                    std::string model_path = mModelPath + "/connector.mnn";
-                    mModules[0].reset(Module::load({"llm_out"}, {"connector_out"}, model_path.c_str(), runtime_manager_, &module_config));
-                }
-
-                // 模块1: Projector - 投影到Diffusion特征空间
-                {
-                    std::string model_path = mModelPath + "/projector.mnn";
-                    mModules[1].reset(Module::load({"connector_out"}, {"prompt_embeds"}, model_path.c_str(), runtime_manager_, &module_config));
-                }
-
-                // 模块2: DiT Transformer - 核心去噪模型
-                // 输入：sample(噪声latent), prompt_embeds(文本特征), timestep(时间步),
-                //       encoder_attention_mask(注意力掩码), ref_latents(参考图像latent)
-                {
-                    std::string model_path = mModelPath + "/transformer.mnn";
-                    MNN_PRINT("Loading transformer from %s\n", model_path.c_str());
-                    mModules[2].reset(Module::load(
-                        {"sample", "encoder_hidden_states", "timestep", "encoder_attention_mask", "ref_latents"},
-                        {"noise_pred"},
-                        model_path.c_str(), runtime_manager_, &module_config));
-
-                    if (mModules[2] == nullptr)
-                    {
-                        MNN_ERROR("Failed to load transformer model\n");
+            // In low-memory mode (mMemoryMode != 1), only verify files here and stage each module in run().
+            std::vector<std::shared_ptr<Module>> modules(5);
+            for (int idx = 0; idx < 4; ++idx) {
+                const std::string path = mModelPath + sanaModuleFile(idx);
+                if (mMemoryMode == 1) {
+                    modules[idx] = loadSanaModule(idx, mModelPath, runtime_manager_);
+                    if (!modules[idx]) {
+                        return false;
                     }
-                    else
-                    {
-                        MNN_PRINT("Transformer loaded successfully\n");
-                    }
-                }
-
-                // 模块3: VAE Decoder - 将latent解码为图像
-                {
-                    std::string model_path = mModelPath + "/vae_decoder.mnn";
-                    mModules[3].reset(Module::load({"latent_sample"}, {"sample"}, model_path.c_str(), runtime_manager_, &module_config));
+                } else if (!isReadableFile(path)) {
+                    MNN_ERROR("Sana: missing or unreadable module %s\n", path.c_str());
+                    return false;
                 }
             }
 
             // 模块4: VAE Encoder - 延迟加载（仅img2img模式需要）
-            mModules[4] = nullptr;
+            mModules = std::move(modules);
 
             return true;
         }
@@ -151,11 +193,25 @@ namespace MNN
         VARP SanaDiffusion::vae_decoder(VARP latent)
         {
             AUTOTIME;
+            if (!latent.get() || mModules.size() < 4) {
+                MNN_ERROR("Sana: VAE decoder or latent is unavailable\n");
+                return nullptr;
+            }
+            if (!mModules[3]) {
+                mModules[3] = loadSanaModule(3, mModelPath, runtime_manager_);
+                if (!mModules[3]) {
+                    return nullptr;
+                }
+            }
 
             // 反归一化latent (scaling_factor = 0.41407)
             latent = latent / _Const(0.41407f);
 
             auto outputs = mModules[3]->onForward({latent});
+            if (outputs.empty() || !outputs[0].get()) {
+                MNN_ERROR("Sana: VAE decoder forward failed\n");
+                return nullptr;
+            }
             auto output = _Convert(outputs[0], NCHW);
 
             // 后处理：归一化到[0,1]并转换为uint8图像
@@ -172,6 +228,16 @@ namespace MNN
         VARP SanaDiffusion::vae_encoder(VARP image)
         {
             AUTOTIME;
+            if (!image.get() || mModules.size() < 5 || !runtime_manager_) {
+                MNN_ERROR("Sana: VAE encoder input or runtime is unavailable\n");
+                return nullptr;
+            }
+            const auto* image_info = image->getInfo();
+            if (!image_info || image_info->size != 1 * 3 * 512 * 512 ||
+                image_info->type != halide_type_of<float>()) {
+                MNN_ERROR("Sana: invalid VAE encoder input\n");
+                return nullptr;
+            }
 
             // 延迟加载VAE Encoder（仅img2img模式需要）
             if (mModules[4] == nullptr)
@@ -205,6 +271,7 @@ namespace MNN
             }
 
             auto input_var = _Input({1, 3, 512, 512}, NCHW, halide_type_of<float>());
+            if (!input_var.get()) return nullptr;
             auto image_ptr = image->readMap<void>();
             auto input_ptr = input_var->writeMap<void>();
 
@@ -235,8 +302,11 @@ namespace MNN
         VARP SanaDiffusion::load_and_process_image(const std::string &imagePath, int &orig_width, int &orig_height, int &pad_left, int &pad_top)
         {
             VARP image = imread(imagePath);
-
-            auto info = image->getInfo();
+            auto info = image.get() ? image->getInfo() : nullptr;
+            if (!info || info->dim.size() != 3 || info->dim[0] <= 0 || info->dim[1] <= 0 || info->dim[2] != 3) {
+                MNN_ERROR("Sana: invalid input image %s\n", imagePath.c_str());
+                return nullptr;
+            }
             orig_height = info->dim[0];
             orig_width = info->dim[1];
 
@@ -286,7 +356,8 @@ namespace MNN
         }
 
     bool SanaDiffusion::run(const std::string prompt, const std::string imagePath, int iterNum, int randomSeed, std::function<void(int)> progressCallback) {
-        return true;
+        MNN_ERROR("Sana requires LLM input embeddings\n");
+        return false;
     }
         // 核心推理流程
         // 输入：LLM特征(来自Qwen3-0.6B) -> Connector -> Projector -> DiT去噪 -> VAE解码 -> 输出图像
@@ -303,6 +374,16 @@ namespace MNN
                                 std::function<void(int)> progressCallback)
         {
             AUTOTIME;
+            if (!runtime_manager_ || mModules.size() < 5) {
+                MNN_ERROR("Sana: diffusion runtime is not initialized\n");
+                return false;
+            }
+            const auto* input_info = input_embeds.get() ? input_embeds->getInfo() : nullptr;
+            if (!input_info || input_info->size <= 0 || outputImagePath.empty() || iterNum < 2 ||
+                !std::isfinite(cfg_scale) || (mode != "text2img" && mode != "img2img" && mode != "image_edit")) {
+                MNN_ERROR("Sana: invalid generation input (at least two steps required)\n");
+                return false;
+            }
 
             // 验证分辨率（必须是32的倍数，因为VAE scale factor是32）
             if (width % 32 != 0 || height % 32 != 0)
@@ -353,7 +434,7 @@ namespace MNN
 
                 if (mMemoryMode != 1)
                 {
-                    ((MNN::Tensor *)(ref_latents->getTensor()))->wait(Tensor::MAP_TENSOR_READ, true);
+                    if (!waitForTensor(ref_latents)) return false;
                     // 只有当mModules[4]不为空时才reset
                     if (mModules[4] != nullptr)
                     {
@@ -371,39 +452,60 @@ namespace MNN
             auto llm_out = input_embeds;
 
             // Connector: 初步转换LLM特征
+            if (!mModules[0]) {
+                mModules[0] = loadSanaModule(0, mModelPath, runtime_manager_);
+                if (!mModules[0]) {
+                    return false;
+                }
+            }
             MNN_PRINT("Running Connector...\n");
             auto connector_res = mModules[0]->onForward({llm_out});
+            if (connector_res.empty() || !connector_res[0].get()) {
+                MNN_ERROR("Sana: connector forward failed\n");
+                return false;
+            }
             auto connector_out = connector_res[0];
 
             if (mMemoryMode != 1)
             {
-                ((MNN::Tensor *)(connector_out->getTensor()))->wait(Tensor::MAP_TENSOR_READ, true);
+                if (!waitForTensor(connector_out)) {
+                    return false;
+                }
                 mModules[0].reset();
             }
 
             // Projector: 投影到Diffusion特征空间
+            if (!mModules[1]) {
+                mModules[1] = loadSanaModule(1, mModelPath, runtime_manager_);
+                if (!mModules[1]) {
+                    return false;
+                }
+            }
             MNN_PRINT("Running Projector...\n");
             auto projector_res = mModules[1]->onForward({connector_out});
+            if (projector_res.empty() || !projector_res[0].get()) {
+                MNN_ERROR("Sana: projector forward failed\n");
+                return false;
+            }
             auto prompt_embeds = projector_res[0];
 
             if (mMemoryMode != 1)
             {
-                ((MNN::Tensor *)(prompt_embeds->getTensor()))->wait(Tensor::MAP_TENSOR_READ, true);
+                if (!waitForTensor(prompt_embeds)) {
+                    return false;
+                }
                 mModules[1].reset();
             }
 
             // ========== 步骤3: 处理CFG（Classifier-Free Guidance） ==========
             auto prompt_info = prompt_embeds->getInfo();
-            int batch_size = 1;
-            if (prompt_info && prompt_info->dim.size() > 0)
-            {
-                batch_size = prompt_info->dim[0];
+            if (!prompt_info || prompt_info->dim.size() < 2 ||
+                (prompt_info->dim[0] != 1 && prompt_info->dim[0] != 2) || prompt_info->dim[1] <= 0) {
+                MNN_ERROR("Sana: invalid projector output shape\n");
+                return false;
             }
-            int seq_len = 256;
-            if (prompt_info && prompt_info->dim.size() > 1)
-            {
-                seq_len = prompt_info->dim[1];
-            }
+            int batch_size = prompt_info->dim[0];
+            int seq_len = prompt_info->dim[1];
 
             // 处理CFG：根据use_cfg和batch_size调整prompt_embeds
             if (use_cfg)
@@ -529,6 +631,12 @@ namespace MNN
 
             // ========== 步骤6: DiT去噪循环 ==========
             // 通过蒸馏，可以用较少步数（如20步）达到高质量效果
+            if (!mModules[2]) {
+                mModules[2] = loadSanaModule(2, mModelPath, runtime_manager_);
+                if (!mModules[2]) {
+                    return false;
+                }
+            }
             MNN_PRINT("Starting Denoising Loop (%d steps)...\n", num_inference_steps);
             VARP sample = latents;
 
@@ -613,7 +721,9 @@ namespace MNN
 
             if (mMemoryMode != 1)
             {
-                ((MNN::Tensor *)(sample->getTensor()))->wait(Tensor::MAP_TENSOR_READ, true);
+                if (!waitForTensor(sample)) {
+                    return false;
+                }
                 mModules[2].reset();
             }
 
@@ -632,6 +742,13 @@ namespace MNN
             // ========== 步骤7: VAE解码 ==========
             MNN_PRINT("Running VAE Decoder...\n");
             VARP image = vae_decoder(final_latents);
+            if (!image.get()) {
+                MNN_ERROR("Sana: VAE decoder returned null\n");
+                if (mMemoryMode != 1) {
+                    mModules[3].reset();
+                }
+                return false;
+            }
             image.fix(VARP::CONSTANT);
 
             // ========== 步骤8: 保存结果 ==========
@@ -640,13 +757,17 @@ namespace MNN
             {
                 MNN_PRINT("SUCCESS! Generated image saved to %s\n", outputImagePath.c_str());
             }
+            else
+            {
+                MNN_ERROR("Sana: failed to write output image %s\n", outputImagePath.c_str());
+            }
 
             if (mMemoryMode != 1)
             {
                 mModules[3].reset();
             }
 
-            return true;
+            return success;
         }
 
     } // namespace DIFFUSION

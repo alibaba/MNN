@@ -28,6 +28,54 @@ class GenerateResultProcessor {
             }
             return text
         }
+
+        fun answerDisplayText(text: String?, streaming: Boolean = false): String {
+            if (text.isNullOrEmpty()) return ""
+            val open = "<answer>"; val close = "</answer>"
+            val start = text.indexOfFirst { !it.isWhitespace() }
+            if (start == -1) return text
+            if (!text.startsWith(open, start)) {
+                val rem = text.length - start
+                return if (streaming && rem < open.length && open.regionMatches(0, text, start, rem)) text.substring(0, start) else text
+            }
+            val bodyStart = start + open.length
+            val end = text.indexOfLast { !it.isWhitespace() } + 1
+            var bodyEnd = end
+            for (len in if (streaming) close.length downTo 1 else close.length..close.length) {
+                val cand = end - len
+                if (cand >= bodyStart && text.regionMatches(cand, close, 0, len) && !isAnswerCode(text, bodyStart, cand)) {
+                    bodyEnd = cand; break
+                }
+            }
+            return text.substring(0, start) + text.substring(bodyStart, bodyEnd) + text.substring(end)
+        }
+
+        private fun isAnswerCode(text: String, start: Int, end: Int): Boolean {
+            var i = start; var lineStart = start; var fenceChar = '\u0000'; var fenceLen = 0; var inlineLen = 0
+            while (i < end) {
+                val c = text[i]
+                if (c == '\n' || c == '\r') { lineStart = ++i; continue }
+                if (c != '`' && c != '~') { i++; continue }
+                var runEnd = i + 1; while (runEnd < end && text[runEnd] == c) runEnd++
+                val len = runEnd - i
+                val atStart = i - lineStart <= 3 && (lineStart until i).all { text[it] == ' ' }
+                if (atStart && inlineLen == 0 && len >= 3) {
+                    if (fenceLen == 0) { fenceChar = c; fenceLen = len }
+                    else if (c == fenceChar && len >= fenceLen) {
+                        val lineEnd = text.indexOfAny(charArrayOf('\r', '\n'), runEnd).let { if (it == -1) end else minOf(it, end) }
+                        if ((runEnd until lineEnd).all { text[it].isWhitespace() }) fenceLen = 0
+                    }
+                } else if (fenceLen == 0 && c == '`') {
+                    if (inlineLen == len) inlineLen = 0
+                    else if (inlineLen == 0) {
+                        var esc = i; while (esc > start && text[esc - 1] == '\\') esc--
+                        if ((i - esc) % 2 == 0) inlineLen = len
+                    }
+                }
+                i = runEnd
+            }
+            return fenceLen != 0 || inlineLen != 0
+        }
     }
 
     // Enum to represent the detected stream format
