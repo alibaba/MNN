@@ -352,7 +352,7 @@ export class ApiServer {
       return;
     }
     if (request.method === 'GET' && request.path === '/v1/queue/status') {
-      // OpenAI-compatible queue status, matching the Android client's response shape.
+      // Chat-completions style queue status, matching the Android client's response shape.
       const stats = GenerationCoordinator.getInstance().getQueueStats();
       const message = stats.isProcessing ? tr('正在处理请求中') :
         (stats.pendingRequests > 0 ? `${tr('队列中有 ')}${stats.pendingRequests}${tr(' 个待处理请求')}` : tr('队列空闲'));

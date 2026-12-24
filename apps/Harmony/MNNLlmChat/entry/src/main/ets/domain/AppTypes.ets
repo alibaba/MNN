@@ -117,14 +117,15 @@ export enum RuntimeSamplerType {
   TOP_P = 'topP'
 }
 
-// Defaults mirror the Android MnnLlmChat ModelConfig.defaultConfig so the two clients behave the same.
+// Defaults mirror the Android MnnLlmChat ModelConfig.defaultConfig, except promptCache which is
+// on here: with it off every turn re-prefills the whole history instead of only the new delta.
 export class ModelRuntimeSettings {
   backendType: RuntimeBackendType = RuntimeBackendType.CPU;
   threadNum: number = 4;
   precision: RuntimePrecision = RuntimePrecision.LOW;
   memory: RuntimeMemory = RuntimeMemory.LOW;
   useMmap: boolean = false;
-  promptCache: boolean = false;
+  promptCache: boolean = true;
   maxTokens: number = 2048;
   systemPrompt: string = 'You are a helpful assistant.';
   thinking: boolean = true;
@@ -149,7 +150,6 @@ export class ModelRuntimeSettings {
 }
 
 export class MarketSources {
-  HuggingFace?: string;
   ModelScope?: string;
   Modelers?: string;
 }
