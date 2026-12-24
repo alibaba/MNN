@@ -64,3 +64,21 @@ class JinjaTupleTest : public MNNTestCase {
 };
 
 MNNTestSuiteRegister(JinjaTupleTest, "llm/jinja_tuple");
+
+class JinjaFormatTest : public MNNTestCase {
+    bool run(int precision) override {
+        auto context = jinja::json::parse(
+            "{\"call\":{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"days\":3}}}");
+        auto render = [&](const char* source) { return jinja::Template(source).render(context); };
+        MNNTEST_ASSERT(render("{{ '%s' | format('Paris') }}") == "Paris");
+        MNNTEST_ASSERT(render("{{ '%s=%d' | format('days', 3) }}|{{ '100%%' | format() }}") == "days=3|100%");
+        MNNTEST_ASSERT(render("{{ '%s and %s' | format(true, none) }}") == "True and None");
+        // Llama-4 renders tool call arguments this way.
+        MNNTEST_ASSERT(render("{%- for param in call.arguments -%}"
+                              "{{ param + '=\"' }}{{ '%s' | format(call.arguments[param]) }}{{ '\" ' }}"
+                              "{%- endfor -%}") == "city=\"Paris\" days=\"3\" ");
+        return true;
+    }
+};
+
+MNNTestSuiteRegister(JinjaFormatTest, "llm/jinja_format");
