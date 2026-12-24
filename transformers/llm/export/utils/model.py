@@ -523,6 +523,13 @@ class LlmModel(PreTrainedModel):
             from utils.mtp import Mtp
             model.mtp = Mtp.get_mtp(model_type)(model.mtp, model)
 
+        if getattr(args, 'qwen35_mtp', False):
+            if model_type not in ('qwen3_5', 'qwen3_5_text') or (
+                    getattr(args, 'eagle_path', None) or getattr(args, 'dflash_path', None)):
+                raise ValueError('--qwen35_mtp requires a dense Qwen3.5 model without another draft')
+            from utils.mtp import Qwen35Mtp
+            model.mtp = Qwen35Mtp(pretrained_model_name_or_path, model)
+
         return model
 
     def embedding(self, input_ids):
@@ -707,8 +714,8 @@ class LlmModel(PreTrainedModel):
             if self.config.model_type == 'mimo':
                 final_layernorm = hidden_states # mimo
             hidden_states = self.final_layernorm(hidden_states)
-            if self.config.model_type == 'poi_qwen2_mtp':
-                final_layernorm = hidden_states # poi
+            if self.config.model_type in ('poi_qwen2_mtp', 'qwen3_5', 'qwen3_5_text'):
+                final_layernorm = hidden_states
             hidden_states = hidden_states[:, logits_index_long:, :]
         logits = self.lm(hidden_states)
 

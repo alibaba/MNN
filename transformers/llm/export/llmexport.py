@@ -417,6 +417,9 @@ class LlmExporter(torch.nn.Module):
                     "precision": "normal",
                     "memory": "low"
                 }
+            if getattr(self.args, 'qwen35_mtp', False):
+                config.update(speculative_type='mtp', hidden_states=True, mtp_model='mtp.mnn',
+                              draft_predict_length=1, qwen35_mtp=True, sampler_type='greedy')
             if self.args.eagle_path is not None:
                 config['speculative_type'] = 'eagle'
                 config['hidden_states'] = True
@@ -1092,6 +1095,7 @@ def build_args(parser):
     parser.add_argument('--tokenizer_path', type=str, default=None,
                         help='tokenizer path; defaults to `--path`, or its tokenizer-compat directory for Qwen4 MNN export.')
     parser.add_argument('--eagle_path', type=str, default=None, help='eagle model path, default is `None`')
+    parser.add_argument('--qwen35_mtp', action='store_true', help='export the native single Qwen3.5 MTP layer')
     parser.add_argument('--dflash_path', type=str, default=None, help='dflash draft model path, default is `None`')
     parser.add_argument('--lora_path', type=str, default=None, help='lora path, default is `None` mean not apply lora.')
     parser.add_argument('--gptq_path', type=str, default=None, help='gptq path, default is `None` mean not apply gptq.')
