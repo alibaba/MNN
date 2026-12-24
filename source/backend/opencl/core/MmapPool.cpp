@@ -37,19 +37,35 @@ std::string OpenCLMmapAllocator::onAlloc(size_t size) {
     file_t file;
     if (MNNFileExist(fileName.c_str())) {
         file = MNNOpenFile(fileName.c_str(), MNN_FILE_READ | MNN_FILE_WRITE);
+        if (file == INVALID_FILE) {
+            MNN_ERROR("Open mmap file failed for %s\n", fileName.c_str());
+            return "";
+        }
+        if (MNNGetFileSize(file) < size) {
+            auto code = MNNSetFileSize(file, size);
+            if (NO_ERROR != code) {
+                MNN_ERROR("Grow mmap cache file size %zu error= %d\n", size, code);
+                MNNCloseFile(file);
+                return "";
+            }
+        }
     } else {
         file = MNNCreateFile(fileName.c_str());
+        if (file == INVALID_FILE) {
+            MNN_ERROR("Create mmap file failed for %s\n", fileName.c_str());
+            return "";
+        }
         auto code = MNNSetFileSize(file, size);
         if (NO_ERROR != code) {
-            MNN_ERROR("Set File size %lu error= %d\n", size, code);
+            MNN_ERROR("Set File size %zu error= %d\n", size, code);
             MNNCloseFile(file);
             return "";
         }
-        mNewMmap = true;
     }
     auto ptr = MNNMmapFile(file, size);
     if (ptr == nullptr) {
         MNN_ERROR("MmapFile failed for %s\n", fileName.c_str());
+        MNNCloseFile(file);
         return "";
     }
     mCache.insert(std::make_pair(fileName, std::make_tuple(file, size, (char*)ptr)));
@@ -108,27 +124,25 @@ void OpenCLMmapAllocator::write(const std::string &fileName, size_t offset, size
     auto ptr = std::get<2>(iter->second);
     ::memcpy(ptr + offset, buffer, size);
 }
-void OpenCLMmapAllocator::sync() {
+void OpenCLMmapAllocator::sync(bool writeMarker) {
     for (auto& iter : mCache) {
-        MNNUnmapFile(std::get<2>(iter.second), std::get<1>(iter.second));
-    }
-    if (!mRemove && mNewMmap) {
-        std::string cacheName = mPrefix + "sync." + mPosfix;
-        std::string fileName = MNNFilePathConcat(mFileName, cacheName);
-        file_t file = MNNCreateFile(fileName.c_str());
-        auto iter = mCache.begin();
-        if(iter != mCache.end()){
-            auto size = std::get<1>(iter->second);
-            auto code = MNNSetFileSize(file, sizeof(size_t));
-            if (NO_ERROR != code) {
-                MNN_ERROR("Set File size %lu error= %d\n", sizeof(size_t), code);
-                MNNCloseFile(file);
-                return;
-            }
-            std::vector<size_t> buffer = {size};
-            MNNWriteFile(file, buffer.data(), sizeof(size_t));
+        if (MNNUnmapFile(std::get<2>(iter.second), std::get<1>(iter.second)) != NO_ERROR) {
+            writeMarker = false;
         }
-        MNNCloseFile(file);
+    }
+    if (mRemove || !writeMarker || mCache.empty()) {
+        return;
+    }
+    auto fileName = MNNFilePathConcat(mFileName, mPrefix + "sync." + mPosfix);
+    auto file = MNNCreateFile(fileName.c_str());
+    if (file == INVALID_FILE) {
+        return;
+    }
+    auto size = std::get<1>(mCache.begin()->second);
+    auto written = MNNWriteFile(file, &size, sizeof(size));
+    if (MNNCloseFile(file) != NO_ERROR || written != sizeof(size)) {
+        MNNRemoveFile(fileName.c_str());
+        MNN_ERROR("Failed to write OpenCL mmap sync marker\n");
     }
 }
 
@@ -311,37 +325,49 @@ void MmapPool::releaseFreeList() {
 }
 
 void MmapPool::sync() {
-    if(mHasSync){
+    if (mHasSync) {
         return;
     }
-    if(mUseCachedMmap == 1){
-        for(auto iter : mAllBuffer){
+    // A cache miss also needs a marker when every data file already exists.
+    bool writeMarker = mUseCachedMmap == 1;
+    if (writeMarker) {
+        for (const auto& iter : mAllBuffer) {
             auto node = iter.second;
             auto CLptr = mCommand.enqueueMapBuffer(*node->buffer.get(), CL_TRUE, CL_MAP_READ, 0, node->size);
-            if(CLptr == nullptr){
-                MNN_ERROR("map buffer %d error\n", node->size);
+            if (CLptr == nullptr) {
+                writeMarker = false;
+                MNN_ERROR("map buffer %zu error\n", node->size);
                 continue;
             }
             mOrigin->write(node->fileName, node->offset, node->size, CLptr);
-            mCommand.enqueueUnmapMemObject(*node->buffer.get(), CLptr);
+            if (mCommand.enqueueUnmapMemObject(*node->buffer, CLptr) != CL_SUCCESS) {
+                writeMarker = false;
+            }
         }
-        for(auto iter : mAllImage){
+        for (const auto& iter : mAllImage) {
             auto node = iter.second;
             size_t row_pitch, slice_pitch;
             size_t w = node->w;
             size_t h = node->h;
             auto CLptr = mCommand.enqueueMapImage(*node->image.get(), CL_TRUE, CL_MAP_READ, {0, 0, 0}, {w, h, 1}, &row_pitch, &slice_pitch);
             if (CLptr == nullptr) {
-                MNN_ERROR("map image %zu error\n", node->size);
+                writeMarker = false;
+                MNN_ERROR("Failed to map OpenCL weight image\n");
                 continue;
             }
-            mOrigin->write(node->fileName, node->offset, node->size, CLptr);
-            mCommand.enqueueUnmapMemObject(*node->image.get(), CLptr);
+            if (row_pitch * h == node->size) {
+                mOrigin->write(node->fileName, node->offset, node->size, CLptr);
+            } else {
+                writeMarker = false;
+            }
+            if (mCommand.enqueueUnmapMemObject(*node->image, CLptr) != CL_SUCCESS) {
+                writeMarker = false;
+            }
         }
     }
-    mOrigin->sync();
+    mOrigin->sync(writeMarker);
     mHasSync = true;
-};
+}
 
 } // namespace OpenCL
 } // namespace MNN

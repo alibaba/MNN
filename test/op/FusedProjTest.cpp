@@ -13,6 +13,7 @@
 #include <MNN/expr/ExprCreator.hpp>
 #include <MNN/expr/Module.hpp>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -474,8 +475,8 @@ public:
 MNNTestSuiteRegister(FusedDenseGateUpRawCloneTest, "op/fused_dense_gateup_raw_clone");
 
 // Folded LN with external gamma/beta under a reused mmap weight cache: the
-// second load creates from the original op (gamma empty) and rearrange clones
-// the composite onto the repacked op, so the clone must not rebuild its LN.
+// cache hit creates from the original op (gamma empty) and rearrange clones
+// the composite onto the repacked op. A lazy LN must initialize its own buffers.
 class FusedProjMmapLNTest : public MNNTestCase {
 protected:
     bool runFusedProjMmapLN(int precision, MNNForwardType forwardType, const char* tag) {
@@ -487,15 +488,23 @@ protected:
         for (int c = 0; c < ic; ++c) {
             gamma[c] = 0.85f + 0.04f * c;
         }
-        const std::string dir = openCL ? "fused_proj_opencl_mmap_cache" : "fused_proj_cpu_mmap_cache";
+        const bool metal = forwardType == MNN_FORWARD_METAL;
+        std::string dir = metal ? "fused_proj_metal_mmap_cache" :
+                          openCL ? "fused_proj_opencl_mmap_cache" : "fused_proj_cpu_mmap_cache";
+#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+        // An iOS app's working directory may be read-only.
+        if (metal && std::getenv("HOME")) {
+            dir = MNNFilePathConcat(std::getenv("HOME"), "Documents/" + dir);
+        }
+#endif
         const std::string weightFile = MNNFilePathConcat(dir, "ln.weight");
         if (!MNNDirExist(dir.c_str()) && !MNNCreateDir(dir.c_str())) {
             return false;
         }
         auto pStatus = MNNTestSuite::get()->pStaus;
-        std::string prefix = openCL ? "1_0_0_0_" : "0_0_0_0_";
-        const std::string postfix = openCL ? "opencl.weight" : "static";
-        if (!openCL) {
+        std::string prefix = (metal || openCL) ? "1_0_0_0_" : "0_0_0_0_";
+        const std::string postfix = metal ? "metal.weight" : openCL ? "opencl.weight" : "static";
+        if (!openCL && !metal) {
             prefix[2] += precision;
             prefix[4] += pStatus.memory;
             prefix[6] += pStatus.power;
@@ -575,9 +584,13 @@ protected:
             }
         }
 
-        // Phase 0 writes the weight cache, phase 1 reuses it.
+        // Create the cache, rebuild with only the sync marker missing, then reuse it.
         bool ok = true;
-        for (int phase = 0; phase < 2 && ok; ++phase) {
+        for (int phase = 0; phase < 3 && ok; ++phase) {
+            if (phase == 1 && MNNRemoveFile(syncFile.c_str()) != NO_ERROR) {
+                ok = false;
+                break;
+            }
             BackendConfig backendConfig;
             backendConfig.precision = static_cast<BackendConfig::PrecisionMode>(precision);
             backendConfig.memory = static_cast<BackendConfig::MemoryMode>(pStatus.memory);
@@ -607,6 +620,13 @@ protected:
                 ok = false;
                 break;
             }
+            auto runtimes = Executor::getRuntime();
+            auto it = runtimes.first.find(forwardType);
+            if (it == runtimes.first.end() || it->second->hint().useCachedMmap != (phase == 2 ? 2 : 1)) {
+                MNN_ERROR("FusedProj %s: unexpected mmap state after load in phase %d\n", tag, phase);
+                ok = false;
+                break;
+            }
             auto residual = _Input({seq, ic, 1, 1}, NC4HW4);
             auto hidden = _Input({seq, ic, 1, 1}, NC4HW4);
             auto resC4 = packC4(resData, seq, ic);
@@ -627,7 +647,16 @@ protected:
                 ok = ok && checkOut(outputs[m], expected, seq, ocs[m], tag);
             }
             ok = ok && checkOut(outputs[2], d, seq, ic, tag);
-            if (phase == 0 && !MNNFileExist(syncFile.c_str())) {
+            // After resize the mmap pool is sealed. Later executions must load
+            // their own parameters while persistent caching remains enabled.
+            if (it->second->hint().useCachedMmap != 1) {
+                MNN_ERROR("FusedProj %s: unexpected mmap state after resize in phase %d\n", tag, phase);
+                ok = false;
+            }
+            if (!ok) {
+                MNN_ERROR("FusedProj %s: phase %d failed\n", tag, phase);
+            }
+            if (!MNNFileExist(syncFile.c_str())) {
                 MNN_ERROR("FusedProj %s: weight cache was not written\n", tag);
                 ok = false;
             }
@@ -653,6 +682,17 @@ public:
     }
 };
 MNNTestSuiteRegister(FusedProjOpenCLMmapLNTest, "op/fused_proj_opencl_mmap_ln");
+
+class FusedProjMetalMmapLNTest : public FusedProjMmapLNTest {
+public:
+    bool run(int precision) override {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL) {
+            return true;
+        }
+        return runFusedProjMmapLN(precision, MNN_FORWARD_METAL, "metal_mmap_ln");
+    }
+};
+MNNTestSuiteRegister(FusedProjMetalMmapLNTest, "op/fused_proj_metal_mmap_ln");
 
 class FusedGateUpTest : public MNNTestCase {
 public:

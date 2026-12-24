@@ -409,6 +409,9 @@ public:
     MemChunk chunk() override {
         return mBuffer;
     }
+    const BufferAllocator* allocator() const {
+        return mAllocator;
+    }
 private:
     MemChunk mBuffer;
     BufferAllocator* mAllocator;
@@ -515,6 +518,19 @@ Backend::MemObj* MetalBackend::onAcquire(const Tensor *_tensor, StorageType stor
         return new MetalMemRelease(buffer, holdAllocator);
     }
     return new MetalMemRelease(buffer, allocator);
+}
+
+bool MetalBackend::isCachedStaticBuffer(const Tensor* tensor) const {
+    if (nullptr == tensor || nullptr == mRuntime ||
+        mRuntime->hint().useCachedMmap <= 1 || nullptr == mRuntime->mStaticAllocatorMMap) {
+        return false;
+    }
+    auto des = TensorUtils::getDescribeOrigin(tensor);
+    if (nullptr == des->getBackend() || des->getBackend()->type() != MNN_FORWARD_METAL) {
+        return false;
+    }
+    auto release = static_cast<const MetalMemRelease*>(des->mem.get());
+    return release != nullptr && release->allocator() == mRuntime->mStaticAllocatorMMap.get();
 }
 
 bool MetalBackend::onClearBuffer() {

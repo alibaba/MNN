@@ -61,13 +61,26 @@ std::shared_ptr<MetalLayerNorm::Resource> MetalLayerNorm::makeResource(Backend *
             return nullptr;
         }
     }
-    if (gamma_size > 0 && !useCache) {
+    auto metal = static_cast<MetalBackend*>(backend);
+    const bool cachedStatic = gamma_size > 0 &&
+                              metal->isCachedStaticBuffer(res->mGammaBuffer.get()) &&
+                              metal->isCachedStaticBuffer(res->mBetaBuffer.get());
+    if (gamma_size > 0 && !cachedStatic) {
+        if (!layernorm->gamma() || !layernorm->beta() ||
+            layernorm->gamma()->size() != gamma_size || layernorm->beta()->size() != gamma_size) {
+            MNN_ERROR("Invalid gamma or beta size in MetalLayerNorm.\n");
+            return nullptr;
+        }
         const float* gamma_data = layernorm->gamma()->data();
         auto gammaPtr = MetalBackend::getBuffer(res->mGammaBuffer.get());
+        auto betaPtr = MetalBackend::getBuffer(res->mBetaBuffer.get());
+        if (!gammaPtr.first || !gammaPtr.first.contents || !betaPtr.first || !betaPtr.first.contents) {
+            MNN_ERROR("MetalLayerNorm: invalid gamma or beta buffer.\n");
+            return nullptr;
+        }
         memcpy((uint8_t*)gammaPtr.first.contents + gammaPtr.second, (const void *)gamma_data, gamma_size * sizeof(float));
 
         const float* beta_data = layernorm->beta()->data();
-        auto betaPtr = MetalBackend::getBuffer(res->mBetaBuffer.get());
         memcpy((uint8_t*)betaPtr.first.contents + betaPtr.second, (const void *)beta_data, gamma_size * sizeof(float));
     }
     return res;
