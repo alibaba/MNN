@@ -13,6 +13,10 @@ namespace OpenCL {
 // set mDequantScale mDequantOffset mNumQuantBit mFilterDataPtr from mConv2dParams
 void ConvLowMemoryExecution::getInfoFromOpLowMemory(std::shared_ptr<ConvolutionCommon::Int8Common> & quanCommon) {
     quanCommon = ConvolutionCommon::load(mOp, this->backend(), false, true);
+    if (nullptr == quanCommon) {
+        mValid = false;
+        return;
+    }
     if (mResource->mConv2dParams->quanParameter() != nullptr) {
         mLowMemoryFlag = true;
     } else {
@@ -562,6 +566,10 @@ ConvLowMemoryExecution::ConvLowMemoryExecution(const std::vector<Tensor *> &inpu
     // set mDequantScale, mDequantOffset, mFilterDataPtr
     // prepare mDequantScale mDequantOffset mFilterDataPtr
     getInfoFromOpLowMemory(quanCommon);
+    if (!mValid || nullptr == quanCommon) {
+        mValid = false;
+        return;
+    }
     // select opt conv method
     if (mResource->mKernelHeight == mResource->mKernelWidth && mResource->mKernelHeight == 1 &&
         mResource->mStrides[0] == 1 && mResource->mStrides[1] == 1 &&

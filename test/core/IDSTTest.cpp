@@ -11,6 +11,7 @@
 #include <MNN/Tensor.hpp>
 #include "core/IDSTEncoder.hpp"
 #include "core/ConvolutionCommon.hpp"
+#include "core/FileLoader.hpp"
 using namespace MNN;
 
 class IDSTTest : public MNNTestCase {
@@ -127,3 +128,36 @@ public:
     }
 };
 MNNTestSuiteRegister(IDSTFp16MetadataTest, "core/idst/fp16_metadata");
+
+class IDSTNullAndTruncatedBufferTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        char dst[8] = {0};
+        MemoryLoader nullLoader(nullptr, 0);
+        MNNTEST_ASSERT(!nullLoader.read(dst, 1));
+        unsigned char smallBuf[2] = {1, 2};
+        MemoryLoader smallLoader(smallBuf, 2);
+        MNNTEST_ASSERT(!smallLoader.read(dst, -1));
+        MNNTEST_ASSERT(!smallLoader.read(dst, 4));
+        MNNTEST_ASSERT(smallLoader.read(dst, 2));
+        MNNTEST_ASSERT(!smallLoader.read(dst, 1));
+
+        // Null/empty buffer without externalPath and truncated IDST type-1 buffer must fail cleanly.
+        for (const auto& payload : std::vector<std::vector<int8_t>>{{}, {2}}) {
+            OpT opT;
+            opT.type = OpType_Convolution;
+            opT.main.type = OpParameter_Convolution2D;
+            auto conv = new Convolution2DT;
+            conv->quanParameter.reset(new IDSTQuanT);
+            conv->quanParameter->type = 1;
+            conv->quanParameter->buffer = payload;
+            opT.main.value = conv;
+            flatbuffers::FlatBufferBuilder builder;
+            builder.Finish(Op::Pack(builder, &opT));
+            auto op = flatbuffers::GetRoot<Op>(builder.GetBufferPointer());
+            MNNTEST_ASSERT(ConvolutionCommon::load(op) == nullptr);
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(IDSTNullAndTruncatedBufferTest, "core/idst/null_buffer");
