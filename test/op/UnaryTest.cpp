@@ -833,9 +833,17 @@ class RoundTest : public UnaryTestCommon {
 public:
     virtual ~RoundTest() = default;
     virtual bool run(int precision) {
-        return test<float, float>(_Round, "RoundTest", 0.01,
-                    {-1.2, -0.6, 0.4, 1.6}, {-1., -1., 0., 2.},
-                    {4}, {4});
+        auto res = test<float, float>(_Round, "RoundTest", 0.01, {-1.2, -0.6, 0.4, 1.6}, {-1., -1., 0., 2.}, {4}, {4});
+        res = test<float, float>(_Round, "RoundTestSingleTail", 0.01, {2.5f}, {2.f}, {1}, {1}) && res;
+        res = test<float, float>(_Round, "RoundTestFiveTail", 0.01, {2.5f, 2.5f, 2.5f, 2.5f, 2.5f},
+                                 {2.f, 2.f, 2.f, 2.f, 2.f}, {5}, {5}) &&
+              res;
+        res = test<float, float>(_Round, "RoundTestSixTail", 0.01, {-2.5f, 2.5f, 1.5f, 2.5f, 3.5f, 4.5f},
+                                 {-2.f, 2.f, 2.f, 2.f, 4.f, 4.f}, {6}, {6}) &&
+              res;
+        return test<float, float>(_Round, "RoundTestSevenTail", 0.01, {2.5f, 2.5f, 2.5f, 2.5f, 2.5f, 2.5f, -2.5f},
+                                  {2.f, 2.f, 2.f, 2.f, 2.f, 2.f, -2.f}, {7}, {7}) &&
+               res;
     }
 };
 class SignTest : public UnaryTestCommon {
