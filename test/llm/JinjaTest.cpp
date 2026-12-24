@@ -64,3 +64,21 @@ class JinjaTupleTest : public MNNTestCase {
 };
 
 MNNTestSuiteRegister(JinjaTupleTest, "llm/jinja_tuple");
+
+class JinjaMultiplicativeTest : public MNNTestCase {
+    bool run(int precision) override {
+        auto context = jinja::json::parse(
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"b\"}]}");
+        auto render = [&](const char* source) { return jinja::Template(source).render(context); };
+        MNNTEST_ASSERT(render("{{ 2 * 3 }}|{{ 7 % 3 }}|{{ 7 // 2 }}|{{ 1 + 2 * 3 }}|{{ 10 - 4 % 3 }}") == "6|1|3|7|9");
+        MNNTEST_ASSERT(render("{{ -7 % 3 }}|{{ 7 % -3 }}|{{ -7 // 2 }}") == "2|-2|-4");
+        MNNTEST_ASSERT(render("{{ messages | length * 2 }}") == "4");
+        // The alternation check of Llama-2, Mistral and Nemotron templates.
+        MNNTEST_ASSERT(render("{% for message in messages %}"
+                              "{% if (message['role'] == 'user') != (loop.index0 % 2 == 0) %}bad{% else %}ok{% endif %}"
+                              "{% endfor %}") == "okok");
+        return true;
+    }
+};
+
+MNNTestSuiteRegister(JinjaMultiplicativeTest, "llm/jinja_multiplicative");
