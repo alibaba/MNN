@@ -376,7 +376,7 @@ public:
             // Compare
             for (int i = 0; i < outSize; ++i) {
                 float diff = fabs(resultPtr[i] - expected[i]);
-                if (diff > tolerance) {
+                if (!std::isfinite(diff) || diff > tolerance) {
                     MNN_PRINT("Prefill Test FAILED at index %d: expected %.6f, got %.6f (diff=%.6f)\n",
                               i, expected[i], resultPtr[i], diff);
                     return false;
@@ -431,7 +431,7 @@ public:
 
                 for (int i = 0; i < outSize; ++i) {
                     float diff = fabs(resultPtr[i] - expected[i]);
-                    if (diff > tolerance) {
+                    if (!std::isfinite(diff) || diff > tolerance) {
                         MNN_PRINT("Decode Test FAILED at step %d, index %d: expected %.6f, got %.6f (diff=%.6f)\n",
                                   step, i, expected[i], resultPtr[i], diff);
                         return false;
@@ -480,7 +480,7 @@ public:
 
             for (int i = 0; i < outSize; ++i) {
                 float diff = fabs(resultPtr[i] - expected[i]);
-                if (diff > tolerance) {
+                if (!std::isfinite(diff) || diff > tolerance) {
                     MNN_PRINT("No-L2Norm Test FAILED at index %d: expected %.6f, got %.6f (diff=%.6f)\n",
                               i, expected[i], resultPtr[i], diff);
                     return false;
@@ -642,7 +642,7 @@ public:
             for (int d = 0; d < headVDim; ++d) {
                 int packedIndex = ((d / 4) * outputTokens + token) * 4 + d % 4;
                 int logicalIndex = token * headVDim + d;
-                if (fabs(result[packedIndex] - expected[logicalIndex]) > 0.02f) {
+                if (!(fabs(result[packedIndex] - expected[logicalIndex]) <= 0.02f)) {
                     MNN_ERROR("LinearAttention C4 tail failed at token=%d, channel=%d: expected=%f, actual=%f\n",
                               token, d, expected[logicalIndex], result[packedIndex]);
                     return false;
@@ -705,7 +705,7 @@ public:
 
             for (int i = 0; i < outSize; ++i) {
                 float diff = fabs(resultPtr[i] - expected[i]);
-                if (diff > tolerance) {
+                if (!std::isfinite(diff) || diff > tolerance) {
                     MNN_PRINT("Decode single step FAILED at index %d: expected %.6f, got %.6f (diff=%.6f)\n", i,
                               expected[i], resultPtr[i], diff);
                     return false;
@@ -760,7 +760,7 @@ public:
 
                 for (int i = 0; i < outSize; ++i) {
                     float diff = fabs(resultPtr[i] - expected[i]);
-                    if (diff > tolerance) {
+                    if (!std::isfinite(diff) || diff > tolerance) {
                         MNN_PRINT("Prefill+Decode: Prefill FAILED at index %d: expected %.6f, got %.6f\n", i,
                                   expected[i], resultPtr[i]);
                         return false;
@@ -793,7 +793,7 @@ public:
 
                 for (int i = 0; i < outSize; ++i) {
                     float diff = fabs(resultPtr[i] - expected[i]);
-                    if (diff > tolerance) {
+                    if (!std::isfinite(diff) || diff > tolerance) {
                         MNN_PRINT("Prefill+Decode: Decode step %d FAILED at index %d: expected %.6f, got %.6f\n", step,
                                   i, expected[i], resultPtr[i]);
                         return false;
@@ -849,7 +849,7 @@ public:
 
                 for (int i = 0; i < outSize; ++i) {
                     float diff = fabs(resultPtr[i] - expected[i]);
-                    if (diff > tolerance) {
+                    if (!std::isfinite(diff) || diff > tolerance) {
                         MNN_PRINT("Decode no-L2 step %d FAILED at index %d: expected %.6f, got %.6f\n", step, i,
                                   expected[i], resultPtr[i]);
                         return false;
@@ -904,7 +904,7 @@ public:
 
                 for (int i = 0; i < outSize; ++i) {
                     float diff = fabs(resultPtr[i] - expected[i]);
-                    if (diff > tolerance) {
+                    if (!std::isfinite(diff) || diff > tolerance) {
                         MNN_PRINT("Decode GQA step %d FAILED at index %d: expected %.6f, got %.6f\n", step, i,
                                   expected[i], resultPtr[i]);
                         return false;
@@ -960,7 +960,7 @@ public:
 
                 for (int i = 0; i < outSize; ++i) {
                     float diff = fabs(resultPtr[i] - expected[i]);
-                    if (diff > tolerance) {
+                    if (!std::isfinite(diff) || diff > tolerance) {
                         MNN_PRINT("Decode large-dim step %d FAILED at index %d: expected %.6f, got %.6f\n", step, i,
                                   expected[i], resultPtr[i]);
                         return false;
@@ -1017,7 +1017,7 @@ public:
 
                 for (int i = 0; i < outSize; ++i) {
                     float diff = fabs(resultPtr[i] - expected[i]);
-                    if (diff > tolerance) {
+                    if (!std::isfinite(diff) || diff > tolerance) {
                         MNN_PRINT(
                             "Decode batch(B=%d) step %d FAILED at index %d: expected %.6f, got %.6f (diff=%.6f)\n", B,
                             step, i, expected[i], resultPtr[i], diff);
@@ -1066,7 +1066,7 @@ public:
                         int packedIndex = ((d / 4) * outputTokens + token) * 4 + d % 4;
                         int logicalIndex = token * headVDim + d;
                         float diff = fabs(resultPtr[packedIndex] - expected[logicalIndex]);
-                        if (!std::isfinite(resultPtr[packedIndex]) ||
+                        if (!std::isfinite(diff) ||
                             diff > qwenTolerance + 0.02f * fabs(expected[logicalIndex])) {
                             MNN_PRINT("Qwen3.5 C4 step %d FAILED at %d: expected %.6f, got %.6f (diff=%.6f)\n",
                                       step, logicalIndex, expected[logicalIndex], resultPtr[packedIndex], diff);
@@ -2057,7 +2057,7 @@ private:
             const auto& a = actual[pair.first];
             const auto& r = reference[pair.second];
             for (size_t i = 0; i < a.size(); ++i) {
-                if (fabsf(a[i] - r[i]) > 0.001f) {
+                if (!(fabsf(a[i] - r[i]) <= 0.001f)) {
                     MNN_PRINT("RollbackTest[%s]: step %d differs at %zu: %.6f vs %.6f\n", name, pair.first, i, a[i],
                               r[i]);
                     return false;
@@ -2423,7 +2423,7 @@ class LinearAttentionGateFoldTest : public MNNTestCase {
         auto compare = [&](const char* label, const std::vector<float>& ref, const std::vector<float>& got) {
             for (int i = 0; i < outSize; ++i) {
                 const float diff = fabs(ref[i] - got[i]);
-                if (diff > tolerance) {
+                if (!std::isfinite(diff) || diff > tolerance) {
                     MNN_PRINT("GateFold %s [%s] FAILED at index %d: reference %.6f, got %.6f (diff=%.6f)\n",
                               name, label, i, ref[i], got[i], diff);
                     return false;
@@ -2588,7 +2588,7 @@ public:
                     int resultIdx = c4 ? (((d / 4) * tokens + token) * 4 + d % 4) : (token * dv + d);
                     float exp = expected[token * dv + d];
                     float diff = fabs(result[resultIdx] - exp);
-                    if (diff > tol + 0.02f * fabs(exp)) {
+                    if (!std::isfinite(diff) || diff > tol + 0.02f * fabs(exp)) {
                         MNN_PRINT("%s: %s mismatch at token=%d dim=%d: expected=%f actual=%f diff=%f\n", tag, phase,
                                   token, d, exp, result[resultIdx], diff);
                         return false;
@@ -2736,7 +2736,7 @@ public:
                     int resultIdx = c4 ? (((h / 4) * tokens + token) * 4 + h % 4) : (token * H + h);
                     float exp = expected[token * H + h];
                     float diff = fabs(result[resultIdx] - exp);
-                    if (diff > tol + 0.02f * fabs(exp)) {
+                    if (!std::isfinite(diff) || diff > tol + 0.02f * fabs(exp)) {
                         MNN_PRINT("%s: %s mismatch at token=%d head=%d: expected=%f actual=%f diff=%f\n", tag, phase,
                                   token, h, exp, result[resultIdx], diff);
                         return false;
@@ -3013,7 +3013,7 @@ public:
             const int outSize = B * specBlock * numV * dv;
             for (int i = 0; i < outSize; ++i) {
                 float diff = fabs(result[i] - expected[i]);
-                if (diff > tol + 0.02f * fabs(expected[i])) {
+                if (!std::isfinite(diff) || diff > tol + 0.02f * fabs(expected[i])) {
                     MNN_PRINT("SpecVerifyTest: %s mismatch at index %d: expected=%f actual=%f diff=%f\n", tag, i,
                               expected[i], result[i], diff);
                     return false;
@@ -3038,7 +3038,7 @@ public:
             const int outSize = B * numV * dv;
             for (int i = 0; i < outSize; ++i) {
                 float diff = fabs(result[i] - expected[i]);
-                if (diff > tol + 0.02f * fabs(expected[i])) {
+                if (!std::isfinite(diff) || diff > tol + 0.02f * fabs(expected[i])) {
                     MNN_PRINT("SpecVerifyTest: %s mismatch at index %d: expected=%f actual=%f diff=%f\n", tag, i,
                               expected[i], result[i], diff);
                     return false;
@@ -3097,7 +3097,7 @@ public:
                 const float* result = outputs[0]->readMap<float>();
                 for (int i = 0; i < B * numV * dv; ++i) {
                     float diff = fabs(result[i] - expected[i]);
-                    if (diff > tol + 0.02f * fabs(expected[i])) {
+                    if (!std::isfinite(diff) || diff > tol + 0.02f * fabs(expected[i])) {
                         MNN_PRINT("SpecVerifyTest: %s mismatch at %d: expected=%f actual=%f\n", tag, i, expected[i],
                                   result[i]);
                         return false;
@@ -3208,7 +3208,7 @@ public:
                 const float* result = outputs[0]->readMap<float>();
                 for (int i = 0; i < B * L * numV * dv; ++i) {
                     float diff = fabs(result[i] - expected[i]);
-                    if (diff > tol + 0.02f * fabs(expected[i])) {
+                    if (!std::isfinite(diff) || diff > tol + 0.02f * fabs(expected[i])) {
                         MNN_PRINT("SpecVerifyTest: %s mismatch at %d: expected=%f actual=%f\n", tag, i, expected[i],
                                   result[i]);
                         return false;
