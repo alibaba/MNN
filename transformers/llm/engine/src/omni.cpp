@@ -3445,6 +3445,9 @@ VARP Omni::ids_embedding(const std::vector<int>& ids) {
 bool Talker::load() {
     MNN::Express::ExecutorScope s(mExecutor);
     initRuntime();
+    if (mConfig->use_mmap()) {
+        mRuntimeManager->setExternalPath(mConfig->weightMmapPath(true), MNN::Interpreter::EXTERNAL_WEIGHT_DIR);
+    }
     mSeqLenIndex = 1;
     if (isQwen3TTSTalker(mConfig)) {
         // The talker runs on the config-driven mRuntimeManager (created by initRuntime()
