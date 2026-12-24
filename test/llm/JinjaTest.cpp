@@ -64,3 +64,25 @@ class JinjaTupleTest : public MNNTestCase {
 };
 
 MNNTestSuiteRegister(JinjaTupleTest, "llm/jinja_tuple");
+
+class JinjaSelectAttrTest : public MNNTestCase {
+    bool run(int precision) override {
+        auto context = jinja::json::parse(
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"\"},"
+            "{\"role\":\"tool\",\"content\":\"b\"},{\"role\":\"user\",\"content\":\"c\"}]}");
+        auto render = [&](const char* source) { return jinja::Template(source).render(context); };
+        MNNTEST_ASSERT(render("{{ messages | selectattr('role', 'equalto', 'user') | map(attribute='content') | join(',') }}")
+                       == "a,c");
+        MNNTEST_ASSERT(render("{{ messages | selectattr('role', '==', 'tool') | list | length }}") == "1");
+        MNNTEST_ASSERT(render("{{ messages | rejectattr('role', 'equalto', 'user') | list | length }}") == "2");
+        MNNTEST_ASSERT(render("{{ messages | selectattr('content') | list | length }}") == "3");
+        MNNTEST_ASSERT(render("{{ messages | rejectattr('content') | map(attribute='role') | join(',') }}") == "assistant");
+        MNNTEST_ASSERT(render("{{ messages | selectattr('tool_calls', 'defined') | list | length }}") == "0");
+        // Ministral-8B-Instruct-2410 places the tools before the last user message found this way.
+        MNNTEST_ASSERT(render("{% set users = messages | selectattr('role', 'equalto', 'user') | list %}"
+                              "{{ users[-1]['content'] }}") == "c");
+        return true;
+    }
+};
+
+MNNTestSuiteRegister(JinjaSelectAttrTest, "llm/jinja_selectattr");
