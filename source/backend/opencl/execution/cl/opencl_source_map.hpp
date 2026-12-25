@@ -466,7 +466,7 @@ const std::map<std::string, const char*> OpenCLProgramMap =
 }
 const std::map<std::string, std::string> OpenCLProgramMd5Map = 
  { 
-  { "argmax_buf", "b2f13c1b92aafe0b18cbeaf9a9cd62c8" },
+  { "argmax_buf", "484137ba2765112f7521a4bc013f8d6f" },
   { "attention_flash_decode_partial_buf", "8411b6840e4e2944f324fc785508f14a" },
   { "attention_flash_decode_reduce_buf", "ee5863a2929f49be765aa9eb74e48b94" },
   { "attention_flash_prefill_buf", "d46f704c87eb54f0ed3e4dcc58d73114" },
