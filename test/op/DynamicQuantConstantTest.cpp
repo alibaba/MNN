@@ -138,3 +138,40 @@ class DynamicQuantRangeAndTailTest : public MNNTestCase {
     }
 };
 MNNTestSuiteRegister(DynamicQuantRangeAndTailTest, "op/dynamic_quant_range_and_tail");
+
+class DynamicQuantZeroRangeTest : public MNNTestCase {
+    bool run(int precision) override {
+        const int lengths[] = {1, 3, 4, 8, 17};
+        for (int length : lengths) {
+            auto input = _Input({1, length}, NCHW, halide_type_of<float>());
+            std::fill_n(input->writeMap<float>(), length, 0.f);
+            input->unMap();
+
+            std::unique_ptr<OpT> op(new OpT);
+            op->type = OpType_DynamicQuant;
+            op->main.type = OpParameter_NONE;
+            auto expr = Expr::create(std::move(op), {input}, 3);
+            auto quantized = _Int8ToFloat(Variable::create(expr, 0), _Const(1.f));
+            auto scale = Variable::create(expr, 1);
+            auto zero = Variable::create(expr, 2);
+            auto restored = (quantized - zero) * scale;
+
+            const auto scalePtr = scale->readMap<float>();
+            const auto zeroPtr = zero->readMap<float>();
+            const auto quantPtr = quantized->readMap<float>();
+            const auto restoredPtr = restored->readMap<float>();
+            if (!scalePtr || !zeroPtr || !quantPtr || !restoredPtr || scalePtr[0] != 1.f || zeroPtr[0] != -128.f) {
+                MNN_ERROR("DynamicQuant all-zero scale or zero point mismatch: length=%d\n", length);
+                return false;
+            }
+            for (int i = 0; i < length; ++i) {
+                if (quantPtr[i] != -128.f || restoredPtr[i] != 0.f) {
+                    MNN_ERROR("DynamicQuant all-zero value mismatch: length=%d index=%d\n", length, i);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(DynamicQuantZeroRangeTest, "op/dynamic_quant_zero_range");
