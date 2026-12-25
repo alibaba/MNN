@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include "tokenizer/tokenizer.hpp"
+#include "tokenizer/unicode.hpp"
 #include "omni.hpp"
 
 #include "ujson.hpp"
@@ -374,7 +375,34 @@ static TestResult test_model(const std::string& models_path, const std::string& 
     return result;
 }
 
+static bool testNfcComposition() {
+    // Inputs are the concatenated results of the per-code-point mtok table.
+    const std::pair<std::string, std::string> cases[] = {
+        {"cafe\u0301", "caf\u00E9"},        // Latin: base and acute accent
+        {"e\u0302\u0301", "\u1EBF"},        // Vietnamese: compose twice
+        {"\u1E0A\u0323", "\u1E0C\u0307"},   // reorder across a precomposed letter
+        {"A\u0305\u0301", "A\u0305\u0301"}, // equal classes block composition
+        {"\u0301\u0327A", "\u0327\u0301A"}, // no initial starter
+        {"\u09C7\u09BE", "\u09CB"},         // Bengali: second class is zero
+        {"\u1100\u1161\u11A8", "\uAC01"},   // Hangul L + V + T
+        {"\uAC00\u11A8", "\uAC01"},         // Hangul LV + T
+        {"e\u200D\u0301", "e\u200D\u0301"}, // preserve a joiner
+    };
+    for (const auto& item : cases) {
+        std::string actual = item.first;
+        MNN::Unicode::composeNFC(actual);
+        if (actual != item.second) {
+            std::cerr << "NFC composition failed for " << item.first << std::endl;
+            return false;
+        }
+    }
+    return true;
+}
+
 int main(int argc, char* argv[]) {
+    if (!testNfcComposition()) {
+        return 1;
+    }
     if (!testPostProcessorMropePositions()) {
         return 1;
     }

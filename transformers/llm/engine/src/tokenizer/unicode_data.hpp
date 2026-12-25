@@ -50,6 +50,7 @@ struct CategoryRange {
     constexpr CategoryRange(uint32_t /* rangeStart */, uint32_t rangeEnd, uint8_t rangeCategory)
         : end(rangeEnd), category(rangeCategory) {}
 };
+
 static_assert(sizeof(CategoryRange) == 4, "Unicode ranges should fit in one word");
 
 struct CaseMapping {
@@ -62,6 +63,20 @@ extern const size_t kCategoryRangesSize;
 
 extern const CaseMapping kToLower[];
 extern const size_t kToLowerSize;
+
+struct CanonicalPair {
+    uint32_t composed, first, second;
+};
+struct CombiningRange {
+    uint32_t first, last;
+    uint8_t ccc;
+};
+
+extern const CanonicalPair kNfcPairs[];
+extern const size_t kNfcPairsSize;
+extern const uint16_t kNfcByParts[];
+extern const CombiningRange kCombiningClasses[];
+extern const size_t kCombiningClassesSize;
 
 } // namespace Unicode
 } // namespace MNN
