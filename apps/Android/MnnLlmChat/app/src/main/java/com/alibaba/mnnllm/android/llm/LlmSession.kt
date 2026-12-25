@@ -13,7 +13,6 @@ import com.google.gson.Gson
 import timber.log.Timber
 import java.io.File
 import java.util.stream.Collectors
-import kotlin.concurrent.Volatile
 import android.util.Pair
 import com.alibaba.mnnllm.android.utils.MmapUtils
 import android.content.Context
@@ -23,6 +22,7 @@ import com.alibaba.mnnllm.android.modelsettings.JinjaContext
 import com.alibaba.mnnllm.android.modelsettings.ModelConfig.Companion.loadConfig
 import com.alibaba.mnnllm.android.utils.FileSplitter
 import com.alibaba.mnnllm.android.qnn.QnnModule
+
 class LlmSession (
     private val modelId: String,
     override var sessionId: String,
@@ -34,14 +34,7 @@ class LlmSession (
     override var supportOmni: Boolean = false
     private var nativePtr: Long = 0
 
-    @Volatile
-    private var modelLoading = false
-
-    @Volatile
-    private var generating = false
-
-    @Volatile
-    private var releaseRequested = false
+    private val lifecycle = LlmSessionLifecycle()
 
     private var keepHistory = false
 
@@ -56,66 +49,68 @@ class LlmSession (
 
     override fun load() {
         Log.d(TAG, "MNN_DEBUG load begin modelId: $modelId backend: $backendType")
-        modelLoading = true
-        isQnn = ModelTypeUtils.isQnnModel(modelId)
+        lifecycle.beginLoading()
+        try {
+            isQnn = ModelTypeUtils.isQnnModel(modelId)
 
-        checkAndMergeSplitFiles()
-        var historyStringList: List<String>? = null
-        val currentHistory = this.savedHistory
-        if (!currentHistory.isNullOrEmpty()) {
-            historyStringList =
-                    currentHistory.stream()
-                            .map { obj: ChatDataItem -> obj.text }
-                    .filter { obj: String? -> obj != null }
-                    .map { obj: String? -> obj!! }
-                    .collect(Collectors.toList())
-        }
-        val config = if (useCustomConfig) {
-            ModelConfig.loadMergedConfig(configPath, getExtraConfigFile(modelId))!!
-        } else {
-            ModelConfig.loadDefaultConfig(configPath)!!
-        }
-        var rootCacheDir: String? = ""
-        if (config.useMmap == true) {
-            rootCacheDir = MmapUtils.getMmapDir(modelId)
-            File(rootCacheDir).mkdirs()
-        }
-        val configMap = HashMap<String, Any>().apply {
-            put("is_r1", ModelTypeUtils.isR1Model(modelId))
-            put("mmap_dir", rootCacheDir ?: "")
-            put("keep_history", keepHistory)
-        }
-        val llmConfig = if (useCustomConfig) {
-            ModelConfig.loadMergedConfig(configPath, getExtraConfigFile(modelId))!!
-        } else {
-            ModelConfig.loadDefaultConfig(configPath)!!
-        }
-        // Override backend type from constructor only if not null
-        if (backendType != null) {
-            llmConfig.backendType = backendType
-        }
-        if (isQnn) {
-            llmConfig.visualModel = "visual_qnn_${QnnModule.modelMiddleName()}.mnn"
-        }
-        Log.d(TAG, "MNN_DEBUG load initNative")
-        nativePtr = initNative(
-                configPath,
-                historyStringList,
-        if (llmConfig != null) {
-            Gson().toJson(llmConfig)
-        } else {
-            "{}"
-        },
-        Gson().toJson(configMap)
-        )
-        Log.d(TAG, "MNN_DEBUG load initNative end")
-        modelLoading = false
-        if (nativePtr == 0L) {
-            Log.e(TAG, "Model load failed - native initialization returned null pointer")
-            throw IllegalStateException("Model load failed - the model module could not be loaded")
-        }
-        if (releaseRequested) {
-            release()
+            checkAndMergeSplitFiles()
+            var historyStringList: List<String>? = null
+            val currentHistory = this.savedHistory
+            if (!currentHistory.isNullOrEmpty()) {
+                historyStringList =
+                        currentHistory.stream()
+                                .map { obj: ChatDataItem -> obj.text }
+                        .filter { obj: String? -> obj != null }
+                        .map { obj: String? -> obj!! }
+                        .collect(Collectors.toList())
+            }
+            val config = if (useCustomConfig) {
+                ModelConfig.loadMergedConfig(configPath, getExtraConfigFile(modelId))!!
+            } else {
+                ModelConfig.loadDefaultConfig(configPath)!!
+            }
+            var rootCacheDir: String? = ""
+            if (config.useMmap == true) {
+                rootCacheDir = MmapUtils.getMmapDir(modelId)
+                File(rootCacheDir).mkdirs()
+            }
+            val configMap = HashMap<String, Any>().apply {
+                put("is_r1", ModelTypeUtils.isR1Model(modelId))
+                put("mmap_dir", rootCacheDir ?: "")
+                put("keep_history", keepHistory)
+            }
+            val llmConfig = if (useCustomConfig) {
+                ModelConfig.loadMergedConfig(configPath, getExtraConfigFile(modelId))!!
+            } else {
+                ModelConfig.loadDefaultConfig(configPath)!!
+            }
+            // Override backend type from constructor only if not null
+            if (backendType != null) {
+                llmConfig.backendType = backendType
+            }
+            if (isQnn) {
+                llmConfig.visualModel = "visual_qnn_${QnnModule.modelMiddleName()}.mnn"
+            }
+            Log.d(TAG, "MNN_DEBUG load initNative")
+            nativePtr = initNative(
+                    configPath,
+                    historyStringList,
+            if (llmConfig != null) {
+                Gson().toJson(llmConfig)
+            } else {
+                "{}"
+            },
+            Gson().toJson(configMap)
+            )
+            Log.d(TAG, "MNN_DEBUG load initNative end")
+            if (nativePtr == 0L) {
+                Log.e(TAG, "Model load failed - native initialization returned null pointer")
+                throw IllegalStateException("Model load failed - the model module could not be loaded")
+            }
+        } finally {
+            if (lifecycle.finishLoading()) {
+                release()
+            }
         }
     }
 
@@ -175,13 +170,14 @@ class LlmSession (
                 return submitMockLatexHistory(progressListener)
             }
             Log.d(TAG, "MNN_DEBUG submit$prompt")
-            generating = true
-            val result = submitNative(nativePtr, prompt, keepHistory, progressListener)
-            generating = false
-            if (releaseRequested) {
-                release()
+            lifecycle.beginGenerating()
+            try {
+                return submitNative(nativePtr, prompt, keepHistory, progressListener)
+            } finally {
+                if (lifecycle.finishGenerating()) {
+                    release()
+                }
             }
-            return result
         }
     }
 
@@ -196,20 +192,9 @@ class LlmSession (
         synchronized(this) {
             Log.d(
                     TAG,
-                    "MNN_DEBUG release nativePtr: $nativePtr mGenerating: $generating"
+                    "MNN_DEBUG release nativePtr: $nativePtr mGenerating: ${lifecycle.generating}"
             )
-            if (!generating && !modelLoading) {
-                releaseInner()
-            } else {
-                releaseRequested = true
-                while (generating || modelLoading) {
-                    try {
-                        (this as Object).wait()
-                    } catch (e: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        Log.e(TAG, "Thread interrupted while waiting for release", e)
-                    }
-                }
+            if (lifecycle.requestRelease()) {
                 releaseInner()
             }
         }
@@ -220,8 +205,8 @@ class LlmSession (
             releaseNative(nativePtr)
             nativePtr = 0
             provide().removeSession(sessionId)
-            (this as Object).notifyAll()
         }
+        lifecycle.releaseFinished()
     }
 
     private external fun initNative(
