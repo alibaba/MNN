@@ -66,11 +66,13 @@ MNN使用CMake构建项目，CMake中的宏定义列表如下：
 | MNN_QNN_ONLINE_FINALIZE | 在`MNN_QNN`开启的基础上,是否构建在线编译模式的QNN后端，默认为`ON` |
 | MNN_QNN_CONVERT_MODE | 在`MNN_QNN`开启的基础上,是否构建Convert模式的QNN后端，默认为`OFF` |
 | MNN_QNN_OFFLINE_CONTEXT | 是否构建按 Session 显式启用的 QNN Context 离线模型兼容能力，默认为`OFF` |
-| MNN_NPU_BACKENDS_SHARED | 是否将已启用的 QNN、NeuroPilot、HiAI 后端构建为各自独立的显式加载插件，默认为`OFF` |
+| MNN_NPU_BACKENDS_SHARED | 是否将已启用的 QNN、NeuroPilot、HiAI、CANN 后端构建为各自独立的显式加载插件，默认为`OFF` |
 | MNN_RKNN             | 是否构建`RKNN`运行时与模型转换支持，依赖`MNN_WITH_PLUGIN=ON`和`RKNN_API_INCLUDE_DIR`，默认为`OFF` |
 | MNN_HEXAGON          | 是否构建高通`Hexagon DSP`后端，默认为`OFF` ，使用说明见 `source/backend/hexagon/README.md` |
 | MNN_HEXAGON_ASAN     | 是否开启Hexagon后端内部内存一致性检查，该宏仅在`MNN_HEXAGON=ON`时生效，默认为`OFF` |
 | MNN_HEXAGON_APP_POWER_HOLD | 是否在命令flush之间保持DSP电源投票并在空闲后释放（面向App进程），该宏仅在`MNN_HEXAGON=ON`时生效，默认为`OFF` |
+| MNN_CANN             | 是否构建华为麒麟`CANN / AscendC` NPU后端，默认为`OFF`，使用说明见 `source/backend/cann/README.md` |
+| MNN_CANN_EMBED_OMC   | 是否将预编译的AscendC VM `.omc`字节码内嵌进`MNN_CANN`库中（关闭时由运行时外部按需加载`.omc`），默认为`ON` |
 | MNN_NEUROPILOT            | 是否构建MLA的`NPU`离线转换后端或执行插件，默认为`OFF`  |
 | MNN_NPU            | 是否构建HIAI的`NPU`后端，默认为`OFF`  |
 | MNN_USE_SPARSE_COMPUTE | 是否使用稀疏计算，默认为`ON` |

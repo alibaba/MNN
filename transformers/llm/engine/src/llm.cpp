@@ -363,6 +363,8 @@ static MNNForwardType backend_type_convert(const std::string& type_str) {
         return MNN_FORWARD_VULKAN;
     if (type_str == "hexagon")
         return MNN_FORWARD_HEXAGON;
+    if (type_str == "cann")
+        return MNN_FORWARD_CANN;
     if (type_str == "qnn")
         return MNN_FORWARD_QNN;
     if (type_str == "npu")
@@ -1035,7 +1037,7 @@ void Llm::tuning(TuneType type, std::vector<int> candidates) {
     }
     // The tuned hint (OP_ENCODER_NUMBER_FOR_COMMIT) is only read by the Metal and OpenCL backends. On Hexagon
     // the 7 x 3 decode forwards below change nothing and cost about a second of startup on Qwen3.5-4B.
-    if (mConfig->backend_type() == "hexagon") {
+    if (mConfig->backend_type() == "hexagon" || mConfig->backend_type() == "cann") {
         return;
     }
     int decode_seq = 1;

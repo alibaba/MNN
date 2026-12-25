@@ -457,6 +457,8 @@ static MNNForwardType backend_type_convert(const std::string& type_str) {
         return MNN_FORWARD_VULKAN;
     if (type_str == "hexagon")
         return MNN_FORWARD_HEXAGON;
+    if (type_str == "cann")
+        return MNN_FORWARD_CANN;
     if (type_str == "qnn")
         return MNN_FORWARD_QNN;
     if (type_str == "npu")
