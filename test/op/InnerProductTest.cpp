@@ -6,11 +6,13 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 
+#include <MNN/Interpreter.hpp>
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 #include <string>
 #include <vector>
 #include "MNNTestSuite.h"
+#include "MNN_generated.h"
 #include "TestUtils.h"
 using namespace MNN::Express;
 class InnerProductTest : public MNNTestCase {
@@ -65,3 +67,58 @@ public:
     }
 };
 MNNTestSuiteRegister(InnerProductTest, "op/InnerProduct");
+
+// Starts at batch 3, then resizes the Session to batch 1, which reuses the cached bias.
+class InnerProductBatchBiasTest : public MNNTestCase {
+public:
+    virtual ~InnerProductBatchBiasTest() = default;
+    virtual bool run(int precision) {
+        const int inputCount = 2, outputCount = 2;
+        auto input = _Input({3, inputCount}, NCHW, halide_type_of<float>());
+        auto output = _InnerProduct({1.0f, 0.0f, 0.0f, 1.0f}, {10.0f, 20.0f}, input, {3, outputCount});
+        std::unique_ptr<MNN::NetT> net(new MNN::NetT);
+        Variable::save({output}, net.get());
+        flatbuffers::FlatBufferBuilder builder(1024);
+        builder.Finish(MNN::Net::Pack(builder, net.get()));
+        std::shared_ptr<MNN::Interpreter> interp(
+            MNN::Interpreter::createFromBuffer(builder.GetBufferPointer(), builder.GetSize()));
+        if (interp == nullptr) {
+            return false;
+        }
+        MNN::BackendConfig backendConfig;
+        backendConfig.precision = (MNN::BackendConfig::PrecisionMode)precision;
+        MNN::ScheduleConfig config;
+        config.type = (MNNForwardType)MNNTestSuite::get()->pStaus.forwardType;
+        config.backendConfig = &backendConfig;
+        if (config.type == MNN_FORWARD_OPENCL) {
+            config.mode = (MNNGpuMode)MNNTestSuite::get()->pStaus.thread;
+        }
+        auto session = interp->createSession(config);
+        if (session == nullptr) {
+            return false;
+        }
+        std::vector<float> inputData = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+        std::vector<float> expect = {11.0f, 22.0f, 13.0f, 24.0f, 15.0f, 26.0f};
+        for (int batch : {3, 1}) {
+            auto tensor = interp->getSessionInput(session, nullptr);
+            interp->resizeTensor(tensor, {batch, inputCount});
+            interp->resizeSession(session);
+            std::shared_ptr<MNN::Tensor> given(
+                MNN::Tensor::create<float>({batch, inputCount}, inputData.data(), MNN::Tensor::CAFFE));
+            if (!tensor->copyFromHostTensor(given.get()) || interp->runSession(session) != MNN::NO_ERROR) {
+                return false;
+            }
+            std::shared_ptr<MNN::Tensor> got(
+                MNN::Tensor::create<float>({batch, outputCount}, nullptr, MNN::Tensor::CAFFE));
+            if (!interp->getSessionOutput(session, nullptr)->copyToHostTensor(got.get())) {
+                return false;
+            }
+            if (!checkVectorByRelativeError<float>(got->host<float>(), expect.data(), batch * outputCount, 0.005)) {
+                MNN_ERROR("InnerProductBatchBiasTest failed at batch %d\n", batch);
+                return false;
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(InnerProductBatchBiasTest, "op/InnerProductBatchBias");
