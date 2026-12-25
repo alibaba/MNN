@@ -58,7 +58,9 @@ public:
         
         auto log_prob = inputs[0];
         if (expr->get()->main_as_Extra()->type()->str() == "SoftmaxCrossEntropyLoss") {
-            log_prob = _Log(_Softmax(inputs[0], 1));
+            // Keep the target log probability finite even when its softmax probability underflows.
+            auto shifted = inputs[0] - _ReduceMax(inputs[0], {1}, true);
+            log_prob = shifted - _Log(_ReduceSum(_Exp(shifted), {1}, true));
         }
         auto temp = log_prob;
         VARP weight(nullptr);
