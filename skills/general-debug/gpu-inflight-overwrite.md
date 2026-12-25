@@ -149,7 +149,7 @@ Metal `llm_demo` 3 轮交替顺序、每轮 113 decode token、输出 md5 一致
 
 1. **测试自己的注释指错了机制。** 原注释写"on KV growth the Metal cache manager memcpys old rows
    on the CPU, racing the first prefill's in-flight copy kernel"，我照着去查
-   `MetalKVCacheManager::expandKVCacheInMem` 的 CPU memcpy。用常量算一遍就发现该路径在此序列里
+   `MetalKVCache::expandKVCacheInMem` 的 CPU memcpy。用常量算一遍就发现该路径在此序列里
    **根本不执行**：`mExpandChunk=64`、`mKvAlignNum=32` → prefill#1 扩到 `ROUND_UP(32+64,32)=96`，
    prefill#2（kv=64）与 decode（kv=65）都不再扩容；唯一那次扩容 `mPastLength==0` 故 `needCopy=false`。
    **教训：注释描述的机制也要用形状和常量算一遍是否真的可达**，否则会在一条死路上花很久。

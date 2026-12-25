@@ -10,7 +10,7 @@
 
 #include <atomic>
 
-#include "backend/cpu/CPUKVCacheManager.hpp"
+#include "backend/cpu/CPUKVCache.hpp"
 #include "backend/cpu/CPUBackend.hpp"
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
@@ -32,7 +32,7 @@ extern "C" size_t MNNSpacemitIme2RunTcmTasks(size_t taskCount, MNNRvvAttentionTa
 namespace MNN {
 
 struct MNNSpacemitIme2FusedContext {
-    CPUKVCacheManager* kvCache = nullptr;
+    CPUKVCache* kvCache = nullptr;
     const int8_t* query = nullptr;
     int8_t* output = nullptr;
     int seqLen = 0;
@@ -99,7 +99,7 @@ bool MNNSpacemitIme2Attention::tryExecuteFastPath(const int8_t* query, int8_t* o
         mBytes == 4 && mPack == 4 && hP == 4 && lP == 1 && mHeadDim == 256 && mQNumHead >= mKvNumHead &&
         mKvNumHead > 0 && mQNumHead % mKvNumHead == 0 && directC4Output && lowerTriangular && !hasSinks &&
         paddingLength == 0 && qScale == 1.0f && seqLen == kvSeqLen && seqLen >= 16 &&
-        mKvBlockSize == 64 && mKVCacheManager->getFlashAttentionBlockKv() == 64 && mThreadNum > 0 &&
+        mKvBlockSize == 64 && mKVStorage->getFlashAttentionBlockKv() == 64 && mThreadNum > 0 &&
         mThreadNum <= 8 && query && output) {
         const float* localHeads[16];
         std::unique_ptr<const float*[]> extra;
@@ -110,8 +110,8 @@ bool MNNSpacemitIme2Attention::tryExecuteFastPath(const int8_t* query, int8_t* o
         if (keys) {
             auto values = keys + mKvNumHead;
             for (int h = 0; h < mKvNumHead; ++h) {
-                keys[h] = reinterpret_cast<const float*>(mKVCacheManager->addrOfKey(h));
-                values[h] = reinterpret_cast<const float*>(mKVCacheManager->addrOfValue(h));
+                keys[h] = reinterpret_cast<const float*>(mKVStorage->addrOfKey(h));
+                values[h] = reinterpret_cast<const float*>(mKVStorage->addrOfValue(h));
             }
             if (MNNIme2CausalAttention(reinterpret_cast<const float*>(query), keys, values,
                                        reinterpret_cast<float*>(output), seqLen, mHeadDim, mQNumHead, mKvNumHead,
@@ -126,7 +126,7 @@ bool MNNSpacemitIme2Attention::tryExecuteFastPath(const int8_t* query, int8_t* o
         seqLen % 64 == 0 && mKvBlockSize == 64 && mHeadDim == 128 && paddingLength == 0 && lowerTriangular && !hasSinks &&
         qScale == 1.0f && query != nullptr && output != nullptr) {
         MNNSpacemitIme2FusedContext context;
-        context.kvCache = mKVCacheManager.get();
+        context.kvCache = mKVStorage.get();
         context.query = query;
         context.output = output;
         context.seqLen = seqLen;

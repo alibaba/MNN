@@ -18,9 +18,28 @@
 
 #if MNN_METAL_ENABLED
 #include <climits>
+#include <cmath>
 #include <new>
 #include "core/FileLoader.hpp"
 namespace MNN {
+
+bool MetalConvolutionCommon::isUnpadded1x1(const Convolution2DCommon* common) {
+    if (common->kernelX() != 1 || common->kernelY() != 1 ||
+        common->dilateX() != 1 || common->dilateY() != 1 ||
+        common->strideX() != 1 || common->strideY() != 1 ||
+        common->padX() != 0 || common->padY() != 0) {
+        return false;
+    }
+    // A bottom or right pad changes the output stride even when the input origin is unchanged.
+    if (auto pads = common->pads()) {
+        for (auto pad : *pads) {
+            if (pad != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 static inline MNN_METAL_SHADER(gWeightTrans, R"metal(
 #include <metal_stdlib>
@@ -329,9 +348,12 @@ static std::pair<std::shared_ptr<MNN::Tensor>, float> getDequantScale(const STyp
                 }
             }
         }
-        // Guard the divisor since fast-math can fold isfinite to true.
+        // Normalize into [512, 1024) without rounding the scale and offset by
+        // different amounts. Keep the multiplier finite for tiny or all-zero tables.
         if (max_data > 1e-35f) {
-            coef = 1000.0f / max_data;
+            int exponent = 0;
+            std::frexp(max_data, &exponent);
+            coef = std::ldexp(1.0f, 10 - exponent);
         }
     }
     if (packHalf) {

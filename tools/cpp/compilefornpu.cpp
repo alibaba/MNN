@@ -10,7 +10,7 @@
 #include <MNN/expr/ExprCreator.hpp>
 #include <MNN/expr/ExecutorScope.hpp>
 #include "core/MNNFileUtils.h"
-#include "core/KVMeta.hpp"
+#include "core/Backend.hpp"
 #include "shape/SizeComputer.hpp"
 #include "core/OpCommonUtils.hpp"
 #include "core/Schedule.hpp"
@@ -24,8 +24,6 @@
 using namespace MNN;
 static bool gNeedOffline = false;
 static int gMaxKVSize = 0;
-// attn_scale from llm_config.json, passed to NPU attention via KVMeta.
-static float gAttnScale = 0.0f;
 static std::string gNPUName = "CoreML";
 static std::string gOfflieSrc;
 static std::string gOfflieDst;
@@ -452,7 +450,7 @@ void _getConstData(const Net* net, std::vector<MNN::Express::VARP> inputs, const
 
 static void
 _findAllConstTensorIndex(const Net* net, const std::set<int>& inputIndexes, const std::set<int>& outputIndexes,
-                         std::shared_ptr<Schedule::ScheduleInfo> sharedConst, std::vector<int>& constOpId,
+                         std::shared_ptr<Schedule::SharedConstResource> sharedConst, std::vector<int>& constOpId,
                          std::map<int, std::tuple<int, int, std::vector<int>, std::vector<char>>>* constTensorData) {
     auto selectOps = _collectNeededOps(net, inputIndexes, outputIndexes);
     std::set<int> constTensorIndex;
@@ -538,7 +536,7 @@ static NetT* _replaceConstOp(const void* buffer, size_t bufferSize,
     // outputOs.write((const char*)builder.GetBufferPointer(), builder.GetSize());
 }
 
-static std::vector<int> _findBreakIndex(const SubModuleInfo& info, const Net* net, std::shared_ptr<Schedule::ScheduleInfo> sharedConst) {
+static std::vector<int> _findBreakIndex(const SubModuleInfo& info, const Net* net, std::shared_ptr<Schedule::SharedConstResource> sharedConst) {
     // 0: not used, 1: const, 2: output
     std::vector<uint8_t> constMask(sharedConst->allTensors.size(), 0);
     for (int i=0; i<sharedConst->allTensors.size(); ++i) {
@@ -591,7 +589,7 @@ static std::vector<int> _findBreakIndex(const SubModuleInfo& info, const Net* ne
     }
     return res;
 }
-static std::vector<SubModuleInfo> _splitSubModuleForShapeConst(const std::vector<SubModuleInfo>& origin, const Net* net, std::shared_ptr<Schedule::ScheduleInfo> sharedConst) {
+static std::vector<SubModuleInfo> _splitSubModuleForShapeConst(const std::vector<SubModuleInfo>& origin, const Net* net, std::shared_ptr<Schedule::SharedConstResource> sharedConst) {
     std::vector<SubModuleInfo> res;
     for (auto& m : origin) {
         if (m.isBreak) {
@@ -637,7 +635,7 @@ static bool _needSplitNet(const Net* net, const std::set<int>& inputIndexes, con
     return false;
 }
 
-static std::vector<SubModuleInfo> _createSubModuleInfo(const Net* net, const std::set<int>& inputIndexes, const std::set<int>& outputIndexes, const std::set<int>& noComputeIndexes, std::shared_ptr<Schedule::ScheduleInfo> sharedConst) {
+static std::vector<SubModuleInfo> _createSubModuleInfo(const Net* net, const std::set<int>& inputIndexes, const std::set<int>& outputIndexes, const std::set<int>& noComputeIndexes, std::shared_ptr<Schedule::SharedConstResource> sharedConst) {
     std::vector<SubModuleInfo> submodule;
     auto selectOps = _collectNeededOps(net, inputIndexes, outputIndexes);
 
@@ -874,16 +872,11 @@ static int _compileWholeModule(std::vector<std::string> inputNames, std::vector<
         graphicNames.push_back(graphicName);
         MNN::ScheduleConfig config;
         config.type = gNPUType;
-        KVMeta meta;
         std::shared_ptr<MNN::Express::Executor::RuntimeManager> rtmgr(
             MNN::Express::Executor::RuntimeManager::createRuntimeManager(config));
         rtmgr->setExternalFile((srcpath + ".weight").c_str());
         rtmgr->setCache(srcPath.c_str());
         rtmgr->setHint(MNN::Interpreter::KVCACHE_SIZE_LIMIT, gMaxKVSize);
-        if (gAttnScale > 0.0f) {
-            meta.attn_scale = gAttnScale;
-            rtmgr->setHintPtr(MNN::Interpreter::KVCACHE_INFO, &meta);
-        }
         MNN::Express::Module::Config mdconfig;
         mdconfig.shapeMutable = false;
         std::shared_ptr<MNN::Express::Module> m(
@@ -1078,15 +1071,10 @@ static std::unique_ptr<MNN::OpT> _compileSubModule(const SubModuleIO& io, SubMod
     do {
         MNN::ScheduleConfig config;
         config.type = gNPUType;
-        KVMeta meta;
         std::shared_ptr<MNN::Express::Executor::RuntimeManager> rtmgr(MNN::Express::Executor::RuntimeManager::createRuntimeManager(config));
         rtmgr->setExternalFile((srcpath + ".weight").c_str());
         rtmgr->setCache(path.c_str());
         rtmgr->setHint(MNN::Interpreter::KVCACHE_SIZE_LIMIT, gMaxKVSize);
-        if (gAttnScale > 0.0f) {
-            meta.attn_scale = gAttnScale;
-            rtmgr->setHintPtr(MNN::Interpreter::KVCACHE_INFO, &meta);
-        }
         MNN::Express::Module::Config mdconfig;
         mdconfig.shapeMutable = false;
         std::shared_ptr<MNN::Express::Module> m(MNN::Express::Module::load(inputNames, outputNames, (const uint8_t*)buffer, bufferSize, rtmgr, &mdconfig), MNN::Express::Module::destroy);
@@ -1515,9 +1503,6 @@ int main(int argc, const char* argv[]) {
         if (document.HasMember("KVCACHE_SIZE_LIMIT")) {
             gMaxKVSize = document["KVCACHE_SIZE_LIMIT"].GetInt();
         }
-        if (document.HasMember("attn_scale")) {
-            gAttnScale = document["attn_scale"].GetFloat();
-        }
         if (document.HasMember("testdir")) {
             auto testdir = document["testdir"].GetArray();
             for (auto iter = testdir.Begin(); iter != testdir.End(); iter++) {
@@ -1568,7 +1553,7 @@ int main(int argc, const char* argv[]) {
     // Get Net struct
     std::shared_ptr<MNN::Interpreter> netC(MNN::Interpreter::createFromFile(srcMNN), MNN::Interpreter::destroy);
     auto bufferPair = netC->getModelBuffer();
-    std::shared_ptr<Schedule::ScheduleInfo> sharedConst;
+    std::shared_ptr<Schedule::SharedConstResource> sharedConst;
     auto buffer = bufferPair.first;
     auto length = bufferPair.second;
     auto net = GetNet(buffer);
@@ -1578,7 +1563,7 @@ int main(int argc, const char* argv[]) {
         tensorIndexMap.insert(std::make_pair(tname, i));
     }
     // Extra Const Tensors
-    sharedConst.reset(new Schedule::ScheduleInfo);
+    sharedConst.reset(new Schedule::SharedConstResource);
     std::vector<std::shared_ptr<Tensor>> allTensors;
     sharedConst->allTensors.resize(net->tensorName()->size());
     initConstTensorsNoAlloc(sharedConst->allTensors, net);
@@ -1681,7 +1666,7 @@ int main(int argc, const char* argv[]) {
     auto bufferPair0 = std::make_pair(BuilderTmp[0].GetBufferPointer(), BuilderTmp[0].GetSize());
     auto net0 = GetNet(bufferPair0.first);
     // Extra Const Tensors
-    sharedConst.reset(new Schedule::ScheduleInfo);
+    sharedConst.reset(new Schedule::SharedConstResource);
     sharedConst->allTensors.resize(net->tensorName()->size());
     initConstTensorsNoAlloc(sharedConst->allTensors, net0);
     for (int i = 0; i < sharedConst->allTensors.size(); ++i) {

@@ -1,4 +1,5 @@
-#include "HexagonKVCacheManager.hpp"
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+#include "HexagonKVCache.hpp"
 #include "HexagonBackend.hpp"
 #include "HexagonRuntime.hpp"
 #include <algorithm>
@@ -10,34 +11,29 @@ static inline int roundUpDiv(int x, int y) {
     return (x + y - 1) / y;
 }
 
-HexagonKVCacheManager::HexagonKVCacheManager(Backend * backend, KVCacheConfig & kvConfig)
-    : KVCacheManager(backend, kvConfig) {
-    mBytes = 2; // __fp16
-    mMeta = nullptr;
-}
+HexagonKVCache::HexagonKVCache(Backend* backend) : mBackend(backend) {}
 
-HexagonKVCacheManager::~HexagonKVCacheManager() {
+HexagonKVCache::~HexagonKVCache() {
     onClear();
 }
 
-void HexagonKVCacheManager::onResize(int kv_num_head, int head_dim) {
+void HexagonKVCache::onResize(int kv_num_head, int head_dim) {
     mKvNumHead = kv_num_head;
-    mHeadDim = head_dim;
     k_icP = (head_dim + 31) / 32;
     v_ocP = (head_dim + 31) / 32;
     k_ocP = mPageSize / 32;
     v_icP = mPageSize / 32;
 }
 
-size_t HexagonKVCacheManager::pageKeyBytes() const {
+size_t HexagonKVCache::pageKeyBytes() const {
     return (size_t)mKvNumHead * k_icP * k_ocP * 1024 * sizeof(int16_t);
 }
 
-size_t HexagonKVCacheManager::pageValueBytes() const {
+size_t HexagonKVCache::pageValueBytes() const {
     return (size_t)mKvNumHead * v_icP * v_ocP * 1024 * sizeof(int16_t);
 }
 
-bool HexagonKVCacheManager::resizePageCount(int pageCount) {
+bool HexagonKVCache::resizePageCount(int pageCount) {
     if (pageCount < 0) {
         pageCount = 0;
     }
@@ -82,13 +78,6 @@ bool HexagonKVCacheManager::resizePageCount(int pageCount) {
         mPastValuePages.emplace_back(std::move(value));
     }
 
-    if (!mPastKeyPages.empty()) {
-        mPastKey = mPastKeyPages[0];
-        mPastValue = mPastValuePages[0];
-    } else {
-        mPastKey.reset();
-        mPastValue.reset();
-    }
     mLogicalPages = pageCount;
     mMaxLength = pageCount * mPageSize;
     k_ocP = mPageSize / 32;
@@ -101,7 +90,43 @@ bool HexagonKVCacheManager::resizePageCount(int pageCount) {
     return true;
 }
 
-void HexagonKVCacheManager::onClear() {
+KVBackendTraits HexagonKVCache::traits() const {
+    KVBackendTraits t;
+    t.growthPolicy = KVGrowthPolicy::Paged;
+    t.align = static_cast<size_t>(mPageSize);
+    t.expandChunk = static_cast<size_t>(mPageSize);
+    t.supportsCompaction = false;
+    return t;
+}
+
+bool HexagonKVCache::isAllocated() const {
+    return !mPastKeyPages.empty() && mLogicalPages > 0;
+}
+
+size_t HexagonKVCache::physicalCapacity() const {
+    return static_cast<size_t>(mPastKeyPages.size()) * static_cast<size_t>(mPageSize);
+}
+
+ErrorCode HexagonKVCache::allocate(size_t targetCapacity, void* ctx) {
+    (void)ctx;
+    const int required = targetCapacity > 0 ? static_cast<int>(targetCapacity) : 1;
+    if (!resizePageCount(std::max(1, roundUpDiv(required, mPageSize)))) {
+        return OUT_OF_MEMORY;
+    }
+    return NO_ERROR;
+}
+
+ErrorCode HexagonKVCache::growAndCompact(size_t targetCapacity, size_t baseLength,
+                                                const std::vector<ReserveSpan>& spans, void* ctx) {
+    (void)baseLength;
+    if (!spans.empty()) {
+        return NOT_SUPPORT;
+    }
+    return allocate(targetCapacity, ctx);
+}
+
+void HexagonKVCache::clear(void* ctx) {
+    (void)ctx;
     // Explicit clears only run from onResize (full-history reset) or teardown, where the command
     // queue has already been drained by onResizeBegin and ~HexagonMemObj's safety flushCommand()
     // is nearly free. Release the sticky high-water pages physically here so a session reset
@@ -119,48 +144,32 @@ void HexagonKVCacheManager::onClear() {
         mPastKeyPages.pop_back();
         mPastValuePages.pop_back();
     }
-    mPastKey.reset();
-    mPastValue.reset();
     if (oldPhysical != 0) {
         ++mPageGeneration;
     }
     mLogicalPages = 0;
-    mPastLength = 0;
     mMaxLength = 0;
     mValid = true;
 }
 
-ErrorCode HexagonKVCacheManager::onAlloc(KVMeta* meta, int seq_len) {
-    mMeta = meta;
-    mPastLength = 0;
-    const int required = seq_len > 0 ? seq_len : 1;
-    if (!resizePageCount(std::max(1, roundUpDiv(required, mPageSize)))) {
-        return OUT_OF_MEMORY;
-    }
-    mPastLength = seq_len;
-    return NO_ERROR;
+void HexagonKVCache::onClear() {
+    resetCache();
 }
 
-ErrorCode HexagonKVCacheManager::onRealloc(KVMeta* meta) {
-    mMeta = meta;
-    int start = 0;
-    int add = 0;
-    if (meta) {
-        start = (int)meta->previous - (int)meta->remove;
-        add = (int)meta->add;
+ErrorCode HexagonKVCache::update(SequenceStatePolicy* meta, int seqLen) {
+    const size_t inputRows = static_cast<size_t>(std::max(0, seqLen));
+    ErrorCode code = KVCache::prepare(KVStepRequest(mBackend, meta, inputRows, 0, nullptr));
+    if (code != NO_ERROR) {
+        return code;
     }
-    if (start < 0) {
-        start = 0;
-    }
-    int required = start + add;
-    if (required <= 0) {
-        required = 1;
-    }
+    // Keep logical page count synchronized to the active window without releasing sticky physical pages.
+    const int required = std::max(1, static_cast<int>(visibleLength()));
     if (!resizePageCount(std::max(1, roundUpDiv(required, mPageSize)))) {
+        KVCache::abortPending();
         return OUT_OF_MEMORY;
     }
-    mPastLength = start + add;
-    return NO_ERROR;
+    return KVCache::commit();
 }
 
 }
+#endif // MNN_SUPPORT_TRANSFORMER_FUSE

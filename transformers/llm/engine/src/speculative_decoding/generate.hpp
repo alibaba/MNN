@@ -7,10 +7,11 @@
 #ifndef SPEC_GENERATE_HPP
 #define SPEC_GENERATE_HPP
 
+#include "RuntimeAttr.hpp"
+#include "core/StatePolicies.hpp"
 #include <MNN/AutoTime.hpp>
 #include "llm/llm.hpp"
 #include "../llmconfig.hpp"
-#include "../kvmeta.hpp"
 
 // Source integrations without CMake keep the full set of decoding strategies.
 #ifndef MNN_LLM_SUPPORT_SPECULATIVE_DECODING
@@ -40,12 +41,12 @@ public:
     virtual ~Generation() = default;
     // Returns false when a module the strategy's generate() depends on failed to
     // load; Llm::load() must then abort instead of entering RUNNING.
-    virtual bool load(Module::Config module_config) {
+    virtual bool load(Express::Module::Config module_config) {
         // do nothing
         return true;
     };
     virtual void generate(GenerationParams& param) = 0;
-    // True when the strategy tags its verify forward with KVMeta::spec_block.
+    // True when the strategy tags its verify forward with RecurrentStatePolicy::verifyLength.
     virtual bool marksSpecBlock() const {
         return false;
     };
@@ -55,8 +56,10 @@ public:
 protected:
 #if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
     Express::VARP draftEmbedding(const std::vector<int>& ids);
-    Express::VARPS forwardDraft(const std::vector<int>& ids);
-    void commitDraft(int verified, int accepted);
+    Express::VARPS verifyDraft(const std::vector<int>& ids, int blockLength = 0);
+    Express::VARPS forwardDraft(const std::shared_ptr<Express::Module>& module, const Express::VARPS& inputs);
+    void commitDraft(int verified, int accepted,
+                     SequenceStatePolicy::EraseReason reason = SequenceStatePolicy::EraseReason::Ordinary);
     std::vector<int> mPleTokens;
     std::vector<float> mPleFrames;
     int draftVerify(MNN::Express::VARP logits, const std::vector<int>& drafts, bool& stop);
@@ -76,7 +79,7 @@ class LookaheadGeneration: public Generation {
 public:
     LookaheadGeneration(Llm* llm, std::shared_ptr<LlmContext> context, std::shared_ptr<LlmConfig> config);
     virtual ~LookaheadGeneration() = default;
-    virtual void generate(GenerationParams& param);
+    virtual void generate(GenerationParams& param) override;
 private:
     int mNgramKeyMaxLen = 4;
     MatchStrictLevel mStrictLevel;
@@ -88,15 +91,14 @@ class MtpGeneration: public Generation {
 public:
     MtpGeneration(Llm* llm, std::shared_ptr<LlmContext> context, std::shared_ptr<LlmConfig> config);
     virtual ~MtpGeneration() = default;
-    virtual bool load(Module::Config module_config) override;
+    virtual bool load(Express::Module::Config module_config) override;
     virtual void generate(GenerationParams& param) override;
 private:
     std::vector<MNN::Express::VARP> mtpForward(const std::vector<int>& input_ids, MNN::Express::VARP hidden_states);
     std::vector<MNN::Express::VARP> mtpForward(MNN::Express::VARP input_embeds, MNN::Express::VARP hidden_states);
 
-    std::vector<std::shared_ptr<MNN::Express::Module>> mMtpModules;
-    std::map<std::pair<int, bool>, std::shared_ptr<MNN::Express::Module>> mMtpModulePool;
-    std::shared_ptr<KVMeta> mMtpMeta;
+    std::shared_ptr<MNN::Express::Module> mMtpModule;
+    std::map<int, std::shared_ptr<Express::Module>> mDecodeModules;
     int mHiddenStateIndex = -1;
 };
 
@@ -104,14 +106,14 @@ class EagleGeneration: public Generation {
 public:
     EagleGeneration(Llm* llm, std::shared_ptr<LlmContext> context, std::shared_ptr<LlmConfig> config);
     virtual ~EagleGeneration() = default;
-    virtual bool load(Module::Config module_config) override;
+    virtual bool load(Express::Module::Config module_config) override;
     virtual void generate(GenerationParams& param) override;
 private:
     struct DraftInfo {
         std::vector<int> draftTokens;
         std::vector<std::vector<int>> retrieveIndices;
-        VARP attentionMask;
-        VARP positionIds;
+        Express::VARP attentionMask;
+        Express::VARP positionIds;
     };
     struct AcceptInfo {
         std::vector<int> sampleTokens;
@@ -119,21 +121,18 @@ private:
         std::vector<int> acceptTokens;
     };
     MNN::Express::VARPS eagleForwardRaw(const MNN::Express::VARPS& inputs);
-    MNN::Express::VARPS eagleForward(const std::vector<int>& inputEmbeds, MNN::Express::VARP hiddenStates, bool allLogits = false);
-    MNN::Express::VARPS eagleForward(MNN::Express::VARP inputEmbeds, MNN::Express::VARP hiddenStates, bool allLogits = false);
     DraftInfo topkGenerate(const std::vector<int>& inputIds, MNN::Express::VARP hiddenStates, MNN::Express::VARP inputEmbeds = nullptr);
-    VARPS treeDecoding(const DraftInfo& draftInfo);
-    AcceptInfo evaluatePosterior(const DraftInfo& drafInfo, VARP logits);
-    DraftInfo updateDraft(const AcceptInfo& accpetInfo, VARP hiddenStates);
+    Express::VARPS treeDecoding(const DraftInfo& draftInfo, SequenceStatePolicy& sequence);
+    AcceptInfo evaluatePosterior(const DraftInfo& drafInfo, Express::VARP logits);
+    DraftInfo updateDraft(const AcceptInfo& acceptInfo, Express::VARP hiddenStates, SequenceStatePolicy& sequence);
     MNN::Express::VARP getMask(std::vector<std::vector<bool>> mask, int seqLen);
     bool processTokens(const std::vector<int>& accpetTokens);
     void setPosition(int position);
     std::string tokenStr(int token);
-    std::vector<std::shared_ptr<MNN::Express::Module>> mEagleModules;
-    std::shared_ptr<KVMeta> mEagleMeta;
+    std::shared_ptr<Express::Module> mEagleModule, mHiddenProjection;
     MNN::Express::VARP mD2t, mTreePosition;
     int mTopK, mDepth;
-    int mEaglePastLen = 0, mEagleRemove = 0;
+    int mEaglePastLen = 0;
 };
 
 
@@ -141,7 +140,7 @@ class DFlashGeneration : public Generation {
 public:
     DFlashGeneration(Llm* llm, std::shared_ptr<LlmContext> context, std::shared_ptr<LlmConfig> config);
     virtual ~DFlashGeneration() = default;
-    virtual bool load(Module::Config module_config) override;
+    virtual bool load(Express::Module::Config module_config) override;
     virtual void generate(GenerationParams& param) override;
     virtual bool marksSpecBlock() const override {
         return true;
@@ -159,9 +158,9 @@ private:
         MNN::Express::VARP newHiddenStates;     // target hidden_states, for the context update
     };
     // Target verify + greedy accept + emit + KV rollback for one speculation step.
-    VerifyResult verifyAcceptCommit(const std::vector<int>& block_ids, int blockSize, int hiddenStateIndex);
+    VerifyResult verifyAcceptCommit(const std::vector<int>& block_ids);
     // Longest draft prefix the target agrees with; sets mContext->current_token to the corrected/next token.
-    int acceptDraftPrefix(const std::vector<int>& targetArgmax, const std::vector<int>& block_ids, int blockSize);
+    int acceptDraftPrefix(const std::vector<int>& targetArgmax, const std::vector<int>& block_ids);
 
     // --- Draft production and context update ---
     MNN::Express::VARP dflashForward(const std::vector<int>& block_ids);

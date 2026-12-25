@@ -18,7 +18,8 @@
 #include "CPUBackend.hpp"
 #include "compute/CommonOptFunction.h"
 #include "core/Concurrency.h"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
+#include "core/AttentionState.hpp"
 
 namespace MNN {
 
@@ -105,6 +106,7 @@ static float scoreIndexerBlock(const CoreFunctions* core, const float* query, co
 class CPUSparseAttentionIndexer : public Execution {
     using Rank = std::pair<float, int>;
     struct Cache {
+        static constexpr const char* storageType = "MNN.CPU.Index";
         int length = 0;
         int indexDim = 0;
         int ropeDim = 0;
@@ -125,12 +127,13 @@ public:
         mEpsilon = config.epsilon;
     }
 
+    bool onBindState(StateEntry& entry) override { return mIndexerCache.bindAttentionState(entry); }
+
     bool onClone(Backend* target, const Op* op, Execution** destination) override {
         if (!destination) {
             return true;
         }
         auto execution = new CPUSparseAttentionIndexer(target, op);
-        execution->mIndexerCache.shareFrom(mIndexerCache);
         *destination = execution;
         return true;
     }
@@ -142,7 +145,7 @@ public:
     ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
         const int length = inputs[0]->length(1);
         SparseAttentionStep step;
-        auto code = planSparseAttention(mIndexerCache.meta(), mIndexerCache.length(), length, step);
+        auto code = planSparseAttention(mIndexerCache.context(), mIndexerCache.length(), length, step);
         if (code != NO_ERROR) {
             return code;
         }
@@ -168,7 +171,6 @@ public:
         const CoreFunctions* fp32Core = useFp16Cache ? MNNGetCoreFunctions() : core;
         const size_t elemBytes = core->bytes;
         const int retained = step.keptLen;
-        const bool reset = step.resetsHistory();
         if (retained > 0 &&
             (mIndexerCache->indexDim != indexDim || mIndexerCache->ropeDim != ropeDim || mIndexerCache->elemBytes != elemBytes)) {
             return INPUT_DATA_ERROR;
@@ -211,11 +213,9 @@ public:
         const float indexScale = 1.0f / std::sqrt(static_cast<float>(indexDim));
         const size_t queryStride = static_cast<size_t>(indexHeads) * indexDim;
 
-        if (reset || step.keptLen < step.prevLen) {
-            const int valid = validQSABlocks(step, static_cast<int>(mIndexerCache->blocks.size() / blockBytes), mRatio);
-            mIndexerCache->blocks.resize(size_t(valid) * blockBytes);
-        }
-        const int cachedBlocks = static_cast<int>(mIndexerCache->blocks.size() / blockBytes);
+        // A restored cursor can already be shorter than the derived block cache.
+        const int cachedBlocks = validQSABlocks(step, static_cast<int>(mIndexerCache->blocks.size() / blockBytes), mRatio);
+        mIndexerCache->blocks.resize(size_t(cachedBlocks) * blockBytes);
         const uint8_t* keyIn =
             useFp16Cache ? inputs[1]->host<uint8_t>() : reinterpret_cast<const uint8_t*>(data[1]);
         const uint8_t* cosIn =
@@ -416,7 +416,7 @@ public:
 
 private:
     const Op* mOp;
-    RuntimeStateBinding<Cache> mIndexerCache;
+    SparseCacheBinding<Cache> mIndexerCache;
     std::array<std::vector<float>, 6> mConverted;
     std::vector<int> mVisibleTokens;
     std::vector<Rank> mRanking;

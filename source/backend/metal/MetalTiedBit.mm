@@ -113,9 +113,7 @@ Execution* MetalTiedBit::create(MetalBackend* backend, const Op* op) {
         quant->has_scaleInt()) {
         return reject("requires weight-only INT4 quantization");
     }
-    if (common->group() != 1 || common->kernelX() != 1 || common->kernelY() != 1 ||
-        common->strideX() != 1 || common->strideY() != 1 || common->dilateX() != 1 || common->dilateY() != 1 ||
-        common->padX() != 0 || common->padY() != 0 || common->relu() || common->relu6()) {
+    if (common->group() != 1 || !isUnpadded1x1(common) || common->relu() || common->relu6()) {
         return reject("requires an ungrouped 1x1 projection without padding or activation");
     }
     if (ic <= 0 || ic % 16 != 0 || oc <= 0) {

@@ -1,8 +1,10 @@
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
+#include "core/StatePolicies.hpp"
 #include "VulkanAttention.hpp"
 #include "core/Macro.h"
 #include "core/AttentionCommon.hpp"
+#include "core/AttentionState.hpp"
 #include "core/TensorUtils.hpp"
 #include "backend/vulkan/vulkan/vulkan_wrapper.h"
 #include <climits>
@@ -47,43 +49,58 @@ static bool _supportDecodeQ1Subgroup(const VulkanDevice& device) {
     return true;
 }
 
-void VulkanAttention::KVCache::reset() {
+KVBackendTraits VulkanAttention::VulkanKVCache::traits() const {
+    KVBackendTraits t;
+    t.expandChunk = static_cast<size_t>(expandChunk);
+    t.supportsCompaction = false;
+    return t;
+}
+
+bool VulkanAttention::VulkanKVCache::isAllocated() const {
+    return key != nullptr && value != nullptr && maxLen > 0;
+}
+
+size_t VulkanAttention::VulkanKVCache::physicalCapacity() const {
+    return isAllocated() ? static_cast<size_t>(maxLen) : 0;
+}
+
+void VulkanAttention::VulkanKVCache::clear(void* ctx) {
+    (void)ctx;
     maxLen = 0;
-    kvHeadNum = 0;
-    headDim = 0;
-    fp16 = false;
     key = nullptr;
     value = nullptr;
 }
 
-void VulkanAttention::KVCache::ensureCapacity(VulkanBackend* vkBn, int requiredLen, int kvH, int d, bool useFP16) {
-    MNN_ASSERT(requiredLen >= 0);
-    MNN_ASSERT(kvH > 0);
-    MNN_ASSERT(d > 0);
-    if (kvHeadNum != kvH || headDim != d || fp16 != useFP16 || nullptr == key || nullptr == value) {
-        reset();
-        kvHeadNum = kvH;
-        headDim = d;
-        fp16 = useFP16;
-        maxLen = requiredLen + expandChunk;
-        maxLen = ALIMAX(maxLen, expandChunk);
-        const size_t bytes = fp16 ? sizeof(uint16_t) : sizeof(float);
-        const size_t bufSize = (size_t)maxLen * (size_t)kvHeadNum * (size_t)headDim * bytes;
-        key.reset(new VulkanBuffer(vkBn->getMemoryPool(), false, bufSize, nullptr,
-                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT));
-        value.reset(new VulkanBuffer(vkBn->getMemoryPool(), false, bufSize, nullptr,
-                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT));
-        return;
-    }
-    if (requiredLen <= maxLen) {
-        return;
-    }
-    const int oldMaxLen = maxLen;
-    maxLen = requiredLen + expandChunk;
+ErrorCode VulkanAttention::VulkanKVCache::allocate(size_t targetCapacity, void* ctx) {
+    auto vkBn = static_cast<VulkanBackend*>(ctx);
+    const int newMaxLen = ALIMAX(static_cast<int>(targetCapacity), expandChunk);
     const size_t bytes = fp16 ? sizeof(uint16_t) : sizeof(float);
-    const size_t newSize = (size_t)maxLen * (size_t)kvHeadNum * (size_t)headDim * bytes;
+    const size_t bufSize = (size_t)newMaxLen * (size_t)kvHeadNum * (size_t)headDim * bytes;
+    std::shared_ptr<VulkanBuffer> newKey(new VulkanBuffer(vkBn->getMemoryPool(), false, bufSize, nullptr,
+                                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                                              VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+    std::shared_ptr<VulkanBuffer> newValue(new VulkanBuffer(vkBn->getMemoryPool(), false, bufSize, nullptr,
+                                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                                                VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+    maxLen = newMaxLen;
+    key = std::move(newKey);
+    value = std::move(newValue);
+    return NO_ERROR;
+}
+
+ErrorCode VulkanAttention::VulkanKVCache::growAndCompact(size_t targetCapacity, size_t baseLength,
+                                                   const std::vector<ReserveSpan>& spans, void* ctx) {
+    (void)baseLength;
+    if (!spans.empty()) {
+        return NOT_SUPPORT;
+    }
+    auto vkBn = static_cast<VulkanBackend*>(ctx);
+    const int oldMaxLen = maxLen;
+    const int newMaxLen = ALIMAX(static_cast<int>(targetCapacity), expandChunk);
+    const size_t bytes = fp16 ? sizeof(uint16_t) : sizeof(float);
+    const size_t newSize = (size_t)newMaxLen * (size_t)kvHeadNum * (size_t)headDim * bytes;
     std::shared_ptr<VulkanBuffer> newKey(new VulkanBuffer(vkBn->getMemoryPool(), false, newSize, nullptr,
                                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
@@ -92,17 +109,12 @@ void VulkanAttention::KVCache::ensureCapacity(VulkanBackend* vkBn, int requiredL
                                                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                                                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                                                 VK_BUFFER_USAGE_TRANSFER_DST_BIT));
-    // Preserve old content.
-    //
-    // cacheKey is packed as [kvHeadNum, headDim/4, maxLen, 4], so changing maxLen changes the row stride and we must repack.
-    // cacheValue is kvh-major as [kvHeadNum, maxLen, headDim], so changing maxLen changes the kvh stride and we must repack too.
-    const size_t oldSize = key->size();
-    if (oldSize > 0) {
-        // Value: repack kvh blocks with new stride.
+    // Preserve old content: cacheKey is [kvHeadNum, headDim/4, maxLen, 4], cacheValue is [kvHeadNum, maxLen, headDim].
+    if (key != nullptr && value != nullptr && key->size() > 0) {
         {
             const VkDeviceSize rowBytes = (VkDeviceSize)oldMaxLen * (VkDeviceSize)headDim * (VkDeviceSize)bytes;
             const VkDeviceSize srcStride = rowBytes;
-            const VkDeviceSize dstStride = (VkDeviceSize)maxLen * (VkDeviceSize)headDim * (VkDeviceSize)bytes;
+            const VkDeviceSize dstStride = (VkDeviceSize)newMaxLen * (VkDeviceSize)headDim * (VkDeviceSize)bytes;
             std::vector<VkBufferCopy> regions;
             regions.reserve((size_t)kvHeadNum);
             for (int kvh = 0; kvh < kvHeadNum; ++kvh) {
@@ -112,16 +124,15 @@ void VulkanAttention::KVCache::ensureCapacity(VulkanBackend* vkBn, int requiredL
                 c.size = rowBytes;
                 regions.emplace_back(c);
             }
-            vkBn->copyGPUToGPUBufferRegions(value->buffer(), newValue->buffer(), regions.data(), (uint32_t)regions.size());
+            vkBn->copyGPUToGPUBufferRegions(value->buffer(), newValue->buffer(), regions.data(),
+                                            (uint32_t)regions.size());
         }
-
-        // Key: repack rows with new stride.
         const int d4Size = headDim / 4;
         MNN_ASSERT(d4Size > 0);
         const uint32_t rowCount = (uint32_t)kvHeadNum * (uint32_t)d4Size;
         const VkDeviceSize vec4Bytes = (VkDeviceSize)(4 * bytes);
         const VkDeviceSize srcRowStride = (VkDeviceSize)oldMaxLen * vec4Bytes;
-        const VkDeviceSize dstRowStride = (VkDeviceSize)maxLen * vec4Bytes;
+        const VkDeviceSize dstRowStride = (VkDeviceSize)newMaxLen * vec4Bytes;
         std::vector<VkBufferCopy> regions;
         regions.reserve(rowCount);
         for (uint32_t r = 0; r < rowCount; ++r) {
@@ -133,18 +144,36 @@ void VulkanAttention::KVCache::ensureCapacity(VulkanBackend* vkBn, int requiredL
         }
         vkBn->copyGPUToGPUBufferRegions(key->buffer(), newKey->buffer(), regions.data(), (uint32_t)regions.size());
     }
-    key = newKey;
-    value = newValue;
+    maxLen = newMaxLen;
+    key = std::move(newKey);
+    value = std::move(newValue);
+    return NO_ERROR;
+}
+
+ErrorCode VulkanAttention::VulkanKVCache::update(VulkanBackend* vkBn, SequenceStatePolicy* meta, int keyLen, int kvH, int d, bool useFP16) {
+    MNN_ASSERT(kvH > 0);
+    MNN_ASSERT(d > 0);
+    if (kvHeadNum != kvH || headDim != d || fp16 != useFP16) {
+        resetCache(vkBn);
+        kvHeadNum = kvH;
+        headDim = d;
+        fp16 = useFP16;
+    }
+    const size_t inputRows = static_cast<size_t>(std::max(0, keyLen));
+    // Shaders write all keyLen rows into the KV cache, so require capacity for keyLen.
+    ErrorCode code = KVCache::prepare(KVStepRequest(vkBn, meta, inputRows, inputRows, vkBn));
+    if (NO_ERROR != code) {
+        return code;
+    }
+    return KVCache::commit();
 }
 
 VulkanAttention::VulkanAttention(const Op* op, Backend* bn) : VulkanBasicExecution(bn), mOp(op) {
     auto vkBn = static_cast<VulkanBackend*>(bn);
     mUseFP16 = vkBn->useFP16();
-    mMeta = reinterpret_cast<KVMeta*>(vkBn->getMetaPtr());
     if (nullptr != op && nullptr != op->main_as_AttentionParam()) {
         mNeedKvCache = op->main_as_AttentionParam()->kv_cache();
     }
-    mKVCache.reset(new KVCache);
     mParam = vkBn->allocUniform(nullptr, sizeof(GpuParam));
     if (!mNeedKvCache) {
         std::vector<VkDescriptorType> typesAttn{
@@ -480,8 +509,6 @@ bool VulkanAttention::onClone(Backend* bn, const Op* op, VulkanBasicExecution** 
         return true;
     }
     auto res = new VulkanAttention(op, bn);
-    res->mKVCache = mKVCache;
-    res->mMeta = mMeta;
     auto param = op->main_as_AttentionParam();
     res->mIsKVShared = nullptr != param && param->kv_shared_layer_index() >= 0;
     *dst = res;
@@ -490,6 +517,12 @@ bool VulkanAttention::onClone(Backend* bn, const Op* op, VulkanBasicExecution** 
 
 ErrorCode VulkanAttention::onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                     const VulkanCommandPool::Buffer* cmdBuffer) {
+    if (!mKVCache) {
+        if (mNeedKvCache) {
+            return NOT_SUPPORT;
+        }
+        mKVCache = std::make_shared<VulkanKVCache>();
+    }
     mPrefillCmd = needsSeparateSegment(inputs) ? cmdBuffer : nullptr;
     return encode(inputs, outputs, cmdBuffer, false);
 }
@@ -580,15 +613,10 @@ ErrorCode VulkanAttention::encode(const std::vector<Tensor*>& inputs, const std:
         constexpr int K_BLOCK = kAttentionPrefillKBlock;
         int pastLenForPrefill = 0;
         if (mNeedKvCache) {
-            MNN_ASSERT(nullptr != mMeta);
-            MNN_ASSERT(mMeta->n_reserve == 0);
-            MNN_ASSERT(mMeta->computeReverseSize() == 0);
-            const int previous = (int)mMeta->previous;
-            const int remove = (int)mMeta->remove;
-            MNN_ASSERT(previous >= 0);
-            MNN_ASSERT(remove >= 0);
-            MNN_ASSERT(remove <= previous);
-            pastLenForPrefill = previous - remove;
+            ErrorCode code = mKVCache->peekLengths(backend()->getModuleContext().get(), pastLenForPrefill);
+            if (NO_ERROR != code) {
+                return code;
+            }
         }
         mPrefillTotalLen = pastLenForPrefill + mKeyLen;
         mQueryLen4 = UP_DIV(mQueryLen, 4) * 4;
@@ -976,20 +1004,17 @@ ErrorCode VulkanAttention::onBeforeExecute(const std::vector<Tensor*>& inputs, c
 
     int pastLenForCompute = 0;
     if (mNeedKvCache) {
-        MNN_ASSERT(nullptr != mMeta);
-        MNN_ASSERT(mMeta->n_reserve == 0);
-        MNN_ASSERT(mMeta->computeReverseSize() == 0);
-        const int previous = (int)mMeta->previous;
-        const int remove = (int)mMeta->remove;
-        const int add = (int)mMeta->add;
-        MNN_ASSERT(previous >= 0);
-        MNN_ASSERT(remove >= 0);
-        MNN_ASSERT(add >= 0);
-        MNN_ASSERT(add <= mKeyLen);
-        MNN_ASSERT(remove <= previous);
-        pastLenForCompute = previous - remove;
-        // Ensure capacity for compute window (pastLen + keyLen), because shaders read only from KV cache.
-        mKVCache->ensureCapacity(vkBn, pastLenForCompute + mKeyLen, mKvHeadNum, mHeadDim, mUseFP16);
+        if (!mIsKVShared) {
+            auto* sequence = SequenceStatePolicy::fromBackend(backend());
+            if (nullptr == sequence) {
+                return INPUT_DATA_ERROR;
+            }
+            ErrorCode code = mKVCache->update(vkBn, sequence, mKeyLen, mKvHeadNum, mHeadDim, mUseFP16);
+            if (NO_ERROR != code) {
+                return code;
+            }
+        }
+        pastLenForCompute = static_cast<int>(mKVCache->lastWriteOffset());
     }
 
     const int group = mHeadNum / mKvHeadNum;
@@ -1030,7 +1055,7 @@ ErrorCode VulkanAttention::onBeforeExecute(const std::vector<Tensor*>& inputs, c
     gpuParam->s2[1] = maskKvlen;
     gpuParam->s2[2] = maskMode;
     gpuParam->s2[3] = mNeedKvCache ? mKVCache->maxLen : 0;
-    gpuParam->f0[0] = (nullptr != mMeta && mMeta->attn_scale > 0.0f) ? mMeta->attn_scale : _invSqrt((float)mHeadDim);
+    gpuParam->f0[0] = _invSqrt((float)mHeadDim);
     gpuParam->f0[1] = inputs.size() > 4 ? 1.0f : 0.0f;
     gpuParam->f0[2] = mValueC4 ? 1.0f : 0.0f;
     gpuParam->f0[3] = mOutputC4 ? 1.0f : 0.0f;
@@ -1172,6 +1197,7 @@ ErrorCode VulkanAttention::onBeforeExecute(const std::vector<Tensor*>& inputs, c
 
 class VulkanSparseAttention : public VulkanBasicExecution {
     struct Cache {
+        static constexpr const char* storageType = "MNN.Vulkan.Sparse";
         int length = 0;
         std::shared_ptr<VulkanBuffer> tokens;
         int capacity = 0;
@@ -1192,7 +1218,7 @@ class VulkanSparseAttention : public VulkanBasicExecution {
 public:
     VulkanSparseAttention(const Op* op, Backend* backend) : VulkanBasicExecution(backend), mOp(op) {
         auto vkBn = static_cast<VulkanBackend*>(backend);
-        bindSparseAttentionState(mKVCache, backend, op, &vkBn->getMemoryPool(), vkBn->stateOwner());
+        bindSparseAttentionState(mKVCache, backend, op);
         std::vector<VkDescriptorType> types(10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
         types.push_back(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
         mPipeline = vkBn->getPipeline(vkBn->useFP16() ? "glsl_sparse_attention_FP16_comp"
@@ -1200,12 +1226,13 @@ public:
                                     types);
     }
 
+    bool onBindState(StateEntry& entry) override { return mKVCache.bindAttentionState(entry); }
+
     bool onClone(Backend* bn, const Op* op, VulkanBasicExecution** dst) override {
         if (!dst) {
             return true;
         }
         auto execution = new VulkanSparseAttention(op, bn);
-        execution->mKVCache.shareFrom(mKVCache);
         *dst = execution;
         return true;
     }
@@ -1272,7 +1299,7 @@ public:
 
         const size_t elemBytes = vkBn->useFP16() ? sizeof(uint16_t) : sizeof(float);
         SparseAttentionStep step;
-        auto code = planSparseAttention(mKVCache.meta(), mKVCache.length(), length, step);
+        auto code = planSparseAttention(mKVCache.context(), mKVCache.length(), length, step);
         if (code != NO_ERROR) {
             return code;
         }
@@ -1367,7 +1394,7 @@ public:
 
 private:
     const Op* mOp;
-    RuntimeStateBinding<Cache> mKVCache;
+    SparseCacheBinding<Cache> mKVCache;
     const VulkanPipeline* mPipeline = nullptr;
     std::shared_ptr<VulkanBuffer> mVisibleBuf;
     std::shared_ptr<VulkanBuffer> mCountsBuf;

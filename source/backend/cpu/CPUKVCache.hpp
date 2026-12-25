@@ -1,5 +1,5 @@
 //
-//  CPUKVCacheManager.hpp
+//  CPUKVCache.hpp
 //  MNN
 //
 //  Created by MNN on 2024/08/05.
@@ -8,10 +8,11 @@
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
-#ifndef CPU_KVCACHE_MANAGER_HPP
-#define CPU_KVCACHE_MANAGER_HPP
+#ifndef CPU_KVCACHE_HPP
+#define CPU_KVCACHE_HPP
 
-#include "core/KVCacheManager.hpp"
+#include "core/KVCache.hpp"
+#include "core/AttentionState.hpp"
 #include "backend/cpu/CPUBackend.hpp"
 #include "backend/cpu/compute/CommonOptFunction.h"
 #include "backend/cpu/compute/TurboQuant.hpp"
@@ -30,24 +31,49 @@ typedef uint8_t fp8_t;
 
 namespace MNN {
 
-class CPUKVCacheManager : public KVCacheManager{
+class CPUKVCache : private KVCache {
 private:
+    static constexpr int mBlockNum = 1;
+    Backend* mBackend;
+    KVCacheFiles mFiles;
+    std::shared_ptr<Tensor> mPastKey, mPastValue;
+    int mMaxLength = 0;
+    int mBytes = 4;
+    int mKvNumHead = 0, mHeadDim = 0;
+
     int  eP, lP, hP;                                // Packing mode for float matmul
     int  eP8, lP8, hP8;                             // Packing mode for int8 gemm kernel
     int  mThreadNum = 1;
-    
+
     size_t mFlashAttentionUpperKv = 0;
-    
+
+    void computeSizesPerHead(size_t maxLen, size_t& keySizePerHead, size_t& valueSizePerHead) const;
     bool expandKVCacheInMem(int oldMaxLength);
-    void moveKVCacheFromMemToDisk(int oldMaxLength);
     bool expandKVCacheInDisk(size_t oldMaxLength, size_t oldKeySize, size_t oldValueSize, size_t keySize,
                              size_t valueSize, file_t specKeyFile = INVALID_FILE, file_t specValueFile = INVALID_FILE);
     template <typename T> void ProcessKey(const Tensor* key, int seq_len, int kv_h);
     template <typename T> void ProcessValue(const Tensor* value, int seq_len, int kv_h);
+    void writeKV(const Tensor* key, const Tensor* value, int add);
     template <typename T> void moveKV(int src, int dst, int size);
+    template <typename T> void compactOutOfPlaceTyped(const std::vector<ReserveSpan>& spans);
     size_t keyIndex(int seq, int dim) const;
     size_t valueIndex(int seq, int dim) const;
-    void saveKVCacheInDisk();
+
+    // KVCache overrides
+    KVBackendTraits traits() const override;
+    bool isAllocated() const override;
+    size_t physicalCapacity() const override;
+    ErrorCode allocate(size_t targetCapacity, void* ctx) override;
+    ErrorCode growAndCompact(size_t targetCapacity, size_t baseLength, const std::vector<ReserveSpan>& spans,
+                             void* ctx) override;
+    ErrorCode compactInPlace(const std::vector<ReserveSpan>& spans, void* ctx) override;
+    ErrorCode compactOutOfPlace(size_t baseLength, const std::vector<ReserveSpan>& spans, void* ctx) override;
+    void clear(void* ctx) override;
+    ErrorCode loadPrefix(const std::string& keyPath, const std::string& valuePath, size_t diskSeqLen,
+                         size_t targetCapacity, void* ctx) override;
+    void preparePrefixWrite(const std::string& key, const std::string& value) override {
+        mFiles.preparePrefixWrite(key, value);
+    }
 
     // The key/value size must be updated on every alloc or realloc call.
     size_t mCurrentKeySizePerHead = 0;
@@ -65,30 +91,31 @@ private:
     decltype(CoreFunctions::MNNQuantAttentionKey) mQuantKeyFunc;
     decltype(CoreFunctions::MNNQuantAttentionValue) mQuantValueFunc;
 public:
-    CPUKVCacheManager(Backend * backend, KVCacheConfig & kvConfig): KVCacheManager(backend, kvConfig) {
-        // nothing todo
-    }
-    ~CPUKVCacheManager() {
+    static constexpr const char* storageType = "MNN.CPU.KV";
+    explicit CPUKVCache(Backend* backend) : mBackend(backend), mFiles(backend->getRuntime()->hint()) {}
+    int maxLength() const { return mMaxLength; }
+    ~CPUKVCache() {
         onClear();
     }
-    const Tensor * keySum() {
-        return mKeySum.get();
-    }
-
-    uint8_t* keyAddr() {
-        int8_t * baseAddr = mKVCacheInDisk ? mMapKeyAddr : mPastKey->host<int8_t>();
-        return (uint8_t*)baseAddr;
-    }
-    uint8_t* valudAddr() {
-        int8_t * baseAddr = mKVCacheInDisk ? mMapValueAddr : mPastValue->host<int8_t>();
-        return (uint8_t*)baseAddr;
+    const Backend* backend() const { return mBackend; }
+    using KVCache::appendLength;
+    int kvLength() const { return static_cast<int>(visibleLength()); }
+    bool prefixView(AttentionPrefixView& view) const {
+        if (!mFiles.mapped || mKeyQuantMode != KVQuantMode::None || mValueQuantMode != KVQuantMode::None) {
+            return false;
+        }
+        view.key = mFiles.key;
+        view.value = mFiles.value;
+        view.keyBytes = mCurrentKeySizePerHead * mKvNumHead;
+        view.valueBytes = mCurrentValueSizePerHead * mKvNumHead;
+        return true;
     }
     int8_t * addrOfKey(int kv_h) {
-        int8_t * baseAddr = mKVCacheInDisk ? mMapKeyAddr : mPastKey->host<int8_t>();
+        int8_t * baseAddr = mFiles.mapped ? mFiles.key : mPastKey->host<int8_t>();
         return baseAddr + kv_h * mCurrentKeySizePerHead;
     }
     int8_t * addrOfValue(int kv_h) {
-        int8_t * baseAddr = mKVCacheInDisk ? mMapValueAddr : mPastValue->host<int8_t>();
+        int8_t * baseAddr = mFiles.mapped ? mFiles.value : mPastValue->host<int8_t>();
         return baseAddr + kv_h * mCurrentValueSizePerHead;
 
     }
@@ -111,10 +138,8 @@ public:
                           (mKeyQuantMode == KVQuantMode::None || mKeyQuantMode == KVQuantMode::Int8);
         return decodeWide ? MNN_FLASH_ATTENTION_BLOCK_DECODE : MNN_FLASH_ATTENTION_BLOCK_SIZE;
     }
-    
-    void onPushBack(const Tensor * key, const Tensor * value, int add);
+
     void onDequantValue(Tensor * dequantedValues);
-    void onUpdateKV(const Tensor * key, const Tensor * value, int add);
 
     // quant Key/Value
     int8_t * addrOfKeySum(int kv_h) {
@@ -144,15 +169,15 @@ public:
         mValueQuantMode = valueMode;
     }
 
-    virtual void onResize(int kv_num_head, int head_dim);
-    virtual void onClear();
-    virtual ErrorCode onAlloc(KVMeta* meta, int seq_len);
-    virtual ErrorCode onRealloc(KVMeta* meta);
+    ErrorCode update(SequenceStatePolicy* meta, const Tensor* key, const Tensor* value, int seqLen);
+
+    void onResize(int kv_num_head, int head_dim);
+    void onClear();
 
 };
 
 } // namespace MNN
 
-#endif // CPU_KVCACHE_MANAGER_HPP
+#endif // CPU_KVCACHE_HPP
 
 #endif // MNN_SUPPORT_TRANSFORMER_FUSE

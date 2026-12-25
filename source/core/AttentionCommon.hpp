@@ -8,6 +8,7 @@
 #ifndef MNNAttentionCommon_hpp
 #define MNNAttentionCommon_hpp
 
+#include "core/StatePolicies.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -17,7 +18,9 @@
 #include <utility>
 #include <vector>
 #include "MNN_generated.h"
-#include "core/KVMeta.hpp"
+#include "MNN/ErrorCode.hpp"
+#include "MNN/MNNDefine.h"
+#include "core/AttentionState.hpp"
 #include "core/TensorUtils.hpp"
 
 namespace MNN {
@@ -74,21 +77,16 @@ inline bool usesSparseCache(const Op* op) {
 }
 
 template <typename Cache>
-inline void bindSparseAttentionState(RuntimeStateBinding<Cache>& state, Backend* backend, const Op* op,
-                                     const void* device = nullptr, std::shared_ptr<void> owner = nullptr) {
-    auto meta = static_cast<KVMeta*>(backend->getMetaPtr());
+inline void bindSparseAttentionState(SparseCacheBinding<Cache>& state, Backend* backend, const Op* op) {
+    auto context = backend->getModuleContext().get();
     const auto indexer = op->main_as_SparseAttentionIndexerParam();
     if (indexer && !needsIndexerCache(indexer)) {
         if (indexer->kv_cache()) {
-            state.bindPosition(meta, device);
+            state.bindPosition(context);
         }
         return;
     }
-    // Serialized output IDs survive repacking and reconstruction within a request.
-    auto ids = op->outputIndexes();
-    const int id = ids && ids->size() == 1 ? ids->Get(0) : -1;
-    const int slot = id >= 0 && id <= INT_MAX / 2 ? 2 * id + int(indexer != nullptr) : -1;
-    state.bind(meta, device, slot, std::move(owner), usesSparseCache(op));
+    state.bind(context, usesSparseCache(op));
 }
 
 struct QSAConfig {
@@ -137,44 +135,35 @@ struct SparseAttentionStep {
     }
 };
 
-inline ErrorCode planSparseAttention(const KVMeta* meta, int cachedLength, int length, SparseAttentionStep& step) {
+inline ErrorCode planSparseAttention(const ModuleContext* context, int cachedLength, int length, SparseAttentionStep& step) {
     if (length <= 0 || cachedLength < 0) {
         return INPUT_DATA_ERROR;
     }
     step.reserves.clear();
     step.prevLen = step.unchangedPrefixLen = step.keptLen = cachedLength;
-    if (meta) {
-        if (meta->file_flag != KVMeta::NoChange) {
+    auto* sequence = context ? context->get<SequenceStatePolicy>() : nullptr;
+    if (sequence) {
+        if (sequence->prefixAction != SequenceStatePolicy::PrefixAction::None) {
             return NOT_SUPPORT;
         }
-        const bool discardAll = meta->remove == meta->previous && meta->n_reserve == 0;
-        if (meta->previous > INT_MAX || meta->remove > meta->previous ||
-            (!discardAll && meta->previous != static_cast<size_t>(cachedLength)) ||
-            (meta->add && meta->add != static_cast<size_t>(length)) || meta->n_reserve < 0 ||
-            (meta->n_reserve > 0 && !meta->reserve)) {
+        SequenceStatePolicy::Step standalone;
+        const auto* resolved = sequence->resolveStep(standalone);
+        if (!resolved) {
             return INPUT_DATA_ERROR;
         }
-        step.prevLen = static_cast<int>(meta->previous);
-        const int base = static_cast<int>(meta->previous - meta->remove);
-        step.unchangedPrefixLen = step.keptLen = base;
-        int lastEnd = 0;
-        for (int region = 0; region < meta->n_reserve; ++region) {
-            const int begin = meta->reserve[2 * region];
-            const int count = meta->reserve[2 * region + 1];
-            if (begin < lastEnd || count <= 0 || begin > static_cast<int>(meta->remove) ||
-                count > static_cast<int>(meta->remove) - begin) {
-                return INPUT_DATA_ERROR;
-            }
-            // A retained run at its original position extends the reusable prefix.
-            if (base + begin == step.keptLen) {
-                step.unchangedPrefixLen += count;
-            } else if (!step.reserves.empty() && begin == lastEnd) {
-                step.reserves.back().second += count;
-            } else {
-                step.reserves.emplace_back(base + begin, count);
-            }
-            lastEnd = begin + count;
-            step.keptLen += count;
+        const auto& plan = *resolved;
+        const bool discardAll = plan.resetsHistory();
+        if (plan.prevLen > static_cast<size_t>(INT_MAX) ||
+            (!discardAll && plan.prevLen != static_cast<size_t>(cachedLength)) ||
+            (plan.appendLen != 0 && plan.appendLen != static_cast<size_t>(length))) {
+            return INPUT_DATA_ERROR;
+        }
+        step.prevLen = static_cast<int>(plan.prevLen);
+        step.unchangedPrefixLen = static_cast<int>(plan.unchangedPrefixLen);
+        step.keptLen = static_cast<int>(plan.keptLen);
+        step.reserves.reserve(plan.reserves.size());
+        for (const auto& span : plan.reserves) {
+            step.reserves.emplace_back(static_cast<int>(span.srcBegin), static_cast<int>(span.length));
         }
     }
     if (step.keptLen > INT_MAX - length) {

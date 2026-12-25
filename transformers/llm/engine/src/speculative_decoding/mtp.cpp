@@ -5,6 +5,7 @@
 //
 //
 
+#include <limits>
 #include "generate.hpp"
 
 using namespace MNN::Express;
@@ -16,28 +17,24 @@ MtpGeneration::MtpGeneration(Llm* llm, std::shared_ptr<LlmContext> context, std:
 }
     
 bool MtpGeneration::load(Module::Config module_config) {
-    mMtpMeta.reset(new KVMeta);
-    mLlm->mRuntimeManager->setHintPtr(Interpreter::KVCACHE_INFO, mMtpMeta.get());
-    
-    mMtpModules.resize(1);
     auto mtp_path = mLlm->mConfig->mtp_model();
     
     std::vector<std::string> inputNames{"input_embed", "hidden_states", "attention_mask", \
         "position_ids", "logits_index"};
     std::vector<std::string> outputNames {"logits"};
-    mMtpModules[0].reset(
-        mLlm->mConfig->loadModule(inputNames, outputNames, mtp_path, mLlm->mRuntimeManager, &module_config));
-    if (mMtpModules[0] == nullptr) {
+    mMtpModule.reset(
+        mLlm->mConfig->loadModule(inputNames, outputNames, mtp_path, mLlm->mRuntimeManager, &module_config, "", makeSequenceContext()));
+    if (mMtpModule == nullptr) {
         MNN_ERROR("MTP: failed to load mtp model %s\n", mtp_path.c_str());
         return false;
     }
-    int verify_length = mLlm->mDraftLength + 1;
-    // speculative decode module
-    for(int i = 1; i <= verify_length; i++) {
-        mMtpModulePool[std::make_pair(i, true)].reset(Module::clone(mMtpModules[0].get()));
+    for (int length = 1; length <= mLlm->mDraftLength + 1; ++length) {
+        auto& clone = mDecodeModules[length];
+        clone.reset(Module::clone(mMtpModule.get()));
+        if (!clone) {
+            return false;
+        }
     }
-    // prefill module
-    mMtpModulePool[std::make_pair(mLlm->mPrefillKey, false)] = mMtpModules[0];
     mHiddenStateIndex = mLlm->getOutputIndex("hidden_states");
     return true;
 }
@@ -49,40 +46,24 @@ std::vector<VARP> MtpGeneration::mtpForward(const std::vector<int>& input_ids, V
     if(input_embeds == nullptr) {
         return {};
     }
-    auto outputs = mtpForward(input_embeds, hidden_states);
-    return outputs;
+    return mtpForward(input_embeds, hidden_states);
 }
     
 std::vector<VARP> MtpGeneration::mtpForward(Express::VARP input_embeds, VARP hidden_states) {
     int seq_len         = input_embeds->getInfo()->dim[0];
-    mMtpMeta->add          = seq_len;
     auto attention_mask = mLlm->gen_attention_mask(seq_len);
     auto position_ids = mLlm->gen_position_ids(seq_len);
 
-    VARP logitsIndex;
-    bool inDecode = mContext->gen_seq_len > 0;
-    bool isAllLogists = inDecode ? true : false;
-    int seqLenKey = inDecode ? seq_len : mLlm->mPrefillKey;
-    auto moduleKey = std::make_pair(seqLenKey, isAllLogists);
-    
-    if(mMtpModulePool.find(moduleKey) == mMtpModulePool.end()) {
-        MNN_PRINT("Warning: mtp module need new clone, cloning now.\n");
-        mLlm->mRuntimeManager->setHintPtr(Interpreter::KVCACHE_INFO, mMtpMeta.get());
-        mMtpModulePool[moduleKey].reset(Module::clone(mMtpModules[0].get()));
+    const bool inDecode = mContext->gen_seq_len > 0;
+    auto& module = inDecode ? mDecodeModules[seq_len] : mMtpModule;
+    if (inDecode && !module) {
+        module.reset(Module::clone(mMtpModule.get()));
     }
-    
-    // mtp decode get all index, prefill get l;ast index
-    if (isAllLogists) {
-        logitsIndex = mLlm->logitsAllIdx;
-    } else {
-        logitsIndex = mLlm->logitsLastIdx;
+    auto logitsIndex = inDecode ? mLlm->logitsAllIdx : mLlm->logitsLastIdx;
+    auto outputs = forwardDraft(module, {input_embeds, hidden_states, attention_mask, position_ids, logitsIndex});
+    if (outputs.empty()) {
+        return {};
     }
-    std::vector<Express::VARP> outputs;
-    std::vector<Express::VARP> inputs = {input_embeds, hidden_states, attention_mask, \
-        position_ids, logitsIndex};
-    outputs = mMtpModulePool[moduleKey]->onForward(inputs);
-    
-    mMtpMeta->sync();
     
 #if DEBUG_MODE == 3
     {
@@ -132,17 +113,31 @@ void MtpGeneration::generate(GenerationParams& param) {
         current_ids.push_back(mContext->current_token);
         input_embeds = draftEmbedding(current_ids);
     }
+    auto* draftContext = moduleContext(mMtpModule);
+    const auto* info = input_embeds.get() ? input_embeds->getInfo() : nullptr;
+    if (!draftContext || !info || info->dim.empty() || mHiddenStateIndex < 0 ||
+        size_t(mHiddenStateIndex) >= param.outputs.size() || !param.outputs[mHiddenStateIndex].get()) {
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return;
+    }
     VARP prev_hidden_states = param.outputs[mHiddenStateIndex];
-    
     // generate first draft
     std::vector<int> mtp_draft(mLlm->mDraftLength);
     {
-        mMtpMeta->remove = 0;
+        if (draftContext->get<SequenceStatePolicy>()->needsRebuild) {
+            draftContext->get<SequenceStatePolicy>()->setEraseTail(draftContext->get<SequenceStatePolicy>()->currentLength);
+        } else {
+            draftContext->get<SequenceStatePolicy>()->clearErases();
+        }
         auto cur_embed = draftEmbedding({mContext->current_token});
-        auto pre_embeds = _Split(input_embeds, {1, input_embeds->getInfo()->dim[0]-1}, 0);
+        auto pre_embeds = _Split(input_embeds, {1, info->dim[0] - 1}, 0);
         auto prefill_embeds = _Concat({pre_embeds[1], cur_embed}, 0);
 
         auto mtpDraft = mtpForward(prefill_embeds, prev_hidden_states);
+        if (mtpDraft.empty()) {
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            return;
+        }
         
         auto sample_size = mtpDraft[0]->getInfo()->dim[mtpDraft[0]->getInfo()->dim.size() - 1];
         for(int i = 0; i < mLlm->mDraftLength; i++) {
@@ -186,11 +181,14 @@ void MtpGeneration::generate(GenerationParams& param) {
 
         {
             drafts.insert(drafts.end(), mtp_draft.begin(), mtp_draft.end());
-            mLlm->mMeta->add = drafts.size();
+            if (drafts.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+                mContext->status = LlmStatus::INTERNAL_ERROR;
+                return;
+            }
 
             AUTOTIME;
             // do draft token parallel verify
-            auto outputs = forwardDraft(drafts);
+            auto outputs = verifyDraft(drafts);
             if(outputs.empty()) {
                 break;
             }
@@ -213,7 +211,11 @@ void MtpGeneration::generate(GenerationParams& param) {
                 currentIds.push_back(mContext->current_token);
                 auto prev_hidden_states = outputs[mHiddenStateIndex];
                 auto mtpDraft = mtpForward(currentIds, prev_hidden_states);
-                mMtpMeta->remove         = drafts.size() - i_dft;
+                if (mtpDraft.empty()) {
+                    mContext->status = LlmStatus::INTERNAL_ERROR;
+                    return;
+                }
+                draftContext->get<SequenceStatePolicy>()->setEraseTail((drafts.size() - i_dft));
 
                 auto sample_size = mtpDraft[0]->getInfo()->dim[mtpDraft[0]->getInfo()->dim.size() - 1];
                 

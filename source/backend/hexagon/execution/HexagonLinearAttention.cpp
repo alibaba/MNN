@@ -10,12 +10,13 @@
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
 #include "HexagonLinearAttention.hpp"
+#include "core/AttentionState.hpp"
 
 #include <cstring>
 
 #include "backend/hexagon/backend/HexagonBackend.hpp"
 #include "backend/hexagon/backend/HexagonRuntime.hpp"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
 #include "core/TensorUtils.hpp"
 #include "core/AttentionCommon.hpp"
 
@@ -35,7 +36,7 @@ HexagonLinearAttention::State::~State() {
     if (allocBackend == nullptr) {
         return;
     }
-    for (auto t : {&convState, &rnnState, &gateConst}) {
+    for (auto t : {&mConvState, &mRecurrentState, &gateConst}) {
         if (*t != nullptr) {
             allocBackend->onReleaseBuffer(t->get(), Backend::STATIC);
             t->reset();
@@ -44,9 +45,8 @@ HexagonLinearAttention::State::~State() {
 }
 
 HexagonLinearAttention::HexagonLinearAttention(Backend* backend, const DSPLinearAttnParam& param,
-                                               std::vector<float> gateConst, std::shared_ptr<State> state)
-    : HexagonExecution(backend), mParam(param), mGateConstHost(std::move(gateConst)), mState(std::move(state)) {
-    mMeta = (KVMeta*)(backend->getMetaPtr());
+                                               std::vector<float> gateConst)
+    : HexagonExecution(backend), mParam(param), mGateConstHost(std::move(gateConst)) {
 }
 
 // Shape checks shared by creation (when tensors are known) and resize. StaticModule pre-creates this op
@@ -119,20 +119,22 @@ HexagonLinearAttention* HexagonLinearAttention::create(Backend* backend, const O
     if (!inputs.empty() && !_tensorsSupported(p, inputs, outputs)) {
         return nullptr;
     }
-    return new HexagonLinearAttention(backend, p, std::move(gateConst), std::shared_ptr<State>(new State));
+    return new HexagonLinearAttention(backend, p, std::move(gateConst));
 }
 
 bool HexagonLinearAttention::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (dst == nullptr) {
         return true;
     }
-    // Prefill and decode executions share the recurrent state, as on the CPU.
-    *dst = new HexagonLinearAttention(bn, mParam, mGateConstHost, mState);
+    *dst = new HexagonLinearAttention(bn, mParam, mGateConstHost);
     return true;
 }
 
 ErrorCode HexagonLinearAttention::onBuildCmd(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                              std::vector<HexagonCommand>& dst) {
+    if (!mState) {
+        return NOT_SUPPORT;
+    }
     auto hexBackend = static_cast<HexagonBackend*>(backend());
     const bool gdr = mParam.type == DSP_LINEAR_ATTN_GATED_DELTA;
     if (!_tensorsSupported(mParam, inputs, outputs)) {
@@ -155,38 +157,36 @@ ErrorCode HexagonLinearAttention::onBuildCmd(const std::vector<Tensor*>& inputs,
             return true;
         }
         t.reset(Tensor::createDevice<int8_t>({(int)std::max<size_t>(bytes, 128)}));
-        if (!backend()->onAcquireBuffer(t.get(), Backend::STATIC)) {
+        if (!mState->allocBackend->onAcquireBuffer(t.get(), Backend::STATIC)) {
             t.reset();
             return false;
         }
-        mState->allocBackend = backend();
         mState->needZero = true;
         return true;
     };
-    if (!acquireStatic(mState->convState, (size_t)blocks * (mParam.kernelSize - 1) * 64 * sizeof(float))) {
+    if (!acquireStatic(mState->mConvState, (size_t)blocks * (mParam.kernelSize - 1) * 64 * sizeof(float))) {
         return OUT_OF_MEMORY;
     }
-    if (gdr && !acquireStatic(mState->rnnState,
+    if (gdr && !acquireStatic(mState->mRecurrentState,
                               (size_t)mParam.numVHeads * mParam.headKDim * mParam.headVDim * sizeof(float))) {
         return OUT_OF_MEMORY;
     }
     if (mParam.gateFold && mState->gateConst == nullptr) {
         // HexagonBackend::getBytes() treats halide_type_float tensors as fp16 (2 bytes), so size
-        // this fp32 constant buffer explicitly in int8_t bytes (matching convState/rnnState above).
+        // this fp32 constant buffer explicitly in int8_t bytes (matching mConvState/mRecurrentState above).
         const size_t gateBytes = mGateConstHost.size() * sizeof(float);
         mState->gateConst.reset(Tensor::createDevice<int8_t>({(int)gateBytes}));
-        if (!backend()->onAcquireBuffer(mState->gateConst.get(), Backend::STATIC)) {
+        if (!mState->allocBackend->onAcquireBuffer(mState->gateConst.get(), Backend::STATIC)) {
             mState->gateConst.reset();
             return OUT_OF_MEMORY;
         }
         ::memcpy(HexagonBackend::getPtr(mState->gateConst.get()), mGateConstHost.data(), gateBytes);
         hexBackend->markHostInput(mState->gateConst.get());
-        mState->allocBackend = backend();
     }
 
     // Zeroing commands, issued from onExecute when the sequence restarts.
     mZeroCmd.clear();
-    for (auto state : {mState->convState.get(), mState->rnnState.get()}) {
+    for (auto state : {mState->mConvState.get(), mState->mRecurrentState.get()}) {
         if (state == nullptr) {
             continue;
         }
@@ -216,13 +216,13 @@ ErrorCode HexagonLinearAttention::onBuildCmd(const std::vector<Tensor*>& inputs,
     };
     std::vector<std::pair<int, int>> outputFds = {
         HexagonBackend::getDevicePtr(outputs[0]),
-        HexagonBackend::getDevicePtr(mState->convState.get()),
-        gdr ? HexagonBackend::getDevicePtr(mState->rnnState.get()) : none,
+        HexagonBackend::getDevicePtr(mState->mConvState.get()),
+        gdr ? HexagonBackend::getDevicePtr(mState->mRecurrentState.get()) : none,
         gdr ? HexagonBackend::getDevicePtr(mWorkspace.get()) : none,
     };
     std::vector<Tensor*> cmdInputs = {inputs[0], gdr ? inputs[1] : nullptr, gdr ? inputs[2] : nullptr, convWeight,
                                       mState->gateConst.get()};
-    std::vector<Tensor*> cmdOutputs = {outputs[0], mState->convState.get(), mState->rnnState.get(), mWorkspace.get()};
+    std::vector<Tensor*> cmdOutputs = {outputs[0], mState->mConvState.get(), mState->mRecurrentState.get(), mWorkspace.get()};
     dst.emplace_back();
     dst.back().build(hexBackend, DSP_OP_LINEAR_ATTN, &mParam, sizeof(mParam), inputFds, outputFds, cmdInputs,
                      cmdOutputs);
@@ -236,14 +236,12 @@ ErrorCode HexagonLinearAttention::onExecute(const std::vector<Tensor*>& inputs, 
     if (!mValid) {
         return NOT_SUPPORT;
     }
-    // Same decisions as CPULinearAttention (checked here because onResize may be skipped). The recurrent
-    // state folds every past token, so it can only continue or reset: erasing part of the history is refused.
-    if (mMeta != nullptr && mMeta->remove > 0 && (mMeta->previous != mMeta->remove || mMeta->n_reserve > 0)) {
-        MNN_ERROR("[Hexagon] LinearAttention: cannot erase part of the %zu-token history; reset all of it instead\n",
-                  mMeta->previous);
-        return NOT_SUPPORT;
+    RecurrentStatePolicy::Step history;
+    const auto historyCode = RecurrentStatePolicy::resolveStep(backend(), false, history);
+    if (historyCode != NO_ERROR) {
+        return historyCode;
     }
-    const bool restart = mMeta == nullptr ? mParam.seqLen > 1 : mMeta->previous == mMeta->remove;
+    const bool restart = SequenceStatePolicy::fromBackend(backend()) ? history.reset : mParam.seqLen > 1;
     if (mState->needZero || restart) {
         for (auto& cmd : mZeroCmd) {
             if (cmd.execute() != 0) {

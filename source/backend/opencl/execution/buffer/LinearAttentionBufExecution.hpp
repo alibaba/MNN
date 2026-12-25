@@ -11,18 +11,19 @@
 #ifndef LinearAttentionBufExecution_hpp
 #define LinearAttentionBufExecution_hpp
 
+#include "core/AttentionState.hpp"
 #include "backend/opencl/execution/image/CommonExecution.hpp"
 #include "core/OpCommonUtils.hpp"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
 
 namespace MNN {
 namespace OpenCL {
 
 struct OpenCLStateCache {
+    static constexpr const char* storageType = "MNN.OpenCL.Linear";
     std::shared_ptr<Tensor> mConvState;          // Conv1D padding state: [B, D, kernel_size - 1]
     std::shared_ptr<Tensor> mRecurrentState;     // Gated Delta Rule recurrent state S: [B, H, d_k, d_v]
     std::shared_ptr<Tensor> mRecurrentStateTune; // Gated Delta Rule recurrent state S: [B, H, d_k, d_v]
-    int mPrefixLayerIndex = -1;                  // layer_index captured once per prefix-cache session
 };
 
 class LinearAttentionBufExecution : public CommonExecution {
@@ -32,6 +33,7 @@ public:
     virtual ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     virtual ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override;
+    bool onBindState(StateEntry& entry) override { return bindLinearState(entry, mStateCache); }
 
     // Chunked prefill: fully independent branch (called from onResize/onExecute when seqLen > 1)
     ErrorCode onResizeChunkedPrefill(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
@@ -57,7 +59,6 @@ private:
 
     // Persistent state buffers shared between prefill and decode via onClone
     std::shared_ptr<OpenCLStateCache> mStateCache;
-    KVMeta* mMeta = nullptr;
     // Temporary conv output: [B * D * L]
     std::shared_ptr<Tensor> mConvOut;
 

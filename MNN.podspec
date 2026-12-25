@@ -45,7 +45,7 @@ Pod::Spec.new do |s|
     'source/backend/metal/MetalHyperConnection.mm',
     'source/backend/metal/MetalIndexedLinear.mm',
     'source/backend/metal/MetalInterp.mm',
-    'source/backend/metal/MetalKVCacheManager.mm',
+    'source/backend/metal/MetalKVCache.mm',
     'source/backend/metal/MetalLayerNorm.mm',
     'source/backend/metal/MetalLinearAttention.mm',
     'source/backend/metal/MetalLoop.mm',
@@ -77,7 +77,7 @@ Pod::Spec.new do |s|
 
   # =============================================================================
   # Source files - Auto-extracted from CMake targets
-  # Total 710 files
+  # Total 712 files
   # =============================================================================
   s.source_files = [
     # Public headers
@@ -89,6 +89,7 @@ Pod::Spec.new do |s|
 
     # Source files extracted from CMake targets
     'source/core/AttentionCommon.hpp',
+    'source/core/AttentionState.hpp',
     'source/core/AutoStorage.h',
     'source/core/AutoTime.cpp',
     'source/core/Backend.cpp',
@@ -110,18 +111,19 @@ Pod::Spec.new do |s|
     'source/core/IndexedLinearCommon.cpp',
     'source/core/IndexedLinearCommon.hpp',
     'source/core/Interpreter.cpp',
-    'source/core/KVCacheManager.cpp',
-    'source/core/KVCacheManager.hpp',
-    'source/core/KVMeta.hpp',
+    'source/core/KVCache.cpp',
+    'source/core/KVCache.hpp',
     'source/core/MNNFileUtils.cpp',
     'source/core/MNNFileUtils.h',
     'source/core/MNNMemoryUtils.cpp',
     'source/core/MNNMemoryUtils.h',
     'source/core/Macro.h',
     'source/core/MemoryFormater.h',
+    'source/core/ModuleContext.hpp',
     'source/core/NonCopyable.hpp',
     'source/core/OpCommonUtils.cpp',
     'source/core/OpCommonUtils.hpp',
+    'source/core/OpStateRegister.cpp',
     'source/core/Pipeline.cpp',
     'source/core/Pipeline.hpp',
     'source/core/RuntimeFactory.cpp',
@@ -130,7 +132,9 @@ Pod::Spec.new do |s|
     'source/core/Schedule.hpp',
     'source/core/Session.cpp',
     'source/core/Session.hpp',
+    'source/core/SessionState.hpp',
     'source/core/SimdHeader.h',
+    'source/core/StatePolicies.hpp',
     'source/core/Tensor.cpp',
     'source/core/TensorUtils.cpp',
     'source/core/TensorUtils.hpp',
@@ -349,8 +353,8 @@ Pod::Spec.new do |s|
     'source/backend/cpu/CPUInterp.hpp',
     'source/backend/cpu/CPUInterp3D.cpp',
     'source/backend/cpu/CPUInterp3D.hpp',
-    'source/backend/cpu/CPUKVCacheManager.cpp',
-    'source/backend/cpu/CPUKVCacheManager.hpp',
+    'source/backend/cpu/CPUKVCache.cpp',
+    'source/backend/cpu/CPUKVCache.hpp',
     'source/backend/cpu/CPULayerNorm.cpp',
     'source/backend/cpu/CPULayerNorm.hpp',
     'source/backend/cpu/CPULinSpace.cpp',
@@ -677,8 +681,8 @@ Pod::Spec.new do |s|
     'source/backend/metal/MetalIndexedLinearShader.hpp',
     'source/backend/metal/MetalInterp.hpp',
     'source/backend/metal/MetalInterp.mm',
-    'source/backend/metal/MetalKVCacheManager.hpp',
-    'source/backend/metal/MetalKVCacheManager.mm',
+    'source/backend/metal/MetalKVCache.hpp',
+    'source/backend/metal/MetalKVCache.mm',
     'source/backend/metal/MetalLayerNorm.hpp',
     'source/backend/metal/MetalLayerNorm.mm',
     'source/backend/metal/MetalLinearAttention.hpp',
@@ -738,7 +742,6 @@ Pod::Spec.new do |s|
     'express/module/IfModule.cpp',
     'express/module/IfModule.hpp',
     'express/module/Module.cpp',
-    'express/module/ModuleInside.hpp',
     'express/module/NMSModule.cpp',
     'express/module/NMSModule.hpp',
     'express/module/PipelineModule.cpp',
@@ -770,7 +773,6 @@ Pod::Spec.new do |s|
     'transformers/llm/engine/src/diskembedding.hpp',
     'transformers/llm/engine/src/embedding.cpp',
     'transformers/llm/engine/src/httplib.h',
-    'transformers/llm/engine/src/kvmeta.hpp',
     'transformers/llm/engine/src/llm.cpp',
     'transformers/llm/engine/src/llmconfig.cpp',
     'transformers/llm/engine/src/llmconfig.hpp',

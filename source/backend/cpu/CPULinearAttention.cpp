@@ -8,6 +8,7 @@
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
+#include "core/StatePolicies.hpp"
 #include <limits>
 #include <cmath>
 #include <vector>
@@ -22,6 +23,7 @@
 #include "core/BufferAllocator.hpp"
 #include "core/TensorUtils.hpp"
 #include "core/AttentionCommon.hpp"
+#include "core/AttentionState.hpp"
 #include "core/OpCommonUtils.hpp"
 #include "core/BufferAllocator.hpp"
 #include "compute/ConvolutionTiledExecutor.hpp"
@@ -92,6 +94,9 @@ static inline void _writeAttentionOutput(int8_t* ptr, bool c4, int b, int l, int
 }
 
 ErrorCode CPULinearAttention::onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+    if (!mStateCache) {
+        return NOT_SUPPORT;
+    }
     const int weightIndex = linearAttentionWeightIndex(mAttentionType == "short_conv", inputs.size());
     if (weightIndex < 0 || outputs.empty()) {
         return INVALID_VALUE;
@@ -512,17 +517,15 @@ void CPULinearAttention::applyGateFold(const std::vector<Tensor*>& inputs) {
 ErrorCode CPULinearAttention::onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
     int batch = 0, convDim = 0, seqLen = 0;
     _linearAttentionDims(inputs[0], batch, convDim, seqLen);
-    const bool loadingFromDisk =
-        mMeta != nullptr && mMeta->file_flag == KVMeta::PendingRead && mMeta->file_name.size() > 0;
-    // The recurrent state folds every past token, so it can only continue, reset, or be restored from disk.
-    if (mMeta != nullptr && mMeta->remove > 0 && (mMeta->previous != mMeta->remove || mMeta->n_reserve > 0) &&
-        !loadingFromDisk) {
-        MNN_ERROR("CPULinearAttention: cannot erase part of the %zu-token history; reset all of it instead\n",
-                  mMeta->previous);
-        return NOT_SUPPORT;
+    auto* sequence = SequenceStatePolicy::fromBackend(backend());
+    const bool loadingFromDisk = sequence != nullptr && sequence->loadsPrefix();
+    RecurrentStatePolicy::Step history;
+    const auto historyCode = RecurrentStatePolicy::resolveStep(backend(), loadingFromDisk, history);
+    if (historyCode != NO_ERROR) {
+        return historyCode;
     }
     // Checked here rather than in onResize, which is skipped when shapes are unchanged.
-    const bool resetHistory = mMeta == nullptr ? seqLen > 1 : mMeta->previous == mMeta->remove;
+    const bool resetHistory = sequence == nullptr ? seqLen > 1 : history.reset;
     if (resetHistory && !loadingFromDisk) {
         if (mStateCache->mConvState.get() != nullptr) {
             ::memset(mStateCache->mConvState->host<int8_t>(), 0, mStateCache->mConvState->elementSize());
@@ -532,34 +535,22 @@ ErrorCode CPULinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
         }
     }
 
-    // Capture layer_index once per prefix-cache session (chunk 1, marked by
-    // previous == remove); chunks 2..N reuse it. Mirrors CPUKVCacheManager,
-    // which only advances layer_index in onAlloc (chunk 1) and not in onRealloc
-    // (chunks 2..N) — advancing on every chunk would drift LA past FA layers
-    // and clobber FA's prefix files (SIGBUS in hybrid models).
-    if (mMeta != nullptr && mMeta->file_name.size() > 0 &&
-        (mMeta->file_flag == KVMeta::PendingWrite || mMeta->file_flag == KVMeta::PendingRead) &&
-        mMeta->previous == mMeta->remove) {
-        mStateCache->mPrefixLayerIndex = mMeta->layer_index;
-        mMeta->layer_index = (mMeta->layer_index + 1) % mMeta->layer_nums;
+    if (history.reset && (loadingFromDisk || (sequence && sequence->savesPrefix()))) {
+        mStateCache->mPrefixLayerIndex = sequence->takePrefixLayer();
     }
 
-    // Load prefix cache from disk (PendingRead)
-    if (mMeta != nullptr && mMeta->file_name.size() > 0 && mMeta->file_flag == KVMeta::PendingRead) {
-        // Sentinel guard: capture above only fires on previous == remove.
-        // On other paths (e.g. partial eraseHistory) the index stays -1; using
-        // it would write/read "_-1.k" and corrupt the cache dir, so skip with
-        // a diagnostic.
+    // Load prefix cache from disk (Load)
+    if (loadingFromDisk) {
         if (mStateCache->mPrefixLayerIndex < 0) {
             MNN_ERROR(
-                "CPULinearAttention: PendingRead skipped, no prefix-layer-index captured "
-                "for this session (previous=%zu remove=%zu — capture predicate requires "
-                "previous == remove)\n",
-                mMeta->previous, mMeta->remove);
+                "CPULinearAttention: Load skipped, no prefix-layer-index captured "
+                "for this session (previous=%d removed=%d — capture predicate requires "
+                "the history is empty or fully erased)\n",
+                sequence->currentLength, history.removedLen);
         } else {
-            int layer_index = mStateCache->mPrefixLayerIndex;
+            int layerIndex = mStateCache->mPrefixLayerIndex;
             std::string basePath =
-                MNNFilePathConcat(mPrefixCacheDir, mMeta->file_name) + "_" + std::to_string(layer_index);
+                MNNFilePathConcat(mPrefixCacheDir, sequence->prefixFileName) + "_" + std::to_string(layerIndex);
             std::string pathk = basePath + ".k";
             std::string pathv = basePath + ".v";
             // Load conv state (.k file)
@@ -610,20 +601,20 @@ ErrorCode CPULinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
         gated_delta_rule_mnn(inputs, outputs);
     }
 
-    // Save prefix cache to disk (PendingWrite)
-    if (mMeta != nullptr && mMeta->file_name.size() > 0 && mMeta->file_flag == KVMeta::PendingWrite) {
-        // Sentinel guard: same rationale as PendingRead above.
+    // Save prefix cache to disk (Save)
+    if (sequence != nullptr && sequence->savesPrefix()) {
+        // Sentinel guard: same rationale as Load above.
         if (mStateCache->mPrefixLayerIndex < 0) {
             MNN_ERROR(
-                "CPULinearAttention: PendingWrite skipped, no prefix-layer-index captured "
-                "for this session (previous=%zu remove=%zu — capture predicate requires "
-                "previous == remove)\n",
-                mMeta->previous, mMeta->remove);
+                "CPULinearAttention: Save skipped, no prefix-layer-index captured "
+                "for this session (previous=%d removed=%d — capture predicate requires "
+                "the history is empty or fully erased)\n",
+                sequence->currentLength, history.removedLen);
         } else {
             MNNCreateDir(mPrefixCacheDir.c_str());
-            int layer_index = mStateCache->mPrefixLayerIndex;
+            int layerIndex = mStateCache->mPrefixLayerIndex;
             std::string basePath =
-                MNNFilePathConcat(mPrefixCacheDir, mMeta->file_name) + "_" + std::to_string(layer_index);
+                MNNFilePathConcat(mPrefixCacheDir, sequence->prefixFileName) + "_" + std::to_string(layerIndex);
             std::string pathk = basePath + ".k";
             std::string pathv = basePath + ".v";
             // Save conv state (.k file)
@@ -1298,13 +1289,28 @@ void CPULinearAttention::short_conv(const std::vector<Tensor*>& inputs, const st
     }
 }
 
+bool CPULinearAttention::onBindState(StateEntry& entry) {
+    static const AttentionStateOps ops([](void* state, Backend*, AttentionPrefixView& view) {
+        const auto& cache = *static_cast<StateCache*>(state);
+        if (!cache.mConvState) {
+            return false;
+        }
+        view.key = cache.mConvState->host<int8_t>();
+        view.keyBytes = cache.mConvState->elementSize();
+        if (cache.mRecurrentState) {
+            view.value = cache.mRecurrentState->host<int8_t>();
+            view.valueBytes = cache.mRecurrentState->elementSize();
+        }
+        return true;
+    }, LinearCheckpoint::transfer<StateCache>);
+    return entry.acquireStorage(mStateCache, &ops);
+}
+
 bool CPULinearAttention::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (nullptr == dst) {
         return true;
     }
     auto tmp = new CPULinearAttention(bn, op);
-    // Share persistent state buffers between prefill and decode Executions
-    tmp->mStateCache = mStateCache;
     *dst = tmp;
     return true;
 }
@@ -1333,8 +1339,6 @@ CPULinearAttention::CPULinearAttention(Backend* backend, const MNN::Op* op) : Ex
         mGateBias.assign(param->gate_bias()->begin(), param->gate_bias()->end());
     }
     mBytes = static_cast<CPUBackend*>(backend)->functions()->bytes;
-    mStateCache.reset(new StateCache);
-    mMeta = (KVMeta*)(backend->getMetaPtr());
     mPrefixCacheDir = static_cast<CPUBackend*>(backend)->getRuntime()->hint().prefixcacheDirPath;
 }
 

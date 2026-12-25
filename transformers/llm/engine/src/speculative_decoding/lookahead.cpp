@@ -4,6 +4,7 @@
 //  Created by MNN on 2025/04/09.
 //
 
+#include <limits>
 #include "ngram.hpp"
 #include "lookahead.hpp"
 #include "generate.hpp"
@@ -130,11 +131,14 @@ void LookaheadGeneration::generate(GenerationParams& param) {
                 ngram_cache_search(prompt_ngram_ordered_cache, 1, mNgramKeyMaxLen, mContext->history_tokens, drafts, verify_len, level);
             }
             
-            mLlm->mMeta->add = drafts.size();
+            if (drafts.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+                mContext->status = LlmStatus::INTERNAL_ERROR;
+                return;
+            }
 
             AUTOTIME;
             // do draft token parallel verify
-            auto outputs = forwardDraft(drafts);
+            auto outputs = verifyDraft(drafts);
             if(outputs.empty()) {
                 break;
             }

@@ -23,6 +23,7 @@ public:
         //Do nothing
     }
     virtual ~VulkanBasicExecution() = default;
+    virtual bool onBindState(StateEntry&) { return false; }
 
     // An encoder that updates its commands between resizes needs its own segment in batch mode.
     virtual bool needsSeparateSegment(const std::vector<Tensor*>& inputs) const { return false; }
@@ -59,6 +60,9 @@ class VulkanBasicExecutionDirect : public Execution {
 public:
     VulkanBasicExecutionDirect(std::shared_ptr<VulkanBasicExecution> encoder);
     virtual ~ VulkanBasicExecutionDirect() = default;
+    bool onBindState(StateEntry& entry) override {
+        return mEncoder->onBindState(entry);
+    }
     virtual ErrorCode onExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     virtual ErrorCode onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override {
@@ -88,6 +92,9 @@ class VulkanBasicExecutionInDirect : public Execution {
 public:
     VulkanBasicExecutionInDirect(std::shared_ptr<VulkanBasicExecution> encoder);
     virtual ~ VulkanBasicExecutionInDirect() = default;
+    bool onBindState(StateEntry& entry) override {
+        return mEncoder->onBindState(entry);
+    }
     virtual ErrorCode onExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     virtual ErrorCode onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override {

@@ -10,8 +10,9 @@
 #import "MetalExecution.hpp"
 #import "MNNMetalContext.h"
 #import "MetalSparseAttentionIndexerShader.hpp"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
 #include "core/AttentionCommon.hpp"
+#include "core/AttentionState.hpp"
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -23,6 +24,7 @@ namespace MNN {
 
 class MetalSparseAttentionIndexer : public MetalExecution {
     struct Cache {
+        static constexpr const char* storageType = "MNN.Metal.Index";
         int length = 0;
         id<MTLBuffer> tokens = nil;
         id<MTLBuffer> blocks = nil;
@@ -46,16 +48,16 @@ class MetalSparseAttentionIndexer : public MetalExecution {
 
 public:
     MetalSparseAttentionIndexer(Backend* backend, const Op* op) : MetalExecution(backend), mOp(op) {
-        auto device = static_cast<MetalBackend*>(backend)->queue().device;
-        bindSparseAttentionState(mIndexerCache, backend, op, (__bridge const void*)device);
+        bindSparseAttentionState(mIndexerCache, backend, op);
     }
+
+    bool onBindState(StateEntry& entry) override { return mIndexerCache.bindAttentionState(entry); }
 
     bool onClone(Backend* target, const Op* op, Execution** destination) override {
         if (!destination) {
             return true;
         }
         auto execution = new MetalSparseAttentionIndexer(target, op);
-        execution->mIndexerCache.shareFrom(mIndexerCache);
         *destination = execution;
         return true;
     }
@@ -155,7 +157,7 @@ public:
         mParams.length = inputs[0]->length(1);
         mParams.rowStride = outputs[0]->length(2);
         SparseAttentionStep step;
-        auto code = planSparseAttention(mIndexerCache.meta(), mIndexerCache.length(), mParams.length, step);
+        auto code = planSparseAttention(mIndexerCache.context(), mIndexerCache.length(), mParams.length, step);
         if (code != NO_ERROR) {
             return code;
         }
@@ -403,7 +405,7 @@ protected:
 
 private:
     const Op* mOp;
-    RuntimeStateBinding<Cache> mIndexerCache;
+    SparseCacheBinding<Cache> mIndexerCache;
     Params mParams = {};
     std::array<id<MTLComputePipelineState>, 11> mPipelines;
     id<MTLBuffer> mScratch = nil;

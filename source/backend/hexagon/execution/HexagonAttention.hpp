@@ -1,9 +1,11 @@
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 #ifndef HexagonAttention_hpp
 #define HexagonAttention_hpp
 
+#include "core/AttentionState.hpp"
 #include "core/OpCommonUtils.hpp"
 #include "HexagonExecution.hpp"
-#include "HexagonKVCacheManager.hpp"
+#include "HexagonKVCache.hpp"
 
 namespace MNN {
 
@@ -12,6 +14,9 @@ public:
     HexagonAttention(Backend *backend, const Op *op);
     virtual ~HexagonAttention();
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override;
+    bool onBindState(StateEntry& entry) override {
+        return entry.acquireStorage(mKVStorage, createKVStorage<HexagonKVCache>);
+    }
     static Execution* create(Backend* backend, const Op* op, const std::vector<Tensor*>& inputs,
                              const std::vector<Tensor*>& outputs);
 private:
@@ -27,8 +32,7 @@ private:
     bool mUseGeneratedCausalMask = false;
     bool mVisionState = false;
     bool mKvCache = true;
-    std::shared_ptr<HexagonKVCacheManager> mKVCacheManager;
-    KVMeta* mMeta = nullptr;
+    std::shared_ptr<HexagonKVCache> mKVStorage;
     int mPageTableCapacity = 0;
     uint64_t mSyncedPageGeneration = (uint64_t)-1;
 };
@@ -36,3 +40,4 @@ private:
 } // namespace MNN
 
 #endif /* HexagonAttention_hpp */
+#endif // MNN_SUPPORT_TRANSFORMER_FUSE

@@ -15,12 +15,14 @@
 #include <vector>
 #include "VulkanBackend.hpp"
 #include "VulkanBasicExecution.hpp"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
+#include "core/AttentionState.hpp"
 
 namespace MNN {
 
 class VulkanSparseAttentionIndexer : public VulkanBasicExecution {
     struct Cache {
+        static constexpr const char* storageType = "MNN.Vulkan.Index";
         int length = 0;
         std::shared_ptr<VulkanBuffer> tokens;
         std::shared_ptr<VulkanBuffer> blocks;
@@ -42,11 +44,12 @@ public:
     virtual ErrorCode onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                const VulkanCommandPool::Buffer* cmdBuffer) override;
     virtual ErrorCode onBeforeExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
+    virtual bool onBindState(StateEntry& entry) override { return mIndexerCache.bindAttentionState(entry); }
     virtual bool onClone(Backend* bn, const Op* op, VulkanBasicExecution** dst) override;
 
 private:
     const Op* mOp;
-    RuntimeStateBinding<Cache> mIndexerCache;
+    SparseCacheBinding<Cache> mIndexerCache;
     const VulkanPipeline* mPipeline = nullptr;
     std::shared_ptr<VulkanBuffer> mVisibleBuf;
     std::shared_ptr<VulkanBuffer> mCountsBuf;

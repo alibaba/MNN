@@ -10,10 +10,11 @@
 #define MetalLinearAttention_hpp
 
 #import "core/Macro.h"
+#include "core/AttentionState.hpp"
 #import "MetalExecution.hpp"
 #import "MetalBackend.hpp"
 #include "MNN_generated.h"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
 
 #if MNN_METAL_ENABLED
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
@@ -21,27 +22,25 @@
 namespace MNN {
 
 struct MetalStateCache {
+    static constexpr const char* storageType = "MNN.Metal.Linear";
     std::shared_ptr<Tensor> mConvState;      // Conv1D padding state: [B, D, kernel_size - 1]
     std::shared_ptr<Tensor> mRecurrentState; // Gated Delta Rule recurrent state S: [B, H, d_k, d_v]
-    // Prefix-cache file index captured once per session (previous == remove);
-    // chunks 2..N reuse it instead of re-advancing mMeta->layer_index, which
-    // would drift LA past Full Attention layers in hybrid models.
-    // Sentinel -1 = not captured.
+    // Reuse the first chunk's file index so dense and recurrent layers stay in sync.
     int mPrefixLayerIndex = -1;
-    // Pending verify block: the states above always hold the committed prefix only.
-    std::shared_ptr<Tensor> mPendingQKVRaw;  // [B, D, cap] raw qkv (pre-conv) for conv-state commit
-    std::shared_ptr<Tensor> mPendingK;       // [B, cap, H, d_k] prepped k
-    std::shared_ptr<Tensor> mPendingV;       // [B, cap, H, d_v] prepped v
-    std::shared_ptr<Tensor> mPendingGate;    // [B, cap, H] gate (unpacked)
-    std::shared_ptr<Tensor> mPendingBeta;    // [B, cap, H] beta (unpacked)
-    // Ping-pong set B, so in-kernel writes of the new block never alias reads of the previous one.
-    std::shared_ptr<Tensor> mPendingK2;
-    std::shared_ptr<Tensor> mPendingV2;
-    std::shared_ptr<Tensor> mPendingGate2;
-    std::shared_ptr<Tensor> mPendingBeta2;
-    int mPendingIdx = 0;                     // which set holds the CURRENT pending block
-    int mPendingLen = 0;                     // tokens in pending block (0 = none)
-    int mPendingCap = 0;                     // allocated capacity (0 = not allocated)
+    // Ping-pong slots: grow only the write side, never the block whose accepted prefix is still needed.
+    struct PendingBlock {
+        std::shared_ptr<Tensor> qkvRaw; // [B, D, L], before convolution
+        std::shared_ptr<Tensor> k;      // [B, L, H, d_k]
+        std::shared_ptr<Tensor> v;      // [B, L, H, d_v]
+        std::shared_ptr<Tensor> gate;   // [B, L, H]
+        std::shared_ptr<Tensor> beta;   // [B, L, H]
+        int capacity = 0;              // allocation only; the shaders stride by the actual length L
+    };
+    PendingBlock mPending[2];
+    int mPendingIdx = 0; // slot holding the most recent block
+    int mPendingLen = 0; // actual length (0 = no pending block)
+    __weak id<MTLCommandBuffer> mLastStateUse = nil;
+    bool mLastUsedPending = false;
 };
 
 class MetalLinearAttention : public MetalExecution {
@@ -58,9 +57,13 @@ public:
     // recordable. mLastSeqLen is set in onResize, which always precedes the
     // encode whose shape it describes. A live pending block is excluded too: it may emit a flush.
     virtual bool canRecordEncode() const override {
+        const auto& context = backend()->getModuleContext();
+        auto* recurrent = context ? context->get<RecurrentStatePolicy>() : nullptr;
+        auto* sequence = SequenceStatePolicy::fromBackend(backend());
         return mLastSeqLen == 1 && mAttentionType == "gated_delta_rule" &&
                mStateCache->mPendingLen == 0 &&
-               (mMeta == nullptr || (mMeta->spec_block == 0 && mMeta->file_flag != KVMeta::PendingWrite));
+               (!recurrent || recurrent->verifyLength == 0) &&
+               (!sequence || sequence->prefixAction != SequenceStatePolicy::PrefixAction::Save);
     }
     // onResize re-creates mConvOut (and may re-plan the allocator), leaving
     // dangling Tensor* in recorded bindings. Bail out of replay whenever a
@@ -69,6 +72,7 @@ public:
         return mRecordedGeneration == mResizeGeneration && canRecordEncode();
     }
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override;
+    bool onBindState(StateEntry& entry) override;
 
 private:
     std::string mAttentionType;
@@ -81,7 +85,6 @@ private:
     // Persistent state buffers shared between prefill and decode via onClone
     std::shared_ptr<MetalStateCache> mStateCache;
 
-    KVMeta* mMeta = nullptr;
     std::string mPrefixCacheDir;
 
     // Replay guards (see canRecordEncode/onReplayUpdate above)

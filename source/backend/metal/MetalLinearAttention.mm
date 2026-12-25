@@ -11,7 +11,9 @@
 #import "MetalLinearAttentionShader.hpp"
 #import "MetalEnv.hpp"
 #import "core/TensorUtils.hpp"
+#include "core/StatePolicies.hpp"
 #include "core/AttentionCommon.hpp"
+#include "core/AttentionState.hpp"
 #import "core/MNNFileUtils.h"
 #include <cstddef>
 #include <cstdio>
@@ -67,13 +69,32 @@ static void linearAttentionDims(const Tensor* qkv, int& batch, int& convDim, int
     seqLen = qkv->length(2);
 }
 
-// (Re)allocate a STATIC device buffer; only the rare block-size change reallocates.
-static bool reacquireStatic(Backend* bn, std::shared_ptr<Tensor>& tensor, int elements) {
-    if (tensor.get() != nullptr) {
-        bn->onReleaseBuffer(tensor.get(), Backend::STATIC);
+// Acquire the whole replacement before touching the current slot. Tensor ownership
+// returns only successfully acquired STATIC allocations on failure.
+static ErrorCode growPendingBlock(Backend* backend, MetalStateCache::PendingBlock& slot,
+                                  int batch, int convDim, int seqLen, int heads, int dk, int dv) {
+    if (slot.capacity >= seqLen) {
+        return NO_ERROR;
     }
-    tensor.reset(Tensor::createDevice<float>({ALIMAX(elements, 1)}));
-    return bn->onAcquireBuffer(tensor.get(), Backend::STATIC);
+    MetalStateCache::PendingBlock next;
+    auto acquire = [backend](std::shared_ptr<Tensor>& tensor, const std::vector<int>& dims) {
+        std::shared_ptr<Tensor> candidate(Tensor::createDevice<float>(dims));
+        if (!backend->onAcquireBuffer(candidate.get(), Backend::STATIC)) {
+            return false;
+        }
+        tensor = std::move(candidate);
+        return true;
+    };
+    if (!acquire(next.qkvRaw, {batch, convDim, seqLen}) ||
+        !acquire(next.k, {batch, seqLen, heads, dk}) ||
+        !acquire(next.v, {batch, seqLen, heads, dv}) ||
+        !acquire(next.gate, {batch, seqLen, heads}) ||
+        !acquire(next.beta, {batch, seqLen, heads})) {
+        return OUT_OF_MEMORY;
+    }
+    next.capacity = seqLen;
+    slot = std::move(next);
+    return NO_ERROR;
 }
 
 // CPU address of a STATIC Metal state tensor (shared storage mode).
@@ -111,10 +132,8 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
         mGateCoef.assign(param->gate_coef()->begin(), param->gate_coef()->end());
         mGateBias.assign(param->gate_bias()->begin(), param->gate_bias()->end());
     }
-    mStateCache.reset(new MetalStateCache);
 
     auto mtbn = static_cast<MetalBackend *>(backend);
-    mMeta = (KVMeta*)(mtbn->getMetaPtr());
     mPrefixCacheDir = mtbn->getRuntime()->hint().prefixcacheDirPath;
     auto context = (__bridge MNNMetalContext *)mtbn->context();
     mParamBuffer = [context newDeviceBuffer:sizeof(LinearAttnParam) access:CPUWriteOnly];
@@ -536,7 +555,17 @@ MetalLinearAttention::MetalLinearAttention(Backend *backend, const MNN::Op* op)
 }
 
 ErrorCode MetalLinearAttention::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
+    if (!mStateCache) {
+        return NOT_SUPPORT;
+    }
     if (!mValid) return NOT_SUPPORT;
+    auto* sequence = SequenceStatePolicy::fromBackend(backend());
+    const bool loadingFromDisk = sequence != nullptr && sequence->loadsPrefix();
+    RecurrentStatePolicy::Step history;
+    const auto historyCode = RecurrentStatePolicy::resolveStep(backend(), loadingFromDisk, history, mStateCache->mPendingLen);
+    if (historyCode != NO_ERROR) {
+        return historyCode;
+    }
     auto mtbn = static_cast<MetalBackend*>(backend());
     auto context = (__bridge MNNMetalContext*)mtbn->context();
     auto ready = [context](id<MTLComputePipelineState> pipeline) {
@@ -624,56 +653,12 @@ ErrorCode MetalLinearAttention::onResize(const std::vector<Tensor *> &inputs, co
             auto rnnPtr = (uint8_t*)rnnDevice.contents + TensorUtils::getDescribeOrigin(mStateCache->mRecurrentState.get())->offset;
             ::memset(rnnPtr, 0, batch * H * dk * dv * bytesPerElement);
         }
-    } else if (seqLen > 1) {
-        bool loadingFromDisk = (mMeta != nullptr && mMeta->file_flag == KVMeta::PendingRead && mMeta->file_name.size() > 0);
-        // Draft rejection removes only pending tokens; the committed prefix must survive resize.
-        bool isHistoryReset = (mMeta == nullptr || mMeta->previous == mMeta->remove);
-        if (!loadingFromDisk && isHistoryReset) {
-            mStateCache->mPendingLen = 0;
-            if (mStateCache->mConvState.get() != nullptr) {
-                ::memset(metalStatePtr(mStateCache->mConvState), 0,
-                         (size_t)mStateCache->mConvState->elementSize() * bytesPerElement);
-            }
-            if (mStateCache->mRecurrentState.get() != nullptr) {
-                ::memset(metalStatePtr(mStateCache->mRecurrentState), 0,
-                         (size_t)mStateCache->mRecurrentState->elementSize() * bytesPerElement);
-            }
-        }
-    }
-    // Decode (seqLen == 1): keep existing state untouched
-
-    // Sized to the verify block and allocated on first use: a plain AR session never pays for them.
-    const bool specVerify = mMeta != nullptr && mMeta->spec_block > 0 && needRecurrentState;
-    if (specVerify) {
-        if (nil == mVerifyFusedSGPipeline) {
-            // Fail loudly: without the fused kernel a verify block would commit rejected tokens.
-            MNN_ERROR("MetalLinearAttention: speculative verify needs the simdgroup verify kernel\n");
-            return NOT_SUPPORT;
-        }
-        if (seqLen != mMeta->spec_block) {
-            MNN_ERROR("MetalLinearAttention: seq_len %d does not match spec_block %d\n", seqLen, mMeta->spec_block);
-            return INPUT_DATA_ERROR;
-        }
-        if (mStateCache->mPendingCap != seqLen) {
-            auto* sc = mStateCache.get();
-            const int cap = seqLen;
-            auto bn = backend();
-            bool ok = reacquireStatic(bn, sc->mPendingQKVRaw, batch * convDim * cap)
-                   && reacquireStatic(bn, sc->mPendingK,      batch * cap * H * dk)
-                   && reacquireStatic(bn, sc->mPendingV,      batch * cap * H * dv)
-                   && reacquireStatic(bn, sc->mPendingGate,   batch * cap * H)
-                   && reacquireStatic(bn, sc->mPendingBeta,   batch * cap * H)
-                   && reacquireStatic(bn, sc->mPendingK2,     batch * cap * H * dk)
-                   && reacquireStatic(bn, sc->mPendingV2,     batch * cap * H * dv)
-                   && reacquireStatic(bn, sc->mPendingGate2,  batch * cap * H)
-                   && reacquireStatic(bn, sc->mPendingBeta2,  batch * cap * H);
-            if (!ok) {
-                sc->mPendingCap = 0;
-                return OUT_OF_MEMORY;
-            }
-            sc->mPendingCap = cap;
-            sc->mPendingLen = 0;
-            sc->mPendingIdx = 0;
+    } else if (sequence == nullptr && seqLen > 1) {
+        ::memset(metalStatePtr(mStateCache->mConvState), 0,
+                 (size_t)mStateCache->mConvState->elementSize() * bytesPerElement);
+        if (mStateCache->mRecurrentState != nullptr) {
+            ::memset(metalStatePtr(mStateCache->mRecurrentState), 0,
+                     (size_t)mStateCache->mRecurrentState->elementSize() * bytesPerElement);
         }
     }
 
@@ -728,8 +713,8 @@ ErrorCode MetalLinearAttention::onResize(const std::vector<Tensor *> &inputs, co
     if (scanPrefill) {
         fusedLongPrefill = false;
     }
-    // A verify block uses the fused verify kernel, which also reads conv_out directly.
-    bool needQKV = mAttentionType != "short_conv" && !specVerify && !fusedDecode && !fusedLongPrefill;
+    // A spec tag can change without a resize. Size scratch for the ordinary route too.
+    bool needQKV = mAttentionType != "short_conv" && !fusedDecode && !fusedLongPrefill;
     bool gotQ = false, gotK = false, gotV = false;
     if (needQKV) {
         // Same reasoning as mConvOut above: keep the Tensor objects while their
@@ -771,41 +756,82 @@ ErrorCode MetalLinearAttention::onResize(const std::vector<Tensor *> &inputs, co
 }
 
 ErrorCode MetalLinearAttention::onBeforeExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
-    const bool loadingFromDisk =
-        mMeta != nullptr && mMeta->file_flag == KVMeta::PendingRead && !mMeta->file_name.empty();
-    // Only uncommitted spec tokens can be dropped; a full reset cannot keep a reserved tail either.
-    if (mMeta != nullptr && mMeta->remove > 0 && !loadingFromDisk &&
-        (mMeta->previous == mMeta->remove ? mMeta->n_reserve > 0
-                                          : mMeta->remove > static_cast<size_t>(mStateCache->mPendingLen))) {
-        MNN_ERROR("MetalLinearAttention: cannot roll back committed state; reset the full history instead\n");
+    auto* sequence = SequenceStatePolicy::fromBackend(backend());
+    const bool loadingFromDisk = sequence != nullptr && sequence->loadsPrefix();
+    RecurrentStatePolicy::Step history;
+    const auto historyCode = RecurrentStatePolicy::resolveStep(backend(), loadingFromDisk, history, mStateCache->mPendingLen);
+    if (historyCode != NO_ERROR) {
+        return historyCode;
+    }
+    auto mtbn = static_cast<MetalBackend*>(backend());
+    const bool verify = sequence != nullptr && history.verifyLength > 0;
+    if (verify && mAttentionType == "short_conv") {
+        MNN_ERROR("MetalLinearAttention: short_conv does not support speculative rollback\n");
         return NOT_SUPPORT;
     }
+    const bool reset = sequence != nullptr && history.reset && !loadingFromDisk;
+    id<MTLCommandBuffer> command = nil;
+    if (sequence != nullptr) {
+        // MetalBackend uses the same command buffer for copies and network encodes.
+        command = mtbn->getCommandBufferForBufferCopy();
+        id<MTLCommandBuffer> lastUse = mStateCache->mLastStateUse;
+        // Clones share the state but may use different queues. A host reset,
+        // pending-slot replacement, or verify parameter write also needs the
+        // previous GPU use to finish, even on the same queue.
+        if (lastUse != nil && lastUse != command &&
+            (lastUse.commandQueue != command.commandQueue || reset || loadingFromDisk || verify || mStateCache->mLastUsedPending)) {
+            if (lastUse.status < MTLCommandBufferStatusCompleted) {
+                [lastUse waitUntilCompleted];
+            }
+            if (lastUse.error != nil) {
+                MNN_ERROR("MetalLinearAttention: previous state command buffer failed\n");
+                return NO_EXECUTION;
+            }
+        }
+    }
+    // The verify tag and ping-pong index can both change without a resize.
+    // Allocate before any reset/commit of the old state.
+    if (verify) {
+        if (mVerifyFusedSGPipeline == nil) {
+            MNN_ERROR("MetalLinearAttention: speculative verify needs the simdgroup verify kernel\n");
+            return NOT_SUPPORT;
+        }
+        int batch = 0, convDim = 0, seqLen = 0;
+        linearAttentionDims(inputs[0], batch, convDim, seqLen);
+        if (seqLen != history.verifyLength) {
+            MNN_ERROR("MetalLinearAttention: seq_len %d does not match verifyLength %d\n", seqLen, history.verifyLength);
+            return INPUT_DATA_ERROR;
+        }
+        auto& write = mStateCache->mPending[1 - mStateCache->mPendingIdx];
+        const auto code = growPendingBlock(backend(), write, batch, convDim, seqLen, mNumVHeads, mHeadKDim, mHeadVDim);
+        if (code != NO_ERROR) {
+            return code;
+        }
+    }
     // Reset before the base class encodes or replays: replay skips onEncode, and onResize is skipped on equal shapes.
-    if (mMeta != nullptr && mMeta->previous == mMeta->remove && !loadingFromDisk) {
-        auto mtbn = static_cast<MetalBackend*>(backend());
+    if (reset) {
         const int bytesPerElement = mtbn->useFp16InsteadFp32() ? 2 : 4;
-        mStateCache->mPendingLen = 0;
+        SequenceStatePolicy::stageInt(sequence, mStateCache->mPendingLen, 0);
         for (const auto& state : {mStateCache->mConvState, mStateCache->mRecurrentState}) {
             if (state.get() != nullptr) {
                 ::memset(metalStatePtr(state), 0, (size_t)state->elementSize() * bytesPerElement);
             }
         }
     }
-    if (mMeta != nullptr && !mMeta->file_name.empty() &&
-        (mMeta->file_flag == KVMeta::PendingWrite || mMeta->file_flag == KVMeta::PendingRead)) {
+    if (sequence != nullptr && !sequence->prefixFileName.empty() &&
+        sequence->prefixAction != SequenceStatePolicy::PrefixAction::None) {
         // Capture once per session; later chunks must retain the same layer's files.
-        if (mMeta->previous == mMeta->remove) {
-            mStateCache->mPrefixLayerIndex = mMeta->layer_index;
-            mMeta->layer_index = (mMeta->layer_index + 1) % mMeta->layer_nums;
+        if (history.reset) {
+            mStateCache->mPrefixLayerIndex = sequence->takePrefixLayer();
         }
-        if (mMeta->file_flag == KVMeta::PendingRead) {
+        if (sequence->prefixAction == SequenceStatePolicy::PrefixAction::Load) {
             if (mStateCache->mPrefixLayerIndex < 0) {
                 MNN_ERROR("MetalLinearAttention: cannot load prefix cache without a captured layer index\n");
                 return INPUT_DATA_ERROR;
             }
             auto mtbn = static_cast<MetalBackend*>(backend());
             const int bytesPerElement = mtbn->useFp16InsteadFp32() ? 2 : 4;
-            const std::string basePath = MNNFilePathConcat(mPrefixCacheDir, mMeta->file_name) + "_" +
+            const std::string basePath = MNNFilePathConcat(mPrefixCacheDir, sequence->prefixFileName) + "_" +
                                          std::to_string(mStateCache->mPrefixLayerIndex);
             const std::string paths[] = {basePath + ".k", basePath + ".v"};
             const std::shared_ptr<Tensor> states[] = {mStateCache->mConvState, mStateCache->mRecurrentState};
@@ -849,8 +875,9 @@ ErrorCode MetalLinearAttention::onBeforeExecute(const std::vector<Tensor*>& inpu
             if (code != NO_ERROR) {
                 return code;
             }
+            SequenceStatePolicy::stageInt(sequence, mStateCache->mPendingLen, 0);
         } else if (mStateCache->mPrefixLayerIndex >= 0) {
-            const std::string basePath = MNNFilePathConcat(mPrefixCacheDir, mMeta->file_name) + "_" +
+            const std::string basePath = MNNFilePathConcat(mPrefixCacheDir, sequence->prefixFileName) + "_" +
                                          std::to_string(mStateCache->mPrefixLayerIndex);
             // A failed later chunk must not leave the earlier chunk eligible for publication.
             for (const char* suffix : {"_sync.k", "_sync.v", ".k", ".v"}) {
@@ -863,28 +890,42 @@ ErrorCode MetalLinearAttention::onBeforeExecute(const std::vector<Tensor*>& inpu
             }
         }
     }
+    if (command != nil) {
+        mStateCache->mLastStateUse = command;
+        mStateCache->mLastUsedPending = verify || mStateCache->mPendingLen > 0;
+    }
     return NO_ERROR;
 }
 
 void MetalLinearAttention::onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, id<MTLComputeCommandEncoder> encoder) {
+    auto* sequence = SequenceStatePolicy::fromBackend(backend());
+    const bool loadingFromDisk = sequence != nullptr && sequence->loadsPrefix();
+    RecurrentStatePolicy::Step history;
+    const auto historyCode = RecurrentStatePolicy::resolveStep(backend(), loadingFromDisk, history, mStateCache->mPendingLen);
+    if (historyCode != NO_ERROR) {
+        mEncodeStatus = historyCode;
+        return;
+    }
     mRecordedGeneration = mResizeGeneration;
     auto qkv = inputs[0];
     int batch = 0, convDim = 0, seqLen = 0;
     linearAttentionDims(qkv, batch, convDim, seqLen);
 
-    if (mMeta != nullptr && !mMeta->file_name.empty() && mMeta->file_flag == KVMeta::PendingWrite) {
+    if (sequence != nullptr && sequence->savesPrefix()) {
         if (mStateCache->mPrefixLayerIndex < 0) {
-            MNN_ERROR("MetalLinearAttention: prefix write skipped, no layer index captured (previous=%zu remove=%zu)\n",
-                      mMeta->previous, mMeta->remove);
+            MNN_ERROR("MetalLinearAttention: prefix write skipped, no layer index captured (previous=%d removed=%d)\n",
+                      sequence->currentLength, history.removedLen);
         } else {
             auto mtbn = static_cast<MetalBackend *>(backend());
             const int bytesPerElement = mtbn->useFp16InsteadFp32() ? 2 : 4;
-            const std::string basePath = MNNFilePathConcat(mPrefixCacheDir, mMeta->file_name) + "_" +
+            const std::string basePath = MNNFilePathConcat(mPrefixCacheDir, sequence->prefixFileName) + "_" +
                                          std::to_string(mStateCache->mPrefixLayerIndex);
             if (!MNNCreateDir(mPrefixCacheDir.c_str())) {
                 MNN_ERROR("MetalLinearAttention: failed to create prefix cache directory: %s\n", mPrefixCacheDir.c_str());
             } else {
-                auto cache = mStateCache;
+                // The command buffer belongs to the backend. Capture the tensors, not the cache that owns it.
+                auto conv = mStateCache->mConvState;
+                auto recurrent = mStateCache->mRecurrentState;
                 mtbn->addCompletedHandler(^(id<MTLCommandBuffer> buffer) {
                     if (buffer.status != MTLCommandBufferStatusCompleted) {
                         MNN_ERROR("MetalLinearAttention: prefix save skipped, command buffer status=%ld\n",
@@ -892,7 +933,7 @@ void MetalLinearAttention::onEncode(const std::vector<Tensor *> &inputs, const s
                         return;
                     }
                     const std::string paths[] = {basePath + ".k", basePath + ".v"};
-                    const std::shared_ptr<Tensor> states[] = {cache->mConvState, cache->mRecurrentState};
+                    const std::shared_ptr<Tensor> states[] = {conv, recurrent};
                     const int stateCount = states[1] != nullptr ? 2 : 1;
                     std::string tempPaths[2];
                     bool saved = true;
@@ -995,13 +1036,12 @@ void MetalLinearAttention::onEncode(const std::vector<Tensor *> &inputs, const s
     paramPtr->q_scale = 1.0f / sqrtf((float)dk);
 
     // lazyMode defers this block's state update; commitLen replays the previous block's accepted prefix.
-    const bool lazyMode = mMeta != nullptr && mMeta->spec_block > 0 &&
-                          mStateCache->mPendingCap == seqLen && nil != mVerifyFusedSGPipeline;
-    int pendingLen = mStateCache->mPendingLen;
-    int commitLen  = 0;
-    if (pendingLen > 0 && mMeta != nullptr) {
-        commitLen = ALIMAX(0, ALIMIN(pendingLen - (int)mMeta->remove, pendingLen));
-    }
+    const bool lazyMode = !shortConv && sequence != nullptr && history.verifyLength > 0;
+    auto& readPending = mStateCache->mPending[mStateCache->mPendingIdx];
+    const int writeIdx = 1 - mStateCache->mPendingIdx;
+    auto& writePending = mStateCache->mPending[writeIdx];
+    const int pendingLen = history.pendingLen;
+    const int commitLen = history.commitLen;
     paramPtr->commit_len  = commitLen;
     paramPtr->pending_seq = pendingLen > 0 ? pendingLen : 1;
     paramPtr->lazy_mode   = lazyMode ? 1 : 0;
@@ -1050,7 +1090,7 @@ void MetalLinearAttention::onEncode(const std::vector<Tensor *> &inputs, const s
     // Advance the conv state over the accepted prefix of the pending block.
     auto encodeConvCommit = [&](id<MTLBuffer> param) {
         [encoder setComputePipelineState:mConvCommitPipeline];
-        MetalBackend::setTensor(mStateCache->mPendingQKVRaw.get(), encoder, 0);
+        MetalBackend::setTensor(readPending.qkvRaw.get(), encoder, 0);
         MetalBackend::setTensor(mStateCache->mConvState.get(), encoder, 1);
         [encoder setBuffer:param offset:0 atIndex:2];
         int total = batch * convDim;
@@ -1060,24 +1100,26 @@ void MetalLinearAttention::onEncode(const std::vector<Tensor *> &inputs, const s
                 threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     };
     // Ping-pong: the prologue reads the previous block's set while the new block goes to the other.
-    auto encodeVerifyFused = [&](id<MTLBuffer> param, int writeIdx) {
-        auto* sc = mStateCache.get();
-        const int readIdx = sc->mPendingIdx;
+    auto encodeVerifyFused = [&](id<MTLBuffer> param, bool flush) {
+        // Metal requires all bindings. For an empty read (or flush's empty
+        // write), alias the live slot; the shader cannot access the unused side.
+        auto& src = commitLen > 0 ? readPending : writePending;
+        auto& dst = flush ? readPending : writePending;
         [encoder setComputePipelineState:mVerifyFusedSGPipeline];
         MetalBackend::setTensor(mConvOut.get(), encoder, 0);
         MetalBackend::setTensor(gateSrc, encoder, 1);
         MetalBackend::setTensor(betaSrc, encoder, 2);
-        MetalBackend::setTensor(sc->mRecurrentState.get(), encoder, 3);
+        MetalBackend::setTensor(mStateCache->mRecurrentState.get(), encoder, 3);
         MetalBackend::setTensor(attentionOutput, encoder, 4);
         [encoder setBuffer:param offset:0 atIndex:5];
-        MetalBackend::setTensor(writeIdx ? sc->mPendingK2.get()    : sc->mPendingK.get(),    encoder, 6);
-        MetalBackend::setTensor(writeIdx ? sc->mPendingV2.get()    : sc->mPendingV.get(),    encoder, 7);
-        MetalBackend::setTensor(writeIdx ? sc->mPendingGate2.get() : sc->mPendingGate.get(), encoder, 8);
-        MetalBackend::setTensor(writeIdx ? sc->mPendingBeta2.get() : sc->mPendingBeta.get(), encoder, 9);
-        MetalBackend::setTensor(readIdx  ? sc->mPendingK2.get()    : sc->mPendingK.get(),    encoder, 10);
-        MetalBackend::setTensor(readIdx  ? sc->mPendingV2.get()    : sc->mPendingV.get(),    encoder, 11);
-        MetalBackend::setTensor(readIdx  ? sc->mPendingGate2.get() : sc->mPendingGate.get(), encoder, 12);
-        MetalBackend::setTensor(readIdx  ? sc->mPendingBeta2.get() : sc->mPendingBeta.get(), encoder, 13);
+        MetalBackend::setTensor(dst.k.get(), encoder, 6);
+        MetalBackend::setTensor(dst.v.get(), encoder, 7);
+        MetalBackend::setTensor(dst.gate.get(), encoder, 8);
+        MetalBackend::setTensor(dst.beta.get(), encoder, 9);
+        MetalBackend::setTensor(src.k.get(), encoder, 10);
+        MetalBackend::setTensor(src.v.get(), encoder, 11);
+        MetalBackend::setTensor(src.gate.get(), encoder, 12);
+        MetalBackend::setTensor(src.beta.get(), encoder, 13);
         const int simdgroupsPerTG = 4;
         int totalSimdgroups = batch * H * dv;
         [encoder dispatchThreadgroups:MTLSizeMake((totalSimdgroups + simdgroupsPerTG - 1) / simdgroupsPerTG, 1, 1)
@@ -1092,10 +1134,9 @@ void MetalLinearAttention::onEncode(const std::vector<Tensor *> &inputs, const s
             flushPtr->seq_len   = 0;
             flushPtr->lazy_mode = 0;
             encodeConvCommit(mParamBufferFlush);
-            encodeVerifyFused(mParamBufferFlush, 1 - mStateCache->mPendingIdx);
+            encodeVerifyFused(mParamBufferFlush, true);
         }
-        mStateCache->mPendingLen = 0;
-        pendingLen = 0;
+        SequenceStatePolicy::stageInt(sequence, mStateCache->mPendingLen, 0);
     }
 
     // Must precede the conv, which reads the state as left padding for the new block.
@@ -1136,7 +1177,7 @@ void MetalLinearAttention::onEncode(const std::vector<Tensor *> &inputs, const s
     if (lazyMode) {
         [encoder setComputePipelineState:mQKVRawSavePipeline];
         MetalBackend::setTensor(inputs[0], encoder, 0);
-        MetalBackend::setTensor(mStateCache->mPendingQKVRaw.get(), encoder, 1);
+        MetalBackend::setTensor(writePending.qkvRaw.get(), encoder, 1);
         [encoder setBuffer:mParamBuffer offset:0 atIndex:2];
         int totalSave = batch * convDim * seqLen;
         NSUInteger tgS = MIN((NSUInteger)256, mQKVRawSavePipeline.maxTotalThreadsPerThreadgroup);
@@ -1163,11 +1204,9 @@ void MetalLinearAttention::onEncode(const std::vector<Tensor *> &inputs, const s
                              (mGatedDeltaRuleSGV4Pipeline != nil ||
                               mGatedDeltaRuleSGV2Pipeline != nil) && seqLen >= 16;
     if (lazyMode) {
-        auto* sc = mStateCache.get();
-        int writeIdx = 1 - sc->mPendingIdx;
-        encodeVerifyFused(mParamBuffer, writeIdx);
-        sc->mPendingLen = seqLen;
-        sc->mPendingIdx = writeIdx;
+        encodeVerifyFused(mParamBuffer, false);
+        SequenceStatePolicy::stageInt(sequence, mStateCache->mPendingLen, seqLen);
+        SequenceStatePolicy::stageInt(sequence, mStateCache->mPendingIdx, writeIdx);
     } else if (mUseSimdGroupOpt && seqLen < 16) {
         // ── Decode (L=1) and short prefill (2<=L<16) — the fused kernels loop
         //    over L internally. Priority: fused_sg_tg (decode only) >
@@ -1317,13 +1356,47 @@ void MetalLinearAttention::onEncode(const std::vector<Tensor *> &inputs, const s
     }
 }
 
+bool MetalLinearAttention::onBindState(StateEntry& entry) {
+    auto view = [](void* state, Backend* backend, AttentionPrefixView& output) {
+        const auto& cache = *static_cast<MetalStateCache*>(state);
+        if (!cache.mConvState || cache.mPendingLen != 0) {
+            return false;
+        }
+        const size_t bytes = static_cast<MetalBackend*>(backend)->useFp16InsteadFp32() ? 2 : 4;
+        output.key = metalStatePtr(cache.mConvState);
+        output.keyBytes = cache.mConvState->elementSize() * bytes;
+        if (cache.mRecurrentState) {
+            output.value = metalStatePtr(cache.mRecurrentState);
+            output.valueBytes = cache.mRecurrentState->elementSize() * bytes;
+        }
+        return true;
+    };
+    auto transfer = [](void* ptr, Backend* backend, LinearCheckpoint& saved, bool restore) {
+        auto& cache = *static_cast<MetalStateCache*>(ptr);
+        // Decode clones may submit on a different queue from the allocating backend.
+        id<MTLCommandBuffer> last = cache.mLastStateUse;
+        if (last && last.status >= MTLCommandBufferStatusCommitted && last.status < MTLCommandBufferStatusCompleted) {
+            [last waitUntilCompleted];
+        }
+        if ((last && last.status != MTLCommandBufferStatusCompleted) || (!restore && cache.mPendingLen != 0) ||
+            !LinearCheckpoint::transfer<MetalStateCache>(ptr, backend, saved, restore)) {
+            return false;
+        }
+        if (restore) {
+            cache.mPendingLen = 0;
+        }
+        return true;
+    };
+    static const AttentionStateOps gated(view, transfer, true);
+    static const AttentionStateOps other(view, transfer);
+    return entry.acquireStorage(mStateCache, mAttentionType == "gated_delta_rule" ? &gated : &other);
+}
+
 bool MetalLinearAttention::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (nullptr == dst) {
         return true;
     }
     auto tmp = new MetalLinearAttention(bn, op);
-    // Share persistent state buffers between prefill and decode Executions
-    tmp->mStateCache = mStateCache;
     *dst = tmp;
     MNN_METAL_PROFILE_REGISTER_CLONE(bn, op, *dst);
     return true;

@@ -41,7 +41,7 @@ SparseAttentionIndexerBufExecution::SparseAttentionIndexerBufExecution(const MNN
     : CommonExecution(backend, op) {
     mOpenCLBackend = static_cast<OpenCLBackend*>(backend);
     mOpenCLBackend->requirePerOpRecording();
-    bindSparseAttentionState(mIndexerCache, backend, op, backend->getRuntime());
+    bindSparseAttentionState(mIndexerCache, backend, op);
 }
 
 bool SparseAttentionIndexerBufExecution::onClone(Backend* bn, const Op* op, Execution** dst) {
@@ -49,7 +49,6 @@ bool SparseAttentionIndexerBufExecution::onClone(Backend* bn, const Op* op, Exec
         return true;
     }
     auto execution = new SparseAttentionIndexerBufExecution(op, bn);
-    execution->mIndexerCache.shareFrom(mIndexerCache);
     *dst = execution;
     return true;
 }
@@ -109,7 +108,7 @@ ErrorCode SparseAttentionIndexerBufExecution::onExecute(const std::vector<Tensor
         return queue.enqueueNDRangeKernel(k, cl::NullRange, cl::NDRange(threads), cl::NullRange);
     };
     SparseAttentionStep step;
-    auto code = planSparseAttention(mIndexerCache.meta(), mIndexerCache.length(), length, step);
+    auto code = planSparseAttention(mIndexerCache.context(), mIndexerCache.length(), length, step);
     if (code != NO_ERROR) {
         return code;
     }

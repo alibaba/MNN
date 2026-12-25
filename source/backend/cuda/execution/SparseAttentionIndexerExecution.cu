@@ -14,8 +14,9 @@
 #include <limits>
 #include <memory>
 #include "backend/cuda/core/CUDABackend.hpp"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
 #include "core/AttentionCommon.hpp"
+#include "core/AttentionState.hpp"
 
 namespace MNN {
 namespace CUDA {
@@ -384,6 +385,7 @@ static bool ensureCudaBuf(void*& ptr, size_t& cap, size_t bytes) {
 
 class SparseAttentionIndexerExecution : public Execution {
     struct Cache {
+        static constexpr const char* storageType = "MNN.CUDA.Index";
         int length = 0;
         void* tokens = nullptr;
         void* blocks = nullptr;
@@ -405,7 +407,7 @@ class SparseAttentionIndexerExecution : public Execution {
 
 public:
     SparseAttentionIndexerExecution(const Op* op, Backend* backend) : Execution(backend), mOp(op) {
-        bindSparseAttentionState(mIndexerCache, backend, op, backend->getRuntime());
+        bindSparseAttentionState(mIndexerCache, backend, op);
     }
 
     ~SparseAttentionIndexerExecution() override {
@@ -423,12 +425,13 @@ public:
         }
     }
 
+    bool onBindState(StateEntry& entry) override { return mIndexerCache.bindAttentionState(entry); }
+
     bool onClone(Backend* bn, const Op* op, Execution** dst) override {
         if (!dst) {
             return true;
         }
         auto execution = new SparseAttentionIndexerExecution(op, bn);
-        execution->mIndexerCache.shareFrom(mIndexerCache);
         *dst = execution;
         return true;
     }
@@ -440,7 +443,7 @@ public:
     ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
         const int length = inputs[0]->length(1);
         SparseAttentionStep step;
-        auto code = planSparseAttention(mIndexerCache.meta(), mIndexerCache.length(), length, step);
+        auto code = planSparseAttention(mIndexerCache.context(), mIndexerCache.length(), length, step);
         if (code != NO_ERROR) {
             return code;
         }
@@ -631,7 +634,7 @@ private:
     }
 
     const Op* mOp;
-    RuntimeStateBinding<Cache> mIndexerCache;
+    SparseCacheBinding<Cache> mIndexerCache;
     void* mVisibleBuf = nullptr;
     void* mCountsBuf = nullptr;
     void* mScoresBuf = nullptr;

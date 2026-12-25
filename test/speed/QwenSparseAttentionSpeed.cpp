@@ -25,11 +25,12 @@
 #include <limits>
 #include <vector>
 #include "MNNTestSuite.h"
+#include "RuntimeAttr.hpp"
 #include "MNN_generated.h"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
 
 using namespace MNN::Express;
-using MNN::KVMeta;
+using MNN::SequenceStatePolicy;
 
 namespace {
 
@@ -42,7 +43,10 @@ static int kRopeDim = 64;
 static int kRatio = 4;
 static int kBudget = 2048;
 static int kLayerNum = 8;
-static KVMeta gMeta;
+static const std::shared_ptr<MNN::ModuleContext>& attentionContext() {
+    static auto plan = MNN::makeSequenceContext();
+    return plan;
+}
 
 static void selectShape() {
     if (auto v = std::getenv("MNN_QSA_LAYERS")) {
@@ -104,9 +108,9 @@ static std::shared_ptr<Module> makeQsaModule(int layers) {
     bnConfig.power = (MNN::BackendConfig::PowerMode)status.power;
     config.backendConfig = &bnConfig;
     std::shared_ptr<Executor::RuntimeManager> rtmgr(Executor::RuntimeManager::createRuntimeManager(config));
-    rtmgr->setHintPtr(MNN::Interpreter::KVCACHE_INFO, &gMeta);
+    auto context = attentionContext();
     rtmgr->setHint(MNN::Interpreter::ATTENTION_OPTION, 8);
-    return std::shared_ptr<Module>(Module::load(inNames, outNames, (uint8_t*)buffer.data(), buffer.size(), rtmgr));
+    return std::shared_ptr<Module>(rtmgr->getInside()->loadModule(inNames, outNames, {(uint8_t*)buffer.data(), buffer.size()}, rtmgr, nullptr, context));
 }
 
 static VARP makeInput(const std::vector<int>& shape, int period, int center, float scale, float bias = 0.0f) {
@@ -147,21 +151,20 @@ static bool benchmark(bool decode) {
     const auto step = decode ? makeInputs(1) : prefill;
     float best = std::numeric_limits<float>::infinity();
     for (int round = 0; round < rounds; ++round) {
-        gMeta.previous = 0;
-        gMeta.remove = 0;
-        gMeta.add = 0;
+        attentionContext()->get<MNN::SequenceStatePolicy>()->currentLength = 0;
+        attentionContext()->get<MNN::SequenceStatePolicy>()->setActions({});
         const auto module = makeQsaModule(kLayerNum);
         if (!module) {
             return false;
         }
         auto forward = [&](const std::vector<VARP>& inputs, int remove, int add) -> VARP {
-            gMeta.remove = remove;
-            gMeta.add = add;
+            attentionContext()->get<MNN::SequenceStatePolicy>()->setEraseTail(remove);
+            attentionContext()->get<MNN::SequenceStatePolicy>()->setAppend(add);
             auto outputs = module->onForward(inputs);
             if (outputs.empty() || !outputs.back().get()) {
                 return nullptr;
             }
-            gMeta.sync();
+            attentionContext()->get<MNN::SequenceStatePolicy>()->sync();
             return outputs.back();
         };
         auto sync = [](VARP result) {
@@ -172,7 +175,7 @@ static bool benchmark(bool decode) {
             return true;
         };
         auto runStep = [&]() {
-            return forward(step, decode ? 0 : gMeta.previous, decode ? 1 : length);
+            return forward(step, decode ? 0 : attentionContext()->get<MNN::SequenceStatePolicy>()->currentLength, decode ? 1 : length);
         };
         if (decode && !sync(forward(prefill, 0, length))) {
             return false;

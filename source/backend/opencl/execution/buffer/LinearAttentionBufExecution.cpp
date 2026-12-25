@@ -8,6 +8,7 @@
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
+#include "core/StatePolicies.hpp"
 #include "LinearAttentionBufExecution.hpp"
 #include "core/TensorUtils.hpp"
 #include "core/AttentionCommon.hpp"
@@ -69,7 +70,6 @@ static void addLinearAttentionLayoutOptions(const std::vector<Tensor*>& inputs, 
 LinearAttentionBufExecution::LinearAttentionBufExecution(const MNN::Op* op, Backend* backend)
     : CommonExecution(backend, op) {
     mOpenCLBackend = static_cast<OpenCLBackend*>(backend);
-    mMeta = (KVMeta*)(backend->getMetaPtr());
     auto param = op->main_as_LinearAttentionParam();
     mAttentionType = param->attn_type()->str();
     mNumKHeads = param->num_k_heads();
@@ -99,11 +99,20 @@ LinearAttentionBufExecution::LinearAttentionBufExecution(const MNN::Op* op, Back
             return;
         }
     }
-    mStateCache.reset(new OpenCLStateCache);
 }
 
 ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inputs,
                                                 const std::vector<Tensor*>& outputs) {
+    if (!mStateCache) {
+        return NOT_SUPPORT;
+    }
+    auto* sequence = SequenceStatePolicy::fromBackend(backend());
+    const bool loadingFromDisk = sequence != nullptr && sequence->loadsPrefix();
+    RecurrentStatePolicy::Step history;
+    const auto historyCode = RecurrentStatePolicy::resolveStep(backend(), loadingFromDisk, history);
+    if (historyCode != NO_ERROR) {
+        return historyCode;
+    }
     const int weightIndex = linearAttentionWeightIndex(mAttentionType == "short_conv", inputs.size());
     if (weightIndex < 0 || outputs.empty()) {
         return INVALID_VALUE;
@@ -175,11 +184,9 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
         }
     } else if (seqLen > 1) {
         // Prefill: reset state for new sequence, UNLESS:
-        // 1. Loading from prefix cache (PendingRead), or
+        // 1. Loading from prefix cache (Load), or
         // 2. Reusing KV from previous inference (reuse_kv=true, i.e. previous != remove)
-        bool loadingFromDisk =
-            (mMeta != nullptr && mMeta->file_flag == KVMeta::PendingRead && mMeta->file_name.size() > 0);
-        bool reusingKV = (mMeta != nullptr && mMeta->previous != mMeta->remove);
+        bool reusingKV = (sequence != nullptr && !history.reset);
         if (!loadingFromDisk && !reusingKV) {
             if (mStateCache->mRecurrentState.get() != nullptr) {
                 cl_int res;
@@ -1032,17 +1039,15 @@ ErrorCode LinearAttentionBufExecution::onExecuteChunkedPrefill(const std::vector
 
 ErrorCode LinearAttentionBufExecution::onExecute(const std::vector<Tensor*>& inputs,
                                                  const std::vector<Tensor*>& outputs) {
-    const bool loadingFromDisk =
-        mMeta != nullptr && mMeta->file_flag == KVMeta::PendingRead && mMeta->file_name.size() > 0;
-    // The recurrent state folds every past token, so it can only continue, reset, or be restored from disk.
-    if (mMeta != nullptr && mMeta->remove > 0 && (mMeta->previous != mMeta->remove || mMeta->n_reserve > 0) &&
-        !loadingFromDisk) {
-        MNN_ERROR("OpenCL LinearAttention: cannot erase part of the %zu-token history; reset all of it instead\n",
-                  mMeta->previous);
-        return NOT_SUPPORT;
+    auto* sequence = SequenceStatePolicy::fromBackend(backend());
+    const bool loadingFromDisk = sequence != nullptr && sequence->loadsPrefix();
+    RecurrentStatePolicy::Step history;
+    const auto historyCode = RecurrentStatePolicy::resolveStep(backend(), loadingFromDisk, history);
+    if (historyCode != NO_ERROR) {
+        return historyCode;
     }
     // onResize() may be skipped when shapes are unchanged. Ensure state is reset here too.
-    if (mMeta != nullptr && mMeta->previous == mMeta->remove) {
+    if (sequence != nullptr && history.reset) {
         if (!loadingFromDisk) {
             auto runtime = mOpenCLBackend->getOpenCLRuntime();
             int bytesPerElement = mOpenCLBackend->fpBytes();
@@ -1072,15 +1077,9 @@ ErrorCode LinearAttentionBufExecution::onExecute(const std::vector<Tensor*>& inp
         }
     }
 
-    // Capture layer_index once per prefix-cache session (chunk 1, marked by
-    // previous == remove); chunks 2..N reuse it. Mirrors CPULinearAttention /
-    // CPUKVCacheManager once-per-session advancement so hybrid models keep the
-    // shared counter consistent and don't clobber other layers' prefix files.
-    if (mMeta != nullptr && mMeta->file_name.size() > 0 &&
-        (mMeta->file_flag == KVMeta::PendingWrite || mMeta->file_flag == KVMeta::PendingRead) &&
-        mMeta->previous == mMeta->remove) {
-        mStateCache->mPrefixLayerIndex = mMeta->layer_index;
-        mMeta->layer_index = (mMeta->layer_index + 1) % mMeta->layer_nums;
+    // Reserve this layer's slot so subsequent dense writers keep their file indices.
+    if (history.reset && (loadingFromDisk || (sequence && sequence->savesPrefix()))) {
+        sequence->takePrefixLayer();
     }
 
     if (mUseChunkedPrefill) {
@@ -1167,8 +1166,6 @@ bool LinearAttentionBufExecution::onClone(Backend* bn, const Op* op, Execution**
         return true;
     }
     auto exe = new LinearAttentionBufExecution(op, bn);
-    // Share persistent state buffers between prefill and decode Executions
-    exe->mStateCache = mStateCache;
     *dst = exe;
     return true;
 }

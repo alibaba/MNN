@@ -124,7 +124,6 @@ private:
     Llm* mThinker;
     std::shared_ptr<Executor::RuntimeManager> mProcessorRuntimeManager, mQwen3RuntimeManager;
     std::shared_ptr<Executor::RuntimeManager> mQwen3CpRuntimeManager;
-    std::shared_ptr<KVMeta> mQwen3CpMeta;
     VARP ditForward(const int codec_size, const int* codec_tokens, const float* initial_noise = nullptr);
     VARP bigvganForward(VARP mel);
     VARP token2wav(const std::vector<int>& codec_tokens);

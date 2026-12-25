@@ -145,9 +145,9 @@ public:
         void setMode(Interpreter::SessionMode mode);
         void setHint(Interpreter::HintMode mode, int value);
         void setHint(Interpreter::HintMode mode, int* value, size_t size);
+        /** @deprecated No effect. KV cache state is now managed by the module. */
         void setHintPtr(Interpreter::HintMode mode, void* value);
-        // Keep Runtime::pMeta in sync for backend runtimes that still read it during onCreate.
-        // Session also sets the meta on created Backends through the common backend creation path.
+        /** @deprecated No effect. There is no runtime metadata to synchronize. */
         void applyMetaToRuntime() const;
         bool getInfo(Interpreter::SessionInfoCode code, void* ptr);
         static bool getDeviceInfo(const std::string& deviceKey, const MNNForwardType type, std::string& deviceValue);
@@ -159,6 +159,7 @@ public:
         std::mutex mLock;
         RuntimeAttr* mInside;
         friend class StaticModule;
+        friend struct RuntimeAttr;
         RuntimeManager();
     };
     static bool getComputeInfo(EXPRP expr, Interpreter::SessionInfoCode code, void* ptr);

@@ -8,8 +8,10 @@
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
+#include "core/StatePolicies.hpp"
 #include "backend/opencl/execution/buffer/AttentionBufExecution.hpp"
 #include "core/AttentionCommon.hpp"
+#include "core/AttentionState.hpp"
 #include "core/MNNFileUtils.h"
 #include <fstream>
 namespace MNN {
@@ -37,145 +39,290 @@ static LwsShortlist rearrangeVLwsShortlist(GpuType gpuType) {
     return makeLwsShortlist(gpuType, adrenoPool, maliPool);
 }
 
-KVCacheCLManager::KVCacheCLManager(Backend* backend, bool kv_cahce) : mKVCache(kv_cahce) {
-    mOpenCLBackend = static_cast<OpenCLBackend*>(backend);
+OpenCLKVCache::OpenCLKVCache(Backend* backend)
+    : mOpenCLBackend(static_cast<OpenCLBackend*>(backend)),
+      mPrefixCacheDir(backend->getRuntime()->hint().prefixcacheDirPath) {}
+
+KVBackendTraits OpenCLKVCache::traits() const {
+    KVBackendTraits t;
+    t.align = 4;
+    t.prefixDir = &mPrefixCacheDir;
+    t.fallbackOnPrefixLoadFailure = true;
+    return t;
 }
 
-void KVCacheCLManager::allocKVCache(const KVMeta* meta, int seqlen) {
-    if (!mKVCache) {
-        return;
-    }
-    if (mOpenCLBackend->getPrecision() != BackendConfig::Precision_High) {
-        mByte = 2;
-    }
-
-    if (handlePrefixCache(meta, seqlen)) {
-        // Cache came from disk, already sized and filled: skip the normal (re)allocation.
-        mReallocDone = true;
-        return;
-    }
-
-    mPastLength = meta != nullptr ? meta->previous : 0;
-    // Fully execute reallocKVCache (including Remove and mPastLength update)
-    // in resize phase so that LWS tuning kernels use the same args as execute.
-    reallocKVCache(meta, seqlen, true);
-    mReallocDone = true;
+bool OpenCLKVCache::isAllocated() const {
+    return mPastKey != nullptr && mPastValue != nullptr;
 }
 
-bool KVCacheCLManager::handlePrefixCache(const KVMeta* meta, int seqlen) {
-    if (!mKVCache) {
-        return false;
-    }
-    // Prefix kvcache: share a fixed prompt's kvcache on disk (see Llm::setPrefixCacheFile).
-    // The engine raises file_flag only for the prefill of the marked generate() call and lowers
-    // it again right afterwards, so a flag we haven't handled yet always means a new prefix
-    // session. Latch that instead of testing "mPastKey == nullptr": the pointer test only ever
-    // fired on the very first allocation in the process, so a second setPrefixCacheFile()
-    // session on the same Llm skipped the load entirely while the engine still added
-    // seqlen_in_disk to meta->previous, leaving the cache short by the whole prefix.
-    // The latch also keeps the load/save + layer_index bookkeeping to once per session when a
-    // single prefill is resized more than once (mirrors onAlloc-once on CPU/Metal, where growth
-    // is handled by onRealloc without prefix logic).
-    bool hasPrefixFlag = meta != nullptr && meta->file_name.size() > 0 && !mPrefixCacheDir.empty() &&
-                         meta->file_flag != KVMeta::NoChange;
-    if (!hasPrefixFlag) {
-        mPrefixSessionHandled = false;
-        mSaveShareKvPrefix = false;
-        return false;
-    }
-    if (mPrefixSessionHandled && mPrefixSessionId == meta->prefix_session_id) {
-        return false;
-    }
-    mPrefixSessionHandled = true;
-    mPrefixSessionId = meta->prefix_session_id;
+size_t OpenCLKVCache::physicalCapacity() const {
+    return isAllocated() ? static_cast<size_t>(mMaxLength) : 0;
+}
 
-    // Load path: pull the per-layer prefix files into the cache and skip prefill compute.
-    if (meta->file_flag == KVMeta::PendingRead) {
-        mSaveShareKvPrefix = false;
-        // Returning false falls back to a normal (empty) allocation when the cache is unusable.
-        return loadPrefixKVCache(meta, seqlen);
-    }
+ErrorCode OpenCLKVCache::allocate(size_t targetCapacity, void* ctx) {
+    (void)ctx;
+    cl_int res = CL_SUCCESS;
+    const size_t newMaxlen = ROUND_UP(targetCapacity, 4);
+    const size_t bufferSize = UP_DIV(newMaxlen, 4) * mKvNumHead * mHeadDim * 4 * mByte;
+    std::shared_ptr<cl::Buffer> newKey(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
+                                                      CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, bufferSize));
+    std::shared_ptr<cl::Buffer> newValue(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
+                                                        CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, bufferSize));
 
-    // Save path: remember this layer's target file, then allocate normally. onExecute
-    // dumps the cumulative prefill kvcache after every chunk.
-    if (meta->file_flag == KVMeta::PendingWrite) {
-        mSaveShareKvPrefix = true;
-        if (!MNNCreateDir(mPrefixCacheDir.c_str())) {
-            MNN_PRINT("Failed to create prefix cache file dir: %s\n", mPrefixCacheDir.c_str());
+    for (cl::Buffer* buf : {newKey.get(), newValue.get()}) {
+        char* p = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
+            *buf, true, CL_MAP_WRITE, 0, bufferSize, nullptr, nullptr, &res);
+        if (p != nullptr && res == CL_SUCCESS) {
+            ::memset(p, 0, bufferSize);
+            mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*buf, p);
         }
-        mBasePrefixFileName =
-            MNNFilePathConcat(mPrefixCacheDir, meta->file_name) + "_" + std::to_string(meta->layer_index);
-        // Advance the shared per-layer counter exactly once per session,
-        // matching CPUKVCacheManager / MetalKVCacheManager.
-        const_cast<KVMeta*>(meta)->layer_index = (meta->layer_index + 1) % meta->layer_nums;
     }
-    return false;
+
+    mMaxLength = static_cast<int>(newMaxlen);
+    mPastKey = std::move(newKey);
+    mPastValue = std::move(newValue);
+    return NO_ERROR;
 }
 
-bool KVCacheCLManager::loadPrefixKVCache(const KVMeta* meta, int seqlen) {
-    std::string pathk =
-        MNNFilePathConcat(mPrefixCacheDir, meta->file_name) + "_" + std::to_string(meta->layer_index) + ".k";
-    std::string pathv =
-        MNNFilePathConcat(mPrefixCacheDir, meta->file_name) + "_" + std::to_string(meta->layer_index) + ".v";
-    // Advance the shared per-layer counter once during the resize pass.
-    const_cast<KVMeta*>(meta)->layer_index = (meta->layer_index + 1) % meta->layer_nums;
+ErrorCode OpenCLKVCache::growAndCompact(size_t targetCapacity, size_t baseLength,
+                                           const std::vector<ReserveSpan>& spans, void* ctx) {
+    cl_int res = CL_SUCCESS;
+    const size_t oldMaxlen = ROUND_UP(static_cast<size_t>(mMaxLength), 4);
+    const size_t oldSize = mKvNumHead * UP_DIV(oldMaxlen, 4) * mHeadDim * 4 * mByte;
+    const size_t newMaxlen = ROUND_UP(targetCapacity, 4);
+    const size_t bufferSize = UP_DIV(newMaxlen, 4) * mKvNumHead * mHeadDim * 4 * mByte;
 
-    int diskLen = meta->seqlen_in_disk;
-    if (diskLen <= 0) {
-        MNN_PRINT("Prefix cache: invalid seqlen_in_disk %d\n", diskLen);
-        return false;
+    size_t copyRows = baseLength;
+    for (const auto& span : spans) {
+        copyRows = std::max(copyRows, span.srcBegin + span.length);
+    }
+    copyRows = std::min(copyRows, oldMaxlen);
+    const bool needCopy = copyRows > 0 && mPastKey != nullptr && mPastValue != nullptr;
+
+    std::shared_ptr<cl::Buffer> newKey(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
+                                                      CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, bufferSize));
+    std::shared_ptr<cl::Buffer> newValue(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
+                                                        CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, bufferSize));
+
+    for (cl::Buffer* buf : {newKey.get(), newValue.get()}) {
+        char* p = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
+            *buf, true, CL_MAP_WRITE, 0, bufferSize, nullptr, nullptr, &res);
+        if (p != nullptr && res == CL_SUCCESS) {
+            ::memset(p, 0, bufferSize);
+            mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*buf, p);
+        }
     }
 
-    // Compact on-disk layout (stride == diskLen, no 4-alignment padding):
-    //   key   : [kvNumHead * headDim, diskLen]
-    //   value : [kvNumHead, diskLen, headDim]
-    size_t expectKeyBytes = (size_t)mKvNumHead * mHeadDim * diskLen * mByte;
-    size_t expectValueBytes = (size_t)mKvNumHead * diskLen * mHeadDim * mByte;
+    if (needCopy) {
+        {
+            const size_t oldMaxlenSize = oldMaxlen * mByte;
+            const size_t newMaxlenSize = newMaxlen * mByte;
+            char* newKeyPtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
+                *newKey, true, CL_MAP_WRITE, 0, bufferSize, nullptr, nullptr, &res);
+            char* keyPtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
+                *mPastKey, true, CL_MAP_READ, 0, oldSize, nullptr, nullptr, &res);
+            if (newKeyPtr != nullptr && keyPtr != nullptr && res == CL_SUCCESS) {
+                for (int i = 0; i < mKvNumHead * mHeadDim; ++i) {
+                    ::memcpy(newKeyPtr + i * newMaxlenSize, keyPtr + i * oldMaxlenSize, oldMaxlenSize);
+                }
+            } else {
+                MNN_ERROR("Map error key_ptr == nullptr \n");
+            }
+            if (newKeyPtr != nullptr) {
+                mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*newKey, newKeyPtr);
+            }
+            if (keyPtr != nullptr) {
+                mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastKey, keyPtr);
+            }
+        }
+        {
+            char* newValuePtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
+                *newValue, true, CL_MAP_WRITE, 0, bufferSize, nullptr, nullptr, &res);
+            char* valuePtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
+                *mPastValue, true, CL_MAP_READ, 0, oldSize, nullptr, nullptr, &res);
+            if (newValuePtr != nullptr && valuePtr != nullptr && res == CL_SUCCESS) {
+                for (int i = 0; i < mKvNumHead; ++i) {
+                    for (size_t j = 0; j < copyRows; ++j) {
+                        ::memcpy(newValuePtr + (i * newMaxlen + j) * mHeadDim * mByte,
+                                 valuePtr + (i * oldMaxlen + j) * mHeadDim * mByte, mHeadDim * mByte);
+                    }
+                }
+            } else {
+                MNN_ERROR("Map error value_ptr == nullptr \n");
+            }
+            if (newValuePtr != nullptr) {
+                mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*newValue, newValuePtr);
+            }
+            if (valuePtr != nullptr) {
+                mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastValue, valuePtr);
+            }
+        }
+    }
 
-    auto keyFd = MNNOpenFile(pathk.c_str(), MNN_FILE_READ);
-    auto valueFd = MNNOpenFile(pathv.c_str(), MNN_FILE_READ);
+    mMaxLength = static_cast<int>(newMaxlen);
+    mPastKey = std::move(newKey);
+    mPastValue = std::move(newValue);
+
+    if (!spans.empty()) {
+        return compactOutOfPlace(baseLength, spans, ctx);
+    }
+    return NO_ERROR;
+}
+
+ErrorCode OpenCLKVCache::compactInPlace(const std::vector<ReserveSpan>& spans, void* ctx) {
+    (void)ctx;
+    if (spans.empty()) {
+        return NO_ERROR;
+    }
+    cl_int res = CL_SUCCESS;
+    const size_t curMaxlen = ROUND_UP(static_cast<size_t>(mMaxLength), 4);
+    const size_t pastkvSize = mKvNumHead * UP_DIV(curMaxlen, 4) * mHeadDim * 4 * mByte;
+    char* keyPtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
+        *mPastKey, true, CL_MAP_READ | CL_MAP_WRITE, 0, pastkvSize, nullptr, nullptr, &res);
+    char* valuePtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
+        *mPastValue, true, CL_MAP_READ | CL_MAP_WRITE, 0, pastkvSize, nullptr, nullptr, &res);
+    if (keyPtr == nullptr || valuePtr == nullptr || res != CL_SUCCESS) {
+        if (keyPtr != nullptr) {
+            mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastKey, keyPtr);
+        }
+        if (valuePtr != nullptr) {
+            mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastValue, valuePtr);
+        }
+        return OUT_OF_MEMORY;
+    }
+
+    for (const auto& span : spans) {
+        if (span.srcBegin == span.dstBegin) {
+            continue;
+        }
+        for (int i = 0; i < mKvNumHead * mHeadDim; ++i) {
+            ::memmove(keyPtr + (i * curMaxlen + span.dstBegin) * mByte,
+                      keyPtr + (i * curMaxlen + span.srcBegin) * mByte, span.length * mByte);
+        }
+        for (int i = 0; i < mKvNumHead; ++i) {
+            for (size_t j = 0; j < span.length; ++j) {
+                ::memmove(valuePtr + (i * curMaxlen + span.dstBegin + j) * mHeadDim * mByte,
+                          valuePtr + (i * curMaxlen + span.srcBegin + j) * mHeadDim * mByte, mHeadDim * mByte);
+            }
+        }
+    }
+    mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastKey, keyPtr);
+    mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastValue, valuePtr);
+    return NO_ERROR;
+}
+
+ErrorCode OpenCLKVCache::compactOutOfPlace(size_t baseLength, const std::vector<ReserveSpan>& spans, void* ctx) {
+    (void)baseLength;
+    (void)ctx;
+    if (spans.empty()) {
+        return NO_ERROR;
+    }
+    cl_int res = CL_SUCCESS;
+    const size_t curMaxlen = ROUND_UP(static_cast<size_t>(mMaxLength), 4);
+    const size_t pastkvSize = mKvNumHead * UP_DIV(curMaxlen, 4) * mHeadDim * 4 * mByte;
+    char* keyPtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
+        *mPastKey, true, CL_MAP_READ | CL_MAP_WRITE, 0, pastkvSize, nullptr, nullptr, &res);
+    char* valuePtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
+        *mPastValue, true, CL_MAP_READ | CL_MAP_WRITE, 0, pastkvSize, nullptr, nullptr, &res);
+    if (keyPtr == nullptr || valuePtr == nullptr || res != CL_SUCCESS) {
+        if (keyPtr != nullptr) {
+            mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastKey, keyPtr);
+        }
+        if (valuePtr != nullptr) {
+            mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastValue, valuePtr);
+        }
+        return OUT_OF_MEMORY;
+    }
+
+    size_t totalRows = 0;
+    for (const auto& span : spans) {
+        totalRows += span.length;
+    }
+    std::vector<char> tmpK(static_cast<size_t>(mKvNumHead) * mHeadDim * totalRows * mByte);
+    std::vector<char> tmpV(static_cast<size_t>(mKvNumHead) * totalRows * mHeadDim * mByte);
+    const size_t vRowBytes = static_cast<size_t>(mHeadDim) * mByte;
+
+    size_t staged = 0;
+    for (const auto& span : spans) {
+        for (int i = 0; i < mKvNumHead * mHeadDim; ++i) {
+            ::memcpy(tmpK.data() + (i * totalRows + staged) * mByte,
+                     keyPtr + (i * curMaxlen + span.srcBegin) * mByte, span.length * mByte);
+        }
+        for (int i = 0; i < mKvNumHead; ++i) {
+            ::memcpy(tmpV.data() + (i * totalRows + staged) * vRowBytes,
+                     valuePtr + (i * curMaxlen + span.srcBegin) * vRowBytes, span.length * vRowBytes);
+        }
+        staged += span.length;
+    }
+
+    staged = 0;
+    for (const auto& span : spans) {
+        for (int i = 0; i < mKvNumHead * mHeadDim; ++i) {
+            ::memcpy(keyPtr + (i * curMaxlen + span.dstBegin) * mByte,
+                     tmpK.data() + (i * totalRows + staged) * mByte, span.length * mByte);
+        }
+        for (int i = 0; i < mKvNumHead; ++i) {
+            ::memcpy(valuePtr + (i * curMaxlen + span.dstBegin) * vRowBytes,
+                     tmpV.data() + (i * totalRows + staged) * vRowBytes, span.length * vRowBytes);
+        }
+        staged += span.length;
+    }
+
+    mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastKey, keyPtr);
+    mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastValue, valuePtr);
+    return NO_ERROR;
+}
+
+void OpenCLKVCache::clear(void* ctx) {
+    (void)ctx;
+    mPastKey.reset();
+    mPastValue.reset();
+    mMaxLength = 0;
+}
+
+ErrorCode OpenCLKVCache::loadPrefix(const std::string& keyPath, const std::string& valuePath, size_t diskSeqLen,
+                                       size_t targetCapacity, void* ctx) {
+    (void)ctx;
+    const size_t expectKeyBytes = (size_t)mKvNumHead * mHeadDim * diskSeqLen * mByte;
+    const size_t expectValueBytes = (size_t)mKvNumHead * diskSeqLen * mHeadDim * mByte;
+
+    auto keyFd = MNNOpenFile(keyPath.c_str(), MNN_FILE_READ);
+    auto valueFd = MNNOpenFile(valuePath.c_str(), MNN_FILE_READ);
     if (keyFd == INVALID_FILE || valueFd == INVALID_FILE) {
-        MNN_PRINT("Prefix cache: failed to open %s / %s\n", pathk.c_str(), pathv.c_str());
-        if (keyFd != INVALID_FILE)
+        MNN_PRINT("Prefix cache: failed to open %s / %s\n", keyPath.c_str(), valuePath.c_str());
+        if (keyFd != INVALID_FILE) {
             MNNCloseFile(keyFd);
-        if (valueFd != INVALID_FILE)
+        }
+        if (valueFd != INVALID_FILE) {
             MNNCloseFile(valueFd);
-        return false;
+        }
+        return FILE_OPEN_FAILED;
     }
-    size_t keyBytes = MNNGetFileSize(keyFd);
-    size_t valueBytes = MNNGetFileSize(valueFd);
-    // The file must be at least as large as the region we will read. A mismatch usually
-    // means the cache was written with a different precision/shape; bail to a clean cache.
+    const size_t keyBytes = MNNGetFileSize(keyFd);
+    const size_t valueBytes = MNNGetFileSize(valueFd);
     if (keyBytes < expectKeyBytes || valueBytes < expectValueBytes) {
         MNN_PRINT("Prefix cache size mismatch: key %zu(expect>=%zu) value %zu(expect>=%zu), rebuild cache\n", keyBytes,
                   expectKeyBytes, valueBytes, expectValueBytes);
         MNNCloseFile(keyFd);
         MNNCloseFile(valueFd);
-        return false;
+        return INPUT_DATA_ERROR;
     }
 
-    // Match the buffer size the no-cache path would produce so the attention kernels use the
-    // same maxLength (hence the same fp16 tiling/reduction order) and the output is bit-identical:
-    // the no-cache path allocs diskLen+mExpandChunk for the prefix, then only grows if the query
-    // pushes past it (seqlen > mExpandChunk).
-    int kvNeed = diskLen + seqlen;
-    mMaxLength = (kvNeed <= diskLen + mExpandChunk) ? (diskLen + mExpandChunk) : (kvNeed + mExpandChunk);
-    size_t newMaxlen = ROUND_UP(mMaxLength, 4);
-    size_t bufferSize = UP_DIV(mMaxLength, 4) * mKvNumHead * mHeadDim * 4 * mByte;
-    cl_int res;
-    auto newKey = new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
-                                 CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, bufferSize);
-    auto newValue = new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
-                                   CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, bufferSize);
+    const size_t newMaxlen = ROUND_UP(targetCapacity, 4);
+    const size_t bufferSize = UP_DIV(newMaxlen, 4) * mKvNumHead * mHeadDim * 4 * mByte;
+    cl_int res = CL_SUCCESS;
+    std::shared_ptr<cl::Buffer> newKey(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
+                                                      CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, bufferSize));
+    std::shared_ptr<cl::Buffer> newValue(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
+                                                        CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, bufferSize));
 
-    // Load key: [kvNumHead * headDim, diskLen] -> buffer [kvNumHead * headDim, newMaxlen]
     {
         char* keyPtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
             *newKey, true, CL_MAP_WRITE, 0, bufferSize, nullptr, nullptr, &res);
         if (keyPtr != nullptr && res == CL_SUCCESS) {
             ::memset(keyPtr, 0, bufferSize);
-            size_t diskRow = (size_t)diskLen * mByte;
-            size_t bufRow = newMaxlen * mByte;
+            const size_t diskRow = diskSeqLen * mByte;
+            const size_t bufRow = newMaxlen * mByte;
             for (int i = 0; i < mKvNumHead * mHeadDim; ++i) {
                 MNNSetFilePointer(keyFd, (size_t)i * diskRow);
                 MNNReadFile(keyFd, keyPtr + i * bufRow, diskRow);
@@ -183,284 +330,141 @@ bool KVCacheCLManager::loadPrefixKVCache(const KVMeta* meta, int seqlen) {
         } else {
             MNN_ERROR("Prefix cache: map new key failed\n");
         }
-        mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*newKey, keyPtr);
+        if (keyPtr != nullptr) {
+            mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*newKey, keyPtr);
+        }
     }
-
-    // Load value: [kvNumHead, diskLen, headDim] -> buffer [kvNumHead, newMaxlen, headDim]
     {
         char* valuePtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
             *newValue, true, CL_MAP_WRITE, 0, bufferSize, nullptr, nullptr, &res);
         if (valuePtr != nullptr && res == CL_SUCCESS) {
             ::memset(valuePtr, 0, bufferSize);
-            size_t rowBytes = (size_t)mHeadDim * mByte;
+            const size_t rowBytes = (size_t)mHeadDim * mByte;
             for (int h = 0; h < mKvNumHead; ++h) {
-                MNNSetFilePointer(valueFd, (size_t)h * diskLen * rowBytes);
-                // Contiguous [diskLen, headDim] block on disk maps to [newMaxlen, headDim]
-                // buffer rows; per-head strides differ so read the whole block at once.
-                MNNReadFile(valueFd, valuePtr + (size_t)h * newMaxlen * rowBytes, (size_t)diskLen * rowBytes);
+                MNNSetFilePointer(valueFd, (size_t)h * diskSeqLen * rowBytes);
+                MNNReadFile(valueFd, valuePtr + (size_t)h * newMaxlen * rowBytes, diskSeqLen * rowBytes);
             }
         } else {
             MNN_ERROR("Prefix cache: map new value failed\n");
         }
-        mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*newValue, valuePtr);
+        if (valuePtr != nullptr) {
+            mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*newValue, valuePtr);
+        }
     }
 
     MNNCloseFile(keyFd);
     MNNCloseFile(valueFd);
-    mPastKey.reset(newKey);
-    mPastValue.reset(newValue);
-    mPastLength = diskLen;
-    return true;
+    mMaxLength = static_cast<int>(newMaxlen);
+    mPastKey = std::move(newKey);
+    mPastValue = std::move(newValue);
+    return NO_ERROR;
 }
 
-void KVCacheCLManager::savePrefixKVCache() {
-    if (!mSaveShareKvPrefix || mBasePrefixFileName.empty() || mPastLength <= 0) {
-        return;
+ErrorCode OpenCLKVCache::savePrefix(const std::string& keyPath, const std::string& valuePath, size_t validLength) {
+    if (validLength == 0 || mPastKey == nullptr || mPastValue == nullptr) {
+        return NO_ERROR;
     }
-    if (mPastKey.get() == nullptr || mPastValue.get() == nullptr) {
-        return;
+    if (!mPrefixCacheDir.empty() && !MNNCreateDir(mPrefixCacheDir.c_str())) {
+        MNN_PRINT("Failed to create prefix cache file dir: %s\n", mPrefixCacheDir.c_str());
     }
-    // Ensure all kvcache writes issued by the attention kernels are complete before mapping.
     mOpenCLBackend->getOpenCLRuntime()->commandQueue().finish();
 
-    int len = mPastLength;
-    size_t newMaxlen = ROUND_UP(mMaxLength, 4);
-    size_t bufferSize = UP_DIV(mMaxLength, 4) * mKvNumHead * mHeadDim * 4 * mByte;
-    cl_int res;
+    const size_t newMaxlen = ROUND_UP(static_cast<size_t>(mMaxLength), 4);
+    const size_t bufferSize = UP_DIV(newMaxlen, 4) * mKvNumHead * mHeadDim * 4 * mByte;
+    cl_int res = CL_SUCCESS;
 
-    std::string pathk = mBasePrefixFileName + ".k";
-    std::string pathv = mBasePrefixFileName + ".v";
-    auto keyFd = MNNCreateFile(pathk.c_str());
-    auto valueFd = MNNCreateFile(pathv.c_str());
+    auto keyFd = MNNCreateFile(keyPath.c_str());
+    auto valueFd = MNNCreateFile(valuePath.c_str());
     if (keyFd == INVALID_FILE || valueFd == INVALID_FILE) {
-        MNN_PRINT("Prefix cache: failed to create %s / %s\n", pathk.c_str(), pathv.c_str());
-        if (keyFd != INVALID_FILE)
+        MNN_PRINT("Prefix cache: failed to create %s / %s\n", keyPath.c_str(), valuePath.c_str());
+        if (keyFd != INVALID_FILE) {
             MNNCloseFile(keyFd);
-        if (valueFd != INVALID_FILE)
+        }
+        if (valueFd != INVALID_FILE) {
             MNNCloseFile(valueFd);
-        return;
+        }
+        return FILE_CREATE_FAILED;
     }
 
-    // Dump key: buffer [kvNumHead * headDim, newMaxlen] -> compact [kvNumHead * headDim, len]
     {
         char* keyPtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
-            *mPastKey.get(), true, CL_MAP_READ, 0, bufferSize, nullptr, nullptr, &res);
+            *mPastKey, true, CL_MAP_READ, 0, bufferSize, nullptr, nullptr, &res);
         if (keyPtr != nullptr && res == CL_SUCCESS) {
-            size_t diskRow = (size_t)len * mByte;
-            size_t bufRow = newMaxlen * mByte;
+            const size_t diskRow = validLength * mByte;
+            const size_t bufRow = newMaxlen * mByte;
             for (int i = 0; i < mKvNumHead * mHeadDim; ++i) {
                 MNNWriteFile(keyFd, keyPtr + i * bufRow, diskRow);
             }
         } else {
             MNN_ERROR("Prefix cache: map key for save failed\n");
         }
-        mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastKey.get(), keyPtr);
+        if (keyPtr != nullptr) {
+            mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastKey, keyPtr);
+        }
     }
-
-    // Dump value: buffer [kvNumHead, newMaxlen, headDim] -> compact [kvNumHead, len, headDim]
     {
         char* valuePtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
-            *mPastValue.get(), true, CL_MAP_READ, 0, bufferSize, nullptr, nullptr, &res);
+            *mPastValue, true, CL_MAP_READ, 0, bufferSize, nullptr, nullptr, &res);
         if (valuePtr != nullptr && res == CL_SUCCESS) {
-            size_t rowBytes = (size_t)mHeadDim * mByte;
+            const size_t rowBytes = (size_t)mHeadDim * mByte;
             for (int h = 0; h < mKvNumHead; ++h) {
-                MNNWriteFile(valueFd, valuePtr + (size_t)h * newMaxlen * rowBytes, (size_t)len * rowBytes);
+                MNNWriteFile(valueFd, valuePtr + (size_t)h * newMaxlen * rowBytes, validLength * rowBytes);
             }
         } else {
             MNN_ERROR("Prefix cache: map value for save failed\n");
         }
-        mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastValue.get(), valuePtr);
+        if (valuePtr != nullptr) {
+            mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastValue, valuePtr);
+        }
     }
 
     MNNCloseFile(keyFd);
     MNNCloseFile(valueFd);
+    return NO_ERROR;
 }
 
-bool KVCacheCLManager::reallocKVCache(const KVMeta* meta, int seqlen, bool isExecute) {
-    if (!mKVCache) {
-        return false;
-    }
-    // Sync internal KV length to framework's authoritative value; prevents runaway accumulation
-    // when onResize is skipped across repeated same-shape forwards (e.g. DiT diffusion steps).
-    mPastLength = meta->previous;
-    int kvSeqlen = meta->previous + seqlen - meta->remove + meta->computeReverseSize();
-    int start = mPastLength - meta->remove;
-    cl_int res;
-
-    // latest length larger than maxLen
-    // Also check if the 4-aligned write range exceeds the buffer's aligned capacity.
-    // Kernels write in groups of 4 along seq_len, so past_len + ROUND_UP(seqlen, 4)
-    // must not exceed ROUND_UP(mMaxLength, 4) to avoid out-of-bounds GPU memory access.
-    int pastLen = meta->previous - meta->remove + meta->computeReverseSize();
-    int alignedWriteEnd = pastLen + ROUND_UP(seqlen, 4);
-    if (kvSeqlen > mMaxLength || alignedWriteEnd > (int)ROUND_UP(mMaxLength, 4)) {
-        int copylen = mPastLength - meta->remove + meta->computeReverseSize();
-        // Guard: skip copy when old KV buffers don't exist yet (first allocation).
-        bool needCopy = copylen > 0 && mPastKey.get() != nullptr && mPastValue.get() != nullptr;
-
-        size_t oldSize = mKvNumHead * UP_DIV(mMaxLength, 4) * mHeadDim * 4 * mByte;
-        size_t oldMaxlen = ROUND_UP(mMaxLength, 4);
-        mMaxLength = kvSeqlen + mExpandChunk;
-        size_t newMaxlen = ROUND_UP(mMaxLength, 4);
-        size_t bufferSize = UP_DIV(mMaxLength, 4) * mKvNumHead * mHeadDim * 4 * mByte;
-        // past_key: [1, numhead, headdim, maxlen]
-        auto newKey = new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
-                                     CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, bufferSize);
-        // past_value: [1, numhead, maxlen, headdim]
-        auto newValue = new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
-                                       CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, bufferSize);
-
-        // Zero the freshly allocated buffers (matching CPU/Metal and loadPrefixKVCache). The
-        // attention kernels read the 4-aligned tail [kvSeqlen, ROUND_UP(kvSeqlen, 4)); leaving
-        // it uninitialized makes the result depend on stale device memory and diverge from the
-        // disk-loaded prefix path, which zeroes its padding.
-        for (cl::Buffer* buf : {newKey, newValue}) {
-            char* p = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
-                *buf, true, CL_MAP_WRITE, 0, bufferSize, nullptr, nullptr, &res);
-            if (p != nullptr && res == CL_SUCCESS) {
-                ::memset(p, 0, bufferSize);
-                mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*buf, p);
-            }
-        }
-
-        if (needCopy) {
-            // copy key
-            {
-                size_t oldMaxlenSize = oldMaxlen * mByte;
-                size_t newMaxlenSize = newMaxlen * mByte;
-                char* newKeyPtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
-                    *newKey, true, CL_MAP_WRITE, 0, bufferSize, nullptr, nullptr, &res);
-                char* keyPtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
-                    *mPastKey.get(), true, CL_MAP_READ, 0, oldSize, nullptr, nullptr, &res);
-                if (newKeyPtr != nullptr && keyPtr != nullptr && res == CL_SUCCESS) {
-                    for (int i = 0; i < mKvNumHead * mHeadDim; ++i) {
-                        ::memcpy(newKeyPtr + i * newMaxlenSize, keyPtr + i * oldMaxlenSize, oldMaxlenSize);
-                    }
-                } else {
-                    MNN_ERROR("Map error key_ptr == nullptr \n");
-                    MNN_ASSERT(false);
-                }
-                mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*newKey, newKeyPtr);
-                mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastKey.get(), keyPtr);
-            }
-
-            // copy value
-            {
-                char* newValuePtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
-                    *newValue, true, CL_MAP_WRITE, 0, bufferSize, nullptr, nullptr, &res);
-                char* valuePtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
-                    *mPastValue.get(), true, CL_MAP_READ, 0, oldSize, nullptr, nullptr, &res);
-                if (newValuePtr != nullptr && valuePtr != nullptr && res == CL_SUCCESS) {
-                    for (int i = 0; i < mKvNumHead; ++i) {
-                        for (int j = 0; j < copylen; ++j) {
-                            ::memcpy(newValuePtr + (i * newMaxlen + j) * mHeadDim * mByte,
-                                     valuePtr + (i * oldMaxlen + j) * mHeadDim * mByte, mHeadDim * mByte);
-                        }
-                    }
-                } else {
-                    MNN_ERROR("Map error value_ptr == nullptr \n");
-                    MNN_ASSERT(false);
-                }
-                mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*newValue, newValuePtr);
-                mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastValue.get(), valuePtr);
-            }
-        }
-        mPastKey.reset(newKey);
-        mPastValue.reset(newValue);
-        // resize phase don't update mPastLength value, excute phase will update it
-        if (isExecute) {
-            mPastLength = start;
-        }
-    }
-
-    // Remove
-    // resize phase don't remove kvcache, excute phase will do it
-    if (isExecute) {
-        if (0 == meta->n_reserve) {
-            mPastLength = start;
-            return true;
-        }
-        size_t curMaxlen = ROUND_UP(mMaxLength, 4);
-        size_t pastkvSize = mKvNumHead * UP_DIV(curMaxlen, 4) * mHeadDim * 4 * mByte;
-        char* keyPtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
-            *mPastKey.get(), true, CL_MAP_READ | CL_MAP_WRITE, 0, pastkvSize, nullptr, nullptr, &res);
-        char* valuePtr = (char*)mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
-            *mPastValue.get(), true, CL_MAP_READ | CL_MAP_WRITE, 0, pastkvSize, nullptr, nullptr, &res);
-
-        // TODO: need to ensure reserve info is sorted
-        auto copyDstIndex = start;
-        for (int n = 0; n < meta->n_reserve; ++n) {
-            auto begin = meta->reserve[2 * n];
-            auto length = meta->reserve[2 * n + 1];
-            // past_key   : [mKvNumHead, mHeadDim, mMaxLength]
-            // past_value : [mKvNumHead, mMaxLength, mHeadDim]
-
-            auto copySrcIndex = start + begin;
-            for (int i = 0; i < mKvNumHead * mHeadDim; i++) {
-                ::memmove(keyPtr + (i * curMaxlen + copyDstIndex) * mByte,
-                          keyPtr + (i * curMaxlen + copySrcIndex) * mByte, length * mByte);
-            }
-            for (int i = 0; i < mKvNumHead; i++) {
-                for (int j = 0; j < length; j++) {
-                    ::memmove(valuePtr + (i * curMaxlen + copyDstIndex + j) * mHeadDim * mByte,
-                              valuePtr + (i * curMaxlen + copySrcIndex + j) * mHeadDim * mByte, mHeadDim * mByte);
-                }
-            }
-            copyDstIndex += length;
-        }
-        mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastKey.get(), keyPtr);
-        mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(*mPastValue.get(), valuePtr);
-        mPastLength = (int)copyDstIndex;
-    }
-    return true;
+ErrorCode OpenCLKVCache::prepare(SequenceStatePolicy* meta, int seqlen) {
+    mByte = (mOpenCLBackend->getPrecision() != BackendConfig::Precision_High) ? 2 : 4;
+    const size_t inputRows = static_cast<size_t>(std::max(0, seqlen));
+    // Kernels write in groups of 4 along seq_len, so require 4-aligned write capacity.
+    const size_t writeRows = ROUND_UP(inputRows, 4);
+    return KVCache::prepare(KVStepRequest(mOpenCLBackend, meta, inputRows, writeRows, nullptr));
 }
 
 float AttentionBufExecution::attentionScale(int headDim) const {
-    // Model-level override, set from llm_config.json. Mirrors CPUAttention.
-    if (nullptr != mMeta && mMeta->attn_scale > 0.0f) {
-        return mMeta->attn_scale;
-    }
     return 1.0f / sqrt((float)headDim);
 }
 
-void AttentionBufExecution::handleKVCache(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+void AttentionBufExecution::handleKVCache(const std::vector<Tensor*>& inputs) {
     auto query = inputs[0];
     auto key = inputs[1];
     auto shape = query->shape();
 
-    int batch = shape[0];
-    int seqlen = shape[1];
     int kvInputLen = key->shape()[1];
-    int numHead = shape[2];
     int kvNumHead = key->shape()[2];
     int headDim = shape[3];
 
-    if (nullptr == mMeta) {
+    const auto& context = backend()->getModuleContext();
+    if (!SequenceStatePolicy::fromBackend(backend())) {
         mPastKvSeqlen = 0;
         mKvSeqlen = kvInputLen;
         mKeyValueMaxlen = ROUND_UP(kvInputLen, 4);
         mDecodeTmpMaxlen = ROUND_UP(kvInputLen, 4);
         return;
     }
-    if (mIsKVShared) {
-        // The owning layer resized the cache earlier in this pass and has not committed the new
-        // rows yet (UpdateArgs does that), so its length is still the past one.
-        mKeyValueMaxlen = ROUND_UP(mKVCacheCLManager->maxLength(), 4);
-        mDecodeTmpMaxlen = mKeyValueMaxlen;
-        mPastKvSeqlen = mKVCacheCLManager->pastKvLength();
-        mKvSeqlen = mPastKvSeqlen + kvInputLen;
-        return;
+    if (!mIsKVShared) {
+        mKVStorage->setArgs(kvNumHead, headDim);
     }
-    mKVCacheCLManager->setArgs(numHead, kvNumHead, headDim);
-    mKVCacheCLManager->allocKVCache(mMeta, kvInputLen);
-    mKeyValueMaxlen = ROUND_UP(mKVCacheCLManager->maxLength(), 4);
-    mDecodeTmpMaxlen = mKeyValueMaxlen;
-    mPastKvSeqlen = mKVCacheCLManager->pastKvLength();
+    if (NO_ERROR != mKVStorage->peekLengths(context.get(), mPastKvSeqlen)) {
+        mPastKvSeqlen = 0;
+    }
     mKvSeqlen = mPastKvSeqlen + kvInputLen;
+    mKeyValueMaxlen = ROUND_UP(std::max<int>(mKVStorage->maxLength(), mKvSeqlen), 4);
+    mDecodeTmpMaxlen = mKeyValueMaxlen;
 }
 
 ErrorCode AttentionBufExecution::init() {
-    if (nullptr == mMeta) {
+    if (!SequenceStatePolicy::fromBackend(backend())) {
         return NO_ERROR;
     }
     // clear update arg vector, if prefill and decode use the same one
@@ -491,7 +495,7 @@ ErrorCode AttentionBufExecution::UpdateArgs(const std::vector<Tensor*>& inputs, 
         auto error = kernel->get().setArg(mSinkArgIndex, openCLBuffer(inputs[4]));
         MNN_CHECK_CL_SUCCESS(error, "update attention sinks");
     }
-    if (nullptr == mMeta) {
+    if (!SequenceStatePolicy::fromBackend(backend())) {
         return NO_ERROR;
     }
 
@@ -502,61 +506,49 @@ ErrorCode AttentionBufExecution::UpdateArgs(const std::vector<Tensor*>& inputs, 
     int kvInputLen = key->shape()[1];
     int numHead = shape[2];
     int headDim = shape[3];
-    if (mIsKVShared) {
-        // The owning layer ran first and already committed this step's rows; advancing again
-        // would count the step once per sharing layer.
-        mKvSeqlen = mKVCacheCLManager->pastKvLength();
-        mPastKvSeqlen = mKvSeqlen - kvInputLen;
-    } else {
-        mPastKvSeqlen = mKVCacheCLManager->pastKvLength();
-        mKvSeqlen = mKVCacheCLManager->pastKvLength() + kvInputLen;
-        mKVCacheCLManager->addKvLength(kvInputLen);
-    }
+    mPastKvSeqlen = static_cast<int>(mKVStorage->lastWriteOffset());
+    mKvSeqlen = mPastKvSeqlen + kvInputLen;
     // Re-read the cache stride: onExecute can reallocate (growth) or replace (prefix load)
     // the buffers without a resize, and every kernel below is fed mKeyValueMaxlen.
-    mKeyValueMaxlen = ROUND_UP(mKVCacheCLManager->maxLength(), 4);
+    mKeyValueMaxlen = ROUND_UP(mKVStorage->maxLength(), 4);
     // prefill
     if (mIsDecode == false) {
-        // key value static memory has been changed, need reset args
-        if (mKeyValueMaxlen != ROUND_UP(mKVCacheCLManager->maxLength(), 4)) {
-            mKeyValueMaxlen = ROUND_UP(mKVCacheCLManager->maxLength(), 4);
-        }
 #ifndef ENABLE_OPENCL_TIME_PROFILER
         if (mOpenCLBackend->isUseRecordQueue()) {
             if (mFlashPrefill) {
                 if (!mIsKVShared) {
-                    mRgUpdateInfo.update_kernel_args[0].arg_value = &(*(mKVCacheCLManager->key()))();
-                    mRgVUpdateInfo.update_kernel_args[0].arg_value = &(*(mKVCacheCLManager->value()))();
+                    mRgUpdateInfo.update_kernel_args[0].arg_value = &(*(mKVStorage->key()))();
+                    mRgVUpdateInfo.update_kernel_args[0].arg_value = &(*(mKVStorage->value()))();
                 }
-                mFaUpdateInfo.update_kernel_args[0].arg_value = &(*(mKVCacheCLManager->key()))();
-                mFaUpdateInfo.update_kernel_args[1].arg_value = &(*(mKVCacheCLManager->value()))();
+                mFaUpdateInfo.update_kernel_args[0].arg_value = &(*(mKVStorage->key()))();
+                mFaUpdateInfo.update_kernel_args[1].arg_value = &(*(mKVStorage->value()))();
             } else {
                 // Long prefill folds key and value into one rearrange_qkv launch.
-                mRgUpdateInfo.update_kernel_args[0].arg_value = &(*(mKVCacheCLManager->key()))();
-                mRgUpdateInfo.update_kernel_args[1].arg_value = &(*(mKVCacheCLManager->value()))();
+                mRgUpdateInfo.update_kernel_args[0].arg_value = &(*(mKVStorage->key()))();
+                mRgUpdateInfo.update_kernel_args[1].arg_value = &(*(mKVStorage->value()))();
             }
         } else {
 #endif
             if (mFlashPrefill) {
                 cl_int ret = CL_SUCCESS;
                 if (!mIsKVShared) {
-                    ret |= mKernel_rearrange->get().setArg(4, *mKVCacheCLManager->key());
+                    ret |= mKernel_rearrange->get().setArg(4, *mKVStorage->key());
                     ret |= mKernel_rearrange->get().setArg(5, mPastKvSeqlen);
                     ret |= mKernel_rearrange->get().setArg(6, mKeyValueMaxlen);
-                    ret |= mKernel_rearrangeV->get().setArg(4, *mKVCacheCLManager->value());
+                    ret |= mKernel_rearrangeV->get().setArg(4, *mKVStorage->value());
                     ret |= mKernel_rearrangeV->get().setArg(5, mPastKvSeqlen);
                     ret |= mKernel_rearrangeV->get().setArg(6, mKeyValueMaxlen);
                 }
-                ret |= mKernel_fa->get().setArg(1, *mKVCacheCLManager->key());
-                ret |= mKernel_fa->get().setArg(2, *mKVCacheCLManager->value());
+                ret |= mKernel_fa->get().setArg(1, *mKVStorage->key());
+                ret |= mKernel_fa->get().setArg(2, *mKVStorage->value());
                 ret |= mKernel_fa->get().setArg(7, mKvSeqlen);
                 ret |= mKernel_fa->get().setArg(9, mKeyValueMaxlen);
                 MNN_CHECK_CL_SUCCESS(ret, "reSetArg flash_attention_prefill");
             } else {
                 // rearrange key value
                 cl_int ret = CL_SUCCESS;
-                ret |= mKernel_rearrange_vec[0]->get().setArg(9, *mKVCacheCLManager->key());
-                ret |= mKernel_rearrange_vec[0]->get().setArg(10, *mKVCacheCLManager->value());
+                ret |= mKernel_rearrange_vec[0]->get().setArg(9, *mKVStorage->key());
+                ret |= mKernel_rearrange_vec[0]->get().setArg(10, *mKVStorage->value());
                 ret |= mKernel_rearrange_vec[0]->get().setArg(14, mKeyValueMaxlen);
                 MNN_CHECK_CL_SUCCESS(ret, "reSetArg rearrange_k");
             }
@@ -567,7 +559,7 @@ ErrorCode AttentionBufExecution::UpdateArgs(const std::vector<Tensor*>& inputs, 
     }
 
     // Decode
-    mKeyValueMaxlen = ROUND_UP(mKVCacheCLManager->maxLength(), 4);
+    mKeyValueMaxlen = ROUND_UP(mKVStorage->maxLength(), 4);
     mFdNumChunk = UP_DIV(mKvSeqlen, mFdChunk);
     if (mKvSeqlen > mDecodeTmpMaxlen) {
         mDecodeTmpMaxlen = mKeyValueMaxlen;
@@ -583,26 +575,26 @@ ErrorCode AttentionBufExecution::UpdateArgs(const std::vector<Tensor*>& inputs, 
     mGwsFdPartial[0] = mFdPartialGlobal_size[0];
 #ifndef ENABLE_OPENCL_TIME_PROFILER
     if (mOpenCLBackend->isUseRecordQueue()) {
-        mFdPartialUpdateInfo.update_kernel_args[0].arg_value = &(*(mKVCacheCLManager->key()))();
-        mFdPartialUpdateInfo.update_kernel_args[1].arg_value = &(*(mKVCacheCLManager->value()))();
+        mFdPartialUpdateInfo.update_kernel_args[0].arg_value = &(*(mKVStorage->key()))();
+        mFdPartialUpdateInfo.update_kernel_args[1].arg_value = &(*(mKVStorage->value()))();
         mFdPartialUpdateInfo.update_kernel_args[2].arg_value = &openCLDeferBuffer(mTempPartialO.get())();
         mFdPartialUpdateInfo.update_kernel_args[3].arg_value = &openCLDeferBuffer(mTempPartialML.get())();
-        mFdPartialUpdateInfo.update_kernel_args[7].arg_value = &(*(mKVCacheCLManager->key()))();
-        mFdPartialUpdateInfo.update_kernel_args[8].arg_value = &(*(mKVCacheCLManager->value()))();
+        mFdPartialUpdateInfo.update_kernel_args[7].arg_value = &(*(mKVStorage->key()))();
+        mFdPartialUpdateInfo.update_kernel_args[8].arg_value = &(*(mKVStorage->value()))();
         mFdReduceUpdateInfo.update_kernel_args[0].arg_value = &openCLDeferBuffer(mTempPartialO.get())();
         mFdReduceUpdateInfo.update_kernel_args[1].arg_value = &openCLDeferBuffer(mTempPartialML.get())();
     } else {
 #endif
         cl_int ret = CL_SUCCESS;
-        ret |= mKernel_fdPartial->get().setArg(1, *mKVCacheCLManager->key());
-        ret |= mKernel_fdPartial->get().setArg(2, *mKVCacheCLManager->value());
+        ret |= mKernel_fdPartial->get().setArg(1, *mKVStorage->key());
+        ret |= mKernel_fdPartial->get().setArg(2, *mKVStorage->value());
         ret |= mKernel_fdPartial->get().setArg(3, openCLDeferBuffer(mTempPartialO.get()));
         ret |= mKernel_fdPartial->get().setArg(4, openCLDeferBuffer(mTempPartialML.get()));
         ret |= mKernel_fdPartial->get().setArg(6, mKvSeqlen);
         ret |= mKernel_fdPartial->get().setArg(7, mKeyValueMaxlen);
         ret |= mKernel_fdPartial->get().setArg(9, mFdNumChunk);
-        ret |= mKernel_fdPartial->get().setArg(13, *mKVCacheCLManager->key());
-        ret |= mKernel_fdPartial->get().setArg(14, *mKVCacheCLManager->value());
+        ret |= mKernel_fdPartial->get().setArg(13, *mKVStorage->key());
+        ret |= mKernel_fdPartial->get().setArg(14, *mKVStorage->value());
         ret |= mKernel_fdReduce->get().setArg(0, openCLDeferBuffer(mTempPartialO.get()));
         ret |= mKernel_fdReduce->get().setArg(1, openCLDeferBuffer(mTempPartialML.get()));
         ret |= mKernel_fdReduce->get().setArg(4, mFdNumChunk);
@@ -760,7 +752,7 @@ ErrorCode AttentionBufExecution::longPrefillResize(const std::vector<Tensor*>& i
         if ((seqlen % 4) != 0 || (kvInputLen % 4) != 0) {
             buildOption.emplace("-DSEQLEN_LEAVE");
         }
-        if (nullptr != mMeta) {
+        if (SequenceStatePolicy::fromBackend(backend())) {
             buildOption.emplace("-DSAVE_KV");
         }
         int seq_len_pack_q = ROUND_UP(seqlen, mAlignQ);
@@ -792,9 +784,23 @@ ErrorCode AttentionBufExecution::longPrefillResize(const std::vector<Tensor*>& i
         ret |= mKernel_rearrange_vec[seq_idx]->get().setArg(index++, openCLBuffer(mTempQ.get()));
         ret |= mKernel_rearrange_vec[seq_idx]->get().setArg(index++, openCLBuffer(mTempK.get()));
         ret |= mKernel_rearrange_vec[seq_idx]->get().setArg(index++, openCLBuffer(mTempV.get()));
-        if (nullptr != mMeta) {
-            ret |= mKernel_rearrange_vec[seq_idx]->get().setArg(index++, *mKVCacheCLManager->key());
-            ret |= mKernel_rearrange_vec[seq_idx]->get().setArg(index++, *mKVCacheCLManager->value());
+        std::unique_ptr<Tensor> resizeKeyScratch, resizeValScratch;
+        if (SequenceStatePolicy::fromBackend(backend())) {
+            cl::Buffer keyCacheBuf, valCacheBuf;
+            if (mKVStorage->key() != nullptr && mKVStorage->maxLength() >= mKeyValueMaxlen) {
+                keyCacheBuf = *mKVStorage->key();
+                valCacheBuf = *mKVStorage->value();
+            } else {
+                const int scratchElems = mKeyValueMaxlen * ROUND_UP(headDim, 4) * kvNumHead * batch;
+                resizeKeyScratch.reset(Tensor::createDevice<float>({scratchElems}));
+                resizeValScratch.reset(Tensor::createDevice<float>({scratchElems}));
+                mOpenCLBackend->onAcquireBuffer(resizeKeyScratch.get(), Backend::DYNAMIC);
+                mOpenCLBackend->onAcquireBuffer(resizeValScratch.get(), Backend::DYNAMIC);
+                keyCacheBuf = openCLBuffer(resizeKeyScratch.get());
+                valCacheBuf = openCLBuffer(resizeValScratch.get());
+            }
+            ret |= mKernel_rearrange_vec[seq_idx]->get().setArg(index++, keyCacheBuf);
+            ret |= mKernel_rearrange_vec[seq_idx]->get().setArg(index++, valCacheBuf);
         }
         ret |= mKernel_rearrange_vec[seq_idx]->get().setArg(index++, tile);
         ret |= mKernel_rearrange_vec[seq_idx]->get().setArg(index++, shape);
@@ -812,14 +818,18 @@ ErrorCode AttentionBufExecution::longPrefillResize(const std::vector<Tensor*>& i
             ROUND_UP(mGwsRearrgVec[seq_idx][1], std::max((uint32_t)1, mLwsRearrgVec[seq_idx][1]));
         mGwsRearrgVec[seq_idx][2] =
             ROUND_UP(mGwsRearrgVec[seq_idx][2], std::max((uint32_t)1, mLwsRearrgVec[seq_idx][2]));
-        if (nullptr != mMeta) {
-            mRgUpdateInfo.update_kernel_args.push_back({0, 9, sizeof(cl_mem), &(*(mKVCacheCLManager->key()))()});
-            mRgUpdateInfo.update_kernel_args.push_back({0, 10, sizeof(cl_mem), &(*(mKVCacheCLManager->value()))()});
+        if (SequenceStatePolicy::fromBackend(backend())) {
+            mRgUpdateInfo.update_kernel_args.push_back({0, 9, sizeof(cl_mem), nullptr});
+            mRgUpdateInfo.update_kernel_args.push_back({0, 10, sizeof(cl_mem), nullptr});
         }
         mRgUpdateInfo.update_kernel_args.push_back({0, 14, sizeof(mKeyValueMaxlen), &mKeyValueMaxlen});
         mOpRecordUpdateInfo.emplace_back(&mRgUpdateInfo);
         mOpenCLBackend->recordKernel3d(mKernel_rearrange_vec[seq_idx], mGwsRearrgVec[seq_idx], mLwsRearrgVec[seq_idx],
                                        &mRgUpdateInfo);
+        if (resizeKeyScratch) {
+            mOpenCLBackend->onReleaseBuffer(resizeValScratch.get(), Backend::DYNAMIC);
+            mOpenCLBackend->onReleaseBuffer(resizeKeyScratch.get(), Backend::DYNAMIC);
+        }
     }
 
     // mask rearaange
@@ -1396,12 +1406,14 @@ ErrorCode AttentionBufExecution::flashPrefillResize(const std::vector<Tensor*>& 
     }
 
     cl::Buffer keyBuffer, valueBuffer;
-    if (nullptr != mMeta) {
-        keyBuffer = *mKVCacheCLManager->key();
-        valueBuffer = *mKVCacheCLManager->value();
+    const bool hasContext = SequenceStatePolicy::fromBackend(backend()) != nullptr;
+    if (hasContext && mKVStorage->key() != nullptr && mKVStorage->maxLength() >= mKeyValueMaxlen) {
+        keyBuffer = *mKVStorage->key();
+        valueBuffer = *mKVStorage->value();
     } else {
-        mTempK.reset(Tensor::createDevice<float>({ROUND_UP(kvInputLen, 4) * ROUND_UP(headDim, 4) * kvNumHead * batch}));
-        mTempV.reset(Tensor::createDevice<float>({ROUND_UP(kvInputLen, 4) * ROUND_UP(headDim, 4) * kvNumHead * batch}));
+        const int scratchLen = hasContext ? mKeyValueMaxlen : ROUND_UP(kvInputLen, 4);
+        mTempK.reset(Tensor::createDevice<float>({scratchLen * ROUND_UP(headDim, 4) * kvNumHead * batch}));
+        mTempV.reset(Tensor::createDevice<float>({scratchLen * ROUND_UP(headDim, 4) * kvNumHead * batch}));
         mOpenCLBackend->onAcquireBuffer(mTempK.get(), Backend::DYNAMIC);
         mOpenCLBackend->onAcquireBuffer(mTempV.get(), Backend::DYNAMIC);
         mOpenCLBackend->onReleaseBuffer(mTempV.get(), Backend::DYNAMIC);
@@ -1442,8 +1454,8 @@ ErrorCode AttentionBufExecution::flashPrefillResize(const std::vector<Tensor*>& 
         mGlobalWorkSizeRearrg[0] = ROUND_UP(mGlobalWorkSizeRearrg[0], std::max((uint32_t)1, mLocalWorkSizeRearrg[0]));
         mGlobalWorkSizeRearrg[1] = ROUND_UP(mGlobalWorkSizeRearrg[1], std::max((uint32_t)1, mLocalWorkSizeRearrg[1]));
         mGlobalWorkSizeRearrg[2] = ROUND_UP(mGlobalWorkSizeRearrg[2], std::max((uint32_t)1, mLocalWorkSizeRearrg[2]));
-        if (nullptr != mMeta) {
-            mRgUpdateInfo.update_kernel_args.push_back({0, 4, sizeof(cl_mem), &(*(mKVCacheCLManager->key()))()});
+        if (hasContext) {
+            mRgUpdateInfo.update_kernel_args.push_back({0, 4, sizeof(cl_mem), nullptr});
         }
         mRgUpdateInfo.update_kernel_args.push_back({0, 5, sizeof(mPastKvSeqlen), &mPastKvSeqlen});
         mRgUpdateInfo.update_kernel_args.push_back({0, 6, sizeof(mKeyValueMaxlen), &mKeyValueMaxlen});
@@ -1486,8 +1498,8 @@ ErrorCode AttentionBufExecution::flashPrefillResize(const std::vector<Tensor*>& 
             ROUND_UP(mGlobalWorkSizeRearrgV[1], std::max((uint32_t)1, mLocalWorkSizeRearrgV[1]));
         mGlobalWorkSizeRearrgV[2] =
             ROUND_UP(mGlobalWorkSizeRearrgV[2], std::max((uint32_t)1, mLocalWorkSizeRearrgV[2]));
-        if (nullptr != mMeta) {
-            mRgVUpdateInfo.update_kernel_args.push_back({0, 4, sizeof(cl_mem), &(*(mKVCacheCLManager->value()))()});
+        if (hasContext) {
+            mRgVUpdateInfo.update_kernel_args.push_back({0, 4, sizeof(cl_mem), nullptr});
         }
         mRgVUpdateInfo.update_kernel_args.push_back({0, 5, sizeof(mPastKvSeqlen), &mPastKvSeqlen});
         mRgVUpdateInfo.update_kernel_args.push_back({0, 6, sizeof(mKeyValueMaxlen), &mKeyValueMaxlen});
@@ -1528,9 +1540,9 @@ ErrorCode AttentionBufExecution::flashPrefillResize(const std::vector<Tensor*>& 
         }
         MNN_CHECK_CL_SUCCESS(ret, "setArg flash_attention_prefill");
 
-        if (nullptr != mMeta) {
-            mFaUpdateInfo.update_kernel_args.push_back({0, 1, sizeof(cl_mem), &(*(mKVCacheCLManager->key()))()});
-            mFaUpdateInfo.update_kernel_args.push_back({0, 2, sizeof(cl_mem), &(*(mKVCacheCLManager->value()))()});
+        if (hasContext) {
+            mFaUpdateInfo.update_kernel_args.push_back({0, 1, sizeof(cl_mem), nullptr});
+            mFaUpdateInfo.update_kernel_args.push_back({0, 2, sizeof(cl_mem), nullptr});
         }
         mFaUpdateInfo.update_kernel_args.push_back({0, 7, sizeof(mKvSeqlen), &mKvSeqlen});
         mFaUpdateInfo.update_kernel_args.push_back({0, 9, sizeof(mKeyValueMaxlen), &mKeyValueMaxlen});
@@ -1563,19 +1575,21 @@ ErrorCode AttentionBufExecution::flashDecodeResize(const std::vector<Tensor*>& i
     int group_size = numHead / kvNumHead;
     float scale = attentionScale(headDim);
 
-    // Without a KVMeta the cache manager never allocated anything (handleKVCache returns early),
-    // so a caller that skips the KVCACHE_INFO hint needs scratch of its own -- same shape as the
+    // Without a SequenceStatePolicy the cache manager never allocated anything (handleKVCache returns early),
+    // so a caller without a KV plan needs scratch of its own -- same shape as the
     // three-stage path uses. kv length is then just this step's input, so nothing here has to be
     // re-patched later either.
     cl::Buffer keyBuffer, valueBuffer;
-    if (nullptr != mMeta) {
-        keyBuffer = *mKVCacheCLManager->key();
-        valueBuffer = *mKVCacheCLManager->value();
+    const bool hasContext = SequenceStatePolicy::fromBackend(backend()) != nullptr;
+    if (hasContext && mKVStorage->key() != nullptr && mKVStorage->maxLength() >= mKeyValueMaxlen) {
+        keyBuffer = *mKVStorage->key();
+        valueBuffer = *mKVStorage->value();
     } else {
         int seqlen = shape[1];
         int batch = shape[0];
-        mTempK.reset(Tensor::createDevice<float>({ROUND_UP(seqlen, 4) * ROUND_UP(headDim, 4) * numHead * batch}));
-        mTempV.reset(Tensor::createDevice<float>({ROUND_UP(seqlen, 4) * ROUND_UP(headDim, 4) * numHead * batch}));
+        const int scratchLen = hasContext ? mKeyValueMaxlen : ROUND_UP(seqlen, 4);
+        mTempK.reset(Tensor::createDevice<float>({scratchLen * ROUND_UP(headDim, 4) * numHead * batch}));
+        mTempV.reset(Tensor::createDevice<float>({scratchLen * ROUND_UP(headDim, 4) * numHead * batch}));
         mOpenCLBackend->onAcquireBuffer(mTempK.get(), Backend::DYNAMIC);
         mOpenCLBackend->onAcquireBuffer(mTempV.get(), Backend::DYNAMIC);
         mOpenCLBackend->onReleaseBuffer(mTempV.get(), Backend::DYNAMIC);
@@ -1684,10 +1698,9 @@ ErrorCode AttentionBufExecution::flashDecodeResize(const std::vector<Tensor*>& i
             ret |= mKernel_fdPartial->get().setArg(index++, openCLBuffer(inputs[4]));
         }
         MNN_CHECK_CL_SUCCESS(ret, "setArg flash_decode_partial");
-        if (nullptr != mMeta) {
-            mFdPartialUpdateInfo.update_kernel_args.push_back({0, 1, sizeof(cl_mem), &(*(mKVCacheCLManager->key()))()});
-            mFdPartialUpdateInfo.update_kernel_args.push_back(
-                {0, 2, sizeof(cl_mem), &(*(mKVCacheCLManager->value()))()});
+        if (hasContext) {
+            mFdPartialUpdateInfo.update_kernel_args.push_back({0, 1, sizeof(cl_mem), nullptr});
+            mFdPartialUpdateInfo.update_kernel_args.push_back({0, 2, sizeof(cl_mem), nullptr});
             mFdPartialUpdateInfo.update_kernel_args.push_back(
                 {0, 3, sizeof(cl_mem), &openCLDeferBuffer(mTempPartialO.get())()});
             mFdPartialUpdateInfo.update_kernel_args.push_back(
@@ -1695,10 +1708,8 @@ ErrorCode AttentionBufExecution::flashDecodeResize(const std::vector<Tensor*>& i
             mFdPartialUpdateInfo.update_kernel_args.push_back({0, 6, sizeof(mKvSeqlen), &mKvSeqlen});
             mFdPartialUpdateInfo.update_kernel_args.push_back({0, 7, sizeof(mKeyValueMaxlen), &mKeyValueMaxlen});
             mFdPartialUpdateInfo.update_kernel_args.push_back({0, 9, sizeof(mFdNumChunk), &mFdNumChunk});
-            mFdPartialUpdateInfo.update_kernel_args.push_back(
-                {0, 13, sizeof(cl_mem), &(*(mKVCacheCLManager->key()))()});
-            mFdPartialUpdateInfo.update_kernel_args.push_back(
-                {0, 14, sizeof(cl_mem), &(*(mKVCacheCLManager->value()))()});
+            mFdPartialUpdateInfo.update_kernel_args.push_back({0, 13, sizeof(cl_mem), nullptr});
+            mFdPartialUpdateInfo.update_kernel_args.push_back({0, 14, sizeof(cl_mem), nullptr});
         }
         mFdPartialGlobal_size[0] = mGwsFdPartial[0];
         mFdPartialGlobal_size[1] = mGwsFdPartial[1];
@@ -1747,7 +1758,17 @@ ErrorCode AttentionBufExecution::flashDecodeResize(const std::vector<Tensor*>& i
     return NO_ERROR;
 }
 
+bool AttentionBufExecution::onBindState(StateEntry& entry) {
+    return entry.acquireStorage(mKVStorage, createKVStorage<OpenCLKVCache>);
+}
+
 ErrorCode AttentionBufExecution::onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+    if (!mKVStorage) {
+        if (mKVCache) {
+            return NOT_SUPPORT;
+        }
+        mKVStorage = std::make_shared<OpenCLKVCache>(backend());
+    }
     // A rank-2 mask is dense on CPU / Metal, but the kernels here index the mask by its last
     // two axes without broadcasting a 1-row plane over the queries. Refuse it rather than drop it.
     if (inputs.size() > 3 && inputs[3]->dimensions() == 2) {
@@ -1771,10 +1792,14 @@ ErrorCode AttentionBufExecution::onResize(const std::vector<Tensor*>& inputs, co
     mIsAddMask = mHasMask && inputs[3]->getType() == halide_type_of<float>();
     mCausalLayout = IsAttentionMaskCausal(hasMaskInput, maskDims, mKVCache);
     // Decode kernels have no batch axis, so batched single-token inputs use the prefill path.
-    mIsDecode = seqlen == 1 && batch == 1 && (nullptr == mMeta || mMeta->add == 1);
+    mIsDecode = seqlen == 1 && batch == 1;
+    auto* sequence = SequenceStatePolicy::fromBackend(backend());
+    if (mIsDecode && sequence) {
+        mIsDecode = sequence->executing() ? sequence->step().appendLen == 1 : sequence->totalAppended() == 1;
+    }
 
     init();
-    handleKVCache(inputs, outputs);
+    handleKVCache(inputs);
 
     mLongPrefill = false;
     mFlashPrefill = false;
@@ -1932,22 +1957,12 @@ ErrorCode AttentionBufExecution::onExecute(const std::vector<Tensor*>& inputs, c
 #endif
     // A shared layer must not touch the bookkeeping: the owning layer already sized the buffers
     // and applied Remove, and repeating it would re-trim the rows this layer is about to read.
-    if (nullptr != mMeta && !mIsKVShared) {
-        // If allocKVCache already ran reallocKVCache(true) during resize phase,
-        // skip it here to avoid double-executing Remove. For subsequent decode
-        // iterations (no resize), mReallocDone is false so we still run it.
-        if (mKVCacheCLManager->isReallocDone()) {
-            mKVCacheCLManager->clearReallocDone();
-        } else {
-            int kvInputLen = inputs[1]->shape()[1];
-            // A forward whose input shapes match the previous one skips onResize (hence
-            // allocKVCache) entirely, so the prefix load/save bookkeeping has to be driven
-            // from here too. Otherwise a second setPrefixCacheFile() session that happens to
-            // reuse the first session's prefill shape silently never loads the prefix.
-            // UpdateArgs below rebinds the key/value buffers, so swapping them here is safe.
-            if (!mKVCacheCLManager->handlePrefixCache(mMeta, kvInputLen)) {
-                mKVCacheCLManager->reallocKVCache(mMeta, kvInputLen);
-            }
+    auto* sequence = SequenceStatePolicy::fromBackend(backend());
+    if (nullptr != sequence && !mIsKVShared) {
+        int kvInputLen = inputs[1]->shape()[1];
+        ErrorCode code = mKVStorage->prepare(sequence, kvInputLen);
+        if (NO_ERROR != code) {
+            return code;
         }
     }
     UpdateArgs(inputs, outputs);
@@ -2005,6 +2020,9 @@ ErrorCode AttentionBufExecution::onExecute(const std::vector<Tensor*>& inputs, c
 #else
     if (mOpenCLBackend->isUseRecordQueue()) {
         mOpenCLBackend->addRecord(mRecording, mOpRecordUpdateInfo);
+        if (nullptr != sequence && !mIsKVShared) {
+            mKVStorage->commit();
+        }
 #ifdef LOG_VERBOSE
         MNN_PRINT("End AttentionBufExecution onExecute... \n");
 #endif
@@ -2048,15 +2066,8 @@ ErrorCode AttentionBufExecution::onExecute(const std::vector<Tensor*>& inputs, c
     }
 #endif
 
-    // Prefill-only prefix cache dump: persist this layer's prompt kvcache to disk once the
-    // rearrange kernels have populated the buffer (savePrefixKVCache finish()es the queue).
-    // Safe against the record queue: the LLM engine disables it during prefill (sets
-    // OP_ENCODER_NUMBER_FOR_COMMIT=0), so the write path always reaches here via synchronous
-    // dispatch rather than the addRecord early-return above.
-    // Shared layers are skipped: the owning layer dumps the same buffers under the same name.
-    if (!mIsDecode && nullptr != mMeta && !mIsKVShared && mMeta->file_flag == KVMeta::PendingWrite &&
-        mKVCacheCLManager->savingPrefix()) {
-        mKVCacheCLManager->savePrefixKVCache();
+    if (nullptr != sequence && !mIsKVShared) {
+        mKVStorage->commit();
     }
 
 #ifdef LOG_VERBOSE
@@ -2068,27 +2079,9 @@ ErrorCode AttentionBufExecution::onExecute(const std::vector<Tensor*>& inputs, c
 
 AttentionBufExecution::AttentionBufExecution(const MNN::Op* op, Backend* backend, bool outputC4)
     : CommonExecution(backend, op) {
-    mMeta = (KVMeta*)(backend->getMetaPtr());
     mOutputC4 = outputC4;
-    // Export-time attribute (schema default true); a different notion from the meta-presence
-    // flag KVCacheCLManager is constructed with just below.
     mKVCache = op->main_as_AttentionParam()->kv_cache();
-    mKVCacheCLManager.reset(new KVCacheCLManager(backend, nullptr != mMeta));
     mOpenCLBackend = static_cast<OpenCLBackend*>(backend);
-    mKVCacheCLManager->setPrefixCacheDir(mOpenCLBackend->getRuntime()->hint().prefixcacheDirPath);
-    mMaxWorkGroupSize = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->MaxWorkGroupSize());
-}
-
-AttentionBufExecution::AttentionBufExecution(std::shared_ptr<KVCacheCLManager> manager, const MNN::Op* op,
-                                             Backend* backend)
-    : CommonExecution(backend, op), mKVCacheCLManager(manager) {
-    mMeta = (KVMeta*)(backend->getMetaPtr());
-    mOpenCLBackend = static_cast<OpenCLBackend*>(backend);
-    auto param = op->main_as_AttentionParam();
-    mOutputC4 = param->output_c4();
-    // Only reached through onClone, which hands over the owning layer's cache manager.
-    mIsKVShared = nullptr != param && param->kv_shared_layer_index() >= 0;
-    mKVCache = param->kv_cache();
     mMaxWorkGroupSize = static_cast<uint32_t>(mOpenCLBackend->getOpenCLRuntime()->MaxWorkGroupSize());
 }
 
@@ -2166,19 +2159,20 @@ bool AttentionBufExecution::onClone(Backend* bn, const Op* op, Execution** dst) 
         return true;
     }
     auto param = op->main_as_AttentionParam();
-    if (bn->getMetaPtr() == mMeta && mMeta != nullptr) {
-        *dst = new AttentionBufExecution(mKVCacheCLManager, op, bn);
-    } else if (nullptr != param && param->kv_shared_layer_index() >= 0) {
-        // Without the shared KVMeta the cache cannot be shared; a private one would hold placeholders.
+    const bool shared = param->kv_shared_layer_index() >= 0;
+    auto* sequence = SequenceStatePolicy::fromBackend(backend());
+    if (shared && (!sequence || SequenceStatePolicy::fromBackend(bn) != sequence)) {
         return false;
-    } else {
-        *dst = new AttentionBufExecution(op, bn, param->output_c4());
     }
+    auto exe = new AttentionBufExecution(op, bn, param->output_c4());
+    exe->mIsKVShared = shared;
+    *dst = exe;
     return true;
 }
 
 class SparseAttentionBufExecution : public CommonExecution {
     struct Cache {
+        static constexpr const char* storageType = "MNN.OpenCL.Sparse";
         int length = 0;
         std::shared_ptr<cl::Buffer> tokens;
         int capacity = 0;
@@ -2191,15 +2185,16 @@ public:
         mOpenCLBackend = static_cast<OpenCLBackend*>(backend);
         // Keep recorded producers and consumers ordered with our direct kernel submissions.
         mOpenCLBackend->requirePerOpRecording();
-        bindSparseAttentionState(mKVCache, backend, op, backend->getRuntime());
+        bindSparseAttentionState(mKVCache, backend, op);
     }
+
+    bool onBindState(StateEntry& entry) override { return mKVCache.bindAttentionState(entry); }
 
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override {
         if (!dst) {
             return true;
         }
         auto execution = new SparseAttentionBufExecution(op, bn);
-        execution->mKVCache.shareFrom(mKVCache);
         *dst = execution;
         return true;
     }
@@ -2249,7 +2244,7 @@ public:
         auto& queue = runtime->commandQueue();
         const size_t elemBytes = runtime->isSupportedFP16() && mOpenCLBackend->getPrecision() != BackendConfig::Precision_High ? 2 : 4;
         SparseAttentionStep step;
-        auto code = planSparseAttention(mKVCache.meta(), mKVCache.length(), length, step);
+        auto code = planSparseAttention(mKVCache.context(), mKVCache.length(), length, step);
         if (code != NO_ERROR) {
             return code;
         }
@@ -2381,7 +2376,7 @@ public:
 
 private:
     OpenCLBackend* mOpenCLBackend;
-    RuntimeStateBinding<Cache> mKVCache;
+    SparseCacheBinding<Cache> mKVCache;
     std::shared_ptr<cl::Buffer> mVisibleBuf;
     std::shared_ptr<cl::Buffer> mCountsBuf;
     size_t mVisibleCap = 0;

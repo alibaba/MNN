@@ -14,7 +14,6 @@
 #include "HexagonLayerNorm.hpp"
 #include "HexagonGatedRMSNorm.hpp"
 #include "HexagonRoPE.hpp"
-#include "HexagonAttention.hpp"
 #include "HexagonSelect.hpp"
 #include "HexagonTopKV2.hpp"
 #include "HexagonSoftmax.hpp"
@@ -25,9 +24,10 @@
 #include "HexagonPRelu.hpp"
 #include "HexagonLSTM.hpp"
 #include "HexagonFusedLinear.hpp"
-#include "HexagonLinearAttention.hpp"
 #include "core/Macro.h"
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+#include "HexagonAttention.hpp"
+#include "HexagonLinearAttention.hpp"
 #include "HexagonBackend.hpp"
 #include "HexagonRuntime.hpp"
 #include "core/AttentionCommon.hpp"
@@ -158,6 +158,7 @@ Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tenso
             break;
         case OpType_RoPE:
             return HexagonRoPE::create(backend, op);
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
         case OpType_Attention: {
             auto param = op->main_as_AttentionParam();
             if (param && !param->has_token_indices()) {
@@ -165,6 +166,7 @@ Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tenso
             }
             break;
         }
+#endif
         case OpType_Select:
             execution = HexagonSelect::create(backend, op);
             break;

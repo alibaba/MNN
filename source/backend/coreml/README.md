@@ -84,7 +84,7 @@ Token position does not change the decode program. Q/K can be dense NCHW or NHWC
 into heads. Score computation, normalization and fused SiLU gating retain FP32 intermediates for accuracy.
 The fixed-capacity implementation updates and reads full buffers; it is not an in-place or constant-work
 KV update. Batch size 1, ordinary append, tail removal and reset are supported. Reserve/paged or file-backed
-KV caches, shared-KV layer indices, padding with `KVMeta.add != input sequence length`, and contexts exceeding
+KV caches, shared-KV layer indices, padding with `SequenceStatePolicy` append length differs from input sequence length, and contexts exceeding
 4096 are not supported by this implementation. Other model/operator combinations need separate validation.
 
 Low-memory mode delegates attention and KV storage to the native CPU backend. This avoids Core ML's
