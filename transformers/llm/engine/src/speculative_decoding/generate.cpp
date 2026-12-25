@@ -48,6 +48,44 @@ std::shared_ptr<Generation> GenerationStrategyFactory::create(Llm* llm, std::sha
 ArGeneration::ArGeneration(Llm* llm, std::shared_ptr<LlmContext> context, std::shared_ptr<LlmConfig> config) : Generation(llm, context) {
     // do nothing
 }
+void Generation::reset() {
+    mContext->current_token = -1;
+    mContext->gen_seq_len = 0;
+    if (mContext->status == LlmStatus::MAX_TOKENS_FINISHED || mContext->status == LlmStatus::NORMAL_FINISHED) {
+        mContext->status = LlmStatus::RUNNING;
+    }
+    std::lock_guard<std::mutex> lock(mContext->mutex);
+    mContext->output_tokens.clear();
+    mContext->generate_str.clear();
+}
+
+bool Generation::emitToken(int token) {
+    if (token < 0) {
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return true;
+    }
+    const bool stop = mLlm->is_stop(token);
+    writeToken(token, stop);
+    return stop;
+}
+
+void Generation::writeToken(int token, bool stop) {
+    mContext->current_token = token;
+    mLlm->updateContext(0, 1);
+    const auto text = stop ? mContext->end_with : mLlm->tokenizer_decode(token);
+    {
+        std::lock_guard<std::mutex> lock(mContext->mutex);
+        mContext->history_tokens.push_back(token);
+        mContext->output_tokens.push_back(token);
+        if (!stop) {
+            mContext->generate_str += text;
+        }
+    }
+    if (mContext->os) {
+        *mContext->os << text << std::flush;
+    }
+}
+
 void ArGeneration::generate(GenerationParams& param) {
     int max_token = param.max_new_tokens;
     int len = 0;
@@ -72,44 +110,19 @@ void ArGeneration::generate(GenerationParams& param) {
             mContext->status = LlmStatus::INTERNAL_ERROR;
             break;
         }
-        mContext->current_token = mLlm->sample(param.outputs[0], param.validLogitStart, param.validLogitSize);
+        const int token = mLlm->sample(param.outputs[0], param.validLogitStart, param.validLogitSize);
 #ifdef DUMP_PROFILE_INFO
         ar_sample_us += _t_sample.durationInUs();
 #endif
-        if (mContext->current_token < 0) {
-            // Sampling failed (backend execution stopped); abort the loop
-            // instead of feeding an invalid token id to decode/embedding.
-            mContext->status = LlmStatus::INTERNAL_ERROR;
-            break;
-        }
-        {
-            std::lock_guard<std::mutex> _l(mContext->mutex);
-            mContext->history_tokens.push_back(mContext->current_token);
-            mContext->output_tokens.push_back(mContext->current_token);
-        }
-        mLlm->updateContext(0, 1);
-        if (mLlm->is_stop(mContext->current_token)) {
-            if (nullptr != mContext->os) {
-                *mContext->os << mContext->end_with << std::flush;
-            }
-            break;
-        }
-        // Decode and Output
         MNN::Timer _t;
-        auto decodeStr = mLlm->tokenizer_decode(mContext->current_token);
-        {
-            std::lock_guard<std::mutex> _l(mContext->mutex);
-            mContext->generate_str += decodeStr;
-        }
-        if (nullptr != mContext->os) {
-            *mContext->os << decodeStr;
-            *mContext->os << std::flush;
+        if (emitToken(token)) {
+            break;
         }
         // Compute Next Logits
 #ifdef DUMP_PROFILE_INFO
         MNN::Timer _t_fwd;
 #endif
-        auto outputs = mLlm->forwardVec({mContext->current_token});
+        auto outputs = mLlm->forwardVec({token});
         if(outputs.empty()) {
             break;
         }
@@ -271,53 +284,81 @@ void Generation::commitDraft(int verified, int accepted, SequenceStatePolicy::Er
              state->getInfo()->size * sizeof(float));
 }
 
-int Generation::draftVerify(VARP logits, const std::vector<int> &drafts, bool& stop) {
-    // verify draft token whether be accepted
-    int i_dft = 1;
-    {
-        //AUTOTIME;
-        for(; i_dft < drafts.size(); i_dft++) {
-            auto sample_size = logits->getInfo()->dim[logits->getInfo()->dim.size() - 1];
-            auto sample_offset = logits->getInfo()->size - (drafts.size() - i_dft + 1) * sample_size;
-
-            auto predict = mLlm->sample(logits, sample_offset, sample_size);
-
-            // stop token just break the process
-            if (mLlm->is_stop(predict)) {
-                mContext->current_token = predict;
-                if (nullptr != mContext->os) {
-                    *mContext->os << mContext->end_with << std::flush;
-                }
-                stop = true;
+void Generation::generateDrafts(GenerationParams& param, const Propose& propose) {
+    int remaining = param.max_new_tokens;
+    int accepted = 0;
+    int next = -1;
+    while (remaining > 0 && mContext->status == LlmStatus::RUNNING) {
+        if (param.timeout_ms > 0 && (mContext->prefill_us + mContext->decode_us) / 1000 >= param.timeout_ms) {
+            mContext->status = LlmStatus::TIMEOUT;
+            return;
+        }
+        MNN::Timer timer;
+        if (next < 0) {
+            next = mLlm->sample(param.outputs[0], param.validLogitStart, param.validLogitSize);
+        }
+        if (next < 0) {
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            return;
+        }
+        if (mLlm->is_stop(next)) {
+            writeToken(next, true);
+            return;
+        }
+        std::vector<int> drafts{next};
+        int limit = std::min(remaining, mLlm->mDraftLength + 1);
+        if (mLlm->mBlockSize > 0) {
+            limit = std::min(limit, mLlm->mBlockSize);
+        }
+        if (limit > 1 && !propose(drafts, limit, accepted)) {
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            return;
+        }
+        writeToken(next, false);
+        auto outputs = verifyDraft(drafts);
+        if (outputs.empty()) {
+            return;
+        }
+        auto logits = outputs[0];
+        const auto* info = logits->getInfo();
+        const int count = static_cast<int>(drafts.size());
+        const int vocab = info->dim.empty() ? 0 : info->dim.back();
+        if (vocab <= 0 || info->size / vocab < count) {
+            commitDraft(count, 0);
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            return;
+        }
+        // A mismatch is the next seed. At the budget boundary defer sampling
+        // until generate(n) resumes, so even EOS consumes exactly one slot.
+        next = -1;
+        accepted = 1;
+        while (accepted < count) {
+            const int token = mLlm->sample(logits, (accepted - 1) * vocab, vocab);
+            if (token < 0) {
+                mContext->status = LlmStatus::INTERNAL_ERROR;
                 break;
             }
-            // draft token id not match
-            if(predict != drafts[i_dft]) {
-                mContext->current_token = predict;
+            if (token != drafts[accepted]) {
+                next = token;
                 break;
             }
-
-            if (nullptr != mContext->os) {
-                *mContext->os << mLlm->tokenizer_decode(predict);
-                *mContext->os << std::flush;
+            if (emitToken(token)) {
+                break;
             }
+            ++accepted;
         }
-        // all drafts are corrcet!
-        if(i_dft == drafts.size()) {
-            auto sample_size = logits->getInfo()->dim[logits->getInfo()->dim.size() - 1];
-            auto sample_offset = logits->getInfo()->size -  sample_size;
-
-            auto predict = mLlm->sample(logits, sample_offset, sample_size);
-            mContext->current_token = predict;
-        }
+        commitDraft(count, accepted, SequenceStatePolicy::EraseReason::VerifiedSpeculativeTail);
+        mLlm->updateContext(accepted, 0);
+        param.validLogitStart = (accepted - 1) * vocab;
+        param.validLogitSize = vocab;
+        remaining -= accepted;
+        mContext->decode_us += timer.durationInUs();
     }
-
-    commitDraft(drafts.size(), i_dft);
-    return i_dft;
+    if (remaining == 0 && mContext->status == LlmStatus::RUNNING) {
+        mContext->status = LlmStatus::MAX_TOKENS_FINISHED;
+    }
 }
 #endif
-
-
 
 } // namespace Transformer
 } // namespace MNN

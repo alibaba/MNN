@@ -79,39 +79,52 @@ MNNTestSuiteRegister(PromptCacheStripThinkTest, "op/prompt_cache");
 class EditedPromptCacheTest : public MNNTestCase {
 public:
     bool run(int precision) override {
-        using MNN::Transformer::matchEditedPromptPrefix;
+        using MNN::Transformer::matchPromptPrefix;
         using MNN::Transformer::queueHistoryEdit;
         using MNN::Transformer::historyReplayPrefix;
+        using MNN::Transformer::hasRawErase;
         MNN::SequenceStatePolicy meta;
         meta.currentLength = 5;
         const std::vector<int> history = {1, 2, 3, 4, 5, 99}; // 99 was sampled but has no KV entry.
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 3, 4, 5, 99, 6}, meta) == 5);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 3, 4, 5, 6}, meta) == 5);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 3, 4, 7, 6}, meta) == 0);
         meta.erase(1, 2); // Eagle may retain the same rows without editing the transcript.
         MNNTEST_ASSERT(!meta.hasHistoryEdit());
-        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {1, 4, 5}, meta) == 0);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 4, 5}, meta) == 0);
         queueHistoryEdit(meta, 1, 3);
-        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {1, 4, 5, 99, 6}, meta) == 1);
-        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {1, 2, 3, 4, 5, 6}, meta) == 1);
-        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {2, 4, 5, 6}, meta) == 0);
-        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {1, 4, 5}, meta) == 1);
-        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {1}, meta) == 0);
-        MNNTEST_ASSERT(matchEditedPromptPrefix({1, 2}, {1, 4, 5, 6}, meta) == 0);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 4, 5, 99, 6}, meta) == 1);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 3, 4, 5, 6}, meta) == 1);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {2, 4, 5, 6}, meta) == 0);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 4, 5}, meta) == 1);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1}, meta) == 0);
+        MNNTEST_ASSERT(matchPromptPrefix({1, 2}, {1, 4, 5, 6}, meta) == 0);
         queueHistoryEdit(meta, 2, 5);
-        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {1, 2, 7}, meta) == 2);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 7}, meta) == 2);
         MNN::SequenceStatePolicy::Step step;
         MNNTEST_ASSERT(meta.analyze(step) == MNN::SequenceStateError::None);
         MNNTEST_ASSERT(historyReplayPrefix(step, false) == 2);
         MNNTEST_ASSERT(historyReplayPrefix(step, true) == 1);
         queueHistoryEdit(meta, 0, 3);
-        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {4, 5, 7}, meta) == 0);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {4, 5, 7}, meta) == 0);
         meta.currentLength = 8;
+        meta.setEraseTail(3);
+        meta.setAppend(1);
+        MNNTEST_ASSERT(hasRawErase(meta));
+        meta.setEraseTail(0); // Cancelling the edit leaves only the append.
+        MNNTEST_ASSERT(!hasRawErase(meta));
+        meta.setAppend(0);
         meta.setEraseTail(3, MNN::SequenceStatePolicy::EraseReason::VerifiedSpeculativeTail);
+        MNNTEST_ASSERT(!hasRawErase(meta));
         MNNTEST_ASSERT(!meta.hasHistoryEdit());
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 3, 4, 5, 99, 6}, meta) == 5);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 3, 4, 7, 99, 6}, meta) == 0);
         queueHistoryEdit(meta, 1, 3);
         MNNTEST_ASSERT(meta.analyze(step) == MNN::SequenceStateError::None);
         MNNTEST_ASSERT(step.unchangedPrefixLen == 1 && step.reserves.size() == 1);
         MNNTEST_ASSERT(historyReplayPrefix(step, true) == 1);
         MNNTEST_ASSERT(step.reserves[0].srcBegin == 3 && step.reserves[0].length == 2);
-        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {1, 4, 5}, meta) == 1);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 4, 5}, meta) == 1);
         queueHistoryEdit(meta, step.unchangedPrefixLen);
         meta.setAppend(3); // Re-prefill [4, 5] plus one new token.
         MNNTEST_ASSERT(meta.analyze(step) == MNN::SequenceStateError::None);
@@ -119,7 +132,7 @@ public:
         meta.commit(step);
         MNNTEST_ASSERT(!meta.hasHistoryEdit() && meta.currentLength == 4);
         queueHistoryEdit(meta, 0, 4);
-        MNNTEST_ASSERT(matchEditedPromptPrefix(history, {1, 2, 3, 4, 5, 6}, meta) == 0);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 3, 4, 5, 6}, meta) == 0);
         return true;
     }
 };

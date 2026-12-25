@@ -455,8 +455,9 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
         mKvBlockSize = mKVStorage->kvLength();
     }
 
-    // Constant Initialization
-    auto padSeqLength = seqLen - appendLen;
+    // Padded C4 planes keep their physical stride even when only a prefix is valid.
+    const int outputStride = seqLen;
+    const int padSeqLength = seqLen - appendLen;
     seqLen = appendLen;
     int kvSeqLen = mKVStorage->kvLength();
     int maxLen = mKVStorage->maxLength();
@@ -710,13 +711,13 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                 gcore->MNNUnpackCUnitTranspose((float*)dstPtr, (float*)outputPacked, seqLen, mHeadDim, offset);
             }
         } else if (directC4Output) {
-            if (qHeadsPerUnit > 1) {
-                // Scatter [headDim/mPack, qHeadsPerUnit, mPack] into each head's C4 plane
+            if (padSeqLength || qHeadsPerUnit > 1) {
+                const int planeBytes = mPack * mBytes;
                 for (int hg = 0; hg < qHeadsPerUnit; ++hg) {
-                    auto dstHead = outputs[0]->host<int8_t>() + (h + hg) * mHeadDim * seqLen * mBytes;
+                    auto dst = outputs[0]->host<int8_t>() + (h + hg) * mHeadDim * outputStride * mBytes;
                     for (int dq = 0; dq < mHeadDim / mPack; ++dq) {
-                        ::memcpy(dstHead + dq * seqLen * mPack * mBytes,
-                                 outputPacked + (dq * qRows + hg) * mPack * mBytes, mPack * mBytes);
+                        ::memcpy(dst, outputPacked + (dq * qRows + hg * seqLen) * planeBytes, seqLen * planeBytes);
+                        dst += outputStride * planeBytes;
                     }
                 }
             }
@@ -729,7 +730,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                         const size_t srcOffset =
                             ((size_t)(d / mPack) * qRows * mPack + (hg * seqLen + s) * mPack + d % mPack) * mBytes;
                         const size_t dstOffset =
-                            ((size_t)(channel / mPack) * seqLen * mPack + s * mPack + channel % mPack) * mBytes;
+                            ((size_t)(channel / mPack) * outputStride * mPack + s * mPack + channel % mPack) * mBytes;
                         ::memcpy(outputPtr + dstOffset, outputPacked + srcOffset, mBytes);
                     }
                 }
@@ -1402,7 +1403,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
         auto runWholeUnit = [&](int h) {
             auto qkvPacked = qkvBuffer;
             auto outputPacked = outputBuffer;
-            if (directC4Output && qHeadsPerUnit == 1) {
+            if (directC4Output && !padSeqLength && qHeadsPerUnit == 1) {
                 outputPacked = outputs[0]->host<int8_t>() + h * mHeadDim * seqLen * mBytes;
                 if (!mUseFlashAttention) {
                     qkvPacked = outputPacked;
@@ -1522,11 +1523,12 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
     if (!mKVCache) {
         mKVStorage->onClear();
     }
-    if (!outputC4) {
-        auto ptr = outputs[0]->host<float>();
-        if (seqLen < outputs[0]->length(1)) {
-            ::memset(outputs[0]->host<uint8_t>() + seqLen * mHeadDim * mQNumHead * mBytes, 0,
-                     (outputs[0]->length(1) - seqLen) * mHeadDim * mQNumHead * mBytes);
+    if (padSeqLength > 0) {
+        const int channels = mHeadDim * mQNumHead;
+        const int width = outputC4 ? mPack : channels;
+        for (int c = 0; c < channels; c += width) {
+            auto dst = outputs[0]->host<uint8_t>() + (size_t(c) * outputStride + size_t(seqLen) * width) * mBytes;
+            ::memset(dst, 0, padSeqLength * width * mBytes);
         }
     }
     return NO_ERROR;
