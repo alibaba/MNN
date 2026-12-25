@@ -172,10 +172,27 @@ std::vector<VARP> StableDiffusion::forwardWithResizeCache(int index, const std::
         if (code != 0) {
             MNN_PRINT("Resize check is not supported for diffusion module %d, code = %d\n", index, code);
         } else {
-            mModules[index]->onForward(inputs);
+            VARP prediction;
+            {
+                auto outputs = mModules[index]->onForward(inputs);
+                // Only the low-memory U-Net starts with a real denoising step.
+                // Copy its prediction before Resize_Fix can rebind the buffers.
+                if (index == 1 && mMemoryMode == 0 && mModelType == STABLE_DIFFUSION_1_5 &&
+                    outputs.size() == 1 && nullptr != outputs[0]) {
+                    auto output = _Convert(outputs[0], NCHW);
+                    auto info = output->getInfo();
+                    auto data = output->readMap<float>();
+                    if (info && data) {
+                        prediction = _Const(data, info->dim, NCHW, info->type);
+                    }
+                }
+            }
             code = mModules[index]->traceOrOptimize(MNN::Interpreter::Session_Resize_Fix);
             if (code != 0) {
                 MNN_PRINT("Resize fix is not supported for diffusion module %d, code = %d\n", index, code);
+            } else if (nullptr != prediction) {
+                mResizeCachePrepared[index] = true;
+                return {prediction};
             }
         }
         mResizeCachePrepared[index] = true;
@@ -304,7 +321,10 @@ VARP StableDiffusion::vae_decoder(VARP latent) {
     latent = latent * _Const(1 / 0.18215);
     
     AUTOTIME;
-    auto outputs = forwardWithResizeCache(2, {latent});
+    // A non-resident SD 1.5 decoder is released after this call, so a resize-cache warmup
+    // would run a second decode without any subsequent request to reuse the cache.
+    const bool singleUse = mModelType == STABLE_DIFFUSION_1_5 && (mMemoryMode == 0 || mMemoryMode == 2);
+    auto outputs = singleUse ? mModules[2]->onForward({latent}) : forwardWithResizeCache(2, {latent});
     auto output = _Convert(outputs[0], NCHW);
 
     auto image = output;
