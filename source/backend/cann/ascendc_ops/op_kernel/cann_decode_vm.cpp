@@ -340,404 +340,116 @@ __simd_vf__ inline void RoPeHeadsVF(__ubuf__ half* dst, __ubuf__ half* src, __ub
     }
 }
 
-// Convert Q sub-group [gSub, D] FP16 -> pre-scaled Even/Odd FP32 layout (zero Interleave needed across entire KV loop!)
-__simd_vf__ inline void DecodeGqaPrepQVF(__ubuf__ float* qEO, __ubuf__ half* qH, uint32_t gSub, uint32_t D,
-                                         float attnScale) {
+// Pre-scale Decode Q [qDim] in exact FP32 -> round-to-nearest FP16 before AICube QK^T (qDim multiple of 64, <= 8192)
+__simd_vf__ inline void ScaleQHalfInPlaceVF(__ubuf__ half* qH, uint32_t qDim, float attnScale) {
     Reg::MaskReg allF = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
     Reg::MaskReg allH = Reg::CreateMask<half, Reg::MaskPattern::ALL>();
     static constexpr Reg::CastTrait toF0 = {Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT, Reg::MaskMergeMode::ZEROING,
                                             RoundMode::CAST_NONE};
     static constexpr Reg::CastTrait toF1 = {Reg::RegLayout::ONE, Reg::SatMode::NO_SAT, Reg::MaskMergeMode::ZEROING,
                                             RoundMode::CAST_NONE};
-    Reg::RegTensor<float> vSc, f0, f1;
-    Reg::RegTensor<half> xh;
-    Reg::Duplicate(vSc, attnScale);
-    const uint32_t strideF = (D == 256U) ? 256U : 128U;
-    for (uint32_t g = 0; g < gSub; ++g) {
-        __ubuf__ half* sp = qH + g * D;
-        __ubuf__ float* dp = qEO + g * strideF;
-        Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(xh, sp);
-        Reg::Cast<float, half, toF0>(f0, xh, allH);
-        Reg::Cast<float, half, toF1>(f1, xh, allH);
-        Reg::Mul(f0, f0, vSc, allF);
-        Reg::Mul(f1, f1, vSc, allF);
-        Reg::StoreAlign(dp + 0U, f0, allF);
-        Reg::StoreAlign(dp + 64U, f1, allF);
-        if (D == 256U) {
-            Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(xh, sp + 128U);
-            Reg::Cast<float, half, toF0>(f0, xh, allH);
-            Reg::Cast<float, half, toF1>(f1, xh, allH);
-            Reg::Mul(f0, f0, vSc, allF);
-            Reg::Mul(f1, f1, vSc, allF);
-            Reg::StoreAlign(dp + 128U, f0, allF);
-            Reg::StoreAlign(dp + 192U, f1, allF);
-        }
-    }
-}
-
-// Pure-Vector Register-Resident GQA Decode Chunk VF (D=64/128 up to 4 query heads, D=256 up to 2 query heads in regs!)
-// Zero Cube mPad=16 waste, zero 32KB zero-fill, zero Nd2Nz, zero Fixpipe, exact FP32 online softmax & accumulation!
-__simd_vf__ inline void DecodeGqaChunkVF(__ubuf__ float* oAccEO, __ubuf__ float* qEO, __ubuf__ half* kChunkH,
-                                         __ubuf__ half* vChunkH, __ubuf__ float* pBrc8, __ubuf__ float* mOld8,
-                                         __ubuf__ float* lAcc8, __ubuf__ float* alpha8, uint32_t gSub, uint32_t D,
-                                         uint32_t kCur, bool isFirst) {
-    Reg::MaskReg allF = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
-    Reg::MaskReg allH = Reg::CreateMask<half, Reg::MaskPattern::ALL>();
-    uint32_t cnt1 = 1U;
-    Reg::MaskReg m1F = Reg::UpdateMask<float>(cnt1);
-    uint32_t cntHalfD = (D == 64U) ? 32U : 64U;
-    Reg::MaskReg mHalfD = Reg::UpdateMask<float>(cntHalfD);
-    uint32_t cntK = kCur;
-    Reg::MaskReg mK = Reg::UpdateMask<float>(cntK);
-    static constexpr Reg::CastTrait toF0 = {Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT, Reg::MaskMergeMode::ZEROING,
-                                            RoundMode::CAST_NONE};
-    static constexpr Reg::CastTrait toF1 = {Reg::RegLayout::ONE, Reg::SatMode::NO_SAT, Reg::MaskMergeMode::ZEROING,
-                                            RoundMode::CAST_NONE};
-
-    Reg::RegTensor<float> q0, q1, q2, q3, q4, q5, q6, q7;
-    Reg::RegTensor<float> kf0, kf1, kf2, kf3, t0, t1, s0;
-    Reg::RegTensor<half> kh;
-
-    // Pass 1: Keep Q in registers across all kCur keys -> compute exact FP32 QK^T dot products!
-    if (D == 256U) {
-        Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q0, qEO + 0U);
-        Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q1, qEO + 64U);
-        Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q2, qEO + 128U);
-        Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q3, qEO + 192U);
-        if (gSub >= 2U) {
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q4, qEO + 256U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q5, qEO + 320U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q6, qEO + 384U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q7, qEO + 448U);
-        }
-        for (uint32_t t = 0; t < kCur; ++t) {
-            __ubuf__ half* kp = kChunkH + t * 256U;
-            Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(kh, kp);
-            Reg::Cast<float, half, toF0>(kf0, kh, allH);
-            Reg::Cast<float, half, toF1>(kf1, kh, allH);
-            Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(kh, kp + 128U);
-            Reg::Cast<float, half, toF0>(kf2, kh, allH);
-            Reg::Cast<float, half, toF1>(kf3, kh, allH);
-
-            Reg::Mul(t0, q0, kf0, allF);
-            Reg::MulAddDst(t0, q1, kf1, allF);
-            Reg::MulAddDst(t0, q2, kf2, allF);
-            Reg::MulAddDst(t0, q3, kf3, allF);
-            Reg::ReduceSum(s0, t0, allF);
-            Reg::StoreAlign(pBrc8 + 0U * 512U + t * 8U, s0, m1F);
-
-            if (gSub >= 2U) {
-                Reg::Mul(t1, q4, kf0, allF);
-                Reg::MulAddDst(t1, q5, kf1, allF);
-                Reg::MulAddDst(t1, q6, kf2, allF);
-                Reg::MulAddDst(t1, q7, kf3, allF);
-                Reg::ReduceSum(s0, t1, allF);
-                Reg::StoreAlign(pBrc8 + 1U * 512U + t * 8U, s0, m1F);
-            }
-        }
-    } else {
-        Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q0, qEO + 0U);
-        Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q1, qEO + 64U);
-        if (gSub >= 2U) {
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q2, qEO + 128U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q3, qEO + 192U);
-        }
-        if (gSub >= 3U) {
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q4, qEO + 256U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q5, qEO + 320U);
-        }
-        if (gSub >= 4U) {
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q6, qEO + 384U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q7, qEO + 448U);
-        }
-        for (uint32_t t = 0; t < kCur; ++t) {
-            Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(kh, kChunkH + t * D);
-            Reg::Cast<float, half, toF0>(kf0, kh, allH);
-            Reg::Cast<float, half, toF1>(kf1, kh, allH);
-
-            Reg::Mul(t0, q0, kf0, mHalfD);
-            Reg::MulAddDst(t0, q1, kf1, mHalfD);
-            Reg::ReduceSum(s0, t0, mHalfD);
-            Reg::StoreAlign(pBrc8 + 0U * 512U + t * 8U, s0, m1F);
-
-            if (gSub >= 2U) {
-                Reg::Mul(t1, q2, kf0, mHalfD);
-                Reg::MulAddDst(t1, q3, kf1, mHalfD);
-                Reg::ReduceSum(s0, t1, mHalfD);
-                Reg::StoreAlign(pBrc8 + 1U * 512U + t * 8U, s0, m1F);
-            }
-            if (gSub >= 3U) {
-                Reg::Mul(t0, q4, kf0, mHalfD);
-                Reg::MulAddDst(t0, q5, kf1, mHalfD);
-                Reg::ReduceSum(s0, t0, mHalfD);
-                Reg::StoreAlign(pBrc8 + 2U * 512U + t * 8U, s0, m1F);
-            }
-            if (gSub >= 4U) {
-                Reg::Mul(t1, q6, kf0, mHalfD);
-                Reg::MulAddDst(t1, q7, kf1, mHalfD);
-                Reg::ReduceSum(s0, t1, mHalfD);
-                Reg::StoreAlign(pBrc8 + 3U * 512U + t * 8U, s0, m1F);
-            }
-        }
-    }
-
-    // Pass 2: 100% Vectorized Online Softmax via 3x DeInterleave -> ReduceMax/Exp/ReduceSum -> 3x Interleave!
-    Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
-    {
-        Reg::RegTensor<float> w0, w1, w2, w3, w4, w5, w6, w7, v0, v1, v2, v3, u0, u1, sc, zF, rm, mNew, mPrev, al, ls;
-        Reg::Duplicate(zF, 0.0f);
-        for (uint32_t g = 0; g < gSub; ++g) {
-            __ubuf__ float* pb = pBrc8 + g * 512U;
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(w0, pb + 0U * 64U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(w1, pb + 1U * 64U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(w2, pb + 2U * 64U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(w3, pb + 3U * 64U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(w4, pb + 4U * 64U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(w5, pb + 5U * 64U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(w6, pb + 6U * 64U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(w7, pb + 7U * 64U);
-            Reg::DeInterleave(v0, t0, w0, w1);
-            Reg::DeInterleave(v1, t0, w2, w3);
-            Reg::DeInterleave(v2, t0, w4, w5);
-            Reg::DeInterleave(v3, t0, w6, w7);
-            Reg::DeInterleave(u0, t0, v0, v1);
-            Reg::DeInterleave(u1, t0, v2, v3);
-            Reg::DeInterleave(sc, t0, u0, u1);
-
-            Reg::ReduceMax(rm, sc, mK);
-            Reg::Duplicate(mNew, rm, allF);
-            if (isFirst) {
-                Reg::StoreAlign(mOld8 + g * 8U, mNew, m1F);
-                Reg::Sub(sc, sc, mNew, mK);
-                Reg::Exp(sc, sc, mK);
-                Reg::ReduceSum(ls, sc, mK);
-                Reg::StoreAlign(lAcc8 + g * 8U, ls, m1F);
-            } else {
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(mPrev, mOld8 + g * 8U);
-                Reg::Max(mNew, mPrev, mNew, allF);
-                Reg::StoreAlign(mOld8 + g * 8U, mNew, m1F);
-                Reg::Sub(al, mPrev, mNew, allF);
-                Reg::Exp(al, al, allF);
-                Reg::StoreAlign(alpha8 + g * 8U, al, m1F);
-                Reg::Sub(sc, sc, mNew, mK);
-                Reg::Exp(sc, sc, mK);
-                Reg::ReduceSum(ls, sc, mK);
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(t1, lAcc8 + g * 8U);
-                Reg::MulAddDst(ls, t1, al, m1F);
-                Reg::StoreAlign(lAcc8 + g * 8U, ls, m1F);
-            }
-
-            Reg::Interleave(u0, u1, sc, zF);
-            Reg::Interleave(v0, v1, u0, zF);
-            Reg::Interleave(v2, v3, u1, zF);
-            Reg::Interleave(w0, w1, v0, zF);
-            Reg::Interleave(w2, w3, v1, zF);
-            Reg::Interleave(w4, w5, v2, zF);
-            Reg::Interleave(w6, w7, v3, zF);
-            Reg::StoreAlign(pb + 0U * 64U, w0, allF);
-            Reg::StoreAlign(pb + 1U * 64U, w1, allF);
-            Reg::StoreAlign(pb + 2U * 64U, w2, allF);
-            Reg::StoreAlign(pb + 3U * 64U, w3, allF);
-            Reg::StoreAlign(pb + 4U * 64U, w4, allF);
-            Reg::StoreAlign(pb + 5U * 64U, w5, allF);
-            Reg::StoreAlign(pb + 6U * 64U, w6, allF);
-            Reg::StoreAlign(pb + 7U * 64U, w7, allF);
-        }
-    }
-
-    // Pass 3: Keep oAcc in registers (q0..q7 reused as o0..o7!) across all kCur values -> accumulate P @ V!
-    Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
-    if (D == 256U) {
-        if (isFirst) {
-            Reg::Duplicate(q0, 0.0f);
-            Reg::Duplicate(q1, 0.0f);
-            Reg::Duplicate(q2, 0.0f);
-            Reg::Duplicate(q3, 0.0f);
-            if (gSub >= 2U) {
-                Reg::Duplicate(q4, 0.0f);
-                Reg::Duplicate(q5, 0.0f);
-                Reg::Duplicate(q6, 0.0f);
-                Reg::Duplicate(q7, 0.0f);
-            }
-        } else {
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(t0, alpha8 + 0U * 8U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q0, oAccEO + 0U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q1, oAccEO + 64U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q2, oAccEO + 128U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q3, oAccEO + 192U);
-            Reg::Mul(q0, q0, t0, allF);
-            Reg::Mul(q1, q1, t0, allF);
-            Reg::Mul(q2, q2, t0, allF);
-            Reg::Mul(q3, q3, t0, allF);
-            if (gSub >= 2U) {
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(t1, alpha8 + 1U * 8U);
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q4, oAccEO + 256U);
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q5, oAccEO + 320U);
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q6, oAccEO + 384U);
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q7, oAccEO + 448U);
-                Reg::Mul(q4, q4, t1, allF);
-                Reg::Mul(q5, q5, t1, allF);
-                Reg::Mul(q6, q6, t1, allF);
-                Reg::Mul(q7, q7, t1, allF);
-            }
-        }
-        for (uint32_t t = 0; t < kCur; ++t) {
-            __ubuf__ half* vp = vChunkH + t * 256U;
-            Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(kh, vp);
-            Reg::Cast<float, half, toF0>(kf0, kh, allH);
-            Reg::Cast<float, half, toF1>(kf1, kh, allH);
-            Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(kh, vp + 128U);
-            Reg::Cast<float, half, toF0>(kf2, kh, allH);
-            Reg::Cast<float, half, toF1>(kf3, kh, allH);
-
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(t0, pBrc8 + 0U * 512U + t * 8U);
-            Reg::MulAddDst(q0, kf0, t0, allF);
-            Reg::MulAddDst(q1, kf1, t0, allF);
-            Reg::MulAddDst(q2, kf2, t0, allF);
-            Reg::MulAddDst(q3, kf3, t0, allF);
-            if (gSub >= 2U) {
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(t1, pBrc8 + 1U * 512U + t * 8U);
-                Reg::MulAddDst(q4, kf0, t1, allF);
-                Reg::MulAddDst(q5, kf1, t1, allF);
-                Reg::MulAddDst(q6, kf2, t1, allF);
-                Reg::MulAddDst(q7, kf3, t1, allF);
-            }
-        }
-        Reg::StoreAlign(oAccEO + 0U, q0, allF);
-        Reg::StoreAlign(oAccEO + 64U, q1, allF);
-        Reg::StoreAlign(oAccEO + 128U, q2, allF);
-        Reg::StoreAlign(oAccEO + 192U, q3, allF);
-        if (gSub >= 2U) {
-            Reg::StoreAlign(oAccEO + 256U, q4, allF);
-            Reg::StoreAlign(oAccEO + 320U, q5, allF);
-            Reg::StoreAlign(oAccEO + 384U, q6, allF);
-            Reg::StoreAlign(oAccEO + 448U, q7, allF);
-        }
-    } else {
-        if (isFirst) {
-            Reg::Duplicate(q0, 0.0f);
-            Reg::Duplicate(q1, 0.0f);
-            if (gSub >= 2U) {
-                Reg::Duplicate(q2, 0.0f);
-                Reg::Duplicate(q3, 0.0f);
-            }
-            if (gSub >= 3U) {
-                Reg::Duplicate(q4, 0.0f);
-                Reg::Duplicate(q5, 0.0f);
-            }
-            if (gSub >= 4U) {
-                Reg::Duplicate(q6, 0.0f);
-                Reg::Duplicate(q7, 0.0f);
-            }
-        } else {
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(t0, alpha8 + 0U * 8U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q0, oAccEO + 0U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q1, oAccEO + 64U);
-            Reg::Mul(q0, q0, t0, mHalfD);
-            Reg::Mul(q1, q1, t0, mHalfD);
-            if (gSub >= 2U) {
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(t1, alpha8 + 1U * 8U);
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q2, oAccEO + 128U);
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q3, oAccEO + 192U);
-                Reg::Mul(q2, q2, t1, mHalfD);
-                Reg::Mul(q3, q3, t1, mHalfD);
-            }
-            if (gSub >= 3U) {
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(t0, alpha8 + 2U * 8U);
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q4, oAccEO + 256U);
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q5, oAccEO + 320U);
-                Reg::Mul(q4, q4, t0, mHalfD);
-                Reg::Mul(q5, q5, t0, mHalfD);
-            }
-            if (gSub >= 4U) {
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(t1, alpha8 + 3U * 8U);
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q6, oAccEO + 384U);
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(q7, oAccEO + 448U);
-                Reg::Mul(q6, q6, t1, mHalfD);
-                Reg::Mul(q7, q7, t1, mHalfD);
-            }
-        }
-        for (uint32_t t = 0; t < kCur; ++t) {
-            Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(kh, vChunkH + t * D);
-            Reg::Cast<float, half, toF0>(kf0, kh, allH);
-            Reg::Cast<float, half, toF1>(kf1, kh, allH);
-
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(t0, pBrc8 + 0U * 512U + t * 8U);
-            Reg::MulAddDst(q0, kf0, t0, mHalfD);
-            Reg::MulAddDst(q1, kf1, t0, mHalfD);
-            if (gSub >= 2U) {
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(t1, pBrc8 + 1U * 512U + t * 8U);
-                Reg::MulAddDst(q2, kf0, t1, mHalfD);
-                Reg::MulAddDst(q3, kf1, t1, mHalfD);
-            }
-            if (gSub >= 3U) {
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(t0, pBrc8 + 2U * 512U + t * 8U);
-                Reg::MulAddDst(q4, kf0, t0, mHalfD);
-                Reg::MulAddDst(q5, kf1, t0, mHalfD);
-            }
-            if (gSub >= 4U) {
-                Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(t1, pBrc8 + 3U * 512U + t * 8U);
-                Reg::MulAddDst(q6, kf0, t1, mHalfD);
-                Reg::MulAddDst(q7, kf1, t1, mHalfD);
-            }
-        }
-        Reg::StoreAlign(oAccEO + 0U, q0, allF);
-        Reg::StoreAlign(oAccEO + 64U, q1, allF);
-        if (gSub >= 2U) {
-            Reg::StoreAlign(oAccEO + 128U, q2, allF);
-            Reg::StoreAlign(oAccEO + 192U, q3, allF);
-        }
-        if (gSub >= 3U) {
-            Reg::StoreAlign(oAccEO + 256U, q4, allF);
-            Reg::StoreAlign(oAccEO + 320U, q5, allF);
-        }
-        if (gSub >= 4U) {
-            Reg::StoreAlign(oAccEO + 384U, q6, allF);
-            Reg::StoreAlign(oAccEO + 448U, q7, allF);
-        }
-    }
-}
-
-// Finalize GQA Decode Sub-Group: oOutH[g, 0..D-1] = Cast<half>(oAccEO[g] / lAcc8[g*8]) (zero DeInterleave!)
-__simd_vf__ inline void DecodeGqaNormOutVF(__ubuf__ half* outH, __ubuf__ float* oAccEO, __ubuf__ float* lAcc8,
-                                           uint32_t gSub, uint32_t D) {
-    Reg::MaskReg allF = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
-    Reg::MaskReg allH = Reg::CreateMask<half, Reg::MaskPattern::ALL>();
-    uint32_t cntOutH = (D == 64U) ? 64U : 128U;
-    Reg::MaskReg mOutH = Reg::UpdateMask<half>(cntOutH);
     static constexpr Reg::CastTrait toH0 = {Reg::RegLayout::ZERO, Reg::SatMode::SAT, Reg::MaskMergeMode::ZEROING,
                                             RoundMode::CAST_RINT};
     static constexpr Reg::CastTrait toH1 = {Reg::RegLayout::ONE, Reg::SatMode::SAT, Reg::MaskMergeMode::ZEROING,
                                             RoundMode::CAST_RINT};
-    Reg::RegTensor<float> vOne, lV, invL, f0, f1;
-    Reg::RegTensor<half> yh0, yh1, yh;
-    Reg::Duplicate(vOne, 1.0f);
-    const uint32_t strideF = (D == 256U) ? 256U : 128U;
-    for (uint32_t g = 0; g < gSub; ++g) {
-        Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(lV, lAcc8 + g * 8U);
-        Reg::Div(invL, vOne, lV, allF);
-        __ubuf__ float* sp = oAccEO + g * strideF;
-        __ubuf__ half* dp = outH + g * D;
-        Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(f0, sp + 0U);
-        Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(f1, sp + 64U);
-        Reg::Mul(f0, f0, invL, allF);
-        Reg::Mul(f1, f1, invL, allF);
+    Reg::RegTensor<float> vSc, f0, f1;
+    Reg::RegTensor<half> xh, yh0, yh1, yh;
+    Reg::Duplicate(vSc, attnScale);
+    const uint32_t nVec = (qDim + 127U) >> 7U;
+    for (uint32_t i = 0; i < nVec; ++i) {
+        __ubuf__ half* qp = qH + i * 128U;
+        Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(xh, qp);
+        Reg::Cast<float, half, toF0>(f0, xh, allH);
+        Reg::Cast<float, half, toF1>(f1, xh, allH);
+        Reg::Mul(f0, f0, vSc, allF);
+        Reg::Mul(f1, f1, vSc, allF);
         Reg::Cast<half, float, toH0>(yh0, f0, allH);
         Reg::Cast<half, float, toH1>(yh1, f1, allH);
         Reg::Or(reinterpret_cast<Reg::RegTensor<uint16_t>&>(yh), reinterpret_cast<Reg::RegTensor<uint16_t>&>(yh0),
                 reinterpret_cast<Reg::RegTensor<uint16_t>&>(yh1), allH);
-        Reg::StoreAlign(dp, yh, mOutH);
-        if (D == 256U) {
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(f0, sp + 128U);
-            Reg::LoadAlign<float, Reg::LoadDist::DIST_NORM>(f1, sp + 192U);
-            Reg::Mul(f0, f0, invL, allF);
-            Reg::Mul(f1, f1, invL, allF);
-            Reg::Cast<half, float, toH0>(yh0, f0, allH);
-            Reg::Cast<half, float, toH1>(yh1, f1, allH);
-            Reg::Or(reinterpret_cast<Reg::RegTensor<uint16_t>&>(yh), reinterpret_cast<Reg::RegTensor<uint16_t>&>(yh0),
-                    reinterpret_cast<Reg::RegTensor<uint16_t>&>(yh1), allH);
-            Reg::StoreAlign(dp + 128U, yh, allH);
+        Reg::StoreAlign(qp, yh, allH);
+    }
+}
+
+// Exact FP32 Online Softmax VF for AICube Decode GQA FlashAttention (mPad=16, gSub<=16, kvTile=64/128, 1<=kCur<=kvTile)
+__simd_vf__ inline void DecodeFlashSoftmaxVF(__ubuf__ half* halfBuf, __ubuf__ float* mOld8, __ubuf__ float* lAcc8,
+                                             __ubuf__ float* alpha8, uint32_t gSub, uint32_t kvTile, uint32_t kCur,
+                                             bool isFirst) {
+    Reg::MaskReg allF = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+    Reg::MaskReg allH = Reg::CreateMask<half, Reg::MaskPattern::ALL>();
+    const bool hasOdd = (kCur >= 2U);
+    uint32_t cnt1F = 1U;
+    Reg::MaskReg m1F = Reg::UpdateMask<float>(cnt1F);
+    uint32_t cntKvH = kvTile;
+    Reg::MaskReg mKvH = Reg::UpdateMask<half>(cntKvH);
+    uint32_t cntEven = (kCur + 1U) >> 1U;
+    Reg::MaskReg mEven = Reg::UpdateMask<float>(cntEven);
+    uint32_t cntOdd = hasOdd ? (kCur >> 1U) : 1U;
+    Reg::MaskReg mOdd = Reg::UpdateMask<float>(cntOdd);
+    static constexpr Reg::CastTrait toF0 = {Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT, Reg::MaskMergeMode::ZEROING,
+                                            RoundMode::CAST_NONE};
+    static constexpr Reg::CastTrait toF1 = {Reg::RegLayout::ONE, Reg::SatMode::NO_SAT, Reg::MaskMergeMode::ZEROING,
+                                            RoundMode::CAST_NONE};
+    static constexpr Reg::CastTrait toH0 = {Reg::RegLayout::ZERO, Reg::SatMode::SAT, Reg::MaskMergeMode::ZEROING,
+                                            RoundMode::CAST_RINT};
+    static constexpr Reg::CastTrait toH1 = {Reg::RegLayout::ONE, Reg::SatMode::SAT, Reg::MaskMergeMode::ZEROING,
+                                            RoundMode::CAST_RINT};
+
+    Reg::RegTensor<half> xh, ph0, ph1, ph, zH;
+    Reg::RegTensor<float> f0, f1, t0, rmF, mNewV, mPrevV, alV, lsF, lPrevF, vNegInf;
+    Reg::Duplicate(zH, static_cast<half>(0.0f));
+    Reg::Duplicate(vNegInf, -1e30f);
+
+    for (uint32_t r = 0; r < gSub; ++r) {
+        __ubuf__ half* rp = halfBuf + r * kvTile;
+        Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(xh, rp);
+        Reg::Cast<float, half, toF0>(f0, xh, allH);
+        Reg::Cast<float, half, toF1>(f1, xh, allH);
+        if (kCur < 128U) {
+            Reg::Select(f0, f0, vNegInf, mEven);
+            if (hasOdd) {
+                Reg::Select(f1, f1, vNegInf, mOdd);
+            } else {
+                Reg::Duplicate(f1, -1e30f);
+            }
         }
+        Reg::Max(t0, f0, f1, allF);
+        Reg::ReduceMax(rmF, t0, allF);
+        Reg::Duplicate(mNewV, rmF, allF);
+        if (isFirst) {
+            Reg::StoreAlign(mOld8 + r * 8U, mNewV, m1F);
+            Reg::Sub(f0, f0, mNewV, allF);
+            Reg::Sub(f1, f1, mNewV, allF);
+            Reg::Exp(f0, f0, allF);
+            Reg::Exp(f1, f1, allF);
+            Reg::Add(t0, f0, f1, allF);
+            Reg::ReduceSum(lsF, t0, allF);
+            Reg::StoreAlign(lAcc8 + r * 8U, lsF, m1F);
+        } else {
+            Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(mPrevV, mOld8 + r * 8U);
+            Reg::Max(mNewV, mPrevV, mNewV, allF);
+            Reg::StoreAlign(mOld8 + r * 8U, mNewV, m1F);
+            Reg::Sub(alV, mPrevV, mNewV, allF);
+            Reg::Exp(alV, alV, allF);
+            Reg::StoreAlign(alpha8 + r * 8U, alV, m1F);
+            Reg::Sub(f0, f0, mNewV, allF);
+            Reg::Sub(f1, f1, mNewV, allF);
+            Reg::Exp(f0, f0, allF);
+            Reg::Exp(f1, f1, allF);
+            Reg::Add(t0, f0, f1, allF);
+            Reg::ReduceSum(lsF, t0, allF);
+            Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(lPrevF, lAcc8 + r * 8U);
+            Reg::MulAddDst(lsF, lPrevF, alV, m1F);
+            Reg::StoreAlign(lAcc8 + r * 8U, lsF, m1F);
+        }
+        Reg::Cast<half, float, toH0>(ph0, f0, allH);
+        Reg::Cast<half, float, toH1>(ph1, f1, allH);
+        Reg::Or(reinterpret_cast<Reg::RegTensor<uint16_t>&>(ph), reinterpret_cast<Reg::RegTensor<uint16_t>&>(ph0),
+                reinterpret_cast<Reg::RegTensor<uint16_t>&>(ph1), allH);
+        Reg::StoreAlign(rp, ph, mKvH);
+    }
+    for (uint32_t r = gSub; r < 16U; ++r) {
+        Reg::StoreAlign(halfBuf + r * kvTile, zH, mKvH);
     }
 }
 
@@ -1949,7 +1661,7 @@ public:
         }
     }
 
-    // OP 4: Pure-Vector Double-Buffered Register-Resident S==1 GQA Decode Attention!
+    // OP 4: Double-Buffered AICube GQA FlashDecoding (S==1, exact FP32 Online Softmax & FP32 Output Accum)!
     __aicore__ inline void RunDecodeGqaAttn(GM_ADDR qBase, GM_ADDR kBase, GM_ADDR vBase, GM_ADDR oBase, GM_ADDR kcBase,
                                             GM_ADDR vcBase, uint32_t S, uint32_t pastLen, uint32_t maxSeq, uint32_t nQ,
                                             uint32_t nKV, uint32_t D, uint32_t qOff, uint32_t kOff, uint32_t vOff,
@@ -1998,89 +1710,277 @@ public:
         }
         PipeBarrier<PIPE_ALL>();
 
-        LocalTensor<half> kSlot0 = ubPoolA.Get<half>()[0];
-        LocalTensor<half> vSlot0 = ubPoolA.Get<half>()[8192];
-        LocalTensor<half> kSlot1 = ubPoolB.Get<half>()[0];
-        LocalTensor<half> vSlot1 = ubPoolB.Get<half>()[8192];
+        const uint32_t kvTile = (D == 256U) ? 64U : 128U;
+        const uint32_t nChunks = (totalLen + kvTile - 1U) / kvTile;
+        const uint32_t nSubPerKh = (gqaGroup + 15U) >> 4U;
+        const uint32_t totalSubGroups = nKV * nSubPerKh;
+        const uint32_t totalSteps = totalSubGroups * nChunks;
+        const uint32_t dBlocks = D >> 4U;
+        const uint32_t k16Cnt = kvTile >> 4U;
 
-        LocalTensor<float> qEO = ubSmall.Get<float>()[0];
-        LocalTensor<float> oAccEO = ubSmall.Get<float>()[512];
-        LocalTensor<float> pBrc8 = ubSmall.Get<float>()[1024];
-        LocalTensor<float> mOld8 = ubSmall.Get<float>()[3072];
-        LocalTensor<float> lAcc8 = ubSmall.Get<float>()[3104];
-        LocalTensor<float> alpha8 = ubSmall.Get<float>()[3136];
+        // Disjoint L1 double-buffered KV tiles + Q/P NZ tiles (140 KB total out of 456 KB bufL1Main):
+        LocalTensor<half> l1All = bufL1Main.Get<half>();
+        LocalTensor<half> kL1_0 = l1All[0];     // [0..16383] (32 KB)
+        LocalTensor<half> vL1_0 = l1All[16384]; // [16384..32767] (32 KB)
+        LocalTensor<half> kL1_1 = l1All[32768]; // [32768..49151] (32 KB)
+        LocalTensor<half> vL1_1 = l1All[49152]; // [49152..65535] (32 KB)
+        LocalTensor<half> a1Buf = l1All[65536]; // [65536..69631] (8 KB: 16 x 256)
+        LocalTensor<half> pBuf = l1All[69632];  // [69632..71679] (4 KB: 16 x 128)
+        LocalTensor<half> a2Q = bufA2.Get<half>()[0];
+        LocalTensor<half> a2P = bufA2.Get<half>()[4096];
+        LocalTensor<half> b2 = bufB2.Get<half>();
 
-        const uint32_t kvChunk = (D == 256U) ? 32U : 64U;
-        const uint32_t nChunks = (totalLen + kvChunk - 1U) / kvChunk;
-        const uint32_t maxGSub = (D == 256U) ? 2U : 4U;
+        // Clear L1 buffers once so unaligned tail rows never inherit stale INT8/VDEQ NaN bits from RunW8A8MatMul,
+        // and pre-scale Q in exact FP32 -> round-to-nearest FP16!
+        {
+            LocalTensor<half> zeroUb = ubPoolB.Get<half>()[0];
+            Duplicate(zeroUb, static_cast<half>(0.0f), 16384U);
+            VF_CALL<ScaleQHalfInPlaceVF>((__ubuf__ half*)qHoldUb.GetPhyAddr(), qDim, attnScale);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            DataCopyParams z32k;
+            z32k.blockCount = 1U;
+            z32k.blockLen = 1024U;
+            z32k.srcStride = 0U;
+            z32k.dstStride = 0U;
+            DataCopy(kL1_0, zeroUb, z32k);
+            DataCopy(vL1_0, zeroUb, z32k);
+            if (totalSteps >= 2U) {
+                DataCopy(kL1_1, zeroUb, z32k);
+                DataCopy(vL1_1, zeroUb, z32k);
+            }
+            DataCopyParams z8k;
+            z8k.blockCount = 1U;
+            z8k.blockLen = 256U;
+            z8k.srcStride = 0U;
+            z8k.dstStride = 0U;
+            DataCopy(a1Buf, zeroUb, z8k);
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        }
 
-        for (uint32_t kh = 0; kh < nKV; ++kh) {
-            const uint32_t khCacheBase = kh * maxSeq * D;
-            for (uint32_t g0 = 0; g0 < gqaGroup; g0 += maxGSub) {
-                const uint32_t gSub = ((g0 + maxGSub) <= gqaGroup) ? maxGSub : (gqaGroup - g0);
-                const uint32_t qh0 = kh * gqaGroup + g0;
+        LocalTensor<float> oAcc = ubPoolA.Get<float>()[0];    // [0..4095] floats (16 KB: 16 x 256)
+        LocalTensor<half> halfBuf = ubPoolB.Get<half>()[0];   // [0..4095] halfs (8 KB)
+        LocalTensor<float> mOld8 = ubSmall.Get<float>()[0];   // byte 0..511 (16 x 8 floats)
+        LocalTensor<float> lAcc8 = ubSmall.Get<float>()[128]; // byte 512..1023 (16 x 8 floats)
+        LocalTensor<float> alpha8 =
+            ubSmall.Get<float>()[256]; // byte 1024..1535 (16 x 8 floats, << 16256 B cmdSlot0/1!)
 
-                {
-                    const uint32_t kCur0 = (kvChunk <= totalLen) ? kvChunk : totalLen;
-                    DataCopy(kSlot0, kCacheGm[khCacheBase], kCur0 * D);
-                    DataCopy(vSlot0, vCacheGm[khCacheBase], kCur0 * D);
-                    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                }
-                VF_CALL<DecodeGqaPrepQVF>((__ubuf__ float*)qEO.GetPhyAddr(),
-                                          (__ubuf__ half*)qHoldUb[qh0 * D].GetPhyAddr(), gSub, D, attnScale);
-                PipeBarrier<PIPE_V>();
+        // Prefetch step 0 K/V directly GM -> L1 NZ (zero UB bounce!)
+        {
+            const uint32_t kCur0 = (kvTile <= totalLen) ? kvTile : totalLen;
+            Nd2NzParams kv0Nd2Nz;
+            kv0Nd2Nz.ndNum = 1U;
+            kv0Nd2Nz.nValue = static_cast<uint16_t>(kCur0);
+            kv0Nd2Nz.dValue = static_cast<uint16_t>(D);
+            kv0Nd2Nz.srcNdMatrixStride = 0U;
+            kv0Nd2Nz.srcDValue = static_cast<uint16_t>(D);
+            kv0Nd2Nz.dstNzC0Stride = static_cast<uint16_t>(kvTile);
+            kv0Nd2Nz.dstNzNStride = 1U;
+            kv0Nd2Nz.dstNzMatrixStride = 0U;
+            DataCopy(kL1_0, kCacheGm[0], kv0Nd2Nz);
+            DataCopy(vL1_0, vCacheGm[0], kv0Nd2Nz);
+            SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+        }
 
-                for (uint32_t ci = 0; ci < nChunks; ++ci) {
-                    const uint32_t slot = ci & 1U;
-                    const uint32_t kv0 = ci * kvChunk;
-                    const uint32_t kCur = ((kv0 + kvChunk) <= totalLen) ? kvChunk : (totalLen - kv0);
+        for (uint32_t step = 0; step < totalSteps; ++step) {
+            const uint32_t slot = step & 1U;
+            const uint32_t ci = step % nChunks;
+            const uint32_t subIdx = step / nChunks;
+            const uint32_t kh = subIdx / nSubPerKh;
+            const uint32_t g0 = (subIdx % nSubPerKh) << 4U;
+            const uint32_t gSub = ((g0 + 16U) <= gqaGroup) ? 16U : (gqaGroup - g0);
+            const uint32_t qh0 = kh * gqaGroup + g0;
+            const uint32_t kv0 = ci * kvTile;
+            const uint32_t kCur = ((kv0 + kvTile) <= totalLen) ? kvTile : (totalLen - kv0);
 
-                    if (ci + 1U < nChunks) {
-                        const uint32_t nSlot = (ci + 1U) & 1U;
-                        const uint32_t nKv0 = (ci + 1U) * kvChunk;
-                        const uint32_t nKCur = ((nKv0 + kvChunk) <= totalLen) ? kvChunk : (totalLen - nKv0);
-                        if (ci + 1U >= 2U) {
-                            if (nSlot == 0U)
-                                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-                            else
-                                WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
-                        }
-                        DataCopy((nSlot == 0U) ? kSlot0 : kSlot1, kCacheGm[khCacheBase + nKv0 * D], nKCur * D);
-                        DataCopy((nSlot == 0U) ? vSlot0 : vSlot1, vCacheGm[khCacheBase + nKv0 * D], nKCur * D);
-                        if (nSlot == 0U)
-                            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-                        else
-                            SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
-                    }
-
-                    if (slot == 0U)
-                        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            // Issue NEXT step's DDR -> L1 NZ K/V prefetch across chunks AND across KV heads!
+            if (step + 1U < totalSteps) {
+                const uint32_t nStep = step + 1U;
+                const uint32_t nSlot = nStep & 1U;
+                const uint32_t nCi = nStep % nChunks;
+                const uint32_t nSubIdx = nStep / nChunks;
+                const uint32_t nKh = nSubIdx / nSubPerKh;
+                const uint32_t nKv0 = nCi * kvTile;
+                const uint32_t nKCur = ((nKv0 + kvTile) <= totalLen) ? kvTile : (totalLen - nKv0);
+                const uint32_t nElemOff = (nKh * maxSeq + nKv0) * D;
+                if (nStep >= 2U) {
+                    if (nSlot == 0U)
+                        WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
                     else
-                        WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
-
-                    LocalTensor<half> kCurUb = (slot == 0U) ? kSlot0 : kSlot1;
-                    LocalTensor<half> vCurUb = (slot == 0U) ? vSlot0 : vSlot1;
-                    VF_CALL<DecodeGqaChunkVF>((__ubuf__ float*)oAccEO.GetPhyAddr(), (__ubuf__ float*)qEO.GetPhyAddr(),
-                                              (__ubuf__ half*)kCurUb.GetPhyAddr(), (__ubuf__ half*)vCurUb.GetPhyAddr(),
-                                              (__ubuf__ float*)pBrc8.GetPhyAddr(), (__ubuf__ float*)mOld8.GetPhyAddr(),
-                                              (__ubuf__ float*)lAcc8.GetPhyAddr(), (__ubuf__ float*)alpha8.GetPhyAddr(),
-                                              gSub, D, kCur, ci == 0U);
-                    PipeBarrier<PIPE_V>();
-
-                    if (ci + 2U < nChunks) {
-                        if (slot == 0U)
-                            SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
-                        else
-                            SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
-                    }
+                        WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID1);
                 }
-                SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
-                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                Nd2NzParams nKvNd2Nz;
+                nKvNd2Nz.ndNum = 1U;
+                nKvNd2Nz.nValue = static_cast<uint16_t>(nKCur);
+                nKvNd2Nz.dValue = static_cast<uint16_t>(D);
+                nKvNd2Nz.srcNdMatrixStride = 0U;
+                nKvNd2Nz.srcDValue = static_cast<uint16_t>(D);
+                nKvNd2Nz.dstNzC0Stride = static_cast<uint16_t>(kvTile);
+                nKvNd2Nz.dstNzNStride = 1U;
+                nKvNd2Nz.dstNzMatrixStride = 0U;
+                DataCopy((nSlot == 0U) ? kL1_0 : kL1_1, kCacheGm[nElemOff], nKvNd2Nz);
+                DataCopy((nSlot == 0U) ? vL1_0 : vL1_1, vCacheGm[nElemOff], nKvNd2Nz);
+                if (nSlot == 0U)
+                    SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+                else
+                    SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
+            }
 
+            // Load Q sub-group [gSub, D] -> a1Buf -> L0A a2Q ONCE per (kh, g0) sub-group!
+            if (ci == 0U) {
+                Nd2NzParams qNd2Nz;
+                qNd2Nz.ndNum = 1U;
+                qNd2Nz.nValue = static_cast<uint16_t>(gSub);
+                qNd2Nz.dValue = static_cast<uint16_t>(D);
+                qNd2Nz.srcNdMatrixStride = 0U;
+                qNd2Nz.srcDValue = static_cast<uint16_t>(D);
+                qNd2Nz.dstNzC0Stride = 16U;
+                qNd2Nz.dstNzNStride = 1U;
+                qNd2Nz.dstNzMatrixStride = 0U;
+                DataCopy(a1Buf, qHoldUb[qh0 * D], qNd2Nz);
+                SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID2);
+                WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID2);
+                LoadData2DParamsV2 loadA(0, 0, 1, static_cast<uint16_t>(dBlocks), 1, 1, false, 0);
+                LoadData(a2Q, a1Buf, loadA);
+                SetFlag<HardEvent::MTE1_MTE3>(EVENT_ID2);
+                WaitFlag<HardEvent::MTE1_MTE3>(EVENT_ID2);
+            }
+
+            if (slot == 0U)
+                WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+            else
+                WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
+
+            LocalTensor<half> curKL1 = (slot == 0U) ? kL1_0 : kL1_1;
+            LocalTensor<half> curVL1 = (slot == 0U) ? vL1_0 : vL1_1;
+
+            // Stage 1: S = Q * K^T ([16, D] x [D, kvTile]) on AICube
+            LoadData2DParamsV2 loadK(0, 0, 1, static_cast<uint16_t>(dBlocks * k16Cnt), 1, 1, false, 0);
+            LoadData(b2, curKL1, loadK);
+            SetFlag<HardEvent::MTE1_M>(EVENT_ID6);
+            WaitFlag<HardEvent::MTE1_M>(EVENT_ID6);
+
+            LocalTensor<half> c1 = outQueueCO1.AllocTensor<half>();
+            MmadParams mmadQK;
+            mmadQK.m = 16U;
+            mmadQK.n = static_cast<uint16_t>(kvTile);
+            mmadQK.k = static_cast<uint16_t>(D);
+            mmadQK.cmatrixInitVal = true;
+            mmadQK.cmatrixSource = false;
+            Mmad(c1, a2Q, b2, mmadQK);
+            SetFlag<HardEvent::M_MTE1>(EVENT_ID6);
+            outQueueCO1.EnQue(c1);
+
+            // Overlap transposed LoadData(b2, curVL1) with Fixpipe(QK) + FP32 Online Softmax + DataCopy(pBuf)!
+            WaitFlag<HardEvent::M_MTE1>(EVENT_ID6);
+            LoadData2DParamsV2 loadV(0, 0, 1, static_cast<uint16_t>(dBlocks), static_cast<uint16_t>(k16Cnt), 1U, true,
+                                     0);
+            for (uint32_t k16 = 0; k16 < k16Cnt; ++k16) {
+                LoadData(b2[(k16 * dBlocks) * 256U], curVL1[k16 * 256U], loadV);
+            }
+            if (step + 2U < totalSteps) {
+                if (slot == 0U)
+                    SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
+                else
+                    SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID1);
+            }
+
+            // Stage 2: Fixpipe(QK) -> Exact FP32 Online Softmax -> Rescale oAcc -> UB->L1 pBuf
+            c1 = outQueueCO1.DeQue<half>();
+            FixpipeParamsV220 fixQK;
+            fixQK.nSize = static_cast<uint16_t>(kvTile);
+            fixQK.mSize = static_cast<uint16_t>(gSub);
+            fixQK.srcStride = 16U;
+            fixQK.dstStride = kvTile;
+            fixQK.quantPre = QuantMode_t::NoQuant;
+            fixQK.ndNum = 1U;
+            set_flag(PIPE_V, PIPE_FIX, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_FIX, EVENT_ID0);
+            Fixpipe<half, half, CFG_ROW_MAJOR>(halfBuf, c1, fixQK);
+            outQueueCO1.FreeTensor(c1);
+
+            set_flag(PIPE_FIX, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_FIX, PIPE_V, EVENT_ID0);
+
+            VF_CALL<DecodeFlashSoftmaxVF>((__ubuf__ half*)halfBuf.GetPhyAddr(), (__ubuf__ float*)mOld8.GetPhyAddr(),
+                                          (__ubuf__ float*)lAcc8.GetPhyAddr(), (__ubuf__ float*)alpha8.GetPhyAddr(),
+                                          gSub, kvTile, kCur, ci == 0U);
+            if (ci > 0U) {
                 PipeBarrier<PIPE_V>();
-                VF_CALL<DecodeGqaNormOutVF>((__ubuf__ half*)outUb[qh0 * D].GetPhyAddr(),
-                                            (__ubuf__ float*)oAccEO.GetPhyAddr(), (__ubuf__ float*)lAcc8.GetPhyAddr(),
+                VF_CALL<FlashRescaleOAccVF>((__ubuf__ float*)oAcc.GetPhyAddr(), (__ubuf__ float*)alpha8.GetPhyAddr(),
                                             gSub, D);
+            }
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+
+            Nd2NzParams pNd2Nz;
+            pNd2Nz.ndNum = 1U;
+            pNd2Nz.nValue = 16U;
+            pNd2Nz.dValue = static_cast<uint16_t>(kvTile);
+            pNd2Nz.srcNdMatrixStride = 0U;
+            pNd2Nz.srcDValue = static_cast<uint16_t>(kvTile);
+            pNd2Nz.dstNzC0Stride = 16U;
+            pNd2Nz.dstNzNStride = 1U;
+            pNd2Nz.dstNzMatrixStride = 0U;
+            DataCopy(pBuf, halfBuf, pNd2Nz);
+            SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+
+            // Stage 3: O_chunk = P * V ([16, kvTile] x [kvTile, D]) on AICube -> FP32 Accum
+            WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
+            LoadData2DParamsV2 loadP(0, 0, 1, static_cast<uint16_t>(k16Cnt), 1, 1, false, 0);
+            LoadData(a2P, pBuf, loadP);
+            SetFlag<HardEvent::MTE1_M>(EVENT_ID6);
+            WaitFlag<HardEvent::MTE1_M>(EVENT_ID6);
+
+            c1 = outQueueCO1.AllocTensor<half>();
+            MmadParams mmadPV;
+            mmadPV.m = 16U;
+            mmadPV.n = static_cast<uint16_t>(D);
+            mmadPV.k = static_cast<uint16_t>(kvTile);
+            mmadPV.cmatrixInitVal = true;
+            mmadPV.cmatrixSource = false;
+            Mmad(c1, a2P, b2, mmadPV);
+            SetFlag<HardEvent::M_MTE1>(EVENT_ID6);
+            WaitFlag<HardEvent::M_MTE1>(EVENT_ID6);
+            outQueueCO1.EnQue(c1);
+
+            c1 = outQueueCO1.DeQue<half>();
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+            FixpipeParamsV220 fixPV;
+            fixPV.nSize = static_cast<uint16_t>(D);
+            fixPV.mSize = static_cast<uint16_t>(gSub);
+            fixPV.srcStride = 16U;
+            fixPV.dstStride = D;
+            fixPV.quantPre = QuantMode_t::NoQuant;
+            fixPV.ndNum = 1U;
+            set_flag(PIPE_V, PIPE_FIX, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_FIX, EVENT_ID0);
+            Fixpipe<half, half, CFG_ROW_MAJOR>(halfBuf, c1, fixPV);
+            outQueueCO1.FreeTensor(c1);
+
+            set_flag(PIPE_FIX, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_FIX, PIPE_V, EVENT_ID0);
+
+            const uint32_t elems = ((gSub * D + 127U) / 128U) * 128U;
+            if (ci == 0U) {
+                VF_CALL<FlashAccumFlatVF<true>>((__ubuf__ float*)oAcc.GetPhyAddr(),
+                                                (__ubuf__ half*)halfBuf.GetPhyAddr(), elems);
+            } else {
+                VF_CALL<FlashAccumFlatVF<false>>((__ubuf__ float*)oAcc.GetPhyAddr(),
+                                                 (__ubuf__ half*)halfBuf.GetPhyAddr(), elems);
+            }
+            PipeBarrier<PIPE_V>();
+
+            if (ci + 1U == nChunks) {
+                VF_CALL<FlashNormFlatVF>((__ubuf__ half*)outUb[qh0 * D].GetPhyAddr(),
+                                         (__ubuf__ float*)oAcc.GetPhyAddr(), (__ubuf__ float*)lAcc8.GetPhyAddr(), gSub,
+                                         D);
                 PipeBarrier<PIPE_V>();
             }
         }
