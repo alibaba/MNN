@@ -2589,6 +2589,11 @@ static const Express::Module::Info* positionInputInfo(const std::shared_ptr<Expr
     return info && info->inputs.size() > 2 && !info->inputs[2].dim.empty() ? info : nullptr;
 }
 
+bool Omni::canUseTextPositions(int axes) const {
+    return mConfig->is_mrope() && axes == mConfig->mrope_axes() && !mTalker &&
+           !(mVisionProcessor && mVisionProcessor->relativeSpatialPositions());
+}
+
 std::vector<int> Omni::tokenizer_encode(const MultimodalPrompt& multimodal_input, bool add_special_tokens) {
     const auto* info = positionInputInfo(mModule);
     if (!info || !mTokenizer) {
@@ -2611,10 +2616,13 @@ std::vector<int> Omni::tokenizer_encode(const MultimodalPrompt& multimodal_input
         mExtraArgs[0] = Express::_Fill(_var<int>({3, 1, 1}, {3}), _Scalar<float>(0.0));
     }
 
-    // Text-only requests use the same compression and post-processing as Llm.
+    // Prompt caching can reuse a prefix even when reuse_kv is off.
+    const bool absoluteText = canUseTextPositions(info->inputs[2].dim[0]);
     if (mConfig->token_compress() != 0 && !std::regex_search(prompt, multimode_regex)) {
         ids = Llm::tokenizer_encode(prompt, add_special_tokens);
-        addPositionIds(static_cast<int>(ids.size()));
+        if (!absoluteText) {
+            addPositionIds(static_cast<int>(ids.size()));
+        }
         return ids;
     }
 
@@ -2627,7 +2635,10 @@ std::vector<int> Omni::tokenizer_encode(const MultimodalPrompt& multimodal_input
         ids.insert(ids.end(), mul_ids.begin(), mul_ids.end());
         searchStart = match.suffix().first;
     }
-    if (searchStart != prompt.cend()) {
+    const bool useTextPositions = absoluteText && searchStart == prompt.cbegin();
+    if (useTextPositions && !prompt.empty()) {
+        ids = mTokenizer->encode(prompt, false);
+    } else if (searchStart != prompt.cend()) {
         auto txt_ids = mTokenizer->encode(std::string(searchStart, prompt.cend()), false);
         addPositionIds(txt_ids.size());
         ids.insert(ids.end(), txt_ids.begin(), txt_ids.end());
@@ -2646,6 +2657,10 @@ std::vector<int> Omni::tokenizer_encode(const MultimodalPrompt& multimodal_input
     if (mVisionProcessor && !mVisionProcessor->promptPositions(ids)) {
         mContext->status = LlmStatus::INTERNAL_ERROR;
         return {};
+    }
+    if (useTextPositions) {
+        // A processor may have populated positions while validating its markers.
+        mPositionIds.clear();
     }
     return ids;
 }
@@ -2834,8 +2849,7 @@ VARP Omni::embedding(const std::vector<int>& input_ids) {
 
 bool Omni::preparePromptCache(const std::string& prompt) {
     // Identical placeholder IDs do not imply identical media embeddings.
-    if ((mConfig->prompt_cache_preserve_template() || hasPendingHistoryErase()) &&
-        std::regex_search(prompt, std::regex(kOmniMultimodalRegex))) {
+    if (std::regex_search(prompt, std::regex(kOmniMultimodalRegex))) {
         return false;
     }
     if (!mLfm3Speech) {
@@ -2877,10 +2891,14 @@ bool Omni::prepareHistoryReplay(const std::vector<int>& input_ids) {
     if (mTalker != nullptr || !mVisionEmbeddings.empty() || !mAudioEmbeddings.empty() || !mDeepStackEmbeddings.empty()) {
         return false;
     }
-    // MRoPE decode also depends on processor position state. Do not reuse it
-    // after replay until that state can be rebuilt together with the text.
+    // Text-only MRoPE uses the same absolute position on every axis.
+    // Processor-specific spatial positions still require the original layout.
     const auto* info = positionInputInfo(mModule);
-    if (!info || info->inputs[2].dim[0] != 1) {
+    if (!info) {
+        return false;
+    }
+    const int axes = info->inputs[2].dim[0];
+    if (axes != 1 && !canUseTextPositions(axes)) {
         return false;
     }
     if (mLfm3Speech && mConfig->config_.value("audio_output", false)) {
@@ -2916,7 +2934,8 @@ VARP Omni::gen_position_ids(int seq_len) {
     if (!info) {
         return nullptr;
     }
-    if (info->inputs[2].dim[0] == 1) {
+    const int inputAxes = info->inputs[2].dim[0];
+    if (inputAxes == 1 || (mPositionIds.mT.empty() && canUseTextPositions(inputAxes))) {
         return Llm::gen_position_ids(seq_len);
     }
     // mrope

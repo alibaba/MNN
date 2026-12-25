@@ -697,12 +697,14 @@ void CPUKVCache::ProcessValue(const Tensor* value, int seqLen, int kvHead) { // 
     const int pack = static_cast<CPUBackend*>(mBackend)->functions()->pack;
     const auto valueSrc = value->host<T>();
     int totalChannel = mKvNumHead * mHeadDim;
+    // seqLen counts new KV rows. A padded value tensor has a larger C4 plane.
+    const int valueStride = valueC4 ? value->elementSize() / totalChannel : seqLen;
     auto loadValue = [&](int token, int channel) {
         if (valueC4) {
-            if (seqLen == 1) {
+            if (valueStride == 1) {
                 return valueSrc[channel];
             }
-            return valueSrc[c4Offset(token, channel, seqLen, pack)];
+            return valueSrc[c4Offset(token, channel, valueStride, pack)];
         }
         return valueSrc[token * totalChannel + channel];
     };
@@ -828,7 +830,7 @@ void CPUKVCache::ProcessValue(const Tensor* value, int seqLen, int kvHead) { // 
                 const int inBlock = dstToken % (int)mFlashAttentionUpperKv;
                 const int run = ALIMIN(seqLen - srcToken, (int)mFlashAttentionUpperKv - inBlock);
                 for (int q = 0; q < channelQuads; ++q) {
-                    const T* src = valueSrc + ((channelBase / hP + q) * seqLen + srcToken) * hP;
+                    const T* src = valueSrc + ((channelBase / hP + q) * valueStride + srcToken) * hP;
                     T* dst = value_dst + block * weightStride0 + q * weightStride1 + inBlock * hP;
                     ::memcpy(dst, src, run * hP * sizeof(T));
                 }
