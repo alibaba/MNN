@@ -1481,6 +1481,9 @@ struct ForStmt : Node {
              loop_obj["first"] = (index == 0);
              loop_obj["last"] = (index == len - 1);
              loop_obj["length"] = len;
+             // Undefined at the ends, as in Jinja2.
+             loop_obj["previtem"] = index > 0 ? filtered_items[index - 1] : undefined_init();
+             loop_obj["nextitem"] = index + 1 < len ? filtered_items[index + 1] : undefined_init();
              loop_scope["loop"] = loop_obj;
 
              context.push_scope(std::move(loop_scope));

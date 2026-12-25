@@ -64,3 +64,30 @@ class JinjaTupleTest : public MNNTestCase {
 };
 
 MNNTestSuiteRegister(JinjaTupleTest, "llm/jinja_tuple");
+
+class JinjaLoopNeighborTest : public MNNTestCase {
+    bool run(int precision) override {
+        auto context = jinja::json::parse(
+            "{\"messages\":[{\"role\":\"user\"},{\"role\":\"tool\"},{\"role\":\"tool\"},{\"role\":\"user\"}]}");
+        // Qwen3-Coder opens one user turn per run of tool results and closes it after the last one.
+        const char* grouped = "{% for m in messages %}"
+                              "{% if loop.previtem and loop.previtem.role != 'tool' %}<{% endif %}"
+                              "{{ m.role }}"
+                              "{% if not loop.last and loop.nextitem.role != 'tool' %}>{% endif %};"
+                              "{% endfor %}";
+        MNNTEST_ASSERT(jinja::Template(grouped).render(context) == "user;<tool;tool>;user;");
+        const char* edges = "{% for m in messages %}"
+                            "{% if loop.previtem is defined %}p{% endif %}"
+                            "{% if loop.nextitem is defined %}n{% endif %};"
+                            "{% endfor %}";
+        MNNTEST_ASSERT(jinja::Template(edges).render(context) == "n;pn;pn;p;");
+        const char* filtered = "{% for m in messages if m.role == 'tool' %}"
+                               "{% if loop.previtem is defined %}{{ loop.previtem.role }}{% endif %}|"
+                               "{% if loop.nextitem is defined %}{{ loop.nextitem.role }}{% endif %};"
+                               "{% endfor %}";
+        MNNTEST_ASSERT(jinja::Template(filtered).render(context) == "|tool;tool|;");
+        return true;
+    }
+};
+
+MNNTestSuiteRegister(JinjaLoopNeighborTest, "llm/jinja_loop_neighbors");
