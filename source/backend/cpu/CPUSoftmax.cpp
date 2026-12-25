@@ -237,8 +237,14 @@ int CPUSoftmax::_softmaxCommon(const uint8_t *srcData, uint8_t *dstData) {
 }
 
 ErrorCode CPUSoftmax::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
+    if (inputs.empty() || outputs.empty()) {
+        return INVALID_VALUE;
+    }
     auto input           = inputs[0];
     const int dimensions = input->buffer().dimensions;
+    if (dimensions <= 0 || dimensions > MNN_MAX_TENSOR_DIM) {
+        return INVALID_VALUE;
+    }
     int axis = mAxis;
     if (axis < 0) {
         axis += dimensions;
@@ -344,11 +350,10 @@ CPUSoftmax::CPUSoftmax(Backend *b, int axis) : MNN::Execution(b), mAxis(axis), m
 }
 
 Execution* CPUSoftmax::create(const MNN::Op *op, Backend *backend) {
-    auto axisParam = op->main_as_Axis();
-    if (axisParam == nullptr) {
+    if (op == nullptr || op->main_as_Axis() == nullptr) {
         return nullptr;
     }
-    return new CPUSoftmax(backend, axisParam->axis());
+    return new CPUSoftmax(backend, op->main_as_Axis()->axis());
 }
 
 class CPUSoftmaxCreator : public CPUBackend::Creator {
