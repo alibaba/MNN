@@ -147,6 +147,56 @@ static bool uint8ToFloat32() {
     return true;
 }
 
+static bool floatToBool() {
+    auto input = _Input({1, 5}, NCHW, halide_type_of<float>());
+    input->setName("input_tensor");
+    const float inpudata[] = {0.0f, -0.0f, 0.5f, -2.0f, 3.0f};
+    auto inputPtr          = input->writeMap<float>();
+    memcpy(inputPtr, inpudata, 5 * sizeof(float));
+    input->unMap();
+    std::unique_ptr<MNN::OpT> op(new MNN::OpT);
+    op->main.type  = MNN::OpParameter_CastParam;
+    op->type       = MNN::OpType_Cast;
+    op->main.value = new MNN::CastParamT;
+    op->main.AsCastParam()->dstT = MNN::DataType_DT_BOOL;
+    auto output                  = Variable::create(Expr::create(std::move(op), {input}));
+    const int32_t expectedOutput[] = {0, 0, 1, 1, 1};
+    auto gotOutput                 = output->readMap<int32_t>();
+    if (!checkVector<int32_t>(gotOutput, expectedOutput, 5, 0)) {
+        FUNC_PRINT(1);
+        for (int i = 0; i < 5; ++i) {
+            MNN_PRINT("Correct: %d - Compute: %d\n", expectedOutput[i], gotOutput[i]);
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool int8ToBool() {
+    auto input = _Input({2, 3}, NCHW, halide_type_of<int8_t>());
+    input->setName("input_tensor");
+    const int8_t inpudata[] = {0, 1, -1, 3, -128, 0};
+    auto inputPtr           = input->writeMap<int8_t>();
+    memcpy(inputPtr, inpudata, 6 * sizeof(int8_t));
+    input->unMap();
+    std::unique_ptr<MNN::OpT> op(new MNN::OpT);
+    op->main.type  = MNN::OpParameter_CastParam;
+    op->type       = MNN::OpType_Cast;
+    op->main.value = new MNN::CastParamT;
+    op->main.AsCastParam()->dstT = MNN::DataType_DT_BOOL;
+    auto output                  = Variable::create(Expr::create(std::move(op), {input}));
+    const int32_t expectedOutput[] = {0, 1, 1, 1, 1, 0};
+    auto gotOutput                 = output->readMap<int32_t>();
+    if (!checkVector<int32_t>(gotOutput, expectedOutput, 6, 0)) {
+        FUNC_PRINT(1);
+        for (int i = 0; i < 6; ++i) {
+            MNN_PRINT("Correct: %d - Compute: %d\n", expectedOutput[i], gotOutput[i]);
+        }
+        return false;
+    }
+    return true;
+}
+
 class CastTest : public MNNTestCase {
 public:
     virtual ~CastTest() = default;
@@ -155,6 +205,8 @@ public:
         res = res && int32ToFloat32();
         res = res && int32ToInt8();
         res = res && uint8ToFloat32();
+        res = res && floatToBool();
+        res = res && int8ToBool();
         return res;
     }
 };

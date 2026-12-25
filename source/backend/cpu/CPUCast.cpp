@@ -85,23 +85,23 @@ public:
         return NO_ERROR;
     }
 };
-class Bit32ToBool : public Execution {
+template <typename srcT>
+class CastToBool : public Execution {
 public:
-    Bit32ToBool(Backend *b) : Execution(b) {
+    CastToBool(Backend *b) : Execution(b) {
         // nothing to do
     }
-    virtual ~Bit32ToBool() = default;
+    virtual ~CastToBool() = default;
 
     virtual ErrorCode onExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override {
         auto input                = inputs[0];
         auto output               = outputs[0];
-        auto srcData              = input->host<int>();
+        auto srcData              = input->host<srcT>();
         auto dstData              = output->host<int>();
         const auto inputDataSize  = input->elementSize();
         MNN_ASSERT(inputDataSize == output->elementSize());
         for (int i = 0; i < inputDataSize; i++) {
-            int value  = srcData[i] == 0 ? 0 : 1;
-            dstData[i] = value;
+            dstData[i] = srcData[i] != (srcT)0 ? 1 : 0;
         }
         return NO_ERROR;
     }
@@ -170,8 +170,19 @@ Execution *CPUCastCreator::onCreate(const std::vector<Tensor *> &inputs, const s
 
     const auto &inputDataType = inputs[0]->getType();
 
-    if (inputDataType.bytes() == 4 && cast->dstT() == MNN::DataType_DT_BOOL) {
-        return new Bit32ToBool(backend);
+    if (cast->dstT() == MNN::DataType_DT_BOOL) {
+        if (halide_type_of<float>() == inputDataType) {
+            return new CastToBool<float>(backend);
+        }
+        if (halide_type_of<int32_t>() == inputDataType) {
+            return new CastToBool<int32_t>(backend);
+        }
+        if (halide_type_of<int8_t>() == inputDataType) {
+            return new CastToBool<int8_t>(backend);
+        }
+        if (halide_type_of<uint8_t>() == inputDataType) {
+            return new CastToBool<uint8_t>(backend);
+        }
     }
     if (inputs[0]->buffer().type == outputs[0]->buffer().type) {
         return new CopyExecution(backend);
