@@ -59,6 +59,11 @@ extern void registerNeuroPilot();
 #ifdef MNN_HEXAGON_ENABLED
 extern void registerHexagon();
 #endif
+#ifdef MNN_CANN_ENABLED
+namespace CANN {
+extern void registerCANNBackend();
+}
+#endif
 static std::once_flag s_flag;
 void registerBackend() {
     std::call_once(s_flag, [&]() {
@@ -84,6 +89,9 @@ void registerBackend() {
 #endif
 #ifdef MNN_HEXAGON_ENABLED
         registerHexagon();
+#endif
+#ifdef MNN_CANN_ENABLED
+        CANN::registerCANNBackend();
 #endif
 #if MNN_OPENCL_ENABLED
         OpenCL::registerOpenCLRuntimeCreator();

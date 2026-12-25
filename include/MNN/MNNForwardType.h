@@ -51,11 +51,14 @@ typedef enum {
     */
     MNN_FORWARD_CPU_EXTENSION = 13,
     // use for shared memory on android device
-    
+
     MNN_MEMORY_AHARDWAREBUFFER = 14,
 
     /* Qualcomm QNN runtime backend. */
     MNN_FORWARD_QNN = 16,
+
+    /* Huawei CANN / Kirin NPU backend. */
+    MNN_FORWARD_CANN = 17,
 
     /* For Offline Convert*/
     MNN_CONVERT_QNN = 32,
