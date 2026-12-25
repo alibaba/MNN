@@ -13,7 +13,6 @@
 #include <unordered_map>
 #include "TensorUtils.hpp"
 #include "FileLoader.hpp"
-#include "KVMeta.hpp"
 
 namespace MNN {
 struct Op;

@@ -8,7 +8,6 @@
 #include <MNN/AutoTime.hpp>
 #include "llm/llm.hpp"
 #include "../llmconfig.hpp"
-#include "../kvmeta.hpp"
 #if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
 #include <algorithm>
 #include "lookahead.hpp"
@@ -150,31 +149,71 @@ VARP Generation::draftEmbedding(const std::vector<int>& ids) {
     return mLlm->tokenEmbedding(ids);
 }
 
-VARPS Generation::forwardDraft(const std::vector<int>& ids) {
+VARPS Generation::forwardDraft(const std::shared_ptr<Module>& module, const VARPS& inputs) {
+    auto* context = moduleContext(module);
+    auto* sequence = context ? context->get<SequenceStatePolicy>() : nullptr;
+    if (!sequence || sequence->busy()) {
+        return {};
+    }
+    // MTP and Eagle both put token embeddings first, with sequence length on axis zero.
+    const auto* info = !inputs.empty() && inputs.front().get() ? inputs.front()->getInfo() : nullptr;
+    if (!info || info->dim.empty()) {
+        return {};
+    }
+    sequence->setAppend(info->dim[0]);
+    StepScope scope;
+    if (sequence->prepare(scope) != SequenceStateError::None || !scope.beginExecution()) {
+        return {};
+    }
+    auto outputs = module->onForward(inputs);
+    for (const auto& output : outputs) {
+        if (!output.get() || !output->getInfo()) {
+            return {};
+        }
+    }
+    if (outputs.empty() || !scope.commit()) {
+        return {};
+    }
+    return outputs;
+}
+
+// Verification runs on the target model and may later discard a rejected suffix.
+VARPS Generation::verifyDraft(const std::vector<int>& ids, int blockLength) {
+    if (!mLlm->mModule) {
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return {};
+    }
+    auto& verifyLength = mLlm->mModuleContext->get<RecurrentStatePolicy>()->verifyLength;
+    struct RestoreLength {
+        int& length;
+        int saved;
+        ~RestoreLength() { length = saved; }
+    } restore{verifyLength, verifyLength};
+    verifyLength = blockLength;
     if (!mLlm->mNgramEmbedding) {
         return mLlm->forwardVec(ids);
     }
     ExecutorScope scope(mLlm->mExecutor);
     auto state = mLlm->mPleConvState;
-    if (!state.get() || state->getInfo()->dim[1] <= 0 || state->getInfo()->dim[2] <= 0) {
+    const auto* info = state.get() ? state->getInfo() : nullptr;
+    if (!info || info->dim.size() < 3 || info->dim[1] <= 0 || info->dim[2] <= 0) {
         MNN_ERROR("Missing PLE convolution window for draft verification\n");
         mContext->status = LlmStatus::INTERNAL_ERROR;
         return {};
     }
-    const int window = state->getInfo()->dim[1];
-    const int channels = state->getInfo()->dim[2];
+    const int window = info->dim[1];
+    const int channels = info->dim[2];
     const int length = static_cast<int>(ids.size());
     const int limit = mLlm->mBlockSize > 0 ? std::min(window, mLlm->mBlockSize) : window;
     mPleTokens = mLlm->mPleHistory;
     mPleTokens.insert(mPleTokens.end(), ids.begin(), ids.end());
     mPleFrames.resize(size_t(window + length) * channels);
-    ::memcpy(mPleFrames.data(), state->readMap<float>(), state->getInfo()->size * sizeof(float));
+    ::memcpy(mPleFrames.data(), state->readMap<float>(), info->size * sizeof(float));
 
     // Each forward exposes only the last window of raw convolution inputs. Keep every
     // new frame so that even a rejection in the first chunk can select its exact window.
     VARPS outputs;
     std::vector<VARPS> chunks;
-    const int specBlock = mLlm->mMeta->spec_block;
     int offset = 0;
     while (offset < length) {
         int count = std::min(limit, length - offset);
@@ -182,13 +221,13 @@ VARPS Generation::forwardDraft(const std::vector<int>& ids) {
             outputs = mLlm->forwardVec(ids);
         } else {
             std::vector<int> part(ids.begin() + offset, ids.begin() + offset + count);
-            if (specBlock > 0) {
-                mLlm->mMeta->spec_block = count;
+            if (blockLength > 0) {
+                verifyLength = count;
             }
             mLlm->updateContext(offset, 0);
             outputs = mLlm->forwardVec(part);
             mLlm->updateContext(-offset, 0);
-            mLlm->mMeta->spec_block = specBlock;
+            verifyLength = blockLength;
         }
         if (outputs.empty()) {
             commitDraft(offset, 0);
@@ -210,10 +249,14 @@ VARPS Generation::forwardDraft(const std::vector<int>& ids) {
     return outputs;
 }
 
-void Generation::commitDraft(int verified, int accepted) {
+void Generation::commitDraft(int verified, int accepted, SequenceStatePolicy::EraseReason reason) {
     MNN_ASSERT(accepted >= 0 && accepted <= verified);
     if (verified > 0) {
-        mLlm->mMeta->remove = verified - accepted;
+        if (!mLlm->mModule) {
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            return;
+        }
+        mLlm->mModuleContext->get<SequenceStatePolicy>()->setEraseTail(verified - accepted, reason);
     }
     if (!mLlm->mNgramEmbedding) {
         return;

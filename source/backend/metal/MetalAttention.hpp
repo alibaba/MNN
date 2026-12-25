@@ -10,10 +10,12 @@
 #define MetalAttention_hpp
 
 #import "core/Macro.h"
+#include "core/StatePolicies.hpp"
+#include "core/AttentionState.hpp"
 #import "MetalBackend.hpp"
 #include "MNN_generated.h"
 #include "core/OpCommonUtils.hpp"
-#include "MetalKVCacheManager.hpp"
+#include "MetalKVCache.hpp"
 
 #if MNN_METAL_ENABLED
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
@@ -63,6 +65,7 @@ public:
     AttentionBufExecution(Backend* backend, bool kvCache, bool outputC4,
                           std::shared_ptr<KVQuantParameter> kvQuantParam);
     ~AttentionBufExecution() override;
+    bool onBindState(StateEntry& entry) override;
     void invalidateReplay() override;
     virtual ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     virtual ErrorCode onBeforeExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
@@ -76,18 +79,14 @@ public:
         }
         auto param = op->main_as_AttentionParam();
         const bool kvShared = nullptr != param && param->kv_shared_layer_index() >= 0;
-        const bool canShare = mKVCache && bn->getMetaPtr() == mMeta && mMeta != nullptr;
+        auto* sequence = SequenceStatePolicy::fromBackend(backend());
+        const bool canShare = mKVCache && SequenceStatePolicy::fromBackend(bn) == sequence && sequence != nullptr;
         if (kvShared && !canShare) {
             // A private cache would hold the placeholder K/V instead of the owner's.
             return false;
         }
         auto exe = new AttentionBufExecution(bn, mKVCache, mOutputC4, mKVQuantParameter);
-        if (canShare) {
-            exe->mKVCacheManager->removeReplayUser(exe);
-            exe->mKVCacheManager = mKVCacheManager;
-            exe->mKVCacheManager->addReplayUser(exe);
-            exe->mIsKVShared = kvShared;
-        }
+        exe->mIsKVShared = kvShared;
         *dst = exe;
         MNN_METAL_PROFILE_REGISTER_CLONE(bn, op, *dst);
         return true;
@@ -207,6 +206,7 @@ private:
     // forReplay=false drops fields that only affect recorded event layout or dispatch.
     uint64_t _pathSignature(bool forReplay) const;
     uint64_t mLastEncodeSig = 0;
+    uint64_t mBoundStorageGeneration = 0;
     id<MTLBuffer> mLastKScaleBuffer = nil;
     id<MTLBuffer> mLastVScaleBuffer = nil;
     // K/V cache tensor identities at last encode; onReplayUpdate detects a
@@ -219,7 +219,7 @@ private:
     AttnPlan mPlan;
     uint8_t mVeto = AttnVetoNone;
     bool mKVCache = true;
-    std::shared_ptr<MetalKVCacheManager> mKVCacheManager = nullptr;
+    std::shared_ptr<MetalKVCache> mKVStorage;
     // Reuses another layer's kvcache: reads the shared buffers, never writes or resizes them.
     bool mIsKVShared = false;
     float mScale;
@@ -227,7 +227,6 @@ private:
     std::shared_ptr<Tensor> mTempQK, mTempSoftMax;
     int mNumHead = 0, mHeadDim = 0, mValueH = 0, mKvNumHead = 0;
     int mSeqLen;
-    int mKvAlignNum = 32;
 
     id<MTLComputePipelineState> mKernel_copy = nil;
     id<MTLComputePipelineState> mKernel_softmax = nil;
@@ -244,7 +243,6 @@ private:
     // Unnormalized two-pass partials: [blocks x B x H x (hd+2)] fp32.
     std::shared_ptr<Tensor> mSdpaPartials;
 
-    KVMeta* mMeta;
     // Dense mask (dims >= 2), bound at buffer 7 for QK/softmax kernels and buffer 8 for
     // the fused prefill kernels; lower ranks are one-element sentinels (core/AttentionCommon.hpp).
     bool mHasTensorMask = false;
@@ -255,7 +253,6 @@ private:
     bool mKvInDisk;
     // Prefix-cache disk use is resolved per forward, not from this flag.
     bool mKvDirOnDisk = false;
-    bool _predictKvInDisk() const;
     ErrorCode _resolveKvFormat();
 
     std::shared_ptr<KVQuantParameter> mKVQuantParameter = nullptr;

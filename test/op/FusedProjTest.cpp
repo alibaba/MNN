@@ -13,6 +13,7 @@
 #include <MNN/expr/ExprCreator.hpp>
 #include <MNN/expr/Module.hpp>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -474,8 +475,8 @@ public:
 MNNTestSuiteRegister(FusedDenseGateUpRawCloneTest, "op/fused_dense_gateup_raw_clone");
 
 // Folded LN with external gamma/beta under a reused mmap weight cache: the
-// second load creates from the original op (gamma empty) and rearrange clones
-// the composite onto the repacked op, so the clone must not rebuild its LN.
+// cache hit creates from the original op (gamma empty) and rearrange clones
+// the composite onto the repacked op. A lazy LN must initialize its own buffers.
 class FusedProjMmapLNTest : public MNNTestCase {
 protected:
     bool runFusedProjMmapLN(int precision, MNNForwardType forwardType, const char* tag) {
@@ -487,15 +488,23 @@ protected:
         for (int c = 0; c < ic; ++c) {
             gamma[c] = 0.85f + 0.04f * c;
         }
-        const std::string dir = openCL ? "fused_proj_opencl_mmap_cache" : "fused_proj_cpu_mmap_cache";
+        const bool metal = forwardType == MNN_FORWARD_METAL;
+        std::string dir = metal ? "fused_proj_metal_mmap_cache" :
+                          openCL ? "fused_proj_opencl_mmap_cache" : "fused_proj_cpu_mmap_cache";
+#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+        // An iOS app's working directory may be read-only.
+        if (metal && std::getenv("HOME")) {
+            dir = MNNFilePathConcat(std::getenv("HOME"), "Documents/" + dir);
+        }
+#endif
         const std::string weightFile = MNNFilePathConcat(dir, "ln.weight");
         if (!MNNDirExist(dir.c_str()) && !MNNCreateDir(dir.c_str())) {
             return false;
         }
         auto pStatus = MNNTestSuite::get()->pStaus;
-        std::string prefix = openCL ? "1_0_0_0_" : "0_0_0_0_";
-        const std::string postfix = openCL ? "opencl.weight" : "static";
-        if (!openCL) {
+        std::string prefix = (metal || openCL) ? "1_0_0_0_" : "0_0_0_0_";
+        const std::string postfix = metal ? "metal.weight" : openCL ? "opencl.weight" : "static";
+        if (!openCL && !metal) {
             prefix[2] += precision;
             prefix[4] += pStatus.memory;
             prefix[6] += pStatus.power;
@@ -575,9 +584,13 @@ protected:
             }
         }
 
-        // Phase 0 writes the weight cache, phase 1 reuses it.
+        // Create the cache, rebuild with only the sync marker missing, then reuse it.
         bool ok = true;
-        for (int phase = 0; phase < 2 && ok; ++phase) {
+        for (int phase = 0; phase < 3 && ok; ++phase) {
+            if (phase == 1 && MNNRemoveFile(syncFile.c_str()) != NO_ERROR) {
+                ok = false;
+                break;
+            }
             BackendConfig backendConfig;
             backendConfig.precision = static_cast<BackendConfig::PrecisionMode>(precision);
             backendConfig.memory = static_cast<BackendConfig::MemoryMode>(pStatus.memory);
@@ -607,6 +620,13 @@ protected:
                 ok = false;
                 break;
             }
+            auto runtimes = Executor::getRuntime();
+            auto it = runtimes.first.find(forwardType);
+            if (it == runtimes.first.end() || it->second->hint().useCachedMmap != (phase == 2 ? 2 : 1)) {
+                MNN_ERROR("FusedProj %s: unexpected mmap state after load in phase %d\n", tag, phase);
+                ok = false;
+                break;
+            }
             auto residual = _Input({seq, ic, 1, 1}, NC4HW4);
             auto hidden = _Input({seq, ic, 1, 1}, NC4HW4);
             auto resC4 = packC4(resData, seq, ic);
@@ -627,7 +647,16 @@ protected:
                 ok = ok && checkOut(outputs[m], expected, seq, ocs[m], tag);
             }
             ok = ok && checkOut(outputs[2], d, seq, ic, tag);
-            if (phase == 0 && !MNNFileExist(syncFile.c_str())) {
+            // After resize the mmap pool is sealed. Later executions must load
+            // their own parameters while persistent caching remains enabled.
+            if (it->second->hint().useCachedMmap != 1) {
+                MNN_ERROR("FusedProj %s: unexpected mmap state after resize in phase %d\n", tag, phase);
+                ok = false;
+            }
+            if (!ok) {
+                MNN_ERROR("FusedProj %s: phase %d failed\n", tag, phase);
+            }
+            if (!MNNFileExist(syncFile.c_str())) {
                 MNN_ERROR("FusedProj %s: weight cache was not written\n", tag);
                 ok = false;
             }
@@ -653,6 +682,17 @@ public:
     }
 };
 MNNTestSuiteRegister(FusedProjOpenCLMmapLNTest, "op/fused_proj_opencl_mmap_ln");
+
+class FusedProjMetalMmapLNTest : public FusedProjMmapLNTest {
+public:
+    bool run(int precision) override {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL) {
+            return true;
+        }
+        return runFusedProjMmapLN(precision, MNN_FORWARD_METAL, "metal_mmap_ln");
+    }
+};
+MNNTestSuiteRegister(FusedProjMetalMmapLNTest, "op/fused_proj_metal_mmap_ln");
 
 class FusedGateUpTest : public MNNTestCase {
 public:
@@ -936,18 +976,19 @@ static std::unique_ptr<Convolution2DT> makeQuantConv(int ic, int oc, int nbits, 
     const float threshold = (float)(1 << (nbits - 1)) - 1.0f;
     const float clampMin  = -threshold - 1.0f;
     const int blocknum    = ic / blocksize;
-    std::vector<float> weight(oc * ic), alpha(2 * oc * blocknum);
+    std::vector<float> alpha(2 * oc * blocknum);
+    std::vector<int8_t> quantized(oc * ic);
     bias.resize(oc);
     recon.resize(oc * ic);
     for (int o = 0; o < oc; ++o) {
         bias[o] = (float)(((o * 5 + seed * 3) % 11) - 5) * 0.013f;
         for (int i = 0; i < ic; ++i) {
-            weight[o * ic + i] = (float)(((o * ic + i) * 7 + seed * 13) % 17 - 8) * 0.021f;
+            recon[o * ic + i] = (float)(((o * ic + i) * 7 + seed * 13) % 17 - 8) * 0.021f;
         }
     }
     for (int o = 0; o < oc; ++o) {
         for (int b = 0; b < blocknum; ++b) {
-            const float* w = weight.data() + o * ic + b * blocksize;
+            auto w = recon.data() + o * ic + b * blocksize;
             float mn = w[0], mx = w[0];
             for (int u = 1; u < blocksize; ++u) {
                 mn = std::min(mn, w[u]);
@@ -959,7 +1000,8 @@ static std::unique_ptr<Convolution2DT> makeQuantConv(int ic, int oc, int nbits, 
             for (int u = 0; u < blocksize; ++u) {
                 int q = (int)std::round((w[u] - mn) / scale) + (int)clampMin;
                 q = std::max((int)clampMin, std::min((int)threshold, q));
-                recon[o * ic + b * blocksize + u] = (q - (int)clampMin) * scale + mn;
+                quantized[o * ic + b * blocksize + u] = static_cast<int8_t>(q);
+                w[u] = (q - (int)clampMin) * scale + mn;
             }
         }
     }
@@ -969,8 +1011,10 @@ static std::unique_ptr<Convolution2DT> makeQuantConv(int ic, int oc, int nbits, 
     conv->common->kernelY     = 1;
     conv->common->inputCount  = ic;
     conv->common->outputCount = oc;
-    conv->quanParameter = IDSTEncoder::encode(weight.data(), alpha, blocksize, oc * blocknum,
-                                              /*async=*/true, nullptr, (int)clampMin, {nbits, false});
+    // Encode the exact codes used by the reference. Fast math can round ties
+    // differently when a second quantization pass uses a reciprocal multiply.
+    conv->quanParameter = IDSTEncoder::encode(nullptr, alpha, blocksize, oc * blocknum,
+                                              /*async=*/true, quantized.data(), (int)clampMin, {nbits, false});
     conv->bias = bias;
     return conv;
 }

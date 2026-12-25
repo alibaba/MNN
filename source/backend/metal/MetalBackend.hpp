@@ -306,6 +306,7 @@ public:
     const MetalRuntime* runtime() const {
         return mRuntime;
     }
+    bool isCachedStaticBuffer(const Tensor* tensor) const;
     
     virtual Backend::MemObj* onAcquire(const Tensor *Tensor, StorageType storageType) override;
     bool onCanShareBuffer(const Tensor* source, const Tensor* view) const override;

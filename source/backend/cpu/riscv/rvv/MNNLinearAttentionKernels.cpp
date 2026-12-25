@@ -1,5 +1,7 @@
 // Copyright © 2026, Alibaba Group Holding Limited
+#include "core/StatePolicies.hpp"
 #include <riscv_vector.h>
+#include "core/AttentionState.hpp"
 #include <stddef.h>
 #include "MNNRvvPrefill.hpp"
 
@@ -7,6 +9,7 @@
 #include "RVVBackend.hpp"
 #include "backend/cpu/CPUBackend.hpp"
 #include "backend/cpu/CPULinearAttention.hpp"
+#include "core/AttentionCommon.hpp"
 #include "core/Concurrency.h"
 #include "core/MNNFileUtils.h"
 #include "core/TensorUtils.hpp"
@@ -260,8 +263,10 @@ bool supportsLinearInputs(const std::vector<Tensor*>& inputs, int64_t channels) 
 
 class RvvLinearAttention final : public Execution {
 public:
-    RvvLinearAttention(CPUBackend* cpu, std::shared_ptr<const LinearAttentionParamT> p, std::shared_ptr<StateCache> state)
-        : Execution(cpu), mParam(std::move(p)), mState(std::move(state)) {}
+    RvvLinearAttention(CPUBackend* cpu, std::shared_ptr<const LinearAttentionParamT> p)
+        : Execution(cpu), mParam(std::move(p)) {}
+
+    bool onBindState(StateEntry& entry) override { return bindLinearState(entry, mState); }
 
     bool onClone(Backend* bn, const Op*, Execution** dst) override {
         if (!dst) {
@@ -274,7 +279,7 @@ public:
         if (!cpu->functions()->supportRVV || cpu->functions()->bytes != 4 || cpu->functions()->pack != 4) {
             return false;
         }
-        *dst = new RvvLinearAttention(cpu, mParam, mState);
+        *dst = new RvvLinearAttention(cpu, mParam);
         return true;
     }
 
@@ -388,6 +393,9 @@ ErrorCode RvvLinearAttention::prefix(const std::string& path, bool load) {
 }
 
 ErrorCode RvvLinearAttention::onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+    if (!mState) {
+        return NOT_SUPPORT;
+    }
     const int heads = mParam->num_v_heads, dk = mParam->head_k_dim, dv = mParam->head_v_dim;
     if (!supportsLinearInputs(inputs, 2LL * mParam->num_k_heads * dk + int64_t(heads) * dv)) {
         return INPUT_DATA_ERROR;
@@ -618,29 +626,31 @@ void RvvLinearAttention::gates(const Tensor* gate, const Tensor* beta, float* de
 }
 
 ErrorCode RvvLinearAttention::onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
-    auto meta = static_cast<KVMeta*>(backend()->getMetaPtr());
-    const bool hasFile = meta && !meta->file_name.empty();
-    const bool load = hasFile && meta->file_flag == KVMeta::PendingRead;
-    const bool save = hasFile && meta->file_flag == KVMeta::PendingWrite;
-    const bool reset = meta ? meta->previous == meta->remove : mLength > 1;
-    if (!load && meta && meta->remove > 0 && (!reset || meta->n_reserve > 0)) {
-        return NOT_SUPPORT;
+    auto meta = SequenceStatePolicy::fromBackend(backend());
+    const bool hasFile = meta && !meta->prefixFileName.empty();
+    const bool load = hasFile && meta->prefixAction == SequenceStatePolicy::PrefixAction::Load;
+    const bool save = hasFile && meta->prefixAction == SequenceStatePolicy::PrefixAction::Save;
+    RecurrentStatePolicy::Step history;
+    const auto historyCode = RecurrentStatePolicy::resolveStep(backend(), load, history);
+    if (historyCode != NO_ERROR) {
+        return historyCode;
     }
+    const bool reset = meta ? history.reset : mLength > 1;
     std::string path;
     int layer = mState->mPrefixLayerIndex;
     if (load || save) {
         if (reset) {
-            if (meta->layer_nums <= 0) {
+            if (meta->layerCount <= 0) {
                 return INPUT_DATA_ERROR;
             }
-            layer = meta->layer_index;
+            layer = meta->layerIndex;
         }
         if (layer >= 0) {
             const auto& dir = backend()->getRuntime()->hint().prefixcacheDirPath;
             if (save && !MNNCreateDir(dir.c_str())) {
                 return FILE_CREATE_FAILED;
             }
-            path = MNNFilePathConcat(dir, meta->file_name) + "_" + std::to_string(layer);
+            path = MNNFilePathConcat(dir, meta->prefixFileName) + "_" + std::to_string(layer);
         }
     }
     if (load && !path.empty()) {
@@ -855,7 +865,7 @@ ErrorCode RvvLinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
                 }
                 if ((load || save) && reset) {
                     mState->mPrefixLayerIndex = layer;
-                    meta->layer_index = (layer + 1) % meta->layer_nums;
+                    meta->layerIndex = (layer + 1) % meta->layerCount;
                 }
                 return NO_ERROR;
             }
@@ -880,7 +890,7 @@ ErrorCode RvvLinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
     }
     if ((load || save) && reset) {
         mState->mPrefixLayerIndex = layer;
-        meta->layer_index = (layer + 1) % meta->layer_nums;
+        meta->layerIndex = (layer + 1) % meta->layerCount;
     }
     return NO_ERROR;
 }
@@ -1402,8 +1412,7 @@ Execution* MNNRvvCreateLinearAttention(CPUBackend* backend, const Op* op, const 
                           p->gate_bias()->size() != p->num_v_heads())) {
         return nullptr;
     }
-    return new RvvLinearAttention(backend, std::shared_ptr<const LinearAttentionParamT>(p->UnPack()),
-                                  std::make_shared<StateCache>());
+    return new RvvLinearAttention(backend, std::shared_ptr<const LinearAttentionParamT>(p->UnPack()));
 }
 } // namespace MNN
 #endif

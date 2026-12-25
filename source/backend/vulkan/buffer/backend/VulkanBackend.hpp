@@ -75,16 +75,6 @@ public:
     const VulkanCommandPool& getPool() const {
         return (* mRuntime->mCmdPool);
     }
-    // Persistent state buffers hold references to the pool and its device.
-    std::shared_ptr<void> stateOwner() const {
-        struct Owner {
-            std::shared_ptr<VulkanInstance> instance;
-            std::shared_ptr<VulkanDevice> device;
-            std::shared_ptr<VulkanMemoryPool> pool;
-        };
-        return std::shared_ptr<Owner>(new Owner{mRuntime->mInstance, mRuntime->mDevice, mRuntime->mMemoryPool});
-    }
-
     const VulkanMemoryPool& getMemoryPool() const {
         return (* mRuntime->mMemoryPool);
     }

@@ -277,6 +277,8 @@ class SamplerTestLlm : public Llm {
 public:
     SamplerTestLlm(std::shared_ptr<LlmConfig> config) : Llm(config) {
         mSampler.reset(Sampler::createSampler(mContext, mConfig));
+        // generate_init skips unloaded models; there are no weights here, so mark it as loaded.
+        mContext->status = LlmStatus::NORMAL_FINISHED;
     }
     Sampler& sampler() { return *mSampler; }
 };

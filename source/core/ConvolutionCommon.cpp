@@ -228,7 +228,9 @@ static void ReadQuanInfo(BaseLoader* s, size_t* len, ConvolutionCommon::Int8Comm
     result->canUseInt4 = idxBitsCnt == 4;
 }
 
-static int8_t *ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int8Common* result, const IDSTQuan* quan, bool forceQuant, bool forceFloat, void* outputPtr) {
+static int8_t *ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int8Common* result, const IDSTQuan* quan,
+                              bool forceQuant, bool forceFloat, void*& outputPtr,
+                              const ConvolutionCommon::WeightAllocator& allocWeight) {
     int8_t *blob      = nullptr;
     uint8_t *idxBuf   = nullptr;
     size_t dataCnt  = 1;
@@ -258,12 +260,14 @@ static int8_t *ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int
         idxBitsCnt = idxBitsCnt < 1 ? 1 : idxBitsCnt;
         bool linear = isLinearSample(result->weightMap, idxBitsCnt);
         // index
-        bool canSetOutputPtr =  outputPtr != nullptr;
-        if(!forceQuant && (forceFloat || !quan->has_scaleInt())) {
-            canSetOutputPtr = false;
-        }
-        bool directSet = canSetOutputPtr && linear && (idxBitsCnt == 4 || idxBitsCnt == 8) && (forceQuant || idxBitsCnt == 8);
+        const bool allowOutputPtr = forceQuant || (!forceFloat && quan->has_scaleInt());
+        bool canDirect = linear && (idxBitsCnt == 4 || idxBitsCnt == 8) && (forceQuant || idxBitsCnt == 8);
         size_t idxBufSize   = ceil(idxBitsCnt * dataCnt * 0.125);
+        if (allowOutputPtr && canDirect && outputPtr == nullptr && allocWeight) {
+            outputPtr = allocWeight(idxBufSize, (int)idxBitsCnt);
+        }
+        bool canSetOutputPtr = allowOutputPtr && (outputPtr != nullptr);
+        bool directSet = canSetOutputPtr && canDirect;
         if(directSet) {
             idxBuf = (uint8_t *)outputPtr;
         } else {
@@ -580,6 +584,12 @@ static bool externalElementCount(int64_t bytes, size_t elementBytes, int& count)
 
 std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op* op, Backend* backend, bool forceFloat,
                                                                     bool forceInt8, void* weightPtr, bool allowFp16Alpha) {
+    return load(op, backend, forceFloat, forceInt8, weightPtr, allowFp16Alpha, WeightAllocator());
+}
+
+std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op* op, Backend* backend, bool forceFloat,
+                                                                    bool forceInt8, void* weightPtr, bool allowFp16Alpha,
+                                                                    const WeightAllocator& allocWeight) {
     auto conv = op->main_as_Convolution2D();
     auto quan = conv->quanParameter();
     std::shared_ptr<ConvolutionCommon::Int8Common> result(new Int8Common);
@@ -646,7 +656,7 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
             }
             if (0 != buffer_size) {
                 if (1 == quan->type() && !forceFloat) {
-                    buffer = IDSTDecoder::ReadQuanData_c(external_file.get(), &weightLength, result.get(), quan, forceInt8, forceFloat, weightPtr);
+                    buffer = IDSTDecoder::ReadQuanData_c(external_file.get(), &weightLength, result.get(), quan, forceInt8, forceFloat, weightPtr, allocWeight);
                     if(weightLength == 0){
                         MNN_PRINT("ReadQuanData_c return weightLength is 0, maybe the weight data is invalid\n");
                         return nullptr;
@@ -749,7 +759,7 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
 
     std::unique_ptr<MemoryLoader> originBuffer(new MemoryLoader((unsigned char*)buffer_ptr));
     if (1 == quan->type() && weightLength == 0) {
-        buffer = IDSTDecoder::ReadQuanData_c(originBuffer.get(), &weightLength, result.get(), quan, forceInt8, forceFloat, weightPtr);
+        buffer = IDSTDecoder::ReadQuanData_c(originBuffer.get(), &weightLength, result.get(), quan, forceInt8, forceFloat, weightPtr, allocWeight);
     }
     if (2 == quan->type()) {
         buffer = IDSTDecoder::ReadSparseQuanData_c(originBuffer.get(), &weightLength, alpha_ptr, alpha_size, result.get(), quan, forceInt8, forceFloat, weightPtr);

@@ -23,7 +23,7 @@ protected:
         float tail = 0.05;
         int ic = channel[0], oc = channel[1];
         int iw = inputShape[0], ih = inputShape[1];
-        std::vector<float> bias(oc), biastest(oc), biasdup(oc);
+        std::vector<float> bias(oc);
         int area = kernel[0] * kernel[1];
         int blocknum = 1;
         if (0 == blocksize || ic % blocksize != 0) {
@@ -47,37 +47,42 @@ protected:
         }
         x = _Convert(x, NC4HW4);
         for (int i = 0; i < oc; ++i) {
-            bias[i] = i % 10 + 0.005;
+            bias[i] = i % res + 0.005;
             for (int j = 0; j < ic; ++j) {
                 for (int k = 0; k < area; k++) {
                     weightFp32[(i * ic + j) * area + k] = ((i * ic + j) * area + k) % res * fac + tail;
                 }
             }
         }
-        ::memcpy(biastest.data(), bias.data(), oc * sizeof(float));
-        ::memcpy(biasdup.data(), bias.data(), oc * sizeof(float));
-        int kernel_size = ic * area;
-        auto newWeightFp32 = weightFp32;
+        // Both weights and bias repeat every res output channels. Keep the full
+        // quantized projection but only materialize one period of the FP32 reference.
+        const int refChannels = std::min(oc, res);
+        std::vector<float> reference(refChannels * ic * area);
         for (int k = 0; k < oc; ++k) {
-            int beginIndex = k * kernel_size;
             for (int j = 0; j < blocknum; ++j) {
                 auto index = k * blocknum + j;
                 auto minmax = findMinMax(weightFp32.data() + k * ic * area + j * blocksize * area, blocksize * area);
                 auto scale_ = (minmax.second - minmax.first) / (threshold - clampMin);
                 wScale[2 * index] = minmax.first;
                 wScale[2 * index + 1] = scale_;
+                if (k >= refChannels) {
+                    continue;
+                }
                 for (int u = 0; u < blocksize; ++u) {
                     for (int i = 0; i < area; ++i) {
                         int idx = k * ic * area + j * blocksize * area + u * area + i;
-                        int q_weight = (weightFp32[idx] - minmax.first) * (threshold - clampMin) / (minmax.second - minmax.first) + clampMin;
-                        newWeightFp32[idx] = (q_weight - xMin) * scale_ + minmax.first;
+                        const float code = scale_ == 0.0f ? 0.0f : std::round((weightFp32[idx] - minmax.first) / scale_);
+                        reference[idx] = code * scale_ + minmax.first;
                     }
                 }
             }
         }
-        auto y     = _HybridConv(weightFp32, std::move(bias), std::move(wScale), x, channel, kernel, PaddingMode::CAFFE, strides, dilate, 1, pad, false, false, nbit, true);
-        auto yfp32 = _Conv(std::move(newWeightFp32), std::move(biasdup), x, {ic, oc}, kernel, PaddingMode::CAFFE, strides, dilate, 1, pad);
+        auto y = _HybridConv(weightFp32, bias, wScale, x, channel, kernel, PaddingMode::CAFFE, strides, dilate, 1, pad, false, false, nbit, true);
+        std::vector<float>().swap(weightFp32);
+        bias.resize(refChannels);
+        auto yfp32 = _Conv(std::move(reference), std::move(bias), x, {ic, refChannels}, kernel, PaddingMode::CAFFE, strides, dilate, 1, pad);
         auto yInfo = y->getInfo();
+        MNNTEST_ASSERT(yInfo && yInfo->dim.size() == 4);
         auto ow = yInfo->dim[3], oh = yInfo->dim[2];
 #if defined (__aarch64__) && (precision == 2)
 #define FLOAT_T __fp16
@@ -87,17 +92,23 @@ protected:
         y = _Convert(y, NCHW);
         yfp32 = _Convert(yfp32, NCHW);
         auto yPtr  = y->readMap<FLOAT_T>();
+        MNNTEST_ASSERT(yPtr != nullptr);
         auto tgPtr = yfp32->readMap<FLOAT_T>();
-        auto elesize = yfp32->getInfo()->size;
+        MNNTEST_ASSERT(tgPtr != nullptr);
+        const int refSize = refChannels * ow * oh;
+        const int outputSize = oc * ow * oh;
+        MNNTEST_ASSERT(yfp32->getInfo()->size == batch * refSize);
+        MNNTEST_ASSERT(y->getInfo()->size == batch * outputSize);
         float limit = 0.1f;
         bool correct = true;
         float maxValue = 0.001f;
-        for (int i = 0; i < elesize; ++i) {
+        for (int i = 0; i < batch * refSize; ++i) {
             maxValue = fmaxf(maxValue, fabsf(tgPtr[i]));
         }
 
-        for (int i = 0; i < elesize; ++i) {
-            float targetValue = tgPtr[i], computeResult = yPtr[i];
+        for (int i = 0; i < batch * outputSize; ++i) {
+            const int refIndex = (i / outputSize) * refSize + (i % outputSize) % refSize;
+            float targetValue = tgPtr[refIndex], computeResult = yPtr[i];
             float diff = targetValue - computeResult;
             float ratio = fabsf(diff) / maxValue;
             if (ratio > limit) {

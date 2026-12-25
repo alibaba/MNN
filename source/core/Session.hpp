@@ -39,16 +39,17 @@ public:
         RuntimeHint runtimeHint;
         void setHint(Interpreter::HintMode hint, int value);
         void setHint(Interpreter::HintMode hint, int* value, size_t size);
-        void setHintPtr(Interpreter::HintMode hint, int value);
         void setMode(Interpreter::SessionMode mode);
         void setExternalPath(std::string path, int type);
     };
     Session(Schedule::ScheduleInfo&& info, const ModeGroup& mode,
             RuntimeInfo&& runtime);
     ~Session();
-
-    Session* clone(RuntimeInfo&& runtime, std::shared_ptr<Schedule::ScheduleInfo> sharedConst, void* meta = nullptr);
-    static void createPipelineBackend(Schedule::PipelineInfo& iter, RuntimeInfo& runtime, void* meta = nullptr);
+    // Clones share state unless the caller supplies a different stream context.
+    Session* clone(RuntimeInfo&& runtime, const Schedule::SharedConstResource& sharedConst,
+                   std::shared_ptr<const ModuleContext> context = nullptr);
+    static void createPipelineBackend(Schedule::BackendCache& backend, RuntimeInfo& runtime,
+                                      std::shared_ptr<const ModuleContext> context = nullptr);
 
 public:
     /**
@@ -152,7 +153,10 @@ protected:
     }
 
 private:
-    void _setUpTensorInfo(const Schedule::ScheduleInfo& info);
+#if defined(__GNUC__)
+    __attribute__((visibility("hidden")))
+#endif
+    Session(Schedule::ScheduleInfo&& info, const ModeGroup& mode, RuntimeInfo&& runtime, const Session* source);
 
 private:
     RuntimeInfo mRuntime;

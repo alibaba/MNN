@@ -1,6 +1,5 @@
 #include "../LlmDelegate.hpp"
 #include "llmconfig.hpp"
-#include "kvmeta.hpp"
 #include "sampler.hpp"
 #include "speculative_decoding/generate.hpp"
 #include "tokenizer/tokenizer.hpp"
@@ -206,8 +205,10 @@ public:
             uint32_t bits = uint32_t(raw[i]) << 16;
             std::memcpy(dst + i, &bits, sizeof(bits));
         }
+        if (!commitSequence()) {
+            return fail();
+        }
         mGenerateParam->outputs = {logits};
-        mMeta->sync();
         return mGenerateParam->outputs;
     }
 

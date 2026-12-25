@@ -409,6 +409,9 @@ public:
     MemChunk chunk() override {
         return mBuffer;
     }
+    const BufferAllocator* allocator() const {
+        return mAllocator;
+    }
 private:
     MemChunk mBuffer;
     BufferAllocator* mAllocator;
@@ -515,6 +518,19 @@ Backend::MemObj* MetalBackend::onAcquire(const Tensor *_tensor, StorageType stor
         return new MetalMemRelease(buffer, holdAllocator);
     }
     return new MetalMemRelease(buffer, allocator);
+}
+
+bool MetalBackend::isCachedStaticBuffer(const Tensor* tensor) const {
+    if (nullptr == tensor || nullptr == mRuntime ||
+        mRuntime->hint().useCachedMmap <= 1 || nullptr == mRuntime->mStaticAllocatorMMap) {
+        return false;
+    }
+    auto des = TensorUtils::getDescribeOrigin(tensor);
+    if (nullptr == des->getBackend() || des->getBackend()->type() != MNN_FORWARD_METAL) {
+        return false;
+    }
+    auto release = static_cast<const MetalMemRelease*>(des->mem.get());
+    return release != nullptr && release->allocator() == mRuntime->mStaticAllocatorMMap.get();
 }
 
 bool MetalBackend::onClearBuffer() {
@@ -2176,9 +2192,7 @@ Backend* MetalRuntime::onCreate(const BackendConfig* config, Backend* origin) co
         memory = config->memory;
     }
     bool useFp16AsFp32 = precision != BackendConfig::Precision_High;
-    auto backend = new MetalBackend(this, useFp16AsFp32, memory);
-    backend->setMetaPtr(pMeta);
-    return backend;
+    return new MetalBackend(this, useFp16AsFp32, memory);
 }
 
 void MetalRuntime::onGabageCollect(int level) {

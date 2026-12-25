@@ -12,7 +12,7 @@
 
 #include "backend/cpu/riscv/common/MNNRiscvFastPathUtils.hpp"
 #include "backend/cpu/CPUBackend.hpp"
-#include "backend/cpu/CPUKVCacheManager.hpp"
+#include "backend/cpu/CPUKVCache.hpp"
 #include "backend/cpu/compute/CommonOptFunction.h"
 #include "core/Macro.h"
 #include "core/TensorUtils.hpp"
@@ -75,7 +75,7 @@ bool MNNRvvAttention::tryExecuteFastPath(const int8_t* query, int8_t* output, in
     std::shared_ptr<Tensor> transientScratch;
     if (scoreBase == nullptr || scoreStride < requiredScoreBytes) {
         constexpr int kMaxPersistentDecodeScratch = 4096;
-        const int requestedCapacity = ALIMAX(mKvBlockSize, mKVCacheManager->maxLength());
+        const int requestedCapacity = ALIMAX(mKvBlockSize, mKVStorage->maxLength());
         if (mKvBlockSize <= kMaxPersistentDecodeScratch) {
             const int persistentCapacity = ALIMIN(requestedCapacity, kMaxPersistentDecodeScratch);
             if (!acquireDecodeScratch(persistentCapacity)) {
@@ -116,8 +116,8 @@ bool MNNRvvAttention::tryExecuteFastPath(const int8_t* query, int8_t* output, in
             directC4Output ? nullptr : outputWorkspace + static_cast<size_t>(tId) * outputWorkspaceStride;
         for (int head = headBegin; head < headEnd; ++head) {
             const int kvHead = head / groupSize;
-            auto key = reinterpret_cast<const float*>(mKVCacheManager->addrOfKey(kvHead));
-            auto value = reinterpret_cast<const float*>(mKVCacheManager->addrOfValue(kvHead));
+            auto key = reinterpret_cast<const float*>(mKVStorage->addrOfKey(kvHead));
+            auto value = reinterpret_cast<const float*>(mKVStorage->addrOfValue(kvHead));
             auto headQuery = reinterpret_cast<const float*>(query + static_cast<size_t>(head) * mHeadDim * mBytes);
 
             size_t qkParameters[7] = {
@@ -148,7 +148,7 @@ bool MNNRvvAttention::tryExecuteFastPath(const int8_t* query, int8_t* output, in
                 0,
             };
             pvParameters[5] =
-                (ROUND_UP(mKVCacheManager->getFlashAttentionBlockKv(), lP) - ROUND_UP(kvSeqLen, lP)) * hP * mBytes;
+                (ROUND_UP(mKVStorage->getFlashAttentionBlockKv(), lP) - ROUND_UP(kvSeqLen, lP)) * hP * mBytes;
             MNNPackedMatMulRemainFP32_RVV_WithAStride(reinterpret_cast<float*>(packedOutput), score, value, 1,
                                                       pvParameters, nullptr, nullptr, nullptr, nullptr, 1);
 

@@ -6,6 +6,10 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 
+#include "core/StatePolicies.hpp"
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+#include "core/AttentionState.hpp"
+#endif
 #include "CoreMLBackend.hpp"
 #include "backend/arm82/Arm82OptFunc.hpp"
 #include <algorithm>
@@ -58,6 +62,11 @@ public:
             mOutputs.emplace_back(new Tensor(tensor, TensorUtils::getDimType(tensor), false));
         }
     }
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+    bool onBindState(StateEntry& entry) override {
+        return entry.acquireStorage(mContext->layerState);
+    }
+#endif
     bool onClone(Backend* bn, const Op* op, Execution** dst) override {
         if (!dst) {
             return true;
@@ -71,9 +80,6 @@ public:
         auto target = static_cast<CoreMLBackend*>(bn);
         std::unique_ptr<CoreMLProgramContext> context(new CoreMLProgramContext);
         context->weights = mContext->weights;
-        if (bn->getMetaPtr() == backend()->getMetaPtr()) {
-            context->layerState = mContext->layerState;
-        }
         std::vector<Tensor*> inputs, outputs;
         for (auto& tensor : mInputs) {
             inputs.push_back(tensor.get());
@@ -96,6 +102,10 @@ public:
     }
     ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
         auto bn = static_cast<CoreMLBackend*>(backend());
+        // Commands without a bound StateEntry still need a local program session and mutex.
+        if (!mContext->layerState) {
+            mContext->layerState = std::make_shared<CoreMLLayerState>();
+        }
         mContext->layoutViews.clear();
         mContext->group.reset();
         mContext->lastInGroup = false;

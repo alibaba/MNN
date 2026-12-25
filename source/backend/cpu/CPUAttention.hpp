@@ -13,9 +13,10 @@
 
 #include <functional>
 #include "core/AttentionCommon.hpp"
+#include "core/AttentionState.hpp"
 #include "core/Execution.hpp"
 #include "core/OpCommonUtils.hpp"
-#include "CPUKVCacheManager.hpp"
+#include "CPUKVCache.hpp"
 #include "MNN/ErrorCode.hpp"
 
 namespace MNN {
@@ -27,6 +28,7 @@ public:
     virtual ErrorCode onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     virtual ErrorCode onExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override;
+    bool onBindState(StateEntry& entry) override;
 
 protected:
     virtual bool tryExecuteFastPath(const int8_t* query, int8_t* output, int seqLen, int kvSeqLen, int paddingLength,
@@ -47,7 +49,6 @@ protected:
     int eP, lP, hP, mPack; // float matmul packing
     int eP8, lP8, hP8;    // GemmInt8 packing
     int mQNumHead, mKvNumHead, mHeadDim;
-    KVMeta* mMeta;
 
     // common
     std::shared_ptr<Tensor> mPackQ, mPackQKV, mRunningMax, mRunningSum, mTempOut, mExpfDiffMax;
@@ -56,7 +57,7 @@ protected:
     // tokens reuse one allocation instead of five static-pool alloc/free cycles
     // per layer per token.
     std::shared_ptr<Tensor> mSoftmMaxQ, mNewPackQK, mQKBlockScratch, mKvSplitPartials, mPvSubBlockScratch;
-    std::shared_ptr<CPUKVCacheManager> mKVCacheManager = nullptr;
+    std::shared_ptr<CPUKVCache> mKVStorage;
     bool mUseFlashAttention = true;
 
     // KV cache quantization mode

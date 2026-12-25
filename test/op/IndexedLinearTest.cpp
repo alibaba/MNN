@@ -35,7 +35,7 @@ class IndexedLinearTest : public MNNTestCase {
     const IndexedLinearParam* indexedParameter(const Module* module) const {
         if (module->type() == "StaticModule") {
             auto session = static_cast<const StaticModule*>(module)->getSession();
-            for (const auto& cache : session->getPipelineInfo(0).second) {
+            for (const auto& cache : session->getPipelineInfo(0).ops) {
                 for (const auto& execution : cache.executionCache) {
                     if (execution.first->type() == OpType_IndexedLinear) {
                         return execution.first->main_as_IndexedLinearParam();
@@ -208,7 +208,7 @@ class IndexedLinearTest : public MNNTestCase {
     const Execution* indexedExecution(const Module* module) const {
         if (module->type() == "StaticModule") {
             auto session = static_cast<const StaticModule*>(module)->getSession();
-            for (const auto& cache : session->getPipelineInfo(0).second) {
+            for (const auto& cache : session->getPipelineInfo(0).ops) {
                 for (const auto& execution : cache.executionCache) {
                     if (execution.first->type() == OpType_IndexedLinear) {
                         return execution.second.get();

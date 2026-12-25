@@ -168,7 +168,7 @@ PipelineModule::PipelineModule(std::vector<VARP> inputs, std::vector<VARP> outpu
         for (int i = 0; i < outputIndexes.size(); ++i) {
             outputIndexes[i] = indexes[expr] + i;
         }
-        mSubModules.emplace_back(std::make_tuple(moduleResult.second, inputIndexes, outputIndexes));
+        mSubModules.push_back({moduleResult.second, std::move(inputIndexes), std::move(outputIndexes)});
         registerModel({moduleResult.second});
     }
 }
@@ -177,14 +177,8 @@ std::vector<int> PipelineModule::countOutputReference(std::vector<int> outputInd
     MNN_ASSERT(outputIndices.size() > 0);
     std::vector<int> countResult(outputIndices.size(), 0);
 
-    for (int i = 0; i < mSubModules.size(); i++) {
-        auto &m = mSubModules[i];
-        auto& theModule = std::get<0>(m);
-        auto name = theModule->name();
-        auto &inputIndices = std::get<1>(m);
-
-        for (int j = 0; j < inputIndices.size(); j++) {
-            int index = inputIndices[j];
+    for (const auto& sub : mSubModules) {
+        for (int index : sub.inputSlots) {
             for (int k = 0; k < countResult.size(); k++) {
                 if (index == outputIndices[k]) {
                     countResult[k]++;
@@ -196,7 +190,7 @@ std::vector<int> PipelineModule::countOutputReference(std::vector<int> outputInd
 }
 int PipelineModule::onOptimize(Interpreter::SessionMode stage) {
     if (stage == Interpreter::Module_Forward_Separate) {
-        if (mSubModules.size() == 1 && std::get<0>(mSubModules[0])->type() == "StaticModule") {
+        if (mSubModules.size() == 1 && mSubModules[0].module->type() == "StaticModule") {
             mSeperate = true;
             return 0;
         }
@@ -210,12 +204,12 @@ int PipelineModule::onOptimize(Interpreter::SessionMode stage) {
 std::vector<VARP> PipelineModule::onForward(const std::vector<VARP>& inputs) {
     if (mSeperate && inputs.empty()) {
         for (int index = 0; index < mSubModules.size(); ++index) {
-            auto& m = mSubModules[index];
-            if (nullptr == std::get<0>(m).get()) {
+            const auto& sub = mSubModules[index];
+            if (nullptr == sub.module.get()) {
                 MNN_ERROR("PipelineModule::onForward: submodule %d is null\n", index);
                 return {};
             }
-            std::get<0>(m)->onForward(inputs);
+            sub.module->onForward(inputs);
         }
         return {};
     }
@@ -234,14 +228,14 @@ std::vector<VARP> PipelineModule::onForward(const std::vector<VARP>& inputs) {
         mStack[i] = inputs[i];
     }
     for (int index = 0; index < mSubModules.size(); ++index) {
-        auto& m = mSubModules[index];
-        if (nullptr == std::get<0>(m).get()) {
+        const auto& sub = mSubModules[index];
+        if (nullptr == sub.module.get()) {
             MNN_ERROR("PipelineModule::onForward: submodule %d is null\n", index);
             return {};
         }
-        std::vector<VARP> tempInputs(std::get<1>(m).size());
+        std::vector<VARP> tempInputs(sub.inputSlots.size());
         for (int i = 0; i < tempInputs.size(); ++i) {
-            auto stackInput = std::get<1>(m)[i];
+            auto stackInput = sub.inputSlots[i];
             if (stackInput < 0 || stackInput >= mStackSize) {
                 MNN_ERROR("PipelineModule::onForward: input stack index %d out of range [0, %d)\n", stackInput, mStackSize);
                 return {};
@@ -249,13 +243,13 @@ std::vector<VARP> PipelineModule::onForward(const std::vector<VARP>& inputs) {
             tempInputs[i] = mStack[stackInput];
             MNN_ASSERT(nullptr != tempInputs[i]);
         }
-        std::vector<VARP> tempOutputs = std::get<0>(m)->onForward(tempInputs);
-        if(tempOutputs.size() != std::get<2>(m).size()) {
+        std::vector<VARP> tempOutputs = sub.module->onForward(tempInputs);
+        if(tempOutputs.size() != sub.outputSlots.size()) {
             // Execute has error
             return {};
         }
         for (int i = 0; i < tempOutputs.size(); ++i) {
-            auto stackOutput = std::get<2>(m)[i];
+            auto stackOutput = sub.outputSlots[i];
             if (stackOutput < 0 || stackOutput >= mStackSize) {
                 MNN_ERROR("PipelineModule::onForward: output stack index %d out of range [0, %d)\n", stackOutput, mStackSize);
                 return {};
@@ -279,7 +273,8 @@ void PipelineModule::onClearCache() {
     // Do nothing
 }
 
-bool PipelineModule::_createSubGraph(const MNN::Net* net, std::shared_ptr<MNN::Express::Executor::RuntimeManager> rtMgr, const Module::Config* config, std::map<std::string, SubGraph>& subGraphMap) {
+bool PipelineModule::_createSubGraph(const MNN::Net* net, std::shared_ptr<MNN::Express::Executor::RuntimeManager> rtMgr, const Module::Config* config, std::map<std::string, SubGraph>& subGraphMap,
+                                      const LoadInfo& loadInfo) {
     auto subGraphs = net->subgraphs();
     if (nullptr == subGraphs) {
         return true;
@@ -317,7 +312,7 @@ bool PipelineModule::_createSubGraph(const MNN::Net* net, std::shared_ptr<MNN::E
             builder.Finish(offset);
             std::shared_ptr<BufferStorage> bufferStorage(new BufferStorage);
             bufferStorage->storage = builder.ReleaseRaw(bufferStorage->allocated_size, bufferStorage->offset);
-            submodule.reset(PipelineModule::load(subInputs, subOutputs, bufferStorage, rtMgr, config, subGraphMap));
+            submodule.reset(buildPipeline(subInputs, subOutputs, bufferStorage, rtMgr, config, subGraphMap, loadInfo));
             if (nullptr == submodule) {
                 MNN_ERROR("PipelineModule::_createSubGraph: failed to load subgraph %s\n",
                           graph->name() != nullptr ? graph->name()->c_str() : "(unnamed)");
@@ -343,7 +338,7 @@ bool PipelineModule::_createSubGraph(const MNN::Net* net, std::shared_ptr<MNN::E
 
 struct SubModuleInfo {
     std::vector<int> opList;
-    std::vector<int> inputs;;
+    std::vector<int> inputs;
     std::vector<int> outputs;
     std::vector<uint8_t> tensorMask;
     bool isBreak = false;
@@ -440,7 +435,7 @@ static std::vector<int> _collectNeededOps(const MNN::Net* net, const std::set<in
     return ops;
 }
 
-static std::vector<int> _findBreakIndex(const SubModuleInfo& info, const Net* net, std::shared_ptr<Schedule::ScheduleInfo> sharedConst) {
+static std::vector<int> _findBreakIndex(const SubModuleInfo& info, const Net* net, const std::shared_ptr<Schedule::SharedConstResource>& sharedConst) {
     // 0: not used, 1: const, 2: output
     std::vector<uint8_t> constMask(sharedConst->allTensors.size(), 0);
     for (int i=0; i<sharedConst->allTensors.size(); ++i) {
@@ -493,7 +488,7 @@ static std::vector<int> _findBreakIndex(const SubModuleInfo& info, const Net* ne
     }
     return res;
 }
-static std::vector<SubModuleInfo> _splitSubModuleForShapeConst(const std::vector<SubModuleInfo>& origin, const Net* net, std::shared_ptr<Schedule::ScheduleInfo> sharedConst) {
+static std::vector<SubModuleInfo> _splitSubModuleForShapeConst(const std::vector<SubModuleInfo>& origin, const Net* net, const std::shared_ptr<Schedule::SharedConstResource>& sharedConst) {
     std::vector<SubModuleInfo> res;
     for (auto& m : origin) {
         if (m.isBreak) {
@@ -527,7 +522,7 @@ static std::vector<SubModuleInfo> _splitSubModuleForShapeConst(const std::vector
     return res;
 }
 
-static std::vector<SubModuleInfo> _createSubModuleInfo(std::shared_ptr<BufferStorage> bufferStorage, const std::set<int>& inputIndexes, const std::set<int>& outputIndexes, const std::set<int>& noComputeIndexes, std::shared_ptr<Schedule::ScheduleInfo> sharedConst, bool& success) {
+static std::vector<SubModuleInfo> _createSubModuleInfo(std::shared_ptr<BufferStorage> bufferStorage, const std::set<int>& inputIndexes, const std::set<int>& outputIndexes, const std::set<int>& noComputeIndexes, const std::shared_ptr<Schedule::SharedConstResource>& sharedConst, bool& success) {
     std::vector<SubModuleInfo> submodule;
     auto net = flatbuffers::GetRoot<Net>(bufferStorage->buffer());
     auto selectOps = _collectNeededOps(net, inputIndexes, outputIndexes);
@@ -647,6 +642,7 @@ static std::vector<SubModuleInfo> _createSubModuleInfo(std::shared_ptr<BufferSto
 }
 
 struct ModuleRuntimeConfig {
+    std::shared_ptr<const ModuleContext> context;
     bool needGeometry;
     std::shared_ptr<Executor::RuntimeManager> rt;
     Backend::Info compute;
@@ -655,7 +651,7 @@ struct ModuleRuntimeConfig {
     std::string externalFile;
 };
 
-static Module* _createSubModule(std::shared_ptr<BufferStorage> bufferStorage, const SubModuleInfo& info, const std::map<std::string, SubGraph>& subs, std::shared_ptr<Schedule::ScheduleInfo> sharedConst, const Module::Config& config, const ModuleRuntimeConfig& runtimeConfig) {
+static Module* _createSubModule(std::shared_ptr<BufferStorage> bufferStorage, const SubModuleInfo& info, const std::map<std::string, SubGraph>& subs, const std::shared_ptr<Schedule::SharedConstResource>& sharedConst, const Module::Config& config, const ModuleRuntimeConfig& runtimeConfig) {
     auto net = flatbuffers::GetRoot<Net>(bufferStorage->buffer());
     if (1 == info.opList.size()) {
         auto op = net->oplists()->GetAs<Op>(info.opList[0]);
@@ -678,39 +674,44 @@ static Module* _createSubModule(std::shared_ptr<BufferStorage> bufferStorage, co
     scheduleInfo.constReplaceBackend = sharedConst->constReplaceBackend;
     scheduleInfo.allTensors = sharedConst->allTensors;
     scheduleInfo.validForResize = initTensors(scheduleInfo.allTensors, net, info.opList.data(), info.opList.size());
-    std::vector<Schedule::OpCacheInfo> oplists;
+    scheduleInfo.pipelines.resize(1);
+    auto& pipeline = scheduleInfo.pipelines.front();
     std::vector<const Op*> ops;
     ops.reserve(info.opList.size());
     for (auto opIndex : info.opList) {
         ops.emplace_back(net->oplists()->GetAs<Op>(opIndex));
     }
-    initPipelineInfosFromOps(oplists, ops, scheduleInfo.allTensors);
-    int breakIndex = GeometryComputerUtils::buildConstantTensors(oplists);
+    initPipelineInfosFromOps(pipeline.ops, ops, scheduleInfo.allTensors);
+    int breakIndex = GeometryComputerUtils::buildConstantTensors(pipeline.ops);
     if (breakIndex >= 0) {
         scheduleInfo.needInputContentForShape = true;
     }
     auto rt = runtimeConfig.rt;
     auto modes = runtimeConfig.modes;
-    Schedule::BackendCache bnCache;
-    Backend::Info compute = runtimeConfig.compute;
-    if (nullptr != runtimeConfig.userConfig) {
-        bnCache.config = *runtimeConfig.userConfig;
-        compute.user      = &bnCache.config;
-    } else {
-        compute.user      = nullptr;
+    auto& backend = pipeline.backend;
+    backend.info = runtimeConfig.compute;
+    backend.info.user = nullptr;
+    if (runtimeConfig.userConfig) {
+        backend.config = *runtimeConfig.userConfig;
+        backend.info.user = &backend.config;
     }
-    bnCache.info = std::move(compute);
-    bnCache.needComputeGeometry = runtimeConfig.needGeometry;
-
-    scheduleInfo.pipelineInfo.emplace_back(std::make_pair(std::move(bnCache), std::move(oplists)));
+    backend.needComputeGeometry = runtimeConfig.needGeometry;
 
     std::vector<std::shared_ptr<BufferStorage>> buffers = {bufferStorage};
 
-    return new StaticModule(info.inputs, info.outputs, std::move(buffers), std::move(scheduleInfo), sharedConst, std::move(modes), std::move(rt), config);
+    auto module = new StaticModule(info.inputs, info.outputs, std::move(buffers), std::move(scheduleInfo), sharedConst,
+                                   std::move(modes), std::move(rt), config, runtimeConfig.context);
+    // Input-only outputs do not require a session.
+    if (module->getSession() && !module->getSession()->valid()) {
+        MNN_ERROR("Invalid graph state binding\n");
+        Module::destroy(module);
+        return nullptr;
+    }
+    return module;
 }
 
 Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs, const uint8_t* buffer, size_t length, const std::shared_ptr<MNN::Express::Executor::RuntimeManager> rtMgr, const Module::Config* config) {
-    // Create Subgraph
+    // This raw entry bypasses Module input/output discovery.
     auto net = GetNet(buffer);
     if (nullptr == net->oplists() || nullptr == net->tensorName()) {
         MNN_ERROR("Invalid net, for null oplist or tensorName\n");
@@ -722,6 +723,13 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
             return nullptr;
         }
     }
+    return load(inputs, outputs, buffer, length, rtMgr, config, {nullptr, rtMgr->getInside()->mContent->mExternalFile});
+}
+
+Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs,
+                             const uint8_t* buffer, size_t length, const std::shared_ptr<Executor::RuntimeManager>& rtMgr,
+                             const Module::Config* config, const LoadInfo& loadInfo) {
+    auto net = GetNet(buffer);
     Module::Config defaultConfig;
     if (nullptr == config) {
         config = &defaultConfig;
@@ -745,7 +753,7 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
         }
     }
     std::map<std::string, SubGraph> subGraphMap;
-    if (!_createSubGraph(net, rtMgr, config, subGraphMap)) {
+    if (!_createSubGraph(net, rtMgr, config, subGraphMap, loadInfo)) {
         return nullptr;
     }
     std::shared_ptr<BufferStorage> bufferStorage(new BufferStorage);
@@ -753,27 +761,23 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
     ::memcpy(bufferStorage->storage, buffer, length);
     bufferStorage->offset = 0;
     bufferStorage->allocated_size = length;
-    return load(inputs, outputs, bufferStorage, rtMgr, config, subGraphMap);
+    return buildPipeline(inputs, outputs, bufferStorage, rtMgr, config, subGraphMap, loadInfo);
 }
 
-Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs, std::shared_ptr<BufferStorage> bufferStorage, std::shared_ptr<MNN::Express::Executor::RuntimeManager> rtMgr, const Module::Config* config, std::map<std::string, SubGraph>& subGraphMap) {
+Module* PipelineModule::buildPipeline(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs,
+                                      const std::shared_ptr<BufferStorage>& bufferStorage,
+                                      const std::shared_ptr<Executor::RuntimeManager>& rtMgr, const Module::Config* config,
+                                      std::map<std::string, SubGraph>& subGraphMap, const LoadInfo& loadInfo) {
     MNN_ASSERT(nullptr != rtMgr);
     MNN_ASSERT(nullptr != config);
-    // Apply before constReplaceBackend / submodule Backends are created.
-    rtMgr->applyMetaToRuntime();
-    std::shared_ptr<Schedule::ScheduleInfo> sharedConst;
     auto buffer = bufferStorage->buffer();
     auto length = bufferStorage->size();
     auto net = GetNet(buffer);
     bool needGeometry = net->usage() != Usage_INFERENCE_STATIC;
     // Extra Const Tensors
-    sharedConst.reset(new Schedule::ScheduleInfo);
+    auto sharedConst = std::make_shared<Schedule::SharedConstResource>();
     auto curExe = ExecutorScope::Current();
     bool preReplaceConstTensor = true;
-    std::shared_ptr<ModuleRuntimeConfig> modRuntimeCfgPtr(new ModuleRuntimeConfig);
-    if (!rtMgr->getInside()->mContent->mExternalFile.empty()) {
-        modRuntimeCfgPtr->externalFile = rtMgr->getInside()->mContent->mExternalFile;
-    }
     if (rtMgr->getInside()->mContent->modes.codegenMode == Interpreter::Session_Codegen_Enable || (!config->shapeMutable)) {
         preReplaceConstTensor = false;
     }
@@ -781,13 +785,14 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
     std::vector<std::shared_ptr<Tensor>> allTensors;
     sharedConst->allTensors.resize(net->tensorName()->size());
     sharedConst->defaultBackend = defaultBackend;
-    ModuleRuntimeConfig& modRuntime = *modRuntimeCfgPtr;
+    ModuleRuntimeConfig modRuntime;
+    modRuntime.context = loadInfo.context;
     modRuntime.needGeometry = needGeometry;
     {
         modRuntime.modes = rtMgr->getInside()->mContent->modes;
         modRuntime.rt = rtMgr;
         rtMgr->getInside()->mRuntime.first.begin()->second->setRuntimeHint(rtMgr->getInside()->mContent->modes.runtimeHint);
-        modRuntime.externalFile = rtMgr->getInside()->mContent->mExternalFile;
+        modRuntime.externalFile = loadInfo.externalFile;
         modRuntime.userConfig = &rtMgr->getInside()->mContent->mConfig;
         modRuntime.compute.type = rtMgr->getInside()->mRuntime.first.begin()->first;
         // numThread aliases gpuMode for GPU backends; without it the geometry
@@ -802,7 +807,7 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
     ErrorCode code = NO_ERROR;
     std::set<int> noneedComputeIndexes;
     {
-        FileLoader fileLoader(modRuntimeCfgPtr->externalFile.c_str());
+        FileLoader fileLoader(modRuntime.externalFile.c_str());
         initConstTensors(sharedConst->allTensors, net, defaultBackend.get(), code, &fileLoader);
     }
     if (NO_ERROR != code) {
@@ -916,14 +921,7 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
     }
     auto result = new PipelineModule;
     result->mInputSize = inputs.size();
-    /**
-     Compute:
-     std::vector<std::tuple<std::shared_ptr<Module>, std::vector<int>, std::vector<int>>> mSubModules;
-     std::vector<int> mInputIndexes;
-     std::vector<int> mOutputIndexes;
-     int mStackSize = 0;
-     */
-    // Make Stack, first: origin, second: new
+    // Map tensor indices to slots in the per-forward stack.
     int stackIndex = result->mInputSize;
     for (auto& p : initVars) {
         stackMap.insert(std::make_pair(p.first, stackIndex));
@@ -974,7 +972,7 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
         for (int i=0; i<info.outputs.size(); ++i) {
             subOutputs[i] = stackMap[info.outputs[i]];
         }
-        result->mSubModules.emplace_back(std::make_tuple(subModules[i], subInputs, subOutputs));
+        result->mSubModules.push_back({subModules[i], std::move(subInputs), std::move(subOutputs)});
     }
     result->registerModel(subModules);
     result->mSharedConst = sharedConst;
@@ -983,14 +981,14 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
 
 Module* PipelineModule::clone(CloneContext* ctx) const {
     PipelineModule* module(new PipelineModule);
-    for (const auto& it : mSubModules) {
-        const std::shared_ptr<Module>& submodule = std::get<0>(it);
-        const std::vector<int>& input_indices = std::get<1>(it);
-        const std::vector<int>& output_indices = std::get<2>(it);
-        std::shared_ptr<Module> replica_submodule(submodule->clone(ctx));
-        module->mSubModules.push_back(
-            std::make_tuple(replica_submodule, input_indices, output_indices));
-        module->registerModel({replica_submodule});
+    for (const auto& sub : mSubModules) {
+        std::shared_ptr<Module> replica(sub.module->clone(ctx));
+        if (!replica) {
+            delete module;
+            return nullptr;
+        }
+        module->mSubModules.push_back({replica, sub.inputSlots, sub.outputSlots});
+        module->registerModel({replica});
     }
     module->mInputSize = mInputSize;
     module->mOutputIndex = mOutputIndex;

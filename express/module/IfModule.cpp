@@ -30,6 +30,9 @@ std::vector<Express::VARP> IfModule::onForward(const std::vector<Express::VARP>&
             subInputs[p.first] = inputs[p.second];
         }
         auto subOutputs = mThen->onForward(subInputs);
+        if (subOutputs.empty()) {
+            return {};
+        }
         for (int i=0; i<mOutputFromThen.size(); ++i) {
             outputs[i] = subOutputs[mOutputFromThen[i]];
         }
@@ -39,6 +42,9 @@ std::vector<Express::VARP> IfModule::onForward(const std::vector<Express::VARP>&
             subInputs[p.first] = inputs[p.second];
         }
         auto subOutputs = mElse->onForward(subInputs);
+        if (subOutputs.empty()) {
+            return {};
+        }
         for (int i=0; i<mOutputFromElse.size(); ++i) {
             outputs[i] = subOutputs[mOutputFromElse[i]];
         }
@@ -120,6 +126,10 @@ Module* IfModule::clone(CloneContext* ctx) const {
     module->mOutputFromElse = mOutputFromElse;
     module->mThen.reset(mThen->clone(ctx));
     module->mElse.reset(mElse->clone(ctx));
+    if (!module->mThen || !module->mElse) {
+        delete module;
+        return nullptr;
+    }
     return this->cloneBaseTo(ctx, module);
 }
 

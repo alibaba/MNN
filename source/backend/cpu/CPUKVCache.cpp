@@ -1,5 +1,5 @@
 //
-//  CPUKVCacheManager.cpp
+//  CPUKVCache.cpp
 //  MNN
 //
 //  Created by MNN on 2024/08/05.
@@ -8,7 +8,7 @@
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
-#include "CPUKVCacheManager.hpp"
+#include "CPUKVCache.hpp"
 #include "core/Concurrency.h"
 #include "core/TensorUtils.hpp"
 #include <memory>
@@ -23,7 +23,7 @@ static inline int c4Offset(int token, int channel, int seqLen, int pack) {
 **  @brief  Expand the size of kvcache and copy it from the old tensor in memory to the new tensor in memory
 **          Finally reset the pointer to the new tensor
 */
-bool CPUKVCacheManager::expandKVCacheInMem(int oldMaxLength) {
+bool CPUKVCache::expandKVCacheInMem(int oldMaxLength) {
     /*===================================  Value  ===================================*/
     // Chunked V layout: the buffer size is constant within a chunk window and new rows are
     // written in place, so skip realloc+copy while the size is unchanged. Reallocating would
@@ -48,11 +48,11 @@ bool CPUKVCacheManager::expandKVCacheInMem(int oldMaxLength) {
             if (mValueQuantMode == KVQuantMode::Int8) { // [mKvNumHead, UP_DIV(mHeadDim, hP8), (UP_DIV(mMaxLength,
                                                         // lP8)*hP8*lP8+2*hP8*sizeof(float)) ]
                 auto currentWeightInside = ROUND_UP(mMaxLength, lP8) * hP8;
-                auto currentStride1 = currentWeightInside + 2 * mConfig.mBlockNum * hP8 * QUANT_INFO_BYTES;
+                auto currentStride1 = currentWeightInside + 2 * mBlockNum * hP8 * QUANT_INFO_BYTES;
                 auto currentStride0 = currentStride1 * UP_DIV(mHeadDim, hP8);
 
                 auto prevWeightInside = ROUND_UP(oldMaxLength, lP8) * hP8;
-                auto prevStride1 = prevWeightInside + 2 * mConfig.mBlockNum * hP8 * QUANT_INFO_BYTES;
+                auto prevStride1 = prevWeightInside + 2 * mBlockNum * hP8 * QUANT_INFO_BYTES;
                 auto prevStride0 = prevStride1 * UP_DIV(mHeadDim, hP8);
                 for (int h = 0; h < mKvNumHead; ++h) {
                     for (int d = 0; d < UP_DIV(mHeadDim, hP8); ++d) {
@@ -65,7 +65,7 @@ bool CPUKVCacheManager::expandKVCacheInMem(int oldMaxLength) {
                         memcpy(dstPtr, srcPtr, prevWeightInside);
                         // copy hP8 scale&bias
                         memcpy(dstPtr + currentWeightInside, srcPtr + prevWeightInside,
-                               2 * mConfig.mBlockNum * hP8 * QUANT_INFO_BYTES);
+                               2 * mBlockNum * hP8 * QUANT_INFO_BYTES);
                     }
                 }
             } else { // [mKvNumHead, UP_DIV(mHeadDim, hP), UP_DIV(mMaxLength, lP), hP, lP]
@@ -117,101 +117,9 @@ bool CPUKVCacheManager::expandKVCacheInMem(int oldMaxLength) {
 }
 
 /*
-**  @brief  Move the kvcache from memory to the memory-mapped kvcache files in disk
-**          Then release the memory buffer of old kvcache
-*/
-void CPUKVCacheManager::moveKVCacheFromMemToDisk(int oldMaxLength) {
-    /*===================================  Key  ===================================*/
-    size_t prevKeySizePerHead = 0;
-    if (mKeyQuantMode == KVQuantMode::Int8) {
-        prevKeySizePerHead = ROUND_UP(oldMaxLength, hP8) * ROUND_UP(mHeadDim, lP8) +
-                             2 * QUANT_INFO_BYTES * mConfig.mBlockNum * ROUND_UP(oldMaxLength, hP8);
-    } else {
-        prevKeySizePerHead = UP_DIV(oldMaxLength, hP) * ROUND_UP(mHeadDim, lP) * hP * mBytes;
-    }
-    if (mHeadDim % lP || (mKeyQuantMode == KVQuantMode::Int8)) {
-        memset(mMapKeyAddr, 0, mKvNumHead * mCurrentKeySizePerHead);
-    }
-    for (int h = 0; h < mKvNumHead; h++) {
-        memcpy(mMapKeyAddr + h * mCurrentKeySizePerHead, mPastKey->host<int8_t>() + h * prevKeySizePerHead,
-               prevKeySizePerHead);
-    }
-    mBackend->onReleaseBuffer(mPastKey.get(), Backend::STATIC);
-    mPastKey.reset();
-    /*===================================  Value  ===================================*/
-    {
-        size_t prevValueSizePerHead = 0;
-        if (mValueQuantMode == KVQuantMode::Int8) {
-            prevValueSizePerHead = UP_DIV(oldMaxLength, mFlashAttentionUpperKv) *
-                                   (ROUND_UP(mHeadDim, hP8) * ROUND_UP(mFlashAttentionUpperKv, lP8) +
-                                    2 * QUANT_INFO_BYTES * mConfig.mBlockNum * ROUND_UP(mHeadDim, hP8));
-        } else {
-            prevValueSizePerHead = UP_DIV(oldMaxLength, mFlashAttentionUpperKv) *
-                                   (ROUND_UP(mHeadDim, hP) * ROUND_UP(mFlashAttentionUpperKv, lP) * mBytes);
-        }
-        if (lP > 1 || (mValueQuantMode == KVQuantMode::Int8)) {
-            memset(mMapValueAddr, 0, mKvNumHead * mCurrentValueSizePerHead);
-        }
-
-        if (mUseFlashAttention) {
-            for (int h = 0; h < mKvNumHead; h++) {
-                memcpy(mMapValueAddr + h * mCurrentValueSizePerHead,
-                       mPastValue->host<int8_t>() + h * prevValueSizePerHead, prevValueSizePerHead);
-            }
-        } else {
-            if (mValueQuantMode == KVQuantMode::Int8) { // [mKvNumHead, UP_DIV(mHeadDim, hP8), (UP_DIV(mMaxLength,
-                                                        // lP8)*hP8*lP8+2*hP8*sizeof(float)) ]
-                auto currentWeightInside = ROUND_UP(mMaxLength, lP8) * hP8;
-                auto currentStride1 = currentWeightInside + 2 * mConfig.mBlockNum * hP8 * QUANT_INFO_BYTES;
-                auto currentStride0 = currentStride1 * UP_DIV(mHeadDim, hP8);
-
-                auto prevWeightInside = ROUND_UP(oldMaxLength, lP8) * hP8;
-                auto prevStride1 = prevWeightInside + 2 * mConfig.mBlockNum * hP8 * QUANT_INFO_BYTES;
-                auto prevStride0 = prevStride1 * UP_DIV(mHeadDim, hP8);
-                for (int h = 0; h < mKvNumHead; ++h) {
-                    for (int d = 0; d < UP_DIV(mHeadDim, hP8); ++d) {
-                        auto dstPtr = mMapValueAddr + h * currentStride0 + d * currentStride1;
-                        auto srcPtr = mPastValue->host<int8_t>() + h * prevStride0 + d * prevStride1;
-
-                        // initialize 0 for weightInt8
-                        memset(dstPtr, 0, currentWeightInside);
-                        // copy inner side weightInt8
-                        memcpy(dstPtr, srcPtr, prevWeightInside);
-                        // copy hP8 scale&bias
-                        memcpy(dstPtr + currentWeightInside, srcPtr + prevWeightInside,
-                               2 * mConfig.mBlockNum * hP8 * QUANT_INFO_BYTES);
-                    }
-                }
-            } else { // [mKvNumHead, UP_DIV(mHeadDim, hP), UP_DIV(mMaxLength, lP), hP, lP]
-                auto currentStride1 = ROUND_UP(mMaxLength, lP) * hP * mBytes;
-                auto currentStride0 = ROUND_UP(mMaxLength, lP) * hP * UP_DIV(mHeadDim, hP) * mBytes;
-
-                auto prevStride1 = ROUND_UP(oldMaxLength, lP) * hP * mBytes;
-                auto prevStride0 = ROUND_UP(oldMaxLength, lP) * hP * UP_DIV(mHeadDim, hP) * mBytes;
-                for (int h = 0; h < mKvNumHead; ++h) {
-                    for (int d = 0; d < UP_DIV(mHeadDim, hP); ++d) {
-                        auto dstPtr = mMapValueAddr + h * currentStride0 + d * currentStride1;
-                        auto srcPtr = mPastValue->host<int8_t>() + h * prevStride0 + d * prevStride1;
-
-                        // initialize 0 for weight
-                        if (lP > 1) {
-                            memset(dstPtr, 0, currentStride1);
-                        }
-                        // copy inner side weight
-                        memcpy(dstPtr, srcPtr, prevStride1);
-                    }
-                }
-            }
-        }
-        mBackend->onReleaseBuffer(mPastValue.get(), Backend::STATIC);
-        mPastValue.reset();
-    }
-}
-
-/*
 **  @brief  Expand the size of kvcache files in disk
 */
-bool CPUKVCacheManager::expandKVCacheInDisk(size_t oldMaxLength, size_t oldKeySize, size_t oldValueSize, size_t keySize,
+bool CPUKVCache::expandKVCacheInDisk(size_t oldMaxLength, size_t oldKeySize, size_t oldValueSize, size_t keySize,
                                             size_t valueSize, file_t specKeyFile, file_t specValueFile) {
     // Step 1: Copy the old kvcache from files to temporary buffers in memory
     auto prevKeySizePerHead = oldKeySize / mKvNumHead;
@@ -239,40 +147,40 @@ bool CPUKVCacheManager::expandKVCacheInDisk(size_t oldMaxLength, size_t oldKeySi
         // (mMaxLength - seq_len)'s buffer is 0. computing L is seq_len
         memset(prevValue->host<uint8_t>(), 0, prevValue->length(0) * prevValue->stride(0));
     }
-    mmapKVCache(oldKeySize, oldValueSize, specKeyFile, specValueFile);
-    memcpy(prevKey->host<int8_t>(), mMapKeyAddr, oldKeySize);
-    memcpy(prevValue->host<int8_t>(), mMapValueAddr, oldValueSize);
+    mFiles.map(oldKeySize, oldValueSize, specKeyFile, specValueFile);
+    memcpy(prevKey->host<int8_t>(), mFiles.key, oldKeySize);
+    memcpy(prevValue->host<int8_t>(), mFiles.value, oldValueSize);
     // Step 2: Resize the kvcache files and remap them
-    unmapKVCache(oldKeySize, oldValueSize);
-    resetKVCacheFileSize(keySize, valueSize);
-    mmapKVCache(keySize, valueSize);
+    mFiles.unmap(oldKeySize, oldValueSize);
+    mFiles.resize(keySize, valueSize);
+    mFiles.map(keySize, valueSize);
     // Step 3: Move the kvcache from temporary buffers in memory to disk
-    memset(mMapKeyAddr, 0, keySize);
-    memset(mMapValueAddr, 0, valueSize);
+    memset(mFiles.key, 0, keySize);
+    memset(mFiles.value, 0, valueSize);
 
     for (int h = 0; h < mKvNumHead; h++) {
-        memcpy(mMapKeyAddr + h * mCurrentKeySizePerHead, prevKey->host<int8_t>() + h * prevKeySizePerHead,
+        memcpy(mFiles.key + h * mCurrentKeySizePerHead, prevKey->host<int8_t>() + h * prevKeySizePerHead,
                prevKeySizePerHead);
     }
 
     if (mUseFlashAttention) {
         for (int h = 0; h < mKvNumHead; h++) {
-            memcpy(mMapValueAddr + h * mCurrentValueSizePerHead, prevValue->host<int8_t>() + h * prevValueSizePerHead,
+            memcpy(mFiles.value + h * mCurrentValueSizePerHead, prevValue->host<int8_t>() + h * prevValueSizePerHead,
                    prevValueSizePerHead);
         }
     } else {
         if (mValueQuantMode == KVQuantMode::Int8) {
             auto currentWeightInside = ROUND_UP(mMaxLength, lP8) * hP8;
-            auto currentStride1 = currentWeightInside + 2 * mConfig.mBlockNum * hP8 * QUANT_INFO_BYTES;
+            auto currentStride1 = currentWeightInside + 2 * mBlockNum * hP8 * QUANT_INFO_BYTES;
             auto currentStride0 = currentStride1 * UP_DIV(mHeadDim, hP8);
 
             auto prevWeightInside = ROUND_UP(oldMaxLength, lP8) * hP8;
-            auto prevStride1 = prevWeightInside + 2 * mConfig.mBlockNum * hP8 * QUANT_INFO_BYTES;
+            auto prevStride1 = prevWeightInside + 2 * mBlockNum * hP8 * QUANT_INFO_BYTES;
             auto prevStride0 = prevStride1 * UP_DIV(mHeadDim, hP8);
 
             for (int h = 0; h < mKvNumHead; ++h) {
                 for (int d = 0; d < UP_DIV(mHeadDim, hP8); ++d) {
-                    auto dstPtr = mMapValueAddr + h * currentStride0 + d * currentStride1;
+                    auto dstPtr = mFiles.value + h * currentStride0 + d * currentStride1;
                     auto srcPtr = prevValue->host<int8_t>() + h * prevStride0 + d * prevStride1;
 
                     // initialize 0 for weightInt8
@@ -281,7 +189,7 @@ bool CPUKVCacheManager::expandKVCacheInDisk(size_t oldMaxLength, size_t oldKeySi
                     memcpy(dstPtr, srcPtr, prevWeightInside);
                     // copy hP8 scale&bias
                     memcpy(dstPtr + currentWeightInside, srcPtr + prevWeightInside,
-                           2 * mConfig.mBlockNum * hP8 * QUANT_INFO_BYTES);
+                           2 * mBlockNum * hP8 * QUANT_INFO_BYTES);
                 }
             }
         } else {
@@ -292,7 +200,7 @@ bool CPUKVCacheManager::expandKVCacheInDisk(size_t oldMaxLength, size_t oldKeySi
             auto prevStride0 = ROUND_UP(oldMaxLength, lP) * hP * UP_DIV(mHeadDim, hP) * mBytes;
             for (int h = 0; h < mKvNumHead; ++h) {
                 for (int d = 0; d < UP_DIV(mHeadDim, hP); ++d) {
-                    auto dstPtr = mMapValueAddr + h * currentStride0 + d * currentStride1;
+                    auto dstPtr = mFiles.value + h * currentStride0 + d * currentStride1;
                     auto srcPtr = prevValue->host<int8_t>() + h * prevStride0 + d * prevStride1;
 
                     // initialize 0 for weight
@@ -312,7 +220,7 @@ bool CPUKVCacheManager::expandKVCacheInDisk(size_t oldMaxLength, size_t oldKeySi
     return true;
 }
 
-void CPUKVCacheManager::onResize(int kv_num_head, int head_dim) {
+void CPUKVCache::onResize(int kv_num_head, int head_dim) {
     mKvNumHead = kv_num_head;
     mHeadDim = head_dim;
     auto core = static_cast<CPUBackend*>(mBackend)->functions();
@@ -328,169 +236,152 @@ void CPUKVCacheManager::onResize(int kv_num_head, int head_dim) {
     mQuantValueFunc = core->MNNQuantAttentionValue;
 }
 
-ErrorCode CPUKVCacheManager::onAlloc(KVMeta* meta, int seq_len) {
-    mMeta = meta;
-
-    // load disk prefix kvcache
-    if (mMeta != nullptr && mMeta->file_name.size() > 0 && mMeta->file_flag == KVMeta::PendingRead) {
-        // create new files
-        std::string pathk = MNNFilePathConcat(mConfig.mPrefixCacheDir, mMeta->file_name) + "_" +
-                            std::to_string(mMeta->layer_index) + ".k";
-        std::string pathv = MNNFilePathConcat(mConfig.mPrefixCacheDir, mMeta->file_name) + "_" +
-                            std::to_string(mMeta->layer_index++) + ".v";
-        mMeta->layer_index = mMeta->layer_index % mMeta->layer_nums;
-        auto old_key_fd = MNNOpenFile(pathk.c_str(), MNN_FILE_WRITE);
-        auto old_value_fd = MNNOpenFile(pathv.c_str(), MNN_FILE_WRITE);
-        if (old_key_fd == INVALID_FILE) {
-            MNN_PRINT("Failed to open the file: %s\n", pathk.c_str());
-        }
-        if (old_value_fd == INVALID_FILE) {
-            MNN_PRINT("Failed to open the file: %s\n", pathv.c_str());
-        }
-
-        // get kv cache file info
-        auto oldKeySize = MNNGetFileSize(old_key_fd);
-        auto oldValueSize = MNNGetFileSize(old_value_fd);
-
-        size_t oldMaxLength = 0;
-        if (mKeyQuantMode != KVQuantMode::None || mValueQuantMode != KVQuantMode::None) {
-            MNN_ERROR("[Error]: Currently, kvcache save in disk not support quantized key/value\n");
-        } else {
-            size_t oldKeyMaxLength = oldKeySize / (mKvNumHead * ROUND_UP(mHeadDim, lP) * mBytes);
-            size_t oldValueMaxLength = oldValueSize / (mKvNumHead * ROUND_UP(mHeadDim, hP) * mBytes);
-            oldMaxLength = ALIMIN(oldKeyMaxLength, oldValueMaxLength);
-        }
-        if (oldMaxLength < meta->seqlen_in_disk) {
-            MNN_ERROR("[Error]: Kvcache in disk size smaller than saved lengthInDiskToload:%d\n",
-                      (int)meta->seqlen_in_disk);
-        }
-
-        // Update mMaxLength first, then setFlashAttentionUpperKv to avoid division by zero
-        int kv_seq_len = meta->add + meta->seqlen_in_disk;
-        mMaxLength = kv_seq_len > oldMaxLength ? kv_seq_len + mConfig.mExpandChunk : oldMaxLength;
-        if (mUseFlashAttention) {
-            setFlashAttentionUpperKv(flashAttentionChunkKv());
-        } else {
-            setFlashAttentionUpperKv(mMaxLength);
-        }
-        size_t keySize = (size_t)mKvNumHead * ROUND_UP(mMaxLength, hP) * ROUND_UP(mHeadDim, lP) * mBytes;
-        size_t valueSize = (size_t)mKvNumHead * UP_DIV(mMaxLength, mFlashAttentionUpperKv) *
-                           (ROUND_UP(mHeadDim, hP) * ROUND_UP(mFlashAttentionUpperKv, lP) * mBytes);
-
-        keySize = ALIMAX(keySize, oldKeySize);
-        valueSize = ALIMAX(valueSize, oldValueSize);
-
-        if (mKeyQuantMode == KVQuantMode::TQ3) {
-            int tq3BytesPerSeq = (mHeadDim / TQ3_BLOCK_SIZE) * TQ3_BYTES_PER_BLOCK;
-            mCurrentKeySizePerHead = (size_t)mMaxLength * tq3BytesPerSeq;
-        } else if (mKeyQuantMode == KVQuantMode::TQ4) {
-            int tq4BytesPerSeq = (mHeadDim / TQ4_BLOCK_SIZE) * TQ4_BYTES_PER_BLOCK;
-            mCurrentKeySizePerHead = (size_t)mMaxLength * tq4BytesPerSeq;
-        } else if (mKeyQuantMode == KVQuantMode::Int8) {
-            mCurrentKeySizePerHead = ROUND_UP(mMaxLength, hP8) * ROUND_UP(mHeadDim, lP8) +
-                                     2 * QUANT_INFO_BYTES * mConfig.mBlockNum * ROUND_UP(mMaxLength, hP8);
-        } else {
-            mCurrentKeySizePerHead = ROUND_UP(mMaxLength, hP) * ROUND_UP(mHeadDim, lP) * mBytes;
-        }
-        if (mValueQuantMode == KVQuantMode::TQ3) {
-            int tq3BytesPerSeq = (mHeadDim / TQ3_BLOCK_SIZE) * TQ3_BYTES_PER_BLOCK;
-            mCurrentValueSizePerHead = (size_t)mMaxLength * tq3BytesPerSeq;
-        } else if (mValueQuantMode == KVQuantMode::TQ4) {
-            int tq4BytesPerSeq = (mHeadDim / TQ4_BLOCK_SIZE) * TQ4_BYTES_PER_BLOCK;
-            mCurrentValueSizePerHead = (size_t)mMaxLength * tq4BytesPerSeq;
-        } else if (mValueQuantMode == KVQuantMode::Int8) {
-            mCurrentValueSizePerHead = UP_DIV(mMaxLength, mFlashAttentionUpperKv) *
-                                       (ROUND_UP(mHeadDim, hP8) * ROUND_UP(mFlashAttentionUpperKv, lP8) +
-                                        2 * QUANT_INFO_BYTES * mConfig.mBlockNum * ROUND_UP(mHeadDim, hP8));
-        } else {
-            mCurrentValueSizePerHead = UP_DIV(mMaxLength, mFlashAttentionUpperKv) *
-                                       (ROUND_UP(mHeadDim, hP) * ROUND_UP(mFlashAttentionUpperKv, lP) * mBytes);
-        }
-
-        createKVCacheFile();
-        resetKVCacheFileSize(keySize, valueSize);
-        if (!expandKVCacheInDisk(oldMaxLength, oldKeySize, oldValueSize, keySize, valueSize, old_key_fd, old_value_fd)) {
-            return OUT_OF_MEMORY;
-        }
-        mPastLength = meta->seqlen_in_disk;
-        mKVCacheInDisk = true;
-
-        return NO_ERROR;
+void CPUKVCache::computeSizesPerHead(size_t maxLen, size_t& keySizePerHead, size_t& valueSizePerHead) const {
+    if (mKeyQuantMode == KVQuantMode::TQ3) {
+        keySizePerHead = maxLen * (mHeadDim / TQ3_BLOCK_SIZE) * TQ3_BYTES_PER_BLOCK;
+    } else if (mKeyQuantMode == KVQuantMode::TQ4) {
+        keySizePerHead = maxLen * (mHeadDim / TQ4_BLOCK_SIZE) * TQ4_BYTES_PER_BLOCK;
+    } else if (mKeyQuantMode == KVQuantMode::Int8) {
+        keySizePerHead = ROUND_UP(maxLen, hP8) * ROUND_UP(mHeadDim, lP8) +
+                         2 * QUANT_INFO_BYTES * mBlockNum * ROUND_UP(maxLen, hP8);
+    } else {
+        keySizePerHead = ROUND_UP(maxLen, hP) * ROUND_UP(mHeadDim, lP) * mBytes;
     }
 
-    // Do not use mMeta->add, because in VL models or Qnn case, mMeta->add is 0 or mMeta is nullptr.
-    int kv_seq_len = seq_len;
-    mMaxLength = kv_seq_len + mConfig.mExpandChunk;
+    if (mValueQuantMode == KVQuantMode::TQ3) {
+        valueSizePerHead = maxLen * (mHeadDim / TQ3_BLOCK_SIZE) * TQ3_BYTES_PER_BLOCK;
+    } else if (mValueQuantMode == KVQuantMode::TQ4) {
+        valueSizePerHead = maxLen * (mHeadDim / TQ4_BLOCK_SIZE) * TQ4_BYTES_PER_BLOCK;
+    } else if (mValueQuantMode == KVQuantMode::Int8) {
+        valueSizePerHead = UP_DIV(maxLen, mFlashAttentionUpperKv) *
+                           (ROUND_UP(mHeadDim, hP8) * ROUND_UP(mFlashAttentionUpperKv, lP8) +
+                            2 * QUANT_INFO_BYTES * mBlockNum * ROUND_UP(mHeadDim, hP8));
+    } else {
+        valueSizePerHead = UP_DIV(maxLen, mFlashAttentionUpperKv) *
+                           (ROUND_UP(mHeadDim, hP) * ROUND_UP(mFlashAttentionUpperKv, lP) * mBytes);
+    }
+}
+
+KVBackendTraits CPUKVCache::traits() const {
+    KVBackendTraits t;
+    t.supportsCompaction = (mKeyQuantMode == KVQuantMode::None && mValueQuantMode == KVQuantMode::None);
+    t.prefixDir = &mFiles.prefixDir;
+    t.fallbackOnPrefixLoadFailure = true;
+    return t;
+}
+
+bool CPUKVCache::isAllocated() const {
+    if (mFiles.mapped) {
+        return mFiles.key != nullptr && mFiles.value != nullptr;
+    }
+    return mPastKey != nullptr && mPastValue != nullptr;
+}
+
+size_t CPUKVCache::physicalCapacity() const {
+    return isAllocated() ? static_cast<size_t>(mMaxLength) : 0;
+}
+
+ErrorCode CPUKVCache::loadPrefix(const std::string& keyPath, const std::string& valuePath, size_t diskSeqLen,
+                                        size_t targetCapacity, void* ctx) {
+    (void)ctx;
+    if (mKeyQuantMode != KVQuantMode::None || mValueQuantMode != KVQuantMode::None) {
+        MNN_ERROR("[Error]: Currently, kvcache save in disk not support quantized key/value\n");
+        return NOT_SUPPORT;
+    }
+
+    auto old_key_fd = MNNOpenFile(keyPath.c_str(), MNN_FILE_WRITE);
+    auto old_value_fd = MNNOpenFile(valuePath.c_str(), MNN_FILE_WRITE);
+    if (old_key_fd == INVALID_FILE || old_value_fd == INVALID_FILE) {
+        if (old_key_fd == INVALID_FILE) {
+            MNN_PRINT("Failed to open the file: %s\n", keyPath.c_str());
+        } else {
+            MNNCloseFile(old_key_fd);
+        }
+        if (old_value_fd == INVALID_FILE) {
+            MNN_PRINT("Failed to open the file: %s\n", valuePath.c_str());
+        } else {
+            MNNCloseFile(old_value_fd);
+        }
+        return FILE_NOT_EXIST;
+    }
+
+    auto oldKeySize = MNNGetFileSize(old_key_fd);
+    auto oldValueSize = MNNGetFileSize(old_value_fd);
+    size_t oldKeyMaxLength = oldKeySize / ((size_t)mKvNumHead * ROUND_UP(mHeadDim, lP) * mBytes);
+    size_t oldValueMaxLength = oldValueSize / ((size_t)mKvNumHead * ROUND_UP(mHeadDim, hP) * mBytes);
+    size_t oldMaxLength = ALIMIN(oldKeyMaxLength, oldValueMaxLength);
+    if (oldMaxLength < diskSeqLen) {
+        MNN_ERROR("[Error]: Kvcache in disk size smaller than saved lengthInDiskToload:%d\n", (int)diskSeqLen);
+        MNNCloseFile(old_key_fd);
+        MNNCloseFile(old_value_fd);
+        return INPUT_DATA_ERROR;
+    }
+
+    clear(nullptr);
+    mMaxLength = static_cast<int>(std::max(targetCapacity, oldMaxLength));
     if (mUseFlashAttention) {
         setFlashAttentionUpperKv(flashAttentionChunkKv());
     } else {
         setFlashAttentionUpperKv(mMaxLength);
     }
+    computeSizesPerHead(static_cast<size_t>(mMaxLength), mCurrentKeySizePerHead, mCurrentValueSizePerHead);
+    size_t keySize = ALIMAX((size_t)mKvNumHead * mCurrentKeySizePerHead, oldKeySize);
+    size_t valueSize = ALIMAX((size_t)mKvNumHead * mCurrentValueSizePerHead, oldValueSize);
 
-    // 1. compute size
-    if (mKeyQuantMode == KVQuantMode::TQ3) {
-        mCurrentKeySizePerHead = (size_t)mMaxLength * (mHeadDim / TQ3_BLOCK_SIZE) * TQ3_BYTES_PER_BLOCK;
-    } else if (mKeyQuantMode == KVQuantMode::TQ4) {
-        mCurrentKeySizePerHead = (size_t)mMaxLength * (mHeadDim / TQ4_BLOCK_SIZE) * TQ4_BYTES_PER_BLOCK;
-    } else if (mKeyQuantMode == KVQuantMode::Int8) {
-        mCurrentKeySizePerHead = ROUND_UP(mMaxLength, hP8) * ROUND_UP(mHeadDim, lP8) +
-                                 2 * QUANT_INFO_BYTES * mConfig.mBlockNum * ROUND_UP(mMaxLength, hP8);
-    } else {
-        mCurrentKeySizePerHead = ROUND_UP(mMaxLength, hP) * ROUND_UP(mHeadDim, lP) * mBytes;
+    if (mFiles.create() != NO_ERROR || mFiles.resize(keySize, valueSize) != NO_ERROR ||
+        !expandKVCacheInDisk(oldMaxLength, oldKeySize, oldValueSize, keySize, valueSize, old_key_fd, old_value_fd)) {
+        MNNCloseFile(old_key_fd);
+        MNNCloseFile(old_value_fd);
+        clear(nullptr);
+        return OUT_OF_MEMORY;
     }
-    if (mValueQuantMode == KVQuantMode::TQ3) {
-        mCurrentValueSizePerHead = (size_t)mMaxLength * (mHeadDim / TQ3_BLOCK_SIZE) * TQ3_BYTES_PER_BLOCK;
-    } else if (mValueQuantMode == KVQuantMode::TQ4) {
-        mCurrentValueSizePerHead = (size_t)mMaxLength * (mHeadDim / TQ4_BLOCK_SIZE) * TQ4_BYTES_PER_BLOCK;
-    } else if (mValueQuantMode == KVQuantMode::Int8) {
-        mCurrentValueSizePerHead = UP_DIV(mMaxLength, mFlashAttentionUpperKv) *
-                                   (ROUND_UP(mHeadDim, hP8) * ROUND_UP(mFlashAttentionUpperKv, lP8) +
-                                    2 * QUANT_INFO_BYTES * mConfig.mBlockNum * ROUND_UP(mHeadDim, hP8));
+    MNNCloseFile(old_key_fd);
+    MNNCloseFile(old_value_fd);
+    mFiles.mapped = true;
+    return NO_ERROR;
+}
+
+ErrorCode CPUKVCache::allocate(size_t targetCapacity, void* ctx) {
+    (void)ctx;
+    mMaxLength = static_cast<int>(targetCapacity);
+    if (mUseFlashAttention) {
+        setFlashAttentionUpperKv(flashAttentionChunkKv());
     } else {
-        mCurrentValueSizePerHead = UP_DIV(mMaxLength, mFlashAttentionUpperKv) *
-                                   (ROUND_UP(mHeadDim, hP) * ROUND_UP(mFlashAttentionUpperKv, lP) * mBytes);
+        setFlashAttentionUpperKv(mMaxLength);
     }
+    computeSizesPerHead(static_cast<size_t>(mMaxLength), mCurrentKeySizePerHead, mCurrentValueSizePerHead);
     size_t keySize = (size_t)mKvNumHead * mCurrentKeySizePerHead;
     size_t valueSize = (size_t)mKvNumHead * mCurrentValueSizePerHead;
 
-    // 2. allocate buffer
 
-    // case1: key&value size exceeds the limited size
-    // case2: multi prompts share a common prefix kv cache info
-    bool storeKvInDisk = !mConfig.mKVCacheDir.empty();
-    bool sharePrefixKv = mMeta != nullptr && mMeta->file_name.size() > 0 && mMeta->file_flag == KVMeta::PendingWrite;
-
-    if (sharePrefixKv) {
-        mSaveShareKvPrefix = true;
-        if (!MNNCreateDir(mConfig.mPrefixCacheDir.c_str())) {
-            MNN_PRINT("Failed to create prefix cache file dir: %s\n", mConfig.mPrefixCacheDir.c_str());
+    if (mFiles.useDisk()) {
+        ErrorCode fileCode = mFiles.create();
+        if (fileCode != NO_ERROR) {
+            return fileCode;
         }
-    }
-    if (storeKvInDisk || sharePrefixKv) { // store kv in disk
-        std::string keyStoredDst = "";
-        std::string valueStoredDst = "";
-        if (mMeta != nullptr) {
-            mBasePrefixFileName =
-                MNNFilePathConcat(mConfig.mPrefixCacheDir, mMeta->file_name) + "_" + std::to_string(mMeta->layer_index);
-            keyStoredDst = sharePrefixKv ? mBasePrefixFileName + ".k" : "";
-            valueStoredDst = sharePrefixKv ? mBasePrefixFileName + ".v" : "";
-            mMeta->layer_index++;
-            mMeta->layer_index = mMeta->layer_index % mMeta->layer_nums;
+        fileCode = mFiles.resize(keySize, valueSize);
+        if (fileCode != NO_ERROR) {
+            mFiles.removeKVCacheFile();
+            return fileCode;
         }
-        createKVCacheFile(keyStoredDst, valueStoredDst);
-        resetKVCacheFileSize(keySize, valueSize);
-        mmapKVCache(keySize, valueSize);
-        mKVCacheInDisk = true;
-    } else { // store kv in memory
+        fileCode = mFiles.map(keySize, valueSize);
+        if (fileCode != NO_ERROR) {
+            mFiles.removeKVCacheFile();
+            return fileCode;
+        }
+        mFiles.mapped = true;
+    } else {
         mPastKey.reset(Tensor::createDevice<int8_t>({mKvNumHead, (int)mCurrentKeySizePerHead}));
         mPastValue.reset(Tensor::createDevice<int8_t>({mKvNumHead, (int)mCurrentValueSizePerHead}));
 
         if (!mBackend->onAcquireBuffer(mPastKey.get(), Backend::STATIC) ||
             !mBackend->onAcquireBuffer(mPastValue.get(), Backend::STATIC)) {
+            mPastKey.reset();
+            mPastValue.reset();
+            mMaxLength = 0;
             return OUT_OF_MEMORY;
         }
 
-        // initilize 0
         if (mHeadDim % lP || mKeyQuantMode != KVQuantMode::None) {
             memset(mPastKey->host<int8_t>(), 0, mPastKey->length(0) * mPastKey->stride(0));
         }
@@ -508,12 +399,13 @@ ErrorCode CPUKVCacheManager::onAlloc(KVMeta* meta, int seq_len) {
             memset(mPastValue->host<int8_t>(), 0, mPastValue->length(0) * mPastValue->stride(0));
         }
     }
-    // scale, zero point and sum of key for quantization
-    if (mKeyQuantMode == KVQuantMode::Int8) { // quant K
+
+    if (mKeyQuantMode == KVQuantMode::Int8) {
         mKeySum.reset(Tensor::createDevice<int8_t>({mKvNumHead, ROUND_UP(mMaxLength, hP8) * QUANT_INFO_BYTES}));
         mKeyMax.reset(Tensor::createDevice<int8_t>({mKvNumHead, mHeadDim * QUANT_INFO_BYTES}));
         if (!mBackend->onAcquireBuffer(mKeySum.get(), Backend::STATIC) ||
             !mBackend->onAcquireBuffer(mKeyMax.get(), Backend::STATIC)) {
+            clear(nullptr);
             return OUT_OF_MEMORY;
         }
 
@@ -529,6 +421,7 @@ ErrorCode CPUKVCacheManager::onAlloc(KVMeta* meta, int seq_len) {
         mValueSum.reset(Tensor::createDevice<int8_t>(
             {mKvNumHead, (int)UP_DIV(mMaxLength, mFlashAttentionUpperKv), ROUND_UP(mHeadDim, hP8) * QUANT_INFO_BYTES}));
         if (!mBackend->onAcquireBuffer(mValueSum.get(), Backend::STATIC)) {
+            clear(nullptr);
             return OUT_OF_MEMORY;
         }
         memset(mValueSum->host<int8_t>(), 0, mValueSum->stride(0) * mValueSum->length(0));
@@ -536,287 +429,202 @@ ErrorCode CPUKVCacheManager::onAlloc(KVMeta* meta, int seq_len) {
     return NO_ERROR;
 }
 
-ErrorCode CPUKVCacheManager::onRealloc(KVMeta* meta) {
-    auto kv_seq_len = meta->previous + meta->add - meta->remove + meta->computeReverseSize();
-    if (kv_seq_len > mMaxLength) {
-        // Realloc
-        int oldMaxLength = mMaxLength;
-        const size_t oldKeyPerHead = mCurrentKeySizePerHead;
-        const size_t oldValuePerHead = mCurrentValueSizePerHead;
-        const size_t oldUpperKv = mFlashAttentionUpperKv;
-        mMaxLength = (int)kv_seq_len + mConfig.mExpandChunk;
-        if (mUseFlashAttention) {
-            setFlashAttentionUpperKv(flashAttentionChunkKv());
-        } else {
-            setFlashAttentionUpperKv(mMaxLength);
-        }
-        size_t oldKeySize = (size_t)mKvNumHead * mCurrentKeySizePerHead;
-        size_t oldValueSize = (size_t)mKvNumHead * mCurrentValueSizePerHead;
+ErrorCode CPUKVCache::growAndCompact(size_t targetCapacity, size_t baseLength,
+                                            const std::vector<ReserveSpan>& spans, void* ctx) {
+    (void)baseLength;
+    int oldMaxLength = mMaxLength;
+    const size_t oldKeyPerHead = mCurrentKeySizePerHead;
+    const size_t oldValuePerHead = mCurrentValueSizePerHead;
+    const size_t oldUpperKv = mFlashAttentionUpperKv;
+    mMaxLength = static_cast<int>(targetCapacity);
+    if (mUseFlashAttention) {
+        setFlashAttentionUpperKv(flashAttentionChunkKv());
+    } else {
+        setFlashAttentionUpperKv(mMaxLength);
+    }
+    size_t oldKeySize = (size_t)mKvNumHead * oldKeyPerHead;
+    size_t oldValueSize = (size_t)mKvNumHead * oldValuePerHead;
+    computeSizesPerHead(static_cast<size_t>(mMaxLength), mCurrentKeySizePerHead, mCurrentValueSizePerHead);
+    size_t keySize = (size_t)mKvNumHead * mCurrentKeySizePerHead;
+    size_t valueSize = (size_t)mKvNumHead * mCurrentValueSizePerHead;
 
-        // update current key size per head
-        if (mKeyQuantMode == KVQuantMode::TQ3) {
-            mCurrentKeySizePerHead = (size_t)mMaxLength * (mHeadDim / TQ3_BLOCK_SIZE) * TQ3_BYTES_PER_BLOCK;
-        } else if (mKeyQuantMode == KVQuantMode::TQ4) {
-            mCurrentKeySizePerHead = (size_t)mMaxLength * (mHeadDim / TQ4_BLOCK_SIZE) * TQ4_BYTES_PER_BLOCK;
-        } else if (mKeyQuantMode == KVQuantMode::Int8) {
-            mCurrentKeySizePerHead = ROUND_UP(mMaxLength, hP8) * ROUND_UP(mHeadDim, lP8) +
-                                     2 * QUANT_INFO_BYTES * mConfig.mBlockNum * ROUND_UP(mMaxLength, hP8);
-        } else {
-            mCurrentKeySizePerHead = UP_DIV(mMaxLength, hP) * ROUND_UP(mHeadDim, lP) * hP * mBytes;
-        }
-        // update current value size per head
-        if (mValueQuantMode == KVQuantMode::TQ3) {
-            mCurrentValueSizePerHead = (size_t)mMaxLength * (mHeadDim / TQ3_BLOCK_SIZE) * TQ3_BYTES_PER_BLOCK;
-        } else if (mValueQuantMode == KVQuantMode::TQ4) {
-            mCurrentValueSizePerHead = (size_t)mMaxLength * (mHeadDim / TQ4_BLOCK_SIZE) * TQ4_BYTES_PER_BLOCK;
-        } else if (mValueQuantMode == KVQuantMode::Int8) {
-            mCurrentValueSizePerHead = UP_DIV(mMaxLength, mFlashAttentionUpperKv) *
-                                       (ROUND_UP(mHeadDim, hP8) * ROUND_UP(mFlashAttentionUpperKv, lP8) +
-                                        2 * QUANT_INFO_BYTES * mConfig.mBlockNum * ROUND_UP(mHeadDim, hP8));
-        } else {
-            mCurrentValueSizePerHead = UP_DIV(mMaxLength, mFlashAttentionUpperKv) *
-                                       (ROUND_UP(mHeadDim, hP) * ROUND_UP(mFlashAttentionUpperKv, lP) * mBytes);
-        }
-        size_t keySize = (size_t)mKvNumHead * mCurrentKeySizePerHead;
-        size_t valueSize = (size_t)mKvNumHead * mCurrentValueSizePerHead;
-
-        // Secure every new buffer before committing any, and roll the capacity claim back on
-        // failure: otherwise the next onRealloc sees kv_seq_len <= mMaxLength, skips expansion
-        // and writes past the surviving buffer.
-        auto rollback = [&]() {
-            mMaxLength = oldMaxLength;
-            mCurrentKeySizePerHead = oldKeyPerHead;
-            mCurrentValueSizePerHead = oldValuePerHead;
-            setFlashAttentionUpperKv(oldUpperKv);
-        };
-        std::unique_ptr<Tensor> newKeySumTensor, newValueSumTensor;
-        auto releaseSums = [&]() {
-            if (nullptr != newKeySumTensor) {
-                mBackend->onReleaseBuffer(newKeySumTensor.get(), Backend::STATIC);
-                newKeySumTensor.reset();
-            }
-            if (nullptr != newValueSumTensor) {
-                mBackend->onReleaseBuffer(newValueSumTensor.get(), Backend::STATIC);
-                newValueSumTensor.reset();
-            }
-        };
-        /* No matter where is the kvcache, the scales and zero points are always in memory, since their size is very
-         * small */
-        if (mKeyQuantMode == KVQuantMode::Int8) {
-            newKeySumTensor.reset(Tensor::createDevice<int32_t>({mKvNumHead, UP_DIV(mMaxLength, hP8), hP8}));
-            if (!mBackend->onAcquireBuffer(newKeySumTensor.get(), Backend::STATIC)) {
-                rollback();
-                return OUT_OF_MEMORY;
-            }
-        }
-        if (mValueQuantMode == KVQuantMode::Int8) {
-            newValueSumTensor.reset(
-                Tensor::createDevice<int8_t>({mKvNumHead, (int)UP_DIV(mMaxLength, mFlashAttentionUpperKv),
-                                              ROUND_UP(mHeadDim, hP8) * QUANT_INFO_BYTES}));
-            if (!mBackend->onAcquireBuffer(newValueSumTensor.get(), Backend::STATIC)) {
-                releaseSums();
-                rollback();
-                return OUT_OF_MEMORY;
-            }
-        }
-        /*==== No limit for kvcache ====*/
-        if (mKVCacheInDisk == false) {
-            if (!expandKVCacheInMem(oldMaxLength)) {
-                releaseSums();
-                rollback();
-                return OUT_OF_MEMORY;
-            }
-        } else {
-            if (!expandKVCacheInDisk(oldMaxLength, oldKeySize, oldValueSize, keySize, valueSize)) {
-                releaseSums();
-                rollback();
-                return OUT_OF_MEMORY;
-            }
-        }
+    // Secure every new buffer before committing any, and roll the capacity claim back on
+    // failure: otherwise the next step sees capacity >= required and writes past the surviving buffer.
+    auto rollback = [&]() {
+        mMaxLength = oldMaxLength;
+        mCurrentKeySizePerHead = oldKeyPerHead;
+        mCurrentValueSizePerHead = oldValuePerHead;
+        setFlashAttentionUpperKv(oldUpperKv);
+    };
+    std::unique_ptr<Tensor> newKeySumTensor, newValueSumTensor;
+    auto releaseSums = [&]() {
         if (nullptr != newKeySumTensor) {
-            for (int h = 0; h < mKvNumHead; h++) {
-                memcpy(newKeySumTensor->host<int8_t>() + h * UP_DIV(mMaxLength, hP8) * hP8 * 4,
-                       mKeySum->host<int8_t>() + h * UP_DIV(oldMaxLength, hP8) * hP8 * 4,
-                       UP_DIV(oldMaxLength, hP8) * hP8 * 4);
-            }
-            mKeySum.reset(newKeySumTensor.release());
+            mBackend->onReleaseBuffer(newKeySumTensor.get(), Backend::STATIC);
+            newKeySumTensor.reset();
         }
         if (nullptr != newValueSumTensor) {
-            auto remainSizePerHead = mValueSum->stride(0);
-            auto increSizePerHead = newValueSumTensor->stride(0) - mValueSum->stride(0);
-            for (int h = 0; h < mKvNumHead; ++h) {
-                memcpy(newValueSumTensor->host<int8_t>() + h * newValueSumTensor->stride(0),
-                       mValueSum->host<int8_t>() + h * mValueSum->stride(0), remainSizePerHead);
-                // memset 0
-                if (increSizePerHead > 0) {
-                    memset(newValueSumTensor->host<int8_t>() + h * newValueSumTensor->stride(0) + remainSizePerHead, 0,
-                           increSizePerHead);
-                }
-            }
-            mValueSum.reset(newValueSumTensor.release());
+            mBackend->onReleaseBuffer(newValueSumTensor.get(), Backend::STATIC);
+            newValueSumTensor.reset();
+        }
+    };
+    if (mKeyQuantMode == KVQuantMode::Int8) {
+        newKeySumTensor.reset(Tensor::createDevice<int32_t>({mKvNumHead, UP_DIV(mMaxLength, hP8), hP8}));
+        if (!mBackend->onAcquireBuffer(newKeySumTensor.get(), Backend::STATIC)) {
+            rollback();
+            return OUT_OF_MEMORY;
         }
     }
-    // Remove
-    auto start = mPastLength - meta->remove;
-    if (0 == meta->n_reserve || mKeyQuantMode != KVQuantMode::None ||
-        mValueQuantMode != KVQuantMode::None) { // n_reserve > 0 is not currently supported when K or V is quantized.
-        mPastLength = start;
-        return NO_ERROR;
-    }
-#if 1
-    auto dstIndex = start;
-    for (int n = 0; n < meta->n_reserve; ++n) {
-        auto begin = meta->reserve[2 * n];
-        auto size = meta->reserve[2 * n + 1];
-        auto srcIndex = start + begin;
-        if (mBytes == 2) {
-            moveKV<FLOAT16_T>(srcIndex, dstIndex, size);
-        } else {
-            moveKV<float>(srcIndex, dstIndex, size);
+    if (mValueQuantMode == KVQuantMode::Int8) {
+        newValueSumTensor.reset(
+            Tensor::createDevice<int8_t>({mKvNumHead, (int)UP_DIV(mMaxLength, mFlashAttentionUpperKv),
+                                          ROUND_UP(mHeadDim, hP8) * QUANT_INFO_BYTES}));
+        if (!mBackend->onAcquireBuffer(newValueSumTensor.get(), Backend::STATIC)) {
+            releaseSums();
+            rollback();
+            return OUT_OF_MEMORY;
         }
-        dstIndex += size;
     }
-    mPastLength = dstIndex;
-#else
-    // Don't support not align reserve
-    auto align = hP;
-    auto dstStart = start;
-    auto lastValidSrcEnd = start;
-    for (int n = 0; n < meta->n_reserve; ++n) {
-        auto lastEndAlign = UP_DIV(lastValidSrcEnd, align) * align;
-        auto begin = meta->reserve[2 * n];
-        auto size = meta->reserve[2 * n + 1];
-        auto startAlign = ((begin + start) / align) * align;
-        if (startAlign <= lastEndAlign) {
-            // Fullly reserve
-            dstStart = dstStart + size;
-            lastValidSrcEnd = begin + start + size;
-            continue;
+    if (!mFiles.mapped) {
+        if (!expandKVCacheInMem(oldMaxLength)) {
+            releaseSums();
+            rollback();
+            return OUT_OF_MEMORY;
         }
-        auto end = begin + start + size;
-        auto endAlign = UP_DIV(end, align) * align;
-
-        auto sizeUnit = (endAlign - startAlign) / align;
-        auto dstStartAlign = UP_DIV(dstStart, align) * align;
-
-        // TODO: Support Quant
-        //        mPastKey.reset(Tensor::createDevice<float>({mKvNumHead, UP_DIV(mMaxLength, hP), mHeadDim, hP}));
-
-        // Move K
-        auto keyStride = UP_DIV(mMaxLength, align) * align * ROUND_UP(mHeadDim, lP);
-        auto dstKAddr = keyAddr() + dstStartAlign * ROUND_UP(mHeadDim, lP) * mBytes;
-        auto srcKAddr = keyAddr() + startAlign * ROUND_UP(mHeadDim, lP) * mBytes;
-        for (int i = 0; i < mKvNumHead; ++i) {
-            auto dst = dstKAddr + i * keyStride * mBytes;
-            auto src = srcKAddr + i * keyStride * mBytes;
-            for (int j = 0; j < sizeUnit; ++j) {
-                ::memcpy(dst + j * align * ROUND_UP(mHeadDim, lP) * mBytes,
-                         src + j * align * ROUND_UP(mHeadDim, lP) * mBytes, align * ROUND_UP(mHeadDim, lP) * mBytes);
+    } else {
+        if (!expandKVCacheInDisk(oldMaxLength, oldKeySize, oldValueSize, keySize, valueSize)) {
+            releaseSums();
+            rollback();
+            return OUT_OF_MEMORY;
+        }
+    }
+    if (nullptr != newKeySumTensor) {
+        for (int h = 0; h < mKvNumHead; h++) {
+            memcpy(newKeySumTensor->host<int8_t>() + h * UP_DIV(mMaxLength, hP8) * hP8 * 4,
+                   mKeySum->host<int8_t>() + h * UP_DIV(oldMaxLength, hP8) * hP8 * 4,
+                   UP_DIV(oldMaxLength, hP8) * hP8 * 4);
+        }
+        mKeySum.reset(newKeySumTensor.release());
+    }
+    if (nullptr != newValueSumTensor) {
+        auto remainSizePerHead = mValueSum->stride(0);
+        auto increSizePerHead = newValueSumTensor->stride(0) - mValueSum->stride(0);
+        for (int h = 0; h < mKvNumHead; ++h) {
+            memcpy(newValueSumTensor->host<int8_t>() + h * newValueSumTensor->stride(0),
+                   mValueSum->host<int8_t>() + h * mValueSum->stride(0), remainSizePerHead);
+            if (increSizePerHead > 0) {
+                memset(newValueSumTensor->host<int8_t>() + h * newValueSumTensor->stride(0) + remainSizePerHead, 0,
+                       increSizePerHead);
             }
         }
-
-        // Move V
-        auto dstVAddr = valudAddr() + dstStartAlign * align * mBytes;
-        auto srcVAddr = valudAddr() + startAlign * align * mBytes;
-        auto number = mKvNumHead * UP_DIV(mHeadDim, align);
-        for (int i = 0; i < number; ++i) {
-            auto dst = dstVAddr + i * ROUND_UP(mMaxLength, lP) * align * mBytes;
-            auto src = srcVAddr + i * ROUND_UP(mMaxLength, lP) * align * mBytes;
-            for (int j = 0; j < sizeUnit; ++j) {
-                ::memcpy(dst + j * align * align * mBytes, src + j * align * align * mBytes, align * align * mBytes);
-            }
-        }
-        dstStart = dstStart + size;
-        lastValidSrcEnd = begin + start + size;
+        mValueSum.reset(newValueSumTensor.release());
     }
-    mPastLength = dstStart;
-#endif
+
+    if (!spans.empty()) {
+        return compactOutOfPlace(baseLength, spans, ctx);
+    }
     return NO_ERROR;
 }
 
-void CPUKVCacheManager::saveKVCacheInDisk() {
-    // get original kv cache info
-    auto keySize = MNNGetFileSize(mKeyCacheFD);
-    auto valueSize = MNNGetFileSize(mValueCacheFD);
-    mmapKVCache(keySize, valueSize);
-    if (!MNNCreateDir(mConfig.mPrefixCacheDir.c_str())) {
-        MNN_PRINT("Failed to create prefix cache file dir: %s\n", mConfig.mPrefixCacheDir.c_str());
+ErrorCode CPUKVCache::compactInPlace(const std::vector<ReserveSpan>& spans, void* ctx) {
+    (void)ctx;
+    for (const auto& span : spans) {
+        if (span.srcBegin == span.dstBegin) {
+            continue;
+        }
+        if (mBytes == 2) {
+            moveKV<FLOAT16_T>(static_cast<int>(span.srcBegin), static_cast<int>(span.dstBegin),
+                              static_cast<int>(span.length));
+        } else {
+            moveKV<float>(static_cast<int>(span.srcBegin), static_cast<int>(span.dstBegin),
+                          static_cast<int>(span.length));
+        }
     }
+    return NO_ERROR;
+}
 
-    // create new files
-    std::string pathk =
-        MNNFilePathConcat(mConfig.mPrefixCacheDir, mMeta->file_name) + "_" + std::to_string(mMeta->layer_index) + ".k";
-    std::string pathv = MNNFilePathConcat(mConfig.mPrefixCacheDir, mMeta->file_name) + "_" +
-                        std::to_string(mMeta->layer_index++) + ".v";
-    mMeta->layer_index = mMeta->layer_index % mMeta->layer_nums;
-
-    auto new_key_fd = MNNCreateFile(pathk.c_str());
-    auto new_value_fd = MNNCreateFile(pathv.c_str());
-    if (new_key_fd == INVALID_FILE) {
-        MNN_PRINT("Failed to create the file: %s\n", pathk.c_str());
+template <typename T>
+void CPUKVCache::compactOutOfPlaceTyped(const std::vector<ReserveSpan>& spans) {
+    size_t totalRows = 0;
+    for (const auto& span : spans) {
+        totalRows += span.length;
     }
-    if (new_value_fd == INVALID_FILE) {
-        MNN_PRINT("Failed to create the file: %s\n", pathv.c_str());
-    }
-    // set new file size
-    if (MNNSetFileSize(new_key_fd, keySize) != MNN::NO_ERROR ||
-        MNNSetFileSize(new_value_fd, valueSize) != MNN::NO_ERROR) {
-        MNN_PRINT("Failed to resize the kvcache files!\n");
-    }
-    // mmap files
-    int8_t* mMapNewKeyAddr = (int8_t*)MNNMmapFile(new_key_fd, keySize);
-    if (mMapNewKeyAddr == nullptr) {
-        MNN_PRINT("Failed to memory-map the new kvcache!\n");
-    }
-    int8_t* mMapNewValueAddr = (int8_t*)MNNMmapFile(new_value_fd, valueSize);
-    if (mMapNewValueAddr == nullptr) {
-        MNN_PRINT("Failed to memory-map the kvcache!\n");
-    }
-
-    // copy
-    memcpy(mMapNewKeyAddr, mMapKeyAddr, keySize);
-    memcpy(mMapNewValueAddr, mMapValueAddr, valueSize);
-
-    // unmap new files
-    if (mMapNewKeyAddr != nullptr) {
-        MNNUnmapFile(mMapNewKeyAddr, keySize);
-        mMapNewKeyAddr = nullptr;
-    }
-    if (mMapNewValueAddr != nullptr) {
-        MNNUnmapFile(mMapNewValueAddr, valueSize);
-        mMapNewValueAddr = nullptr;
-    }
-    // close file
-    if (new_key_fd != INVALID_FILE) {
-        MNNCloseFile(new_key_fd);
-        new_key_fd = INVALID_FILE;
-    }
-    if (new_value_fd != INVALID_FILE) {
-        MNNCloseFile(new_value_fd);
-        new_value_fd = INVALID_FILE;
+    std::vector<T> tmpK(totalRows * static_cast<size_t>(mHeadDim));
+    std::vector<T> tmpV(totalRows * static_cast<size_t>(mHeadDim));
+    for (int h = 0; h < mKvNumHead; ++h) {
+        auto kPtr = reinterpret_cast<T*>(addrOfKey(h));
+        auto vPtr = reinterpret_cast<T*>(addrOfValue(h));
+        size_t stagedRow = 0;
+        for (const auto& span : spans) {
+            for (size_t i = 0; i < span.length; ++i, ++stagedRow) {
+                const int srcRow = static_cast<int>(span.srcBegin + i);
+                T* kDst = tmpK.data() + stagedRow * static_cast<size_t>(mHeadDim);
+                T* vDst = tmpV.data() + stagedRow * static_cast<size_t>(mHeadDim);
+                for (int j = 0; j < mHeadDim; ++j) {
+                    kDst[j] = kPtr[keyIndex(srcRow, j)];
+                    vDst[j] = vPtr[valueIndex(srcRow, j)];
+                }
+            }
+        }
+        stagedRow = 0;
+        for (const auto& span : spans) {
+            for (size_t i = 0; i < span.length; ++i, ++stagedRow) {
+                const int dstRow = static_cast<int>(span.dstBegin + i);
+                const T* kSrc = tmpK.data() + stagedRow * static_cast<size_t>(mHeadDim);
+                const T* vSrc = tmpV.data() + stagedRow * static_cast<size_t>(mHeadDim);
+                for (int j = 0; j < mHeadDim; ++j) {
+                    kPtr[keyIndex(dstRow, j)] = kSrc[j];
+                    vPtr[valueIndex(dstRow, j)] = vSrc[j];
+                }
+            }
+        }
     }
 }
 
-void CPUKVCacheManager::onClear() {
-    if (mKVCacheInDisk) {
-        // mSaveShareKvPrefix also need unmap file
-        unmapKVCache(mCurrentKeySizePerHead * (size_t)mKvNumHead, mCurrentValueSizePerHead * (size_t)mKvNumHead);
-        if (!mSaveShareKvPrefix) {
-            // delete temp kvcache file
-            removeKVCacheFile();
-        }
-        mKVCacheInDisk = false;
+ErrorCode CPUKVCache::compactOutOfPlace(size_t baseLength, const std::vector<ReserveSpan>& spans, void* ctx) {
+    (void)baseLength;
+    (void)ctx;
+    if (spans.empty()) {
+        return NO_ERROR;
     }
+    if (mBytes == 2) {
+        compactOutOfPlaceTyped<FLOAT16_T>(spans);
+    } else {
+        compactOutOfPlaceTyped<float>(spans);
+    }
+    return NO_ERROR;
+}
+
+ErrorCode CPUKVCache::update(SequenceStatePolicy* meta, const Tensor* key, const Tensor* value, int seqLen) {
+    KVStepRequest req(mBackend, meta, static_cast<size_t>(std::max(0, seqLen)), 0, nullptr);
+    ErrorCode code = KVCache::prepare(req);
+    if (code != NO_ERROR) {
+        return code;
+    }
+    writeKV(key, value, static_cast<int>(appendLength()));
+    return KVCache::commit();
+}
+
+void CPUKVCache::clear(void* ctx) {
+    (void)ctx;
+    if (mFiles.mapped) {
+        mFiles.unmap(mCurrentKeySizePerHead * (size_t)mKvNumHead, mCurrentValueSizePerHead * (size_t)mKvNumHead);
+    }
+    mFiles.clear();
     mPastKey.reset();
     mPastValue.reset();
     mKeySum.reset();
     mKeyMax.reset();
     mValueSum.reset();
-    mMaxLength = mPastLength = 0;
+    mMaxLength = 0;
+}
+
+void CPUKVCache::onClear() {
+    resetCache();
 }
 
 template <typename T>
-void CPUKVCacheManager::ProcessKey(const Tensor* key, int seqLen, int kvHead) {
+void CPUKVCache::ProcessKey(const Tensor* key, int seqLen, int kvHead) {
+    const int writeOffset = static_cast<int>(lastWriteOffset());
     if ((mKeyQuantMode == KVQuantMode::TQ3) || (mKeyQuantMode == KVQuantMode::TQ4)) {
         int bytesPerBlock = (mKeyQuantMode == KVQuantMode::TQ3) ? TQ3_BYTES_PER_BLOCK : TQ4_BYTES_PER_BLOCK;
         int blockSize = (mKeyQuantMode == KVQuantMode::TQ3) ? TQ3_BLOCK_SIZE : TQ4_BLOCK_SIZE;
@@ -824,7 +632,7 @@ void CPUKVCacheManager::ProcessKey(const Tensor* key, int seqLen, int kvHead) {
         uint8_t* keyDst = (uint8_t*)addrOfKey(kvHead);
         for (int i = 0; i < seqLen; i++) {
             T* src = key->host<T>() + i * mKvNumHead * mHeadDim + kvHead * mHeadDim;
-            uint8_t* dst = keyDst + (mPastLength + i) * bytesPerSeq;
+            uint8_t* dst = keyDst + (writeOffset + i) * bytesPerSeq;
             float block[TQ4_BLOCK_SIZE]; // TQ4_BLOCK_SIZE >= TQ3_BLOCK_SIZE
             for (int b = 0; b < mHeadDim / blockSize; b++) {
                 for (int k = 0; k < blockSize; k++) {
@@ -842,32 +650,32 @@ void CPUKVCacheManager::ProcessKey(const Tensor* key, int seqLen, int kvHead) {
         int8_t* keyDst = reinterpret_cast<int8_t*>(addrOfKey(kvHead));
         float* sumDst = reinterpret_cast<float*>(addrOfKeySum(kvHead));
 
-        auto blockL = UP_DIV(mHeadDim, mConfig.mBlockNum);
+        auto blockL = UP_DIV(mHeadDim, mBlockNum);
         auto weightStride1 = ROUND_UP(blockL, lP8) * hP8;
         auto weightStride2 = lP8 * hP8;
         auto packedWeightStride1 = weightStride1 + 2 * QUANT_INFO_BYTES * hP8;
 
         T* keyMax = reinterpret_cast<T*>(addrOfKeyMax(kvHead));
-        int32_t params[] = {mKvNumHead, seqLen, mHeadDim, mConfig.mBlockNum, eP8, lP8, hP8, mPastLength, kvHead};
+        int32_t params[] = {mKvNumHead, seqLen, mHeadDim, mBlockNum, eP8, lP8, hP8, writeOffset, kvHead};
         mQuantKeyFunc(keyDst, key->host<float>(), sumDst, (float*)keyMax, params);
     } else { // target: [maxlen/hP, headdim/lP, hP, lP]
         T* key_dst = reinterpret_cast<T*>(addrOfKey(kvHead));
         auto stride0 = ROUND_UP(mHeadDim, lP) * hP;
         auto stride1 = hP * lP;
-        if (mBytes == 4 && hP == 4 && lP == 1 && (mPastLength % hP) == 0 && (seqLen % hP) == 0) {
+        if (mBytes == 4 && hP == 4 && lP == 1 && (writeOffset % hP) == 0 && (seqLen % hP) == 0) {
             auto core = static_cast<CPUBackend*>(mBackend)->functions();
             if (core->pack == hP) {
                 int areaOffset[] = {mKvNumHead * mHeadDim, ROUND_UP(mHeadDim, lP)};
                 auto keySrc = reinterpret_cast<const float*>(key->host<T>()) + kvHead * mHeadDim;
-                auto keyDst = reinterpret_cast<float*>(key_dst) + (mPastLength / hP) * stride0;
+                auto keyDst = reinterpret_cast<float*>(key_dst) + (writeOffset / hP) * stride0;
                 core->MNNPackCUnit(keyDst, keySrc, mHeadDim, seqLen, areaOffset);
                 return;
             }
         }
         for (int i = 0; i < seqLen; i++) {
             T* key_src = key->host<T>() + i * mKvNumHead * mHeadDim + kvHead * mHeadDim;
-            int out_index = (mPastLength + i) / hP;
-            int in_index = (mPastLength + i) % hP;
+            int out_index = (writeOffset + i) / hP;
+            int in_index = (writeOffset + i) % hP;
             T* keyDstRow = key_dst + out_index * stride0 + in_index * lP;
             int j = 0;
             int jg = 0;
@@ -883,7 +691,8 @@ void CPUKVCacheManager::ProcessKey(const Tensor* key, int seqLen, int kvHead) {
 }
 
 template <typename T>
-void CPUKVCacheManager::ProcessValue(const Tensor* value, int seqLen, int kvHead) { // [headdim/hP, maxlen, hP]
+void CPUKVCache::ProcessValue(const Tensor* value, int seqLen, int kvHead) { // [headdim/hP, maxlen, hP]
+    const int writeOffset = static_cast<int>(lastWriteOffset());
     const bool valueC4 = TensorUtils::getDescribe(value)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4;
     const int pack = static_cast<CPUBackend*>(mBackend)->functions()->pack;
     const auto valueSrc = value->host<T>();
@@ -904,7 +713,7 @@ void CPUKVCacheManager::ProcessValue(const Tensor* value, int seqLen, int kvHead
         int bytesPerSeq = (mHeadDim / blockSize) * bytesPerBlock;
         uint8_t* valueDst = (uint8_t*)addrOfValue(kvHead);
         for (int i = 0; i < seqLen; i++) {
-            uint8_t* dst = valueDst + (mPastLength + i) * bytesPerSeq;
+            uint8_t* dst = valueDst + (writeOffset + i) * bytesPerSeq;
             float block[TQ4_BLOCK_SIZE];
             for (int b = 0; b < mHeadDim / blockSize; b++) {
                 for (int k = 0; k < blockSize; k++) {
@@ -922,9 +731,9 @@ void CPUKVCacheManager::ProcessValue(const Tensor* value, int seqLen, int kvHead
         float* valueSum = reinterpret_cast<float*>(addrOfValueSum(kvHead));
 
         int32_t params[] = {mKvNumHead, seqLen,
-                            mHeadDim,   mConfig.mBlockNum,
+                            mHeadDim,   mBlockNum,
                             mMaxLength, lP8,
-                            hP8,        mPastLength,
+                            hP8,        writeOffset,
                             kvHead,     (int32_t)mFlashAttentionUpperKv};
         if (!valueC4) {
             mQuantValueFunc(valueDst, value->host<float>(), valueSum, params);
@@ -934,7 +743,7 @@ void CPUKVCacheManager::ProcessValue(const Tensor* value, int seqLen, int kvHead
             auto packedStride1 = (int)(weightStride1 + 2 * hP8 * sizeof(float));
             auto packedStride0 = UP_DIV(mHeadDim, hP8) * packedStride1;
 
-            if (mPastLength == 0) {
+            if (writeOffset == 0) {
                 for (int d = 0; d < mHeadDim; ++d) {
                     float* scalePtr = (float*)(valueDst + (d / hP8) * packedStride1 + weightStride1) + (d % hP8);
                     float* biasPtr = scalePtr + hP8;
@@ -962,7 +771,7 @@ void CPUKVCacheManager::ProcessValue(const Tensor* value, int seqLen, int kvHead
 
             // FA value int8 keeps one scale/bias per channel and copies it to each block. Decode within an existing
             // block intentionally reuses that scale; updating it requires re-quantizing cached values and valueSum.
-            if (mPastLength == 0 || (mPastLength % mFlashAttentionUpperKv) == 0) {
+            if (writeOffset == 0 || (writeOffset % mFlashAttentionUpperKv) == 0) {
                 int32_t d0 = UP_DIV(mMaxLength, (int32_t)mFlashAttentionUpperKv);
                 int32_t d1 = UP_DIV(mHeadDim, hP8);
                 for (int k = 0; k < d0; ++k) {
@@ -986,7 +795,7 @@ void CPUKVCacheManager::ProcessValue(const Tensor* value, int seqLen, int kvHead
                 float qscale = scaleBase[0] < 1e-6f ? 0.0f : 1.0f / scaleBase[0];
                 float qbias = scaleBase[0] < 1e-6f ? 0.0f : (-biasBase[0] / scaleBase[0]);
                 for (int s = 0; s < seqLen; ++s) {
-                    int kvSeqIndx = s + mPastLength;
+                    int kvSeqIndx = s + writeOffset;
                     int idxInner = (kvSeqIndx / (int32_t)mFlashAttentionUpperKv) * packedStride0 +
                                    (kvSeqIndx % (int32_t)mFlashAttentionUpperKv) / lP8 * weightStride2 +
                                    (kvSeqIndx % (int32_t)mFlashAttentionUpperKv) % lP8;
@@ -1013,7 +822,7 @@ void CPUKVCacheManager::ProcessValue(const Tensor* value, int seqLen, int kvHead
             mFlashAttentionUpperKv > 0) {
             const int channelQuads = UP_DIV(mHeadDim, hP);
             int srcToken = 0;
-            int dstToken = mPastLength;
+            int dstToken = writeOffset;
             while (srcToken < seqLen) {
                 const int block = dstToken / (int)mFlashAttentionUpperKv;
                 const int inBlock = dstToken % (int)mFlashAttentionUpperKv;
@@ -1029,10 +838,10 @@ void CPUKVCacheManager::ProcessValue(const Tensor* value, int seqLen, int kvHead
             return;
         }
         for (int i = 0; i < seqLen; i++) {
-            // int seqLenOut = (mPastLength + i) / lP;
-            // int seqLenIn = (mPastLength + i) % lP;
+            // int seqLenOut = (writeOffset + i) / lP;
+            // int seqLenIn = (writeOffset + i) % lP;
 
-            int kvSeqIndx = mPastLength + i;
+            int kvSeqIndx = writeOffset + i;
             int seqInChunk = kvSeqIndx % (int32_t)mFlashAttentionUpperKv;
             int idxInner = (kvSeqIndx / (int32_t)mFlashAttentionUpperKv) * weightStride0 +
                            seqInChunk / lP * weightStride2 +
@@ -1065,11 +874,11 @@ void CPUKVCacheManager::ProcessValue(const Tensor* value, int seqLen, int kvHead
     }
 }
 
-size_t CPUKVCacheManager::keyIndex(int seq, int dim) const {
+size_t CPUKVCache::keyIndex(int seq, int dim) const {
     return (seq / hP) * ROUND_UP(mHeadDim, lP) * hP + (dim / lP) * hP * lP + (seq % hP) * lP + (dim % lP);
 }
 
-size_t CPUKVCacheManager::valueIndex(int seq, int dim) const {
+size_t CPUKVCache::valueIndex(int seq, int dim) const {
     auto stride1 = UP_DIV((int32_t)mFlashAttentionUpperKv, lP) * hP * lP;
     auto stride0 = stride1 * UP_DIV(mHeadDim, hP);
     auto seqInBlock = seq % (int32_t)mFlashAttentionUpperKv;
@@ -1081,7 +890,7 @@ size_t CPUKVCacheManager::valueIndex(int seq, int dim) const {
 }
 
 template <typename T>
-void CPUKVCacheManager::moveKV(int src, int dst, int size) {
+void CPUKVCache::moveKV(int src, int dst, int size) {
     for (int h = 0; h < mKvNumHead; ++h) {
         auto kPtr = reinterpret_cast<T*>(addrOfKey(h));
         auto vPtr = reinterpret_cast<T*>(addrOfValue(h));
@@ -1094,7 +903,7 @@ void CPUKVCacheManager::moveKV(int src, int dst, int size) {
     }
 }
 
-void CPUKVCacheManager::onUpdateKV(const Tensor* key, const Tensor* value, int add) {
+void CPUKVCache::writeKV(const Tensor* key, const Tensor* value, int add) {
     auto core = static_cast<CPUBackend*>(mBackend)->functions();
     int seq_len = add;
     int updateThreadNum = 1;
@@ -1117,7 +926,6 @@ void CPUKVCacheManager::onUpdateKV(const Tensor* key, const Tensor* value, int a
                 ProcessValue<float>(value, seq_len, h);
             }
         }
-        mPastLength += seq_len;
         return;
     }
     MNN_CONCURRENCY_BEGIN(tId, updateThreadNum) {
@@ -1138,7 +946,6 @@ void CPUKVCacheManager::onUpdateKV(const Tensor* key, const Tensor* value, int a
         }
     }
     MNN_CONCURRENCY_END();
-    mPastLength += seq_len;
 }
 
 } // namespace MNN

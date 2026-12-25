@@ -455,14 +455,14 @@ public:
         /* Clone Module End */
 
         /* Execute Module with Multi-Thread Begin*/
-        std::vector<bool> result(cloneNumber);
+        // Separate worker writes must not share a packed vector<bool> word.
+        std::vector<uint8_t> result(cloneNumber);
         {
             std::vector<std::thread> threads;
             for (int i=0; i<cloneNumber; ++i) {
                 auto curExe = cloneExecutors[i];
                 auto curMod = cloneModules[i];
                 threads.emplace_back(([curExe, curMod, i, &result, &makeInput, targetAvage] {
-                    result[i] = true;
                     ExecutorScope current(curExe);
                     auto varp = makeInput();
                     auto res = curMod->onForward({varp})[0];
@@ -1321,7 +1321,7 @@ class PlannedBufferViewTest : public MNNTestCase {
     Command* firstView(const Module* module, const Session** owner = nullptr) const {
         if (module->type() == "StaticModule") {
             auto session = static_cast<const StaticModule*>(module)->getSession();
-            for (auto& info : session->getPipelineInfo(0).second) {
+            for (auto& info : session->getPipelineInfo(0).ops) {
                 for (auto& command : info.executeBuffer.command) {
                     if (viewRoot(command.get()) != nullptr) {
                         if (owner) {
@@ -1344,7 +1344,7 @@ class PlannedBufferViewTest : public MNNTestCase {
     Backend* firstBackend(const Module* module) const {
         if (module->type() == "StaticModule") {
             auto session = static_cast<const StaticModule*>(module)->getSession();
-            for (auto& info : session->getPipelineInfo(0).second) {
+            for (auto& info : session->getPipelineInfo(0).ops) {
                 for (auto& cmd : info.executeBuffer.command) {
                     if (cmd->execution) {
                         return cmd->execution->backend();
@@ -1364,7 +1364,7 @@ class PlannedBufferViewTest : public MNNTestCase {
     Command* outputRaster(const Module* module, const Session** owner = nullptr) const {
         if (module->type() == "StaticModule") {
             auto session = static_cast<const StaticModule*>(module)->getSession();
-            for (auto& info : session->getPipelineInfo(0).second) {
+            for (auto& info : session->getPipelineInfo(0).ops) {
                 for (auto& command : info.executeBuffer.command) {
                     if (command->op->type() == OpType_Raster && command->workOutputs.size() == 1 &&
                         TensorUtils::getDescribe(command->workOutputs[0])->usage == TensorUsage::OUTPUT) {
@@ -1411,7 +1411,7 @@ class PlannedBufferViewTest : public MNNTestCase {
     bool inspect(const Module* module, int& views, bool guard = false) {
         if (module->type() == "StaticModule") {
             auto session = static_cast<const StaticModule*>(module)->getSession();
-            for (auto& info : session->getPipelineInfo(0).second) {
+            for (auto& info : session->getPipelineInfo(0).ops) {
                 for (auto& cmd : info.executeBuffer.command) {
                     if (viewRoot(cmd.get()) != nullptr &&
                         TensorUtils::getDescribe(cmd->workOutputs[0])->usage == TensorUsage::OUTPUT) {
@@ -1582,7 +1582,7 @@ class PlannedBufferViewTest : public MNNTestCase {
         int count = 0;
         if (module->type() == "StaticModule") {
             auto session = static_cast<const StaticModule*>(module)->getSession();
-            for (const auto& info : session->getPipelineInfo(0).second) {
+            for (const auto& info : session->getPipelineInfo(0).ops) {
                 for (const auto& cmd : info.executeBuffer.command) {
                     if (viewRoot(cmd.get()) != nullptr &&
                         TensorUtils::getDescribe(cmd->workInputs[0])->dimensionFormat !=

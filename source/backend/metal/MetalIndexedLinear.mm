@@ -655,6 +655,16 @@ private:
                                 (kernel == WeightedGemv || kernel == WeightedReduce ||
                                  kernel == Route || kernel == GroupedTensor);
         const bool vecStage = vecStageEnabled();
+        if (kernel == GroupedTensor && vecStage && !mResource->fp16 && !mAdev) {
+            // The FP32 vector kernel stages A, B and one float2 per 16 weights.
+            // Check before compilation so the existing SIMD fallback can handle 32 KiB devices.
+            const size_t tileK = 64;
+            const size_t bytes = tileK * (mTileM + mTileN) * sizeof(float) +
+                                 (tileK / 16) * mTileN * 2 * sizeof(float);
+            if (bytes > context.device.maxThreadgroupMemoryLength) {
+                return false;
+            }
+        }
         std::vector<std::string> keys{names[kernel], mResource->fp16 ? "half" : "float",
                                       std::to_string(mResource->bits), useSimdGroupMatrix ? "matrix" : "scalar",
                                       mFuseSwiGLU ? "swiglu" : "linear", vecStage ? "vec64" : "scalar32",

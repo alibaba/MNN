@@ -1,8 +1,10 @@
 #ifndef MNN_ATTENTION_EXECUTION_HPP
 #define MNN_ATTENTION_EXECUTION_HPP
 
+#include "core/AttentionState.hpp"
 #include "../../../core/OpCommonUtils.hpp"
 #include "core/Execution.hpp"
+#include "core/KVCache.hpp"
 #include "backend/cuda/core/CUDABackend.hpp"
 
 namespace MNN {
@@ -23,31 +25,54 @@ struct AttentionKernelParam {
     int max_kv_len;       // L_kv_max (为KV Cache分配的长度, 或为当前步骤的临时V分配的长度)
     int batch;            // B (批次大小)
     int current_kv_seq_len_new; // 本步骤中新增的K/V的长度 (来自 AttentionExecution 类中的 mNewKvSeqLen)
-    int past_kv_len;      // mCache->mPastLength (在此步骤之前KV Cache中已有的K/V长度)
+    int past_kv_len;      // KV write offset (在此步骤之前KV Cache中已有的K/V长度)
     int mask_kv_len;      // mask 列数: L_q 或 L_k_total
 };
 
 
 class AttentionExecution : public Execution {
 public:
-    struct SharedCache {
+    struct CudaKVContext {
+        CUDABackend* backend;
+        cudaStream_t stream;
+        int batch;
+        int kvNumHead;
+        int headDim;
+        int precision;
+    };
+
+    struct SharedCache : private KVCache {
+        static constexpr const char* storageType = "MNN.CUDA.KV";
         std::shared_ptr<Tensor> mPastKey;   // 存储 K Cache, GPU Tensor. 布局: [L_kv_max, B, H_kv, D]
         std::shared_ptr<Tensor> mPastValue; // 存储 V Cache, GPU Tensor. 布局: [B, H_kv, D, L_kv_max]
-        int mPastLength = 0;                // Cache中当前实际的token数量 (L_k_past)
         int mMaxLength = 0;                 // Cache的已分配容量 (L_kv_max)
+        enum { ExpandChunk = 64 };
+
+        using KVCache::lastWriteOffset;
+        ErrorCode update(SequenceStatePolicy* meta, int newKvSeqLen, CudaKVContext& kvCtx);
+
+    private:
+        KVBackendTraits traits() const override;
+        bool isAllocated() const override;
+        size_t physicalCapacity() const override;
+        ErrorCode allocate(size_t targetCapacity, void* ctx) override;
+        ErrorCode growAndCompact(size_t targetCapacity, size_t baseLength, const std::vector<ReserveSpan>& spans,
+                                 void* ctx) override;
+        ErrorCode compactInPlace(const std::vector<ReserveSpan>& spans, void* ctx) override;
+        ErrorCode compactOutOfPlace(size_t baseLength, const std::vector<ReserveSpan>& spans, void* ctx) override;
+        void clear(void* ctx) override;
     };
 
     AttentionExecution(Backend* backend, bool kv_cache_op_param); // kv_cache_op_param 来自 Op 定义
     virtual ~AttentionExecution();
 
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override;
+    bool onBindState(StateEntry& entry) override { return entry.acquireStorage(mCache); }
     virtual ErrorCode onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     virtual ErrorCode onExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
 
 private:
     ErrorCode init_cache_tensors(); // 如果需要，初始化 mPastKey/mPastValue为空Tensor
-    ErrorCode reallocKVCache_gpu(int required_total_kv_len, int batch_size, int kv_num_head, int head_dim, cudaStream_t stream);
-    ErrorCode reallocKVCache_gpu(int required_total_kv_len, const KVMeta* meta, cudaStream_t stream);
     ErrorCode ensureTempBuffers_gpu(int batch, int num_head, int q_seq_piece_len_max, int current_max_total_kv_len, int head_dim);
     ErrorCode ensureC4TailBuffers_gpu();
 
@@ -88,9 +113,7 @@ private:
     int mMaskKvLen = 0;
 
     AttentionKernelParam* mParam_gpu = nullptr; // Kernel参数的设备指针
-    KVMeta* mMeta = nullptr;
 
-    int mExpandChunk = 64; // KV Cache重分配时的扩展块大小
     int mPrecision;              // 精度 (float或half)
 
     // OPT-2: Split-K Flash Decoding temporary buffers (raw cudaMalloc)

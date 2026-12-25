@@ -12,22 +12,21 @@
 #define CPULINEARATTENTION_HPP
 
 #include <functional>
+#include "core/AttentionState.hpp"
 #include "core/Execution.hpp"
 #include "core/OpCommonUtils.hpp"
-#include "CPUKVCacheManager.hpp"
+#include "CPUKVCache.hpp"
 #include "MNN/ErrorCode.hpp"
 
 namespace MNN {
 
-// shared_ptr-shared across prefill/decode clones (see onClone). All tensors
+// Shared by the session's prefill/decode clones. All tensors
 // are Backend::STATIC and freed with the backend — no per-Execution release.
 struct StateCache {
+    static constexpr const char* storageType = "MNN.CPU.Linear";
     std::shared_ptr<Tensor> mConvState;      // Conv1D padding state: [B, D, kernel_size - 1]
     std::shared_ptr<Tensor> mRecurrentState; // Gated Delta Rule recurrent state S: [B, H, d_k, d_v]
-    // Prefix-cache file index captured once per session (previous == remove);
-    // chunks 2..N reuse it instead of re-advancing mMeta->layer_index, which
-    // would drift past Full Attention layers and cause SIGBUS in hybrid models.
-    // Sentinel -1 = not captured.
+    // Reuse the first chunk's file index so dense and recurrent layers stay in sync.
     int mPrefixLayerIndex = -1;
 };
 
@@ -38,6 +37,7 @@ public:
     virtual ErrorCode onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     virtual ErrorCode onExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override;
+    bool onBindState(StateEntry& entry) override;
     void gated_delta_rule_ref(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
     void gated_delta_rule_mnn(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
     void gated_delta_rule_decode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) const;
@@ -51,7 +51,6 @@ private:
     bool mUseQKL2Norm;
     int mBytes;  // 4 for fp32, 2 for fp16 (Arm82)
     std::shared_ptr<StateCache> mStateCache;
-    KVMeta* mMeta;
     std::string mPrefixCacheDir;
 
     // Temporary buffers for MNN-optimized path (per-Execution, DYNAMIC)

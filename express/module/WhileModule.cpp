@@ -271,9 +271,17 @@ Module* WhileModule::clone(CloneContext* ctx) const {
     module->mInfo = mInfo;
     if (nullptr != mCond.get()) {
         module->mCond.reset(mCond->clone(ctx));
+        if (!module->mCond) {
+            delete module;
+            return nullptr;
+        }
         module->registerModel({module->mCond});
     }
     module->mBody.reset(mBody->clone(ctx));
+    if (!module->mBody) {
+        delete module;
+        return nullptr;
+    }
     module->registerModel({module->mBody});
     return this->cloneBaseTo(ctx, module);
 }

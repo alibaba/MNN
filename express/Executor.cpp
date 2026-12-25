@@ -279,17 +279,10 @@ void Executor::RuntimeManager::setExternalPath(std::string path, int type) {
     }
     mInside->mContent->modes.setExternalPath(path, type);
 }
-void Executor::RuntimeManager::setHintPtr(Interpreter::HintMode mode, void* value) {
-    if (mode == Interpreter::KVCACHE_INFO) {
-        mInside->mContent->pMeta = value;
-    }
-}
 
-void Executor::RuntimeManager::applyMetaToRuntime() const {
-    for (auto& iter : mInside->mRuntime.first) {
-        iter.second->pMeta = mInside->mContent->pMeta;
-    }
-}
+void Executor::RuntimeManager::setHintPtr(Interpreter::HintMode, void*) {}
+
+void Executor::RuntimeManager::applyMetaToRuntime() const {}
 
 bool Executor::RuntimeManager::getInfo(Interpreter::SessionInfoCode code, void* ptr) {
     // Only support get memory
@@ -538,8 +531,8 @@ void Executor::_makeCache(const std::vector<EXPRP>& expr, bool forceCPU) {
     auto rt = current->getRuntime();
     Schedule::ScheduleInfo scheduleInfo;
     scheduleInfo.externalWeightPath = current->getAttr()->externalFile;
-    scheduleInfo.pipelineInfo.resize(1);
-    auto& pipeline = scheduleInfo.pipelineInfo[0].second;
+    scheduleInfo.pipelines.resize(1);
+    auto& pipeline = scheduleInfo.pipelines[0].ops;
     std::vector<std::shared_ptr<BufferStorage>> opBuffers;
     while (!dfsStack.empty()) {
         auto expr = dfsStack.top();
@@ -643,17 +636,17 @@ void Executor::_makeCache(const std::vector<EXPRP>& expr, bool forceCPU) {
     }
     cahce->mCacheBuffers = std::move(opBuffers);
     // Don't report error when use expr dynamic compute, which will be called in model convert
-    scheduleInfo.pipelineInfo[0].first.reportError = false;
+    scheduleInfo.pipelines[0].backend.reportError = false;
     if (forceCPU) {
-        scheduleInfo.pipelineInfo[0].first.info.type = MNN_FORWARD_CPU;
+        scheduleInfo.pipelines[0].backend.info.type = MNN_FORWARD_CPU;
     } else {
-        scheduleInfo.pipelineInfo[0].first.info.type = current->getAttr()->firstType;
+        scheduleInfo.pipelines[0].backend.info.type = current->getAttr()->firstType;
         // numThread aliases gpuMode for GPU backends; without it the geometry
         // context sees the Backend::Info default instead of the executor's mode.
-        scheduleInfo.pipelineInfo[0].first.info.numThread = current->getAttr()->numThread;
+        scheduleInfo.pipelines[0].backend.info.numThread = current->getAttr()->numThread;
     }
-    scheduleInfo.pipelineInfo[0].first.needComputeShape = false;
-    scheduleInfo.pipelineInfo[0].first.needComputeGeometry = mLazyMode != LAZY_CONTENT;
+    scheduleInfo.pipelines[0].backend.needComputeShape = false;
+    scheduleInfo.pipelines[0].backend.needComputeGeometry = mLazyMode != LAZY_CONTENT;
     cahce->mSession.reset(new Session(std::move(scheduleInfo), group, std::move(rt)));
     cahce->mInputs = inputCaches;
     cahce->mInputInside = std::move(extraInputs);

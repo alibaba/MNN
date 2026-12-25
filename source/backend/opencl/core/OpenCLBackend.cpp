@@ -228,7 +228,7 @@ Backend* CLRuntime::onCreate(const BackendConfig* config, Backend* origin) const
         precision = BackendConfig::Precision_High;
     }
 
-    if (hint().weightMemoryPath.size() > 0 && mUseMmapPool) {
+    if (!hint().weightMemoryPath.empty() && mUseMmapPool && !mMmapPool) {
         // Only support set weightmap dir once
         // forward_type, precision_type, memory_type, power_type
         std::string prefix = "1_0_0_0_";
@@ -240,24 +240,21 @@ Backend* CLRuntime::onCreate(const BackendConfig* config, Backend* origin) const
             autoRemove = false;
             std::string fileName = MNNFilePathConcat(hint().weightMemoryPath, syncPath);
             if (MNNFileExist(fileName.c_str())) {
-                auto file = MNNOpenFile(fileName.c_str(), MNN_FILE_READ | MNN_FILE_WRITE);
-                auto fileSize = MNNGetFileSize(file);
+                auto file = MNNOpenFile(fileName.c_str(), MNN_FILE_READ);
                 size_t oldMmapSize = 0;
-                if (fileSize >= sizeof(size_t)) {
-                    auto ptr = MNNMmapFile(file, fileSize, true);
-                    if (ptr != nullptr) {
-                        oldMmapSize = ((size_t*)ptr)[0];
-                    }
-                    MNNUnmapFile(ptr, fileSize);
+                const bool sizeMatch = file != INVALID_FILE &&
+                    MNNReadFile(file, &oldMmapSize, sizeof(oldMmapSize)) == sizeof(oldMmapSize) &&
+                    oldMmapSize == mmapSize;
+                if (file != INVALID_FILE) {
+                    MNNCloseFile(file);
                 }
-                MNNCloseFile(file);
-                bool syncValid = (oldMmapSize == mmapSize) &&
-                                 BufferAllocator::Allocator::validateMmapSync(hint().weightMemoryPath.c_str(),
-                                                                              prefix.c_str(), posfix.c_str());
-                if (!syncValid) {
+                const bool syncValid = sizeMatch &&
+                    BufferAllocator::Allocator::validateMmapSync(hint().weightMemoryPath.c_str(),
+                                                                 prefix.c_str(), posfix.c_str());
+                if (!syncValid && file != INVALID_FILE) {
                     // invalid sync file or missing/empty data file
                     if (oldMmapSize != mmapSize) {
-                        MNN_ERROR("Invalid file size %d, now need file size %d\n", oldMmapSize, mmapSize);
+                        MNN_ERROR("Invalid file size %zu, now need file size %zu\n", oldMmapSize, mmapSize);
                     }
                     MNNRemoveFile(fileName.c_str());
                     int allocTimes = 0;
@@ -269,22 +266,17 @@ Backend* CLRuntime::onCreate(const BackendConfig* config, Backend* origin) const
                         name = prefix + std::to_string(allocTimes) + "." + posfix;
                         AllocfileName = MNNFilePathConcat(hint().weightMemoryPath, name);
                     }
-                } else {
-                    const_cast<RuntimeHint&>(hint()).useCachedMmap += 1;
                 }
+                const_cast<RuntimeHint&>(hint()).useCachedMmap += syncValid;
             }
         }
-        if (mMmapPool.get() == nullptr) {
-            std::shared_ptr<OpenCLMmapAllocator> mmap;
-            mmap.reset(
-                new OpenCLMmapAllocator(hint().weightMemoryPath.c_str(), prefix.c_str(), posfix.c_str(), autoRemove));
-            mMmapPool.reset(new MmapPool(mmap, mOpenCLRuntime->context(), mOpenCLRuntime->commandQueue(),
-                                         CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, hint().useCachedMmap, mmapSize));
-        }
+        std::shared_ptr<OpenCLMmapAllocator> mmap;
+        mmap.reset(
+            new OpenCLMmapAllocator(hint().weightMemoryPath.c_str(), prefix.c_str(), posfix.c_str(), autoRemove));
+        mMmapPool.reset(new MmapPool(mmap, mOpenCLRuntime->context(), mOpenCLRuntime->commandQueue(),
+                                     CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, hint().useCachedMmap, mmapSize));
     }
-    auto backend = new OpenCLBackend(precision, memory, mInfo.gpuMode, this);
-    backend->setMetaPtr(pMeta);
-    return backend;
+    return new OpenCLBackend(precision, memory, mInfo.gpuMode, this);
 }
 
 void CLRuntime::onGabageCollect(int level) {
@@ -689,6 +681,11 @@ bool OpenCLBackend::onClearBuffer() {
     if (mCLRuntime->mUseMmapPool && mCLRuntime->mMmapPool.get() != nullptr) {
         mCLRuntime->mMmapPool->sync();
         mCLRuntime->mUseMmapPool = false;
+        // Later allocations bypass the sealed pool. Keep caching enabled,
+        // but require new executions to initialize their own weights.
+        if (mCLRuntime->hint().useCachedMmap > 1) {
+            const_cast<RuntimeHint&>(mCLRuntime->hint()).useCachedMmap = 1;
+        }
     }
     for (auto it = mMapBuffers.begin(); it != mMapBuffers.end();) {
         if (!it->inUse) {

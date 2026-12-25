@@ -1,4 +1,6 @@
 #include "llmconfig.hpp"
+#include "RuntimeAttr.hpp"
+#include <climits>
 #include "core/MNNFileUtils.h"
 #include <algorithm>
 
@@ -126,6 +128,7 @@ private:
     std::unordered_map<std::string, Resource> mEntries;
 };
 
+
 } // namespace
 
 bool tryReadLlmPackage(const std::string& path, std::shared_ptr<LlmResources>& result) {
@@ -142,16 +145,18 @@ bool tryReadLlmPackage(const std::string& path, std::shared_ptr<LlmResources>& r
     return true;
 }
 
+
 Express::Module* LlmConfig::loadModule(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs,
                                        const std::string& path,
-                                       const std::shared_ptr<Express::Executor::RuntimeManager>& runtime,
-                                       const Express::Module::Config* config, const std::string& weight) const {
+                                       const std::shared_ptr<Express::Executor::RuntimeManager>& runtimeManager,
+                                       const Express::Module::Config* config, const std::string& weight,
+                                       std::shared_ptr<const ModuleContext> context) const {
     const auto graph = resource(path);
     if (!graph.valid()) {
         MNN_ERROR("Missing model resource: %s\n", path.c_str());
         return nullptr;
     }
-    runtime->setExternalFile("");
+    std::string externalFile;
     if (!weight.empty() || resources_) {
         const auto weights = resource(weight.empty() ? path + ".weight" : weight);
         if (weights.data || (!weight.empty() && !weights.valid())) {
@@ -159,24 +164,23 @@ Express::Module* LlmConfig::loadModule(const std::vector<std::string>& inputs, c
             return nullptr;
         }
         if (weights.bounded) {
-            if (!runtime->setExternalFile(weights.path, int64_t(weights.offset), int64_t(weights.size))) {
+            externalFile = FileLoader::fileRegion(weights.path, int64_t(weights.offset), int64_t(weights.size));
+            if (externalFile.empty() || !FileLoader(externalFile.c_str(), true).valid()) {
                 return nullptr;
             }
         } else {
-            runtime->setExternalFile(weights.path);
+            externalFile = weights.path;
         }
     }
-    Express::Module* module = nullptr;
+    const auto load = runtimeManager->getInside()->loadModule;
     if (graph.data) {
-        module = Express::Module::load(inputs, outputs, graph.data, size_t(graph.size), runtime, config);
-    } else if (graph.bounded) {
-        module = Express::Module::load(inputs, outputs, graph.path.c_str(), int64_t(graph.offset), int64_t(graph.size),
-                                       runtime, config);
-    } else {
-        module = Express::Module::load(inputs, outputs, graph.path.c_str(), runtime, config);
+        return load(inputs, outputs, {graph.data, size_t(graph.size), externalFile.c_str()}, runtimeManager, config, std::move(context));
     }
-    runtime->setExternalFile("");
-    return module;
+    const auto file = graph.filePath();
+    if (file.empty() || (graph.bounded && graph.size > INT_MAX)) {
+        return nullptr;
+    }
+    return load(inputs, outputs, {file.c_str(), externalFile.c_str()}, runtimeManager, config, std::move(context));
 }
 
 std::map<std::string, Express::VARP> LlmConfig::loadVariables(const std::string& path) const {

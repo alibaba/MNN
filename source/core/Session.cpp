@@ -7,6 +7,8 @@
 //
 
 #include "core/Session.hpp"
+#include "core/SessionState.hpp"
+#include <algorithm>
 #ifdef MNN_SESSION_CPU_TRACE
 #include <atomic>
 #include <chrono>
@@ -23,38 +25,38 @@
 #include "utils/InitNet.hpp"
 
 namespace MNN {
-void Session::createPipelineBackend(Schedule::PipelineInfo& iter, RuntimeInfo& runtime, void* meta) {
-    if (iter.first.cache.first != nullptr) {
+void Session::createPipelineBackend(Schedule::BackendCache& backend, RuntimeInfo& runtime,
+                                    std::shared_ptr<const ModuleContext> context) {
+    if (backend.primary != nullptr) {
         return;
     }
-    auto rt           = runtime.first.find(iter.first.info.type)->second.get();
+    auto rt           = runtime.first.find(backend.info.type)->second.get();
     auto cpuRuntime   = runtime.second;
     bool specialUsage = false;
-    if (iter.first.info.user != nullptr) {
-        specialUsage = iter.first.info.user->flags > 0;
+    if (backend.info.user != nullptr) {
+        specialUsage = backend.info.user->flags > 0;
     }
-    iter.first.cache.first.reset(rt->onCreate(iter.first.info.user));
-    iter.first.cache.first->setMetaPtr(meta);
-    std::shared_ptr<Backend> second;
-    if (iter.first.cache.first->type() == MNN_FORWARD_CPU && (!specialUsage)) {
-        iter.first.cache.second = iter.first.cache.first;
+    backend.primary.reset(rt->onCreate(backend.info.user));
+    backend.primary->setModuleContext(context);
+    if (backend.primary->type() == MNN_FORWARD_CPU && (!specialUsage)) {
+        backend.backup = backend.primary;
     } else {
         // Const Backend shouldn't be used as default backend
         // The session may be schedule multi-thread but const backend is the same
         // We need create a new backend to do size compute / not support op compute
         BackendConfig defaultConfig;
         defaultConfig.flags = 4;
-        if (iter.first.info.user != nullptr) {
+        if (backend.info.user != nullptr) {
             // Don't change default Precision
-            defaultConfig.memory = iter.first.info.user->memory;
-            defaultConfig.power  = iter.first.info.user->power;
+            defaultConfig.memory = backend.info.user->memory;
+            defaultConfig.power  = backend.info.user->power;
         }
         Backend* origin = nullptr;
         if (cpuRuntime.get() == rt) {
-            origin = iter.first.cache.first.get();
+            origin = backend.primary.get();
         }
-        iter.first.cache.second.reset(cpuRuntime->onCreate(&defaultConfig, origin));
-        iter.first.cache.second->setMetaPtr(meta);
+        backend.backup.reset(cpuRuntime->onCreate(&defaultConfig, origin));
+        backend.backup->setModuleContext(std::move(context));
     }
 }
 void Session::ModeGroup::setMode(Interpreter::SessionMode mode) {
@@ -157,28 +159,58 @@ void Session::ModeGroup::setExternalPath(std::string path, int type) {
     }
 }
 
-Session::Session(Schedule::ScheduleInfo&& info, const ModeGroup& mode, RuntimeInfo&& runtime) {
+Session::Session(Schedule::ScheduleInfo&& info, const ModeGroup& mode, RuntimeInfo&& runtime)
+    : Session(std::move(info), mode, std::move(runtime), nullptr) {}
+
+Session::Session(Schedule::ScheduleInfo&& info, const ModeGroup& mode, RuntimeInfo&& runtime, const Session* source) {
     mMode    = mode;
     mRuntime = std::move(runtime);
-    if (info.pipelineInfo.empty()) {
+    if (info.pipelines.empty()) {
         mValid = false;
         return;
     }
     mInfo = std::move(info);
-    for (auto& iter : mInfo.pipelineInfo) {
-        createPipelineBackend(iter, mRuntime);
+    for (auto& iter : mInfo.pipelines) {
+        createPipelineBackend(iter.backend, mRuntime);
         Pipeline::TuningAttr attr;
         attr.maxTuningNumber = mode.maxTuningNumber;
         attr.autoSetOpType   = mode.backendMode == Interpreter::Session_Backend_Auto;
-        auto rt              = mRuntime.first.find(iter.first.info.type)->second.get();
-        auto cpuRuntime      = mRuntime.second;
+        const auto& rt       = mRuntime.first.find(iter.backend.info.type)->second;
+        const auto& cpuRuntime = mRuntime.second;
         auto geoMask         = mMode.geometryMask;
         if (rt->onGetCompilerType() != Runtime::Compiler_Loop) {
             geoMask = 0;
         }
         std::shared_ptr<Pipeline> newPipeline(
             new Pipeline(mInfo.externalWeightPath, std::move(iter), mode.inputMode == Interpreter::Session_Input_Inside,
-                         mode.outputMode == Interpreter::Session_Output_User, attr, rt, cpuRuntime.get(), geoMask));
+                         mode.outputMode == Interpreter::Session_Output_User, attr, rt.get(), cpuRuntime.get(), geoMask));
+        auto& pipe = newPipeline->getPipelineInfo();
+        auto& state = newPipeline->mState;
+        const auto& context = pipe.backend.primary->getModuleContext();
+        const bool shareState = source && context == source->getPipelineInfo(0).backend.primary->getModuleContext();
+        if (source) {
+            mValid = source->valid();
+            const auto& original = source->mPipelines.front()->mState;
+            if (shareState) {
+                state = original;
+            } else if (original) {
+                // The graph is identical, but the new stream owns its cache and allocating backends.
+                state = std::make_shared<SessionState>();
+                state->opToState = original->opToState;
+            }
+        } else if (!SessionState::buildOpStateMapping(pipe, state)) {
+            mValid = false;
+        }
+        if (mValid && state) {
+            mValid = state->bindExecutionStates(pipe, rt, cpuRuntime);
+            if (mValid && !shareState && context) {
+                auto& sessions = context->sessions;
+                sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
+                                              [](const std::weak_ptr<SessionState>& s) { return s.expired(); }),
+                               sessions.end());
+                sessions.emplace_back(state);
+            }
+        }
         mPipelines.emplace_back(std::move(newPipeline));
     }
     mCallBackMode    = mode.callBackMode;
@@ -304,6 +336,9 @@ ErrorCode Session::runWithCallBack(const TensorCallBackWithInfo& before, const T
 }
 
 ErrorCode Session::resize() {
+    if (!mValid) {
+        return NOT_SUPPORT;
+    }
 #ifdef MNN_SESSION_CPU_TRACE
     uint64_t _t0 = _traceNowNs();
 #endif
@@ -448,7 +483,7 @@ bool Session::getInfo(Interpreter::SessionInfoCode code, void* ptr) const {
             if (mPipelines.empty()) {
                 break;
             }
-            *dst = mPipelines[0]->getPipelineInfo().first.info.numThread;
+            *dst = mPipelines[0]->getPipelineInfo().backend.info.numThread;
             return true;
         }
         // TODO: Support other debug info
@@ -555,29 +590,31 @@ static void initTensors(std::vector<std::shared_ptr<Tensor>>& tensors,
     }
 }
 
-Session* Session::clone(RuntimeInfo&& runtime, std::shared_ptr<Schedule::ScheduleInfo> sharedConst, void* meta) {
-    // TODO: Currently only valid for Module api's onClone
+Session* Session::clone(RuntimeInfo&& runtime, const Schedule::SharedConstResource& sharedConst,
+                        std::shared_ptr<const ModuleContext> context) {
+    // Only valid for the single-pipeline Module API.
     Schedule::ScheduleInfo scheduleInfo;
-    scheduleInfo.defaultBackend = mInfo.defaultBackend;
-    scheduleInfo.pipelineInfo.resize(1);
+    scheduleInfo.pipelines.resize(1);
     scheduleInfo.externalWeightPath = mInfo.externalWeightPath;
-    Session::ModeGroup modes;
-    scheduleInfo.defaultBackend      = sharedConst->defaultBackend;
-    scheduleInfo.constReplaceBackend = sharedConst->constReplaceBackend;
-    scheduleInfo.allTensors          = sharedConst->allTensors;
+    scheduleInfo.defaultRuntime      = sharedConst.defaultRuntime;
+    scheduleInfo.constReplaceRuntime = sharedConst.constReplaceRuntime;
+    scheduleInfo.defaultBackend      = sharedConst.defaultBackend;
+    scheduleInfo.constReplaceBackend = sharedConst.constReplaceBackend;
+    scheduleInfo.allTensors          = sharedConst.allTensors;
     initTensors(scheduleInfo.allTensors, mInfo.allTensors);
     MNN_ASSERT(1 == mPipelines.size());
-    auto& srcPipelineInfo        = mPipelines[0]->getPipelineInfo();
-    auto& opCaches               = srcPipelineInfo.second;
-    auto& pipelineInfo           = scheduleInfo.pipelineInfo[0];
-    pipelineInfo.first.info      = srcPipelineInfo.first.info;
-    pipelineInfo.first.config    = srcPipelineInfo.first.config;
-    pipelineInfo.first.info.user = &pipelineInfo.first.config;
-    auto& oplists                = pipelineInfo.second;
+    auto& source = mPipelines.front()->getPipelineInfo();
+    auto& pipeline = scheduleInfo.pipelines.front();
+    auto& backend = pipeline.backend;
+    backend.info = source.backend.info;
+    backend.config = source.backend.config;
+    backend.info.user = &backend.config;
+    auto& opCaches = source.ops;
+    auto& oplists = pipeline.ops;
     oplists.resize(opCaches.size());
-    createPipelineBackend(pipelineInfo, runtime, meta);
-    auto first  = pipelineInfo.first.cache.first;
-    auto second = pipelineInfo.first.cache.second;
+    createPipelineBackend(backend, runtime, context ? std::move(context) : source.backend.primary->getModuleContext());
+    const auto& primary = backend.primary;
+    const auto& backup = backend.backup;
     for (int i = 0; i < opCaches.size(); ++i) {
         auto& srcOpInfo = opCaches[i];
         auto& opInfo    = oplists[i];
@@ -608,12 +645,15 @@ Session* Session::clone(RuntimeInfo&& runtime, std::shared_ptr<Schedule::Schedul
         }
         // Clone cache
         for (auto& iter : srcOpInfo.executionCache) {
+            if (mPipelines.front()->mState && SessionState::isSharedReader(iter.first)) {
+                continue;
+            }
             Execution* copyExecution = nullptr;
             bool valid               = false;
-            if (first->type() == iter.second->backend()->type()) {
-                valid = iter.second->onClone(first.get(), iter.first, &copyExecution);
+            if (primary->type() == iter.second->backend()->type()) {
+                valid = iter.second->onClone(primary.get(), iter.first, &copyExecution);
             } else {
-                valid = iter.second->onClone(second.get(), iter.first, &copyExecution);
+                valid = iter.second->onClone(backup.get(), iter.first, &copyExecution);
             }
             if (valid) {
                 std::shared_ptr<Execution> copyExeWrap(copyExecution);
@@ -621,45 +661,7 @@ Session* Session::clone(RuntimeInfo&& runtime, std::shared_ptr<Schedule::Schedul
             }
         }
     }
-    // KV Cache sharing: fix up shared Attention layers to clone from the new session's source
-    {
-        std::map<int, std::shared_ptr<Execution>> kvAttentionRegistry;
-        // First pass: collect source Attention executions by layer_index
-        for (int i = 0; i < oplists.size(); ++i) {
-            for (auto& iter : oplists[i].executionCache) {
-                if (iter.first->type() == OpType_Attention && iter.first->main_type() == OpParameter_AttentionParam) {
-                    auto param = iter.first->main_as_AttentionParam();
-                    int layerIndex = param ? param->layer_index() : -1;
-                    if (layerIndex >= 0 && param->kv_shared_layer_index() < 0) {
-                        kvAttentionRegistry[layerIndex] = iter.second;
-                    }
-                }
-            }
-        }
-        // Second pass: re-clone shared layers from the new session's source
-        if (!kvAttentionRegistry.empty()) {
-            for (int i = 0; i < oplists.size(); ++i) {
-                for (auto& iter : oplists[i].executionCache) {
-                    if (iter.first->type() == OpType_Attention &&
-                        iter.first->main_type() == OpParameter_AttentionParam) {
-                        auto param = iter.first->main_as_AttentionParam();
-                        int kvSharedIdx = param ? param->kv_shared_layer_index() : -1;
-                        if (kvSharedIdx >= 0) {
-                            auto srcIt = kvAttentionRegistry.find(kvSharedIdx);
-                            if (srcIt != kvAttentionRegistry.end()) {
-                                Execution* cloned = nullptr;
-                                if (srcIt->second->onClone(srcIt->second->backend(), iter.first, &cloned) && cloned) {
-                                    iter.second.reset(cloned);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    auto dst = new Session(std::move(scheduleInfo), mMode, std::move(runtime));
-    return dst;
+    return new Session(std::move(scheduleInfo), mMode, std::move(runtime), this);
 }
 
 } // namespace MNN

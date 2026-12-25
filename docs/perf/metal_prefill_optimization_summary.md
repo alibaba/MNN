@@ -56,11 +56,11 @@
 
 **文件**: `CPUAttention.cpp`
 
-### 6. CPUKVCacheManager 微优化
+### 6. CPUKVCache 微优化
 
 预计算 `totalChannel = mKvNumHead * mHeadDim`，避免 `loadValue` lambda 中重复乘法。
 
-**文件**: `CPUKVCacheManager.cpp`
+**文件**: `CPUKVCache.cpp`
 
 ### 7. 移除 FuseTransformerC4 中的 QKV 重排
 
@@ -98,5 +98,5 @@ Prefill 提升随模型增大而显著（4B/8B 更多的权重符合 in-shader d
 | `source/backend/metal/ConvSimdGroupShader.hpp` | `LN_FUSED` shader 宏实现 |
 | `source/backend/metal/MetalRope.mm` | `loadC4` 简化 |
 | `source/backend/cpu/CPUAttention.cpp` | C4 输出路径修复 |
-| `source/backend/cpu/CPUKVCacheManager.cpp` | 预计算 totalChannel |
+| `source/backend/cpu/CPUKVCache.cpp` | 预计算 totalChannel |
 | `tools/converter/source/optimizer/postconvert/FuseTransformerC4.cpp` | 移除 `reorderQKVProjections` |

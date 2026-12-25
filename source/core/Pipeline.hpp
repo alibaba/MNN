@@ -14,6 +14,7 @@
 #include "geometry/GeometryComputer.hpp"
 
 namespace MNN {
+struct SessionState;
 struct OperatorInfo::Info {
     std::string name;
     std::string type;
@@ -60,7 +61,7 @@ public:
     }
     friend class Session;
     MNNForwardType getMainForwardType() const  {
-        return mInfo.first.cache.first->type();
+        return mInfo.backend.primary->type();
     }
     typedef std::map<std::pair<Tensor::InsideDescribe::NativeInsideDescribe*, Backend*>, std::pair<std::weak_ptr<Tensor::InsideDescribe::NativeInsideDescribe>, std::shared_ptr<Tensor>>> WrapTensorCache;
 private:
@@ -75,6 +76,8 @@ private:
     ErrorCode _bindBufferViews() const;
     std::vector<const Command*> mViewCommands;
     std::vector<std::weak_ptr<Tensor::InsideDescribe::NativeInsideDescribe>> mViewDescriptions;
+    // Release executions before the graph and its allocating backends.
+    std::shared_ptr<SessionState> mState;
     Schedule::PipelineInfo mInfo;
     bool mAllocInput;
     bool mOutputStatic;

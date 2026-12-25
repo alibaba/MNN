@@ -117,6 +117,10 @@ public:
         size = UP_DIV(size, align) * align;
         if (MNNFileExist(fileName.c_str())) {
             file = MNNOpenFile(fileName.c_str(), MNN_FILE_READ | MNN_FILE_WRITE);
+            if (file == INVALID_FILE) {
+                MNN_ERROR("Open mmap cache file failed for %s\n", fileName.c_str());
+                return MemChunk(nullptr, 0);
+            }
             // The cache file may be shorter than the mapping we are about to make
             // (truncated / incomplete previous sync / mismatched chunk ordering
             // across in-process reloads). Mapping past EOF raises SIGBUS on iOS,
@@ -131,6 +135,10 @@ public:
             }
         } else {
             file = MNNCreateFile(fileName.c_str());
+            if (file == INVALID_FILE) {
+                MNN_ERROR("Create mmap cache file failed for %s\n", fileName.c_str());
+                return MemChunk(nullptr, 0);
+            }
             auto code = MNNSetFileSize(file, size);
             if (NO_ERROR != code) {
                 MNN_ERROR("Set File size %lu error= %d\n", size, code);
@@ -176,12 +184,12 @@ public:
                 }
                 std::string cacheName = mPrefix + "sync." + mPosfix;
                 std::string fileName = MNNFilePathConcat(mFileName, cacheName);
-                file_t file = MNNCreateFile(fileName.c_str());
-                if (INVALID_FILE != file) {
+                auto file = MNNCreateFile(fileName.c_str());
+                if (file != INVALID_FILE) {
                     MNNCloseFile(file);
                 }
-                mSynced = true;
             }
+            mSynced = true;
         }
     }
 };

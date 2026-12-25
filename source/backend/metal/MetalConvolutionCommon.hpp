@@ -20,6 +20,7 @@ class MetalConvolutionCommon : public MetalExecution {
 public:
     MetalConvolutionCommon(Backend *backend, const MNN::Op *op, std::shared_ptr<MNN::Tensor> bias);
     virtual ~MetalConvolutionCommon() = default;
+    static bool isUnpadded1x1(const Convolution2DCommon* common);
 
 protected:
     void loadWeight(const MNN::Op *op, bool loadWeightInt8 = false);

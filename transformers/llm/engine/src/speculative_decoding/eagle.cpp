@@ -26,21 +26,18 @@ EagleGeneration::EagleGeneration(Llm* llm, std::shared_ptr<LlmContext> context, 
 }
 
 bool EagleGeneration::load(Module::Config module_config) {
-    mEagleMeta.reset(new KVMeta);
-    mLlm->mRuntimeManager->setHintPtr(Interpreter::KVCACHE_INFO, mEagleMeta.get());
-
     std::vector<std::string> inputNames{"input_embed", "hidden_states", "attention_mask", "position_ids", "logits_index"};
     std::vector<std::string> outputNames {"logits", "out_hidden_states"};
-    mEagleModules.resize(2);
-    mEagleModules[0].reset(mLlm->mConfig->loadModule(inputNames, outputNames, mLlm->mConfig->eagle_model(),
-                                                     mLlm->mRuntimeManager, &module_config));
-    if (mEagleModules[0] == nullptr) {
+    auto context = makeSequenceContext();
+    mEagleModule.reset(mLlm->mConfig->loadModule(inputNames, outputNames, mLlm->mConfig->eagle_model(),
+                                                     mLlm->mRuntimeManager, &module_config, "", context));
+    if (mEagleModule == nullptr) {
         MNN_ERROR("Eagle: failed to load eagle model %s\n", mLlm->mConfig->eagle_model().c_str());
         return false;
     }
-    mEagleModules[1].reset(mLlm->mConfig->loadModule({"fc_hidden"}, {"hidden_states"}, mLlm->mConfig->eagle_fc(),
-                                                     mLlm->mRuntimeManager, &module_config));
-    if (mEagleModules[1] == nullptr) {
+    mHiddenProjection.reset(mLlm->mConfig->loadModule({"fc_hidden"}, {"hidden_states"}, mLlm->mConfig->eagle_fc(),
+                                                     mLlm->mRuntimeManager, &module_config, "", context));
+    if (mHiddenProjection == nullptr) {
         MNN_ERROR("Eagle: failed to load eagle fc model %s\n", mLlm->mConfig->eagle_fc().c_str());
         return false;
     }
@@ -79,37 +76,11 @@ void EagleGeneration::setPosition(int position) {
 }
 
 std::vector<MNN::Express::VARP> EagleGeneration::eagleForwardRaw(const std::vector<MNN::Express::VARP>& inputs) {
-    int seq_len     = inputs[0]->getInfo()->dim[0];
-    mEagleMeta->add = seq_len;
 #if EAGLE_DEBUG
+    int seq_len = inputs[0]->getInfo()->dim[0];
     printf("pos: "); for (auto i = 0; i < seq_len; i++) printf("%d, ", inputs[3]->readMap<int>()[i]); printf("\n");
 #endif
-    auto outputs    = mEagleModules[0]->onForward(inputs);
-    mEagleMeta->sync();
-    return outputs;
-}
-
-std::vector<VARP> EagleGeneration::eagleForward(Express::VARP input_embeds, VARP hidden_states, bool all_logits) {
-    int seq_len         = input_embeds->getInfo()->dim[0];
-    auto attention_mask = mLlm->gen_attention_mask(seq_len);
-    auto position_ids = _Input({1, seq_len}, NCHW, halide_type_of<int>());
-    for (int i = 0; i < seq_len; i++) {
-        position_ids->writeMap<int>()[i] = mEaglePastLen + i;
-    }
-    auto logits_index = all_logits ? mLlm->logitsAllIdx : mLlm->logitsLastIdx;
-    std::vector<Express::VARP> inputs = {input_embeds, hidden_states, attention_mask, position_ids, logits_index};
-    return eagleForwardRaw(inputs);
-}
-
-std::vector<VARP> EagleGeneration::eagleForward(const std::vector<int>& input_ids, VARP hidden_states, bool all_logits) {
-    CHECK_LLM_RUNNING_RET(mContext, std::vector<VARP>());
-    
-    auto input_embeds = draftEmbedding(input_ids);
-    if(input_embeds == nullptr) {
-        return {};
-    }
-    auto outputs = eagleForward(input_embeds, hidden_states, all_logits);
-    return outputs;
+    return forwardDraft(mEagleModule, inputs);
 }
 
 EagleGeneration::DraftInfo EagleGeneration::topkGenerate(const std::vector<int>& inputIds, MNN::Express::VARP hiddenStates, MNN::Express::VARP inputEmbeds) {
@@ -130,13 +101,27 @@ EagleGeneration::DraftInfo EagleGeneration::topkGenerate(const std::vector<int>&
             return info;
         }
     }
-    int seqLen       = mEaglePastLen + inputEmbeds->getInfo()->dim[0];
-    auto inputHidden = mEagleModules[1]->forward(hiddenStates);
-    // first token
-    mEagleMeta->remove = mEagleRemove;
-    auto outputs      = eagleForward(inputEmbeds, inputHidden);
-    mEaglePastLen     = seqLen;
-    mEagleRemove      = mTopK * (mDepth - 1);
+    const int length = inputEmbeds->getInfo()->dim[0];
+    auto inputHidden = mHiddenProjection->forward(hiddenStates);
+    auto positions = _Input({1, length}, NCHW, halide_type_of<int>());
+    auto pos = positions->writeMap<int>();
+    std::iota(pos, pos + length, mEaglePastLen);
+    // The draft cache also contains the speculative tree from the previous round.
+    auto* draftContext = moduleContext(mEagleModule);
+    if (!draftContext) {
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return {};
+    }
+    auto& sequence = *draftContext->get<SequenceStatePolicy>();
+    sequence.setEraseTail(sequence.currentLength - mEaglePastLen);
+    auto outputs = eagleForwardRaw({inputEmbeds, inputHidden, mLlm->gen_attention_mask(length), positions,
+                                    mLlm->logitsLastIdx});
+    if (outputs.size() < 2) {
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return {};
+    }
+    mEaglePastLen = sequence.currentLength;
+    const int seqLen = mEaglePastLen;
     auto lastP        = outputs[0];
     auto lastHidden   = outputs[1];
     auto topKV = MNN::Express::_TopKV2(lastP, MNN::Express::_Scalar<int>(mTopK));
@@ -160,8 +145,11 @@ EagleGeneration::DraftInfo EagleGeneration::topkGenerate(const std::vector<int>&
             return info;
         }
         auto attentionMask = getMask(tokenTree.getMask(), seqLen);
-        mEagleMeta->remove = 0;
         outputs = eagleForwardRaw({inputEmbeds, inputHidden, attentionMask, mTreePosition, mLlm->logitsAllIdx});
+        if (outputs.size() < 2) {
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            return {};
+        }
         lastP   = outputs[0];
         inputHidden  = outputs[1];
         auto topKV   = MNN::Express::_TopKV2(lastP, MNN::Express::_Scalar<int>(mTopK));
@@ -249,13 +237,13 @@ EagleGeneration::DraftInfo EagleGeneration::topkGenerate(const std::vector<int>&
     return info;
 }
 
-VARPS EagleGeneration::treeDecoding(const EagleGeneration::DraftInfo& drafInfo) {
+VARPS EagleGeneration::treeDecoding(const EagleGeneration::DraftInfo& drafInfo, SequenceStatePolicy& sequence) {
     if (mLlm->mNgramEmbedding) {
-        return forwardDraft(drafInfo.draftTokens);
+        return verifyDraft(drafInfo.draftTokens);
     }
     auto inputEmbeds   = mLlm->embedding(drafInfo.draftTokens);
     int inputLen = drafInfo.draftTokens.size();
-    mLlm->mMeta->add = inputLen;
+    sequence.setAppend(inputLen);
     auto outputs = mLlm->forwardRaw(inputEmbeds, drafInfo.attentionMask, drafInfo.positionIds);
     return outputs;
 }
@@ -307,17 +295,25 @@ EagleGeneration::AcceptInfo EagleGeneration::evaluatePosterior(const EagleGenera
     return acceptInfo;
 }
 
-EagleGeneration::DraftInfo EagleGeneration::updateDraft(const AcceptInfo& acceptInfo, VARP hiddenStates) {
+EagleGeneration::DraftInfo EagleGeneration::updateDraft(const AcceptInfo& acceptInfo, VARP hiddenStates,
+                                                          SequenceStatePolicy& sequence) {
     int acceptLen = static_cast<int>(acceptInfo.acceptTokens.size());
     if (!mLlm->mNgramEmbedding) {
         mLlm->updateContext(acceptLen, acceptLen);
-        mLlm->mMeta->remove = acceptInfo.sampleTokens.size();
-        mLlm->mMeta->n_reserve = acceptLen;
-        mLlm->mMeta->reserveHost.resize(acceptLen * 2);
-        mLlm->mMeta->reserve = mLlm->mMeta->reserveHost.data();
-        for (size_t i = 0; i < acceptLen; i++) {
-            mLlm->mMeta->reserve[2 * i] = acceptInfo.acceptIndices[i];
-            mLlm->mMeta->reserve[2 * i + 1] = 1;
+        {
+            // Accepted indices are ordered. Erase the gaps between them in the target cache.
+            const int tailStart = sequence.currentLength - static_cast<int>(acceptInfo.sampleTokens.size());
+            int prevKeep = tailStart;
+            for (int i = 0; i < acceptLen; ++i) {
+                const int keepPos = tailStart + acceptInfo.acceptIndices[i];
+                if (keepPos > prevKeep) {
+                    sequence.erase(prevKeep, keepPos - prevKeep);
+                }
+                prevKeep = keepPos + 1;
+            }
+            if (sequence.currentLength > prevKeep) {
+                sequence.erase(prevKeep, sequence.currentLength - prevKeep);
+            }
         }
     }
     auto acceptHiddenState = _GatherV2(hiddenStates, _var<int>(acceptInfo.acceptIndices, {acceptLen}), _Scalar<int>(1));
@@ -340,11 +336,16 @@ bool EagleGeneration::processTokens(const std::vector<int>& acceptTokens) {
 
 void EagleGeneration::generate(GenerationParams& param) {
     mEaglePastLen = 0;
-    mEagleRemove  = mEagleMeta->previous;
     int64_t treeDecodingTime = 0, eagleGenerateTime = 0;
     MNN::Timer _t;
     VARP inputEmbeds  = param.input_embeds;
     auto inputIds     = param.input_ids;
+    const auto* info = inputEmbeds.get() ? inputEmbeds->getInfo() : nullptr;
+    if (!mLlm->mModule || !info || info->dim.empty() || param.outputs.size() < 2 ||
+        !param.outputs[0].get() || !param.outputs[1].get()) {
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return;
+    }
     auto sampleToken  = mLlm->sample(param.outputs[0]);
     mContext->current_token = sampleToken;
     {
@@ -359,7 +360,7 @@ void EagleGeneration::generate(GenerationParams& param) {
     inputIds.push_back(sampleToken);
     VARP hiddenStates = param.outputs[1];
     // push sampleToken to inputEmbeds
-    int seqLen      = inputEmbeds->getInfo()->dim[0];
+    int seqLen      = info->dim[0];
     auto cur_embed  = draftEmbedding({sampleToken});
     auto pre_embeds = _Split(inputEmbeds, {1, seqLen - 1}, 0);
     inputEmbeds     = _Concat({pre_embeds[1], cur_embed}, 0);
@@ -369,7 +370,7 @@ void EagleGeneration::generate(GenerationParams& param) {
     eagleGenerateTime += _gt.durationInUs();
     std::vector<int> accpetLens;
     auto newTokens = 0, steps = 0;
-    while (true) {
+    while (!draftInfo.draftTokens.empty()) {
         if(mContext->status == LlmStatus::USER_CANCEL || mContext->status == LlmStatus::INTERNAL_ERROR) {
             break;
         }
@@ -379,14 +380,14 @@ void EagleGeneration::generate(GenerationParams& param) {
         }
         steps++;
         MNN::Timer _dt;
-        auto decodingInfo = treeDecoding(draftInfo);
+        auto decodingInfo = treeDecoding(draftInfo, *mLlm->mModuleContext->get<SequenceStatePolicy>());
         for (auto o : decodingInfo) {
-            if(nullptr == o->readMap<float>()) {
+            if (!o.get() || !o->readMap<float>()) {
                 mContext->status = LlmStatus::INTERNAL_ERROR;
                 break;
             }
         }
-        if(decodingInfo.empty()) {
+        if (decodingInfo.size() < 2 || mContext->status == LlmStatus::INTERNAL_ERROR) {
             break;
         }
         
@@ -414,7 +415,7 @@ void EagleGeneration::generate(GenerationParams& param) {
             break;
         }
         MNN::Timer _gt;
-        draftInfo = updateDraft(acceptInfo, decodingInfo[1]);
+        draftInfo = updateDraft(acceptInfo, decodingInfo[1], *mLlm->mModuleContext->get<SequenceStatePolicy>());
         eagleGenerateTime += _gt.durationInUs();
     }
     mContext->decode_us += _t.durationInUs();

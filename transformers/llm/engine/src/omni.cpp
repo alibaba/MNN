@@ -24,7 +24,8 @@
 #include <MNN/expr/ExecutorScope.hpp>
 #include "core/AttentionCommon.hpp"
 #include "omni.hpp"
-#include "kvmeta.hpp"
+#include "core/StatePolicies.hpp"
+#include "RuntimeAttr.hpp"
 #include "llmconfig.hpp"
 #include "tokenizer/tokenizer.hpp"
 #include "diskembedding.hpp"
@@ -284,7 +285,9 @@ static VARP makeEmbeddingInput(DiskEmbedding* embedding, const std::vector<int>&
     if (!embedding || var.get() == nullptr || !var->writeMap<float>()) {
         return nullptr;
     }
-    embedding->embedding(ids, var->writeMap<float>());
+    if (!embedding->embedding(ids, var->writeMap<float>())) {
+        return nullptr;
+    }
     return var;
 }
 
@@ -391,10 +394,14 @@ static VARP makeQwen3AudioCodePredictorCodecEmbeds(DiskEmbedding* firstEmbedding
         return nullptr;
     }
     auto ptr = var->writeMap<float>();
-    firstEmbedding->embedding({codes[0]}, ptr);
+    if (!firstEmbedding->embedding({codes[0]}, ptr)) {
+        return nullptr;
+    }
     for (int group = 1; group < codeGroups - 1; ++group) {
         int embeddingId = (group - 1) * vocabSize + codes[group];
-        predictorEmbedding->embedding({embeddingId}, ptr + group * hiddenSize);
+        if (!predictorEmbedding->embedding({embeddingId}, ptr + group * hiddenSize)) {
+            return nullptr;
+        }
     }
     return var;
 }
@@ -667,7 +674,9 @@ public:
         for (int i = 0; i < int(indices.size()); ++i) {
             indices[i] += i * settings["codebook_size"].get<int>();
         }
-        mEmbedding->embedding(indices, values->writeMap<float>());
+        if (!mEmbedding->embedding(indices, values->writeMap<float>())) {
+            return nullptr;
+        }
         return _Reshape(_ReduceSum(values, {0}, true), {1, 1, size});
     }
 
@@ -753,7 +762,13 @@ bool Omni::load() {
     MNN::Express::ExecutorScope s(mExecutor);
     bool res = true;
     if (mIsEmbedding || isQwen3TTSTalker(mConfig)) {
+        if (!prepareModuleLoad()) {
+            return false;
+        }
         initRuntime();
+        if (!mRuntimeManager) {
+            return false;
+        }
         mTokenizer.reset(Tokenizer::createTokenizer(mConfig->resource(mConfig->tokenizer_file())));
         if (mTokenizer == nullptr) {
             MNN_ERROR("[Error]: Failed to load tokenizer from: %s\n", mConfig->tokenizer_file().c_str());
@@ -803,7 +818,7 @@ bool Omni::load() {
         MNN_PRINT("load %s ... ", model_path.c_str());
         mModule.reset(mConfig->loadModule({"input_ids", "attention_mask", "position_ids", "deepstack_embeds"},
                                           {"sentence_embeddings"}, model_path, mRuntimeManager, &module_config,
-                                          weight_path));
+                                          weight_path, mModuleContext));
         if (nullptr == mModule.get()) {
             MNN_ERROR("[Omni:embedding] Module::load failed for %s\n", model_path.c_str());
             return false;
@@ -814,13 +829,25 @@ bool Omni::load() {
     return true;
 }
 
+static bool readProcessorConfig(const ujson::json& config, const std::string& key, ujson::json& processor) {
+    processor = config.contains(key) ? config[key] : ujson::json::object();
+    const int version = processor.is_object() ? processor.value("version", 1) : 0;
+    if (version < 1 || version > 2) {
+        MNN_ERROR("Unsupported %s descriptor\n", key.c_str());
+        return false;
+    }
+    return true;
+}
+
 bool Omni::initProcessorRuntime() {
-    ScheduleConfig config;
-    if (mConfig->mllm_config_.is_null()) {
+    const bool separateRuntime = !mConfig->mllm_config_.is_null();
+    const auto backend = mConfig->backend_type(separateRuntime);
+    if (!separateRuntime) {
         mProcessorRuntimeManager = mRuntimeManager;
     } else {
+        ScheduleConfig config;
         BackendConfig cpuBackendConfig;
-        config.type = backend_type_convert(mConfig->backend_type(true));
+        config.type = backend_type_convert(backend);
         config.numThread = mConfig->thread_num(true);
         if (config.type == 3) {
             config.numThread |= 64;
@@ -843,37 +870,36 @@ bool Omni::initProcessorRuntime() {
         }
         config.backendConfig = &cpuBackendConfig;
         mProcessorRuntimeManager.reset(Executor::RuntimeManager::createRuntimeManager(config));
+        if (!mProcessorRuntimeManager) {
+            return false;
+        }
         setRuntimeHint(mProcessorRuntimeManager, true);
     }
     Module::Config moduleConfig;
-    auto backend = mConfig->mllm_config_.is_null() ? mConfig->backend_type() : mConfig->backend_type(true);
     moduleConfig.shapeMutable = backend != "npu" && backend != "qnn";
     moduleConfig.rearrange = moduleConfig.shapeMutable;
-    auto load = [&](const std::string& path, const std::string& key, std::shared_ptr<Module>& module,
-                    ujson::json& processor) {
-        processor = mConfig->config_.contains(key) ? mConfig->config_[key] : ujson::json::object();
-        if (!processor.is_object() || (processor.value("version", 1) < 1 || processor.value("version", 1) > 2)) {
-            MNN_ERROR("Unsupported %s descriptor\n", key.c_str());
+
+    if (mConfig->is_visual()) {
+        if (!readProcessorConfig(mConfig->config_, "vision_processor", mVisionConfig)) {
             return false;
         }
-        module.reset(mConfig->loadModule({}, {}, path, mProcessorRuntimeManager, &moduleConfig));
-        return module != nullptr;
-    };
-    if (mConfig->is_visual()) {
-        if (!load(mConfig->visual_model(), "vision_processor", mVisionModule, mVisionConfig)) {
+        mVisionModule.reset(mConfig->loadModule({}, {}, mConfig->visual_model(), mProcessorRuntimeManager,
+                                                &moduleConfig));
+        if (!mVisionModule) {
             return false;
         }
         mVisionProcessor = VisionProcessor::create(*this);
         if (!mVisionProcessor) {
             return false;
         }
-        auto info = mVisionModule->getInfo();
-        if (!info->inputs.empty()) {
-            mVisionInputOrder = info->inputs[0].order;
-        }
     }
     if (mConfig->is_audio()) {
-        if (!load(mConfig->audio_model(), "audio_processor", mAudioModule, mAudioConfig)) {
+        if (!readProcessorConfig(mConfig->config_, "audio_processor", mAudioConfig)) {
+            return false;
+        }
+        mAudioModule.reset(mConfig->loadModule({}, {}, mConfig->audio_model(), mProcessorRuntimeManager,
+                                               &moduleConfig));
+        if (!mAudioModule) {
             return false;
         }
         mAudioProcessor = AudioProcessor::create(*this);
@@ -1908,6 +1934,13 @@ Omni::VisionProcessor::Plan Omni::VisionProcessor::Fixed::prepare(VARP image) {
 #endif
 
 std::unique_ptr<Omni::VisionProcessor> Omni::VisionProcessor::create(Omni& o) {
+    const auto* info = o.mVisionModule->getInfo();
+    if (!info) {
+        return nullptr;
+    }
+    if (!info->inputs.empty()) {
+        o.mVisionInputOrder = info->inputs.front().order;
+    }
     auto& config = o.mVisionConfig;
     std::string family = config.value("family", "");
     if (config.value("version", 1) == 2 && family.empty()) {
@@ -1918,7 +1951,7 @@ std::unique_ptr<Omni::VisionProcessor> Omni::VisionProcessor::create(Omni& o) {
         // Resolve historical graph signatures once; inference below uses model families.
         std::string type = config.value("type", "");
         if (type.empty()) {
-            const auto& names = o.mVisionModule->getInfo()->inputNames;
+            const auto& names = info->inputNames;
             type = "fixed";
             if (o.mConfig->config_.value("vision_type", "") == "hunyuan_vl") {
                 type = "row_grid";
@@ -2549,7 +2582,16 @@ std::vector<int> Omni::processMediaFile(const std::string& mode, std::string inf
     return std::vector<int>(0);
 }
 
+static const Express::Module::Info* positionInputInfo(const std::shared_ptr<Express::Module>& module) {
+    const auto* info = module ? module->getInfo() : nullptr;
+    return info && info->inputs.size() > 2 && !info->inputs[2].dim.empty() ? info : nullptr;
+}
+
 std::vector<int> Omni::tokenizer_encode(const MultimodalPrompt& multimodal_input, bool add_special_tokens) {
+    const auto* info = positionInputInfo(mModule);
+    if (!info || !mTokenizer) {
+        return {};
+    }
     std::string prompt = multimodal_input.prompt_template;
     std::regex multimode_regex(kOmniMultimodalRegex);
     std::string::const_iterator searchStart(prompt.cbegin());
@@ -2589,8 +2631,7 @@ std::vector<int> Omni::tokenizer_encode(const MultimodalPrompt& multimodal_input
         ids.insert(ids.end(), txt_ids.begin(), txt_ids.end());
     }
     const auto postProcessorInfo = add_special_tokens ? mTokenizer->post_process(ids) : Tokenizer::PostProcessorInfo();
-    const auto positionIdsDims = mModule->getInfo()->inputs[2].dim;
-    if (positionIdsDims[0] != 1) {
+    if (info->inputs[2].dim[0] != 1) {
         if (!postProcessorInfo.has_single_sequence_a) {
             MNN_ERROR("[Omni] Multimodal mRoPE post-processor must contain exactly one Sequence_A.\n");
             return {};
@@ -2667,7 +2708,10 @@ VARP Omni::embedding(const std::vector<int>& input_ids) {
             }
         }
         fullPle = _Input({1, seq_len, ple_dim}, NCHW);
-        mPleEmbedding->embedding(ple_ids, fullPle->writeMap<float>());
+        if (!mPleEmbedding->embedding(ple_ids, fullPle->writeMap<float>())) {
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            return nullptr;
+        }
         if (ple_scale != 1.0f) {
             fullPle = fullPle * _Scalar<float>(ple_scale);
         }
@@ -2688,8 +2732,7 @@ VARP Omni::embedding(const std::vector<int>& input_ids) {
         std::vector<int> textIds(input_ids.begin() + begin, input_ids.begin() + end);
         VARP feature;
         if (mNgramEmbedding) {
-            feature = _Input({end - begin, 1, mConfig->hidden_size()}, NCHW);
-            mDiskEmbedding->embedding(textIds, feature->writeMap<float>());
+            feature = tokenEmbedding(textIds);
         } else {
             feature = Llm::embedding(textIds);
         }
@@ -2828,12 +2871,22 @@ void Omni::syncPromptCache(const ChatMessages& chat_prompts) {
 }
 
 bool Omni::prepareHistoryReplay(const std::vector<int>& input_ids) {
-    // Encoder embeddings and MRoPE layouts of past multimodal spans are dropped after their prefill.
+    // Encoder embeddings and MRoPE layouts of past multimodal spans are dropped after prefill.
     if (mTalker != nullptr || !mVisionEmbeddings.empty() || !mAudioEmbeddings.empty() || !mDeepStackEmbeddings.empty()) {
         return false;
     }
+    // MRoPE decode also depends on processor position state. Do not reuse it
+    // after replay until that state can be rebuilt together with the text.
+    const auto* info = positionInputInfo(mModule);
+    if (!info || info->inputs[2].dim[0] != 1) {
+        return false;
+    }
+    if (mLfm3Speech && mConfig->config_.value("audio_output", false)) {
+        return false;
+    }
+    const int audioOut = mLfm3Speech ? mLfm3Speech->settings["audio_out_token_id"].get<int>() : -1;
     for (int id : input_ids) {
-        if (id == mVisionPad || id == mAudioPad || id == mVideoPad) {
+        if (id == mVisionPad || id == mAudioPad || id == mVideoPad || id == audioOut) {
             return false;
         }
     }
@@ -2857,8 +2910,11 @@ VARP Omni::gen_attention_mask(int seq_len) {
 
 VARP Omni::gen_position_ids(int seq_len) {
     MNN::Express::ExecutorScope s(mExecutor);
-    auto positionIdsDims = mModule->getInfo()->inputs[2].dim;
-    if (positionIdsDims[0] == 1) {
+    const auto* info = positionInputInfo(mModule);
+    if (!info) {
+        return nullptr;
+    }
+    if (info->inputs[2].dim[0] == 1) {
         return Llm::gen_position_ids(seq_len);
     }
     // mrope
@@ -2910,6 +2966,9 @@ std::vector<Express::VARP> Omni::forwardRaw(Express::VARP hiddenState, Express::
     MNN::Express::ExecutorScope s(mExecutor);
     extraArgs.insert(extraArgs.end(), mExtraArgs.begin(), mExtraArgs.end());
     if (mIsEmbedding) {
+        if (!mModule) {
+            return {};
+        }
         std::vector<VARP> inputs{hiddenState, mask, inputPos};
         if (!extraArgs.empty()) {
             inputs.insert(inputs.end(), extraArgs.begin(), extraArgs.end());
@@ -3264,6 +3323,10 @@ bool Omni::responseLfm3(const std::vector<int>& input_ids, std::ostream* os, int
             slotsLeft = speaking ? audioSlots : textSlots;
         }
         // Cache every non-terminal slot, including the last one at the token limit.
+        if (next.get() == nullptr) {
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            return false;
+        }
         outputs = forwardVec(next);
         if (outputs.empty()) {
             return false;
@@ -3294,6 +3357,7 @@ void Omni::response(const std::vector<int>& input_ids, std::ostream* os, const c
         end_with = "\n";
     }
     generate_init(os, end_with);
+    CHECK_LLM_RUNNING(mContext);
     if (mLfm3Speech &&
         (mConfig->config_.value("audio_output", false) ||
          (!input_ids.empty() && (input_ids.back() == mLfm3Speech->settings["audio_start_token_id"].get<int>() ||
@@ -3423,7 +3487,7 @@ bool Omni::generateTTS(const std::string& text, const std::string& language, int
 
 VARP Omni::ids_embedding(const std::vector<int>& ids) {
     MNN::Express::ExecutorScope s(mExecutor);
-    if (mContext->status == LlmStatus::INTERNAL_ERROR) {
+    if (!mModule || mContext->status == LlmStatus::INTERNAL_ERROR) {
         return nullptr;
     }
     auto inputs_ids = embedding(ids);
@@ -3431,7 +3495,7 @@ VARP Omni::ids_embedding(const std::vector<int>& ids) {
         return nullptr;
     }
     int seqLen = inputs_ids->getInfo()->dim[mSeqLenIndex];
-    mMeta->add = seqLen;
+    mModuleContext->get<SequenceStatePolicy>()->setAppend(seqLen);
     mContext->prompt_len = seqLen;
     auto attention_mask = gen_attention_mask(seqLen);
     auto position_ids = gen_position_ids(seqLen);
@@ -3444,16 +3508,13 @@ VARP Omni::ids_embedding(const std::vector<int>& ids) {
 
 bool Talker::load() {
     MNN::Express::ExecutorScope s(mExecutor);
+    if (!prepareModuleLoad()) {
+        return false;
+    }
     initRuntime();
     mSeqLenIndex = 1;
     if (isQwen3TTSTalker(mConfig)) {
-        // The talker runs on the config-driven mRuntimeManager (created by initRuntime()
-        // with KVMeta attached), so backend_type / thread_num / precision in config.json
-        // take effect and the KV cache can be reused across decode frames.
-        // The aux modules (prompt embedder, audio_code_predictor, codec embedder, speech decoder,
-        // speaker encoder) are stateless full-sequence graphs: give them a manager on the
-        // same user backend but WITHOUT KVCACHE_INFO, so their attention ops keep the
-        // stateless path instead of fighting over mMeta with the talker.
+        // Stateless auxiliary graphs use the configured device without the talker's model context.
         ScheduleConfig auxScheduleConfig;
         BackendConfig auxBackendConfig;
         auxScheduleConfig.type      = backend_type_convert(mConfig->backend_type());
@@ -3494,7 +3555,8 @@ bool Talker::load() {
 
         mModule.reset(mConfig->loadModule({"inputs_embeds", "attention_mask", "position_ids"},
                                           {"logits", "hidden_states"}, mConfig->talker_model(), mRuntimeManager,
-                                          &module_config, mConfig->talker_weight()),
+                                          &module_config, mConfig->talker_weight(),
+                                          mModuleContext),
                       Module::destroy);
 
         mQwen3PromptEmbedder.reset(
@@ -3506,13 +3568,7 @@ bool Talker::load() {
 
         const bool cpIncremental = mConfig->audio_code_predictor_incremental();
         if (cpIncremental) {
-            // The incremental audio_code_predictor decodes one codec row at a time through
-            // a KV cache, so it needs a manager whose KVCACHE_INFO points at its own
-            // KVMeta. It cannot share the talker's meta: both models' attention ops
-            // would read the same previous/remove/add channel while holding KV of
-            // different lengths. And it cannot ride the aux manager either: that one
-            // must stay stateless for the prompt embedder / speech decoder graphs.
-            mQwen3CpMeta.reset(new KVMeta);
+            // The predictor advances one codec row at a time, independently of the talker.
             // The predictor issues ~15 tiny seq-1 forwards per frame; on GPU backends
             // the per-forward submit/sync overhead dwarfs the compute of a 63M-param
             // model (measured on one OpenCL device: 50.5s vs 11.8s all-CPU decode for
@@ -3532,7 +3588,6 @@ bool Talker::load() {
             }
             mQwen3CpRuntimeManager.reset(Executor::RuntimeManager::createRuntimeManager(cpScheduleConfig));
             setRuntimeHint(mQwen3CpRuntimeManager, true);
-            mQwen3CpRuntimeManager->setHintPtr(Interpreter::KVCACHE_INFO, mQwen3CpMeta.get());
         }
         auto cpManager = cpIncremental ? mQwen3CpRuntimeManager : mQwen3RuntimeManager;
 
@@ -3540,7 +3595,7 @@ bool Talker::load() {
             mQwen3AudioCodePredictor.reset(mConfig->loadModule({"inputs_embeds", "attention_mask", "position_ids"},
                                                                {"logits"}, mConfig->audio_code_predictor_model(),
                                                                cpManager, &module_config,
-                                                               mConfig->audio_code_predictor_weight()),
+                                                               mConfig->audio_code_predictor_weight(), makeSequenceContext()),
                                            Module::destroy);
         } else {
             mQwen3AudioCodePredictor.reset(
@@ -3623,7 +3678,8 @@ bool Talker::load() {
     module_config.rearrange    = true;
     std::vector<std::string> inputNames {"inputs_embeds", "attention_mask", "position_ids", "logits_index"};
 
-    mModule.reset(mConfig->loadModule(inputNames, {"logits"}, mConfig->talker_model(), mRuntimeManager, &module_config));
+    mModule.reset(mConfig->loadModule(inputNames, {"logits"}, mConfig->talker_model(), mRuntimeManager, &module_config,
+                                      "", mModuleContext));
     if (mModule.get() == nullptr) {
         return false;
     }
@@ -3656,12 +3712,13 @@ bool Talker::load() {
     mBigvgan.reset(
         mConfig->loadModule({"generated_mel"}, {"waveform"}, mConfig->bigvgan_model(), module_runtime, &module_config));
     // autoregressive decode module
-    mModulePool[std::make_pair(1, false)].reset(Module::clone(mModule.get()));
-    // prefill module
-    mModulePool[std::make_pair(mPrefillKey, mConfig->all_logits())] = mModule;
-    if (mBigvgan.get() == nullptr || mPreDit.get() == nullptr || mDit.get() == nullptr) {
+    auto& decodeModule = mModulePool[std::make_pair(1, false)];
+    decodeModule.reset(Module::clone(mModule.get()));
+    if (!decodeModule || !mBigvgan || !mPreDit || !mDit) {
         return false;
     }
+    // prefill module
+    mModulePool[std::make_pair(mPrefillKey, mConfig->all_logits())] = mModule;
     mAsyncToken2Wav = (module_runtime.get() != mRuntimeManager.get());
     // GPU backends don't support cross-thread async token2wav; run synchronously.
     auto talkerBackend = backend_type_convert(mConfig->backend_type());
@@ -4168,6 +4225,11 @@ bool Talker::generateQwen3TTS(const std::string& prompt, int maxFrames, const st
     generatedCodes.reserve(maxFrames * codeGroups);
 
     const bool cpIncremental = mConfig->audio_code_predictor_incremental();
+    const auto* predictorContext = cpIncremental ? moduleContext(mQwen3AudioCodePredictor) : nullptr;
+    if (!mModule || (cpIncremental && !predictorContext)) {
+        mContext->status = LlmStatus::INTERNAL_ERROR;
+        return false;
+    }
     VARP cpMask, cpPos;
     if (!cpIncremental) {
         makeCausalInputs(audioCodePredictorSeq, 1, cpMask, cpPos, mConfig->backend_type());
@@ -4190,13 +4252,13 @@ bool Talker::generateQwen3TTS(const std::string& prompt, int maxFrames, const st
     auto talkerPos     = makeTensorInput<int>({3, seqLen});
     fillPositionIds(talkerPos, 3, seqLen);
     VARP talkerMask = buildAttentionMask(talkerMaskRequest(seqLen), backendType);
-    mMeta->remove = mMeta->previous;
-    mMeta->add    = seqLen;
+    auto& talkerSequence = *mModuleContext->get<SequenceStatePolicy>();
+    talkerSequence.eraseHistory(0);
+    talkerSequence.setAppend(seqLen);
     MNN::Timer prefillTimer;
     auto talkerOutputs = mModule->onForward({prefillEmbeds, talkerMask, talkerPos});
     mContext->prefill_us += prefillTimer.durationInUs();
-    mMeta->sync();
-    if (talkerOutputs.size() != 2) {
+    if (talkerOutputs.size() != 2 || talkerSequence.sync() != SequenceStateError::None) {
         MNN_ERROR("[Error]: qwen3_tts talker prefill output size mismatch: %zu\n", talkerOutputs.size());
         mContext->status = LlmStatus::INTERNAL_ERROR;
         return false;
@@ -4249,12 +4311,15 @@ bool Talker::generateQwen3TTS(const std::string& prompt, int maxFrames, const st
             auto cpPrefill = makeTensorInput<float>({1, 2, hiddenSize});
             auto prefillPtr = cpPrefill->writeMap<float>();
             std::copy(talkerHidden.begin(), talkerHidden.end(), prefillPtr);
-            mDiskEmbedding->embedding({firstCode}, prefillPtr + hiddenSize);
-            mQwen3CpMeta->remove = mQwen3CpMeta->previous;
-            mQwen3CpMeta->add    = 2;
+            if (!mDiskEmbedding->embedding({firstCode}, prefillPtr + hiddenSize)) {
+                mContext->status = LlmStatus::INTERNAL_ERROR;
+                return false;
+            }
+            auto& predictorSequence = *predictorContext->get<SequenceStatePolicy>();
+            predictorSequence.eraseHistory(0);
+            predictorSequence.setAppend(2);
             auto cpOutputs = mQwen3AudioCodePredictor->onForward({cpPrefill, cpPrefillMask, cpPrefillPos});
-            mQwen3CpMeta->sync();
-            if (cpOutputs.size() != 1) {
+            if (cpOutputs.size() != 1 || predictorSequence.sync() != SequenceStateError::None) {
                 MNN_ERROR("[Error]: qwen3_tts audio_code_predictor prefill output size mismatch at frame %d: %zu\n", step,
                           cpOutputs.size());
                 mContext->status = LlmStatus::INTERNAL_ERROR;
@@ -4265,14 +4330,16 @@ bool Talker::generateQwen3TTS(const std::string& prompt, int maxFrames, const st
             for (int group = 2; group < codeGroups; ++group) {
                 auto cpStep    = makeTensorInput<float>({1, 1, hiddenSize});
                 auto stepPtr   = cpStep->writeMap<float>();
-                mQwen3AudioCodePredictorEmbedding->embedding(
-                    {(group - 2) * mConfig->audio_code_predictor_vocab_size() + frameCodes[group - 1]}, stepPtr);
+                if (!mQwen3AudioCodePredictorEmbedding->embedding(
+                    {(group - 2) * mConfig->audio_code_predictor_vocab_size() + frameCodes[group - 1]}, stepPtr)) {
+                    mContext->status = LlmStatus::INTERNAL_ERROR;
+                    return false;
+                }
                 auto posPtr = cpDecodePos->writeMap<int>();
                 posPtr[0]   = group;
-                mQwen3CpMeta->add = 1;
+                predictorSequence.setAppend(1);
                 cpOutputs = mQwen3AudioCodePredictor->onForward({cpStep, cpDecodeMask, cpDecodePos});
-                mQwen3CpMeta->sync();
-                if (cpOutputs.size() != 1) {
+                if (cpOutputs.size() != 1 || predictorSequence.sync() != SequenceStateError::None) {
                     MNN_ERROR("[Error]: qwen3_tts audio_code_predictor output size mismatch at frame %d group %d: %zu\n",
                               step, group, cpOutputs.size());
                     mContext->status = LlmStatus::INTERNAL_ERROR;
@@ -4316,6 +4383,10 @@ bool Talker::generateQwen3TTS(const std::string& prompt, int maxFrames, const st
         auto codecFrameEmbeds =
             makeQwen3AudioCodePredictorCodecEmbeds(mDiskEmbedding.get(), mQwen3AudioCodePredictorEmbedding.get(), frameCodes,
                                               codeGroups + 1, mConfig->audio_code_predictor_vocab_size(), hiddenSize);
+        if (codecFrameEmbeds.get() == nullptr) {
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            return false;
+        }
         auto codecOutputs = mQwen3CodecEmbedder->onForward({codecFrameEmbeds, textHidden});
         if (codecOutputs.size() != 1) {
             MNN_ERROR("[Error]: qwen3_tts codec embedder output size mismatch at frame %d: %zu\n", step,
@@ -4336,10 +4407,9 @@ bool Talker::generateQwen3TTS(const std::string& prompt, int maxFrames, const st
             auto posPtr = decodePos->writeMap<int>();
             posPtr[0] = posPtr[1] = posPtr[2] = seqLen;
         }
-        mMeta->add = 1;
+        talkerSequence.setAppend(1);
         talkerOutputs = mModule->onForward({decodeEmbeds, decodeMask, decodePos});
-        mMeta->sync();
-        if (talkerOutputs.size() != 2) {
+        if (talkerOutputs.size() != 2 || talkerSequence.sync() != SequenceStateError::None) {
             MNN_ERROR("[Error]: qwen3_tts talker output size mismatch at step %d: %zu\n", step, talkerOutputs.size());
             mContext->status = LlmStatus::INTERNAL_ERROR;
             return false;
