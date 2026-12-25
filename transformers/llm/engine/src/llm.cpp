@@ -490,7 +490,8 @@ bool Llm::set_config(const std::string& content) {
         }
     }
     if (mSampler) {
-        mSampler->setConfig(mConfig);
+        // Applied at the next generate_init, so a running generation keeps its sampling values.
+        mSampler->updateConfig(config);
     }
     mConfig->mllm_config_ = mConfig->config_.contains("mllm") ? mConfig->config_["mllm"] : ujson::json();
     setChatTemplate();
@@ -1618,6 +1619,9 @@ void Llm::generate_init(std::ostream* os, const char* end_with) {
     }
     if (mGenerationStrategy) {
         mGenerationStrategy->reset();
+    }
+    if (mSampler) {
+        mSampler->refresh();
     }
     mContext->status = LlmStatus::RUNNING;
 }
