@@ -986,6 +986,39 @@ struct FilterExpr : Expr {
              return to_json_string(val);
         } else if (name == "string") {
             return to_python_string(val);
+        } else if (name == "format") {
+            // printf-style formatting, as Python's `fmt % args`: "%s" | format(x)
+            if (!val.is_string()) return val;
+            const std::string fmt = val.get<std::string>();
+            std::vector<json> values;
+            for (const auto& arg : args) {
+                if (arg.first.empty()) values.push_back(arg.second->evaluate(context));
+            }
+            std::string out;
+            size_t next = 0;
+            for (size_t i = 0; i < fmt.size(); ++i) {
+                if (fmt[i] != '%' || i + 1 == fmt.size()) {
+                    out += fmt[i];
+                    continue;
+                }
+                char spec = fmt[++i];
+                if (spec == '%') {
+                    out += '%';
+                } else if (next < values.size() && (spec == 's' || spec == 'd')) {
+                    const json& v = values[next++];
+                    if (spec == 's') {
+                        out += to_python_string(v);
+                    } else if (v.is_number()) {
+                        out += std::to_string(v.get<long long>());
+                    } else {
+                        out += to_python_string(v);
+                    }
+                } else {
+                    out += '%';
+                    out += spec;
+                }
+            }
+            return out;
         } else if (name == "capitalize") {
              if (val.is_string()) {
                  std::string s = val.get<std::string>();
