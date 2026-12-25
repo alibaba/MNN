@@ -245,3 +245,46 @@ public:
 };
 
 MNNTestSuiteRegister(StaticModuleOutputReuseTest, "expr/StaticModuleOutputReuseTest");
+
+class StaticModuleOutputStackTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        std::vector<int8_t> buffer;
+        {
+            auto x = _Input({1, 4}, NCHW, halide_type_of<float>());
+            x->setName("Input");
+            auto y = x * _Scalar<float>(2.0f);
+            y->setName("Output");
+            buffer = Variable::save({y});
+        }
+        std::shared_ptr<Module> module(
+            Module::load({"Input"}, {"Output"}, (const uint8_t*)buffer.data(), buffer.size()), Module::destroy);
+        if (nullptr == module) {
+            return false;
+        }
+        const int step = 3;
+        VARPS outputs;
+        std::vector<float> expected;
+        for (int i = 0; i < step; ++i) {
+            auto x = _Input({1, 4}, NCHW, halide_type_of<float>());
+            auto ptr = x->writeMap<float>();
+            for (int j = 0; j < 4; ++j) {
+                ptr[j] = (float)(i * 4 + j);
+                expected.emplace_back(ptr[j] * 2.0f);
+            }
+            auto result = module->onForward({x});
+            if (result.size() != 1) {
+                return false;
+            }
+            outputs.emplace_back(result[0]);
+        }
+        // Stack in a normal CPU executor, so every output has to be copied from the tested backend.
+        BackendConfig config;
+        ExecutorScope scope(Executor::newExecutor(MNN_FORWARD_CPU, config, 1));
+        auto stacked = _Stack(outputs);
+        auto ptr = stacked->readMap<float>();
+        return nullptr != ptr && checkVector(ptr, expected.data(), (int)expected.size(), 1e-3f);
+    }
+};
+
+MNNTestSuiteRegister(StaticModuleOutputStackTest, "expr/StaticModuleOutputStackTest");

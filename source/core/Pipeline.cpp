@@ -688,7 +688,7 @@ static ErrorCode _InsertCopy(Schedule::PipelineInfo& mInfo, std::map<Tensor*, st
             iterP = shapeFixConstCache.erase(iterP);
             continue;
         }
-        auto des = iter.first.first;
+        auto des = std::get<0>(iter.first);
         bool needReset = true;
         if (des->usage == Tensor::InsideDescribe::CONSTANT && ((des->stageMask & Tensor::InsideDescribe::CONTENT_NOT_CHANGE) != 0)) {
             // If the tensor is not compute in shape-geometry stage, needn't recopy it
@@ -761,12 +761,16 @@ static ErrorCode _InsertCopy(Schedule::PipelineInfo& mInfo, std::map<Tensor*, st
                             }
                         }
                         {
-                            auto titer = shapeFixConstCache.find(std::make_pair(des, curBackend));
+                            auto titer = shapeFixConstCache.find(std::make_tuple(des, t, curBackend));
                             if (titer != shapeFixConstCache.end()) {
                                 newTensor = titer->second.second.get();
                             } else {
                                 std::shared_ptr<MNN::Tensor> tensor(new Tensor);
-                                shapeFixConstCache.insert(std::make_pair(std::make_pair(des, curBackend), std::make_pair(std::weak_ptr<Tensor::InsideDescribe::NativeInsideDescribe>(TensorUtils::getDescribeOrigin(t)->mContent), tensor)));
+                                shapeFixConstCache.insert(std::make_pair(
+                                    std::make_tuple(des, t, curBackend),
+                                    std::make_pair(std::weak_ptr<Tensor::InsideDescribe::NativeInsideDescribe>(
+                                                       TensorUtils::getDescribeOrigin(t)->mContent),
+                                                   tensor)));
                                 newTensor = tensor.get();
                             }
                             iter.workInputs[v] = newTensor;
