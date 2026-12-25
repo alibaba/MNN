@@ -371,8 +371,8 @@ public:
                         size_t last_non_space = text.find_last_not_of(" \n\r\t");
                         if (last_non_space == std::string::npos) text.clear();
                         else text.erase(last_non_space + 1);
-                    } else if (token_kind == 2) {
-                        // lstrip_blocks (default true): strip indentation
+                    } else if (token_kind == 2 || token_kind == 3) {
+                        // lstrip_blocks (default true): strip indentation, for comments too
                         size_t last_newline = text.rfind('\n');
                         size_t search_start = (last_newline == std::string::npos) ? 0 : last_newline + 1;
                         bool only_spaces = true;
@@ -408,6 +408,10 @@ public:
                         while (m_cursor < m_input.length()) {
                             if (m_input.substr(m_cursor, 2) == "#}") {
                                 m_cursor += 2;
+                                // trim_blocks applies to comments as well
+                                if (m_cursor < m_input.length() && m_input[m_cursor] == '\n') {
+                                    m_cursor++;
+                                }
                                 break;
                             }
                             if (m_input.substr(m_cursor, 3) == "-#}") {
