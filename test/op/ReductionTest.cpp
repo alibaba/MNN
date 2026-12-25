@@ -193,6 +193,42 @@ public:
         return true;
     }
 };
+class ReduceDropAxisTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        const float rankFiveData[] = {9.0f, -2.0f, -3.0f, 4.0f, 5.0f, 6.0f};
+        const float matrixData[] = {1.0f, 3.0f, 5.0f, 7.0f};
+        auto rankFive = _Input({1, 3, 2, 1, 1}, NCHW);
+        auto matrix = _Input({1, 2, 2}, NCHW);
+        memcpy(rankFive->writeMap<float>(), rankFiveData, sizeof(rankFiveData));
+        memcpy(matrix->writeMap<float>(), matrixData, sizeof(matrixData));
+        rankFive->unMap();
+        matrix->unMap();
+
+        auto min = _ReduceMin(rankFive, {1});
+        auto mean = _ReduceMean(matrix, {1});
+        auto max = _ReduceMax(_Transpose(matrix, {0, 2, 1}), {1});
+        auto keptMean = _ReduceMean(matrix, {1}, true);
+        const float expectedMin[] = {-3.0f, -2.0f};
+        const float expectedMean[] = {3.0f, 5.0f};
+        const float expectedMax[] = {3.0f, 7.0f};
+        bool passed = check(min, expectedMin, "rank-five min");
+        passed &= check(mean, expectedMean, "mean");
+        passed &= check(max, expectedMax, "transpose then max");
+        passed &= check(keptMean, expectedMean, "keep-dims mean");
+        return passed;
+    }
+
+private:
+    static bool check(VARP output, const float* expected, const char* name) {
+        const auto* info = output->getInfo();
+        if (info == nullptr || info->size != 2 || !checkVector(output->readMap<float>(), expected, 2, 0.01f)) {
+            MNN_ERROR("ReduceDropAxisTest failed for %s\n", name);
+            return false;
+        }
+        return true;
+    }
+};
 class ReduceProdTest : public MNNTestCase {
 public:
     virtual ~ReduceProdTest() = default;
@@ -223,4 +259,5 @@ MNNTestSuiteRegister(ReduceSumMultiTest, "op/reduction/reduce_sum_multi");
 MNNTestSuiteRegister(ReduceMeanTest, "op/reduction/reduce_mean");
 MNNTestSuiteRegister(ReduceMaxTest, "op/reduction/reduce_max");
 MNNTestSuiteRegister(ReduceMinTest, "op/reduction/reduce_min");
+MNNTestSuiteRegister(ReduceDropAxisTest, "op/reduction/drop_axis");
 MNNTestSuiteRegister(ReduceProdTest, "op/reduction/reduce_prod");
