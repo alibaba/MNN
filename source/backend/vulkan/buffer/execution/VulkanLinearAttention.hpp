@@ -9,15 +9,17 @@
 #ifndef VulkanLinearAttention_hpp
 #define VulkanLinearAttention_hpp
 
+#include "core/AttentionState.hpp"
 #include "VulkanBasicExecution.hpp"
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
 namespace MNN {
 
-struct KVMeta;
+struct SequenceStatePolicy;
 
 struct VulkanLinearAttentionState {
+    static constexpr const char* storageType = "MNN.Vulkan.Linear";
     std::shared_ptr<Tensor> mConvState;
     std::shared_ptr<Tensor> mRecurrentState;
     int mBatch = 0;
@@ -36,6 +38,7 @@ public:
                                const VulkanCommandPool::Buffer* cmdBuffer) override;
     virtual ErrorCode onBeforeExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     virtual bool onClone(Backend* bn, const Op* op, VulkanBasicExecution** dst) override;
+    bool onBindState(StateEntry& entry) override { return bindLinearState(entry, mStateCache); }
 
 private:
     ErrorCode ensurePersistentState(VulkanBackend* vkBn, int batch, int convDim, int convStateSize);
@@ -56,7 +59,6 @@ private:
     uint32_t mSubgroupSize = 0;
     uint32_t mLaneCount = 0;
     uint32_t mSubgroupsPerWorkgroup = 4;
-    KVMeta* mMeta = nullptr;
 
     std::shared_ptr<VulkanLinearAttentionState> mStateCache;
 

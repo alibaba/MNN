@@ -360,9 +360,7 @@ Backend* CUDARuntimeWrapper::onCreate(const BackendConfig* config, Backend* orig
         precision = 1;
     }
 
-    auto backend = new CUDABackend(this, mBufferPool, mCUDARuntime, precision, memory_mode);
-    backend->setMetaPtr(pMeta);
-    return backend;
+    return new CUDABackend(this, mBufferPool, mCUDARuntime, precision, memory_mode);
 }
 
 void CUDARuntimeWrapper::onGabageCollect(int level) {

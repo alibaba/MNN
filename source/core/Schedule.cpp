@@ -309,7 +309,7 @@ bool Schedule::schedule(ScheduleInfo& scheduleInfo, const Net* net, const std::v
     bool valid = initTensors(scheduleInfo.allTensors, net);
     scheduleInfo.validForResize = valid;
     std::vector<std::shared_ptr<Tensor>>& allTensors = scheduleInfo.allTensors;
-    std::vector<std::pair<Schedule::BackendCache, std::vector<Schedule::OpCacheInfo>>> result;
+    std::vector<Schedule::PipelineInfo> result;
 
     for (auto& config : configs) {
         Backend::Info compute;
@@ -325,16 +325,16 @@ bool Schedule::schedule(ScheduleInfo& scheduleInfo, const Net* net, const std::v
         auto oplists      = _scheduleUnit(net, config, allTensors);
         Schedule::BackendCache cache;
         cache.info = std::move(compute);
-        result.emplace_back(std::make_pair(cache, std::move(oplists)));
+        result.push_back({std::move(cache), std::move(oplists)});
     }
 
-    scheduleInfo.pipelineInfo = std::move(result);
+    scheduleInfo.pipelines = std::move(result);
 
     // get all used op's output, drop unused op, won't change op order. always insert all Input Ops
     std::vector<const Op*> oplists;
     {
-        for (std::pair<Schedule::BackendCache, vector<Schedule::OpCacheInfo>>& pipeline : scheduleInfo.pipelineInfo) {
-            for (auto& info : pipeline.second) {
+        for (const auto& pipeline : scheduleInfo.pipelines) {
+            for (auto& info : pipeline.ops) {
                 oplists.push_back(info.op);
             }
         }
@@ -395,33 +395,32 @@ bool Schedule::schedule(ScheduleInfo& scheduleInfo, const Net* net, const std::v
         }
     }
     if (net->usage() == Usage_INFERENCE_STATIC) {
-        for (auto& pipInfo : scheduleInfo.pipelineInfo) {
-            pipInfo.first.needComputeGeometry = false;
-            pipInfo.first.needComputeShape = false;
+        for (auto& pipInfo : scheduleInfo.pipelines) {
+            pipInfo.backend.needComputeGeometry = false;
+            pipInfo.backend.needComputeShape = false;
         }
     }
 
 #ifndef MNN_SKIPBUILD_GEOMETRY
-    for (auto iter = scheduleInfo.pipelineInfo.begin(); iter != scheduleInfo.pipelineInfo.end();) {
-        if (!iter->first.needComputeGeometry) {
+    for (auto iter = scheduleInfo.pipelines.begin(); iter != scheduleInfo.pipelines.end();) {
+        if (!iter->backend.needComputeGeometry) {
             // For static model don't need check const
             iter++;
             continue;
         }
-        auto breakIndex = GeometryComputerUtils::buildConstantTensors(iter->second);
+        auto breakIndex = GeometryComputerUtils::buildConstantTensors(iter->ops);
         if (breakIndex >= 0) {
             scheduleInfo.needInputContentForShape = true;
         }
 #ifdef MNN_SEPERTE_SIZE
-        if (breakIndex >= 0 && (breakIndex + 1) < iter->second.size()) {
+        if (breakIndex >= 0 && (breakIndex + 1) < iter->ops.size()) {
             // Split oplist
-            std::vector<Schedule::PipelineInfo> fuse;
-            std::vector<Schedule::PipelineInfo> separate;
-            fuse.insert(fuse.begin(), iter->second.begin(), iter->second.begin() + breakIndex + 1);
-            separate.insert(separate.begin(), iter->second.begin() + breakIndex + 1, iter->second.end());
-            oplists.clear();
-            iter->second = std::move(separate);
-            iter = scheduleInfo.pipelineInfo.insert(iter, std::make_pair(iter->first, fuse));
+            std::vector<Schedule::OpCacheInfo> fuse;
+            std::vector<Schedule::OpCacheInfo> separate;
+            fuse.insert(fuse.begin(), iter->ops.begin(), iter->ops.begin() + breakIndex + 1);
+            separate.insert(separate.begin(), iter->ops.begin() + breakIndex + 1, iter->ops.end());
+            iter->ops = std::move(separate);
+            iter = scheduleInfo.pipelines.insert(iter, Schedule::PipelineInfo{iter->backend, std::move(fuse)});
             iter++;
             iter++;
         } else {

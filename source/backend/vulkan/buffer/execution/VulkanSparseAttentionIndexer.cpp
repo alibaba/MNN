@@ -55,7 +55,7 @@ static void recordComputeBarrier(VkCommandBuffer cmd) {
 VulkanSparseAttentionIndexer::VulkanSparseAttentionIndexer(const Op* op, Backend* backend)
     : VulkanBasicExecution(backend), mOp(op) {
     auto vkBn = static_cast<VulkanBackend*>(backend);
-    bindSparseAttentionState(mIndexerCache, backend, op, &vkBn->getMemoryPool(), vkBn->stateOwner());
+    bindSparseAttentionState(mIndexerCache, backend, op);
     std::vector<VkDescriptorType> types(14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
     types.push_back(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
     mPipeline = vkBn->getPipeline(vkBn->useFP16() ? "glsl_sparse_attention_indexer_FP16_comp"
@@ -68,7 +68,6 @@ bool VulkanSparseAttentionIndexer::onClone(Backend* bn, const Op* op, VulkanBasi
         return true;
     }
     auto execution = new VulkanSparseAttentionIndexer(op, bn);
-    execution->mIndexerCache.shareFrom(mIndexerCache);
     *dst = execution;
     return true;
 }
@@ -120,7 +119,7 @@ ErrorCode VulkanSparseAttentionIndexer::onBeforeExecute(const std::vector<Tensor
     auto vkBn = static_cast<VulkanBackend*>(backend());
     const int length = inputs[0]->length(1);
     SparseAttentionStep step;
-    auto code = planSparseAttention(mIndexerCache.meta(), mIndexerCache.length(), length, step);
+    auto code = planSparseAttention(mIndexerCache.context(), mIndexerCache.length(), length, step);
     if (code != NO_ERROR) {
         return code;
     }
@@ -286,10 +285,14 @@ public:
     }
 };
 
-static bool gSparseAttentionIndexerResistor = []() {
-    VulkanBackend::addCreator(OpType_SparseAttentionIndexer, new VulkanSparseAttentionIndexerCreator);
-    return true;
-}();
+void registerVulkanSparseAttentionIndexer() {
+    static const bool registered = []() {
+        static VulkanSparseAttentionIndexerCreator creator;
+        VulkanBackend::addCreator(OpType_SparseAttentionIndexer, &creator);
+        return true;
+    }();
+    (void)registered;
+}
 
 } // namespace MNN
 #endif /* MNN_SUPPORT_TRANSFORMER_FUSE */

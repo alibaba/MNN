@@ -20,7 +20,8 @@
 #include <iostream>
 #include <thread>
 #include "ExprDebug.hpp"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
+#include "RuntimeAttr.hpp"
 
 using namespace MNN::Express;
 using namespace MNN;
@@ -334,10 +335,10 @@ int main(int argc, char *argv[]) {
     if (enableKleidiAI) {
         rtmgr->setHint(Interpreter::CPU_ENABLE_KLEIDIAI, true);
     }
-    KVMeta kvMeta;
+    auto context = makeSequenceContext();
+    auto& kvPlan = *context->get<MNN::SequenceStatePolicy>();
     if (kvAdd > 0) {
-        kvMeta.add = kvAdd;
-        rtmgr->setHintPtr(Interpreter::KVCACHE_INFO, &kvMeta);
+        kvPlan.setAppend(kvAdd);
     }
 
     // rtmgr->setHint(Interpreter::CPU_SME2_INSTRUCTIONS, false);
@@ -360,7 +361,7 @@ int main(int argc, char *argv[]) {
     std::shared_ptr<Module> net;
     {
         AUTOTIME;
-        net.reset(Module::load(inputNames, outputNames, modelName.c_str(), rtmgr, &mConfig));
+        net.reset(rtmgr->getInside()->loadModule(inputNames, outputNames, modelName.c_str(), rtmgr, &mConfig, kvAdd > 0 ? context : nullptr));
         if (net == nullptr) {
             MNN_PRINT("Error: can't load module\n");
             return 0;
@@ -442,9 +443,9 @@ int main(int argc, char *argv[]) {
                 subInputs[i] = _Clone(inputs[i], true);
             }
         }
-        kvMeta.add = kvAdd;
+        kvPlan.setAppend(kvAdd);
         auto outputs = net->onForward(inputs);
-        kvMeta.sync();
+        kvPlan.sync();
         if (outputs.empty()) {
             MNN_ERROR("Error in forward\n");
             return 0;
@@ -514,7 +515,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (runTime > 0) {
-        kvMeta.remove = kvMeta.previous;
+        kvPlan.erase(0, kvPlan.currentLength);
         int t = runTime;
         if (runMask & 4) {
             _initTimeTrace();
@@ -525,9 +526,9 @@ int main(int argc, char *argv[]) {
 
         for (int i = 0; i < t; ++i) {
             Timer _l;
-            kvMeta.add = kvAdd;
+            kvPlan.setAppend(kvAdd);
             auto out = net->onForward(inputs);
-            kvMeta.sync();
+            kvPlan.sync();
             Variable::compute(out);
             for (auto o : out) {
                 ((MNN::Tensor*)o->getTensor())->wait(MNN::Tensor::MAP_TENSOR_READ, true);

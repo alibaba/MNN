@@ -362,7 +362,6 @@ Backend* CPURuntime::onCreate(const BackendConfig* config, Backend* origin) cons
         res = new CPUBackend(this, precision, memory, MNN_FORWARD_CPU, flags);
     } while (false);
     mSharedDmaInfo = nullptr;
-    res->setMetaPtr(pMeta);
     return res;
 }
 

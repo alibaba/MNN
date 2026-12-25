@@ -30,6 +30,7 @@ namespace MNN {
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 void registerVulkanIndexedLinearCreator();
+void registerVulkanSparseAttentionIndexer();
 void registerVulkanRoPECreator();
 void registerVulkanHyperConnection();
 #endif
@@ -106,6 +107,7 @@ static void _copyTensorToBuffer(const Tensor* source, const VulkanBuffer* dest, 
 VulkanBackend::VulkanBackend(const VulkanRuntime* runtime) : Backend(MNN_FORWARD_VULKAN) {
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
     registerVulkanIndexedLinearCreator();
+    registerVulkanSparseAttentionIndexer();
     registerVulkanRoPECreator();
     registerVulkanHyperConnection();
 #endif

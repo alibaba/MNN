@@ -276,9 +276,7 @@ Backend* CLRuntime::onCreate(const BackendConfig* config, Backend* origin) const
         mMmapPool.reset(new MmapPool(mmap, mOpenCLRuntime->context(), mOpenCLRuntime->commandQueue(),
                                      CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, hint().useCachedMmap, mmapSize));
     }
-    auto backend = new OpenCLBackend(precision, memory, mInfo.gpuMode, this);
-    backend->setMetaPtr(pMeta);
-    return backend;
+    return new OpenCLBackend(precision, memory, mInfo.gpuMode, this);
 }
 
 void CLRuntime::onGabageCollect(int level) {

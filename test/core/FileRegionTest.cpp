@@ -10,6 +10,8 @@
 #include <unistd.h>
 #ifdef __ANDROID__
 #define MNN_FILE_REGION_TMP "/data/local/tmp/"
+#elif defined(MNN_BUILD_FOR_IOS)
+#define MNN_FILE_REGION_TMP "./"
 #else
 #define MNN_FILE_REGION_TMP "/tmp/"
 #endif

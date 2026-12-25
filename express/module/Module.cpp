@@ -13,6 +13,7 @@
 #include <MNN/ErrorCode.hpp>
 #include "core/OpCommonUtils.hpp"
 #include "PipelineModule.hpp"
+#include "core/ModuleContext.hpp"
 #include "core/FileLoader.hpp"
 #include "backend/cpu/CPUBackend.hpp"
 #include "MNN_generated.h"
@@ -42,8 +43,6 @@ static MNN::Express::Executor::RuntimeManager* _createDefaultRuntimeManager(cons
     }
     return Executor::RuntimeManager::createRuntimeManager(sche_config);
 }
-
-static Module* loadInternal(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs, const uint8_t* buffer, size_t length, const std::shared_ptr<MNN::Express::Executor::RuntimeManager> _rtMgr, const Module::Config* config);
 
 class EmptyModule : public Module {
 public:
@@ -167,27 +166,28 @@ Module* Module::load(const std::vector<std::string>& inputs, const std::vector<s
 
 class NetModule : public Module {
 public:
-    NetModule(std::shared_ptr<Module> m, std::shared_ptr<Module::Info> info, const MNN::Net* net, size_t size, float costTime) {
+    NetModule(std::shared_ptr<Module> m, std::unique_ptr<Module::Info> info,
+              std::shared_ptr<const ModuleContext> context, const MNN::Net* net, size_t size, float costTime)
+        : mInfo(std::move(info)), mContext(std::move(context)) {
         mChildren = {m};
         auto mModule = mChildren[0];
-        mInfo = info;
         setType("Net");
 #ifdef MNN_INTERNAL_ENABLED
         if (nullptr != net) {
             mLogInfo = logBasicInfo();
             std::string uuid = std::string(net->mnn_uuid() ? net->mnn_uuid()->c_str() : "");
             mLogInfo.emplace("UUID", uuid);
-            mLogInfo.emplace("ModelVersion", info->version);
+            mLogInfo.emplace("ModelVersion", mInfo->version);
             int backend = MNN_FORWARD_CPU;
             int precision = BackendConfig::Precision_Normal;
             int mode = 1;
-            if (info->runTimeManager.get() != nullptr) {
-                auto attr = info->runTimeManager->getInside();
+            if (mInfo->runTimeManager.get() != nullptr) {
+                auto attr = mInfo->runTimeManager->getInside();
                 mode = attr->mContent->mNumberThread;
                 int backendTypes[MNN_FORWARD_ALL];
-                info->runTimeManager->getInfo(Interpreter::BACKENDS, &backendTypes);
+                mInfo->runTimeManager->getInfo(Interpreter::BACKENDS, &backendTypes);
                 backend = backendTypes[0];
-                auto config = info->runTimeManager->getBnConfig();
+                auto config = mInfo->runTimeManager->getBnConfig();
                 if (nullptr != config) {
                     precision = config->precision;
                 }
@@ -208,6 +208,7 @@ public:
     }
     virtual ~ NetModule(){
         mChildren.clear();
+        mContext.reset();
         mInfo.reset();
         auto exe = ExecutorScope::Current();
         exe->gc(Executor::FULL);
@@ -296,14 +297,17 @@ public:
             config.type = origin->mRuntime.first.begin()->first;
             config.numThread = origin->mContent->mNumberThread;
             std::shared_ptr<Executor::RuntimeManager> newRt (Executor::RuntimeManager::createRuntimeManager(config));
-            const_cast<RuntimeAttr*>(newRt->getInside())->mContent = origin->mContent;
+            auto attr = const_cast<RuntimeAttr*>(newRt->getInside());
+            attr->mContent = mContext ? std::make_shared<RuntimeAttr::Immutable>(*origin->mContent) : origin->mContent;
             ctx->pRuntimeManager = newRt;
         }
-        std::shared_ptr<Module::Info> newInfo(new Module::Info);
-        *newInfo = *mInfo;
+        std::unique_ptr<Module::Info> newInfo(new Module::Info(*mInfo));
         newInfo->runTimeManager = ctx->pRuntimeManager;
         std::shared_ptr<Module> submodule(mModule->clone(ctx));
-        NetModule* module(new NetModule(submodule, newInfo, nullptr, 0, 0.0f));
+        if (!submodule) {
+            return nullptr;
+        }
+        NetModule* module(new NetModule(submodule, std::move(newInfo), mContext, nullptr, 0, 0.0f));
 #ifdef MNN_INTERNAL_ENABLED
         module->mLogInfo = mLogInfo;
 #endif
@@ -314,11 +318,20 @@ public:
     }
 
 private:
-    std::shared_ptr<Module::Info> mInfo;
+    friend const ModuleContext* moduleContext(const std::shared_ptr<Module>& module);
+    std::unique_ptr<Module::Info> mInfo;
+    std::shared_ptr<const ModuleContext> mContext;
 #ifdef MNN_INTERNAL_ENABLED
     std::map<std::string, std::string> mLogInfo;
 #endif
 };
+
+const ModuleContext* moduleContext(const std::shared_ptr<Module>& module) {
+    if (!module || module->type() != "Net") {
+        return nullptr;
+    }
+    return static_cast<const NetModule*>(module.get())->mContext.get();
+}
 
 const Module::Info* Module::getInfo() const {
     if (mType != "Net") {
@@ -328,17 +341,35 @@ const Module::Info* Module::getInfo() const {
     return ((NetModule*)(this))->info();
 }
 
-static void _loadInputs(Module::Info* info, const std::vector<std::string>& inputs, const Net* net) {
+static bool _loadIOInfo(Module::Info* info, const Net* net) {
     auto type = net->sourceType();
     if (type == NetSource_TENSORFLOW || type == NetSource_TFLITE) {
         info->defaultFormat = NHWC;
     } else {
         info->defaultFormat = NCHW;
     }
-    info->inputs.resize(inputs.size());
+    const bool inferInputs = info->inputNames.empty();
+    const bool inferOutputs = info->outputNames.empty() && !net->outputName();
+    std::set<int> inputIdx, outputIdx;
     std::map<std::string, Variable::Info> allInputs;
-    for (int i=0; i<net->oplists()->size(); ++i) {
-        auto op = net->oplists()->GetAs<Op>(i);
+    for (const auto* op : *net->oplists()) {
+        if (op->type() == OpType_MoE) {
+            MNN_ERROR("Legacy MoE model: re-export with IndexedLinear support.\n");
+            return false;
+        }
+        if (inferOutputs) {
+            if (op->inputIndexes()) {
+                inputIdx.insert(op->inputIndexes()->begin(), op->inputIndexes()->end());
+            }
+            if (op->outputIndexes()) {
+                outputIdx.insert(op->outputIndexes()->begin(), op->outputIndexes()->end());
+            }
+        }
+        if (inferInputs && op->type() == OpType_Input && op->outputIndexes()) {
+            for (auto index : *op->outputIndexes()) {
+                info->inputNames.emplace_back(net->tensorName()->GetAsString(index)->str());
+            }
+        }
         if (op->type() == OpType_Input && op->main_as_Input() != nullptr) {
             auto name = net->tensorName()->GetAsString(op->outputIndexes()->data()[0])->str();
             auto inputInfo = op->main_as_Input();
@@ -358,65 +389,25 @@ static void _loadInputs(Module::Info* info, const std::vector<std::string>& inpu
             allInputs.insert(std::make_pair(name, std::move(vinfo)));
         }
     }
-    for (int i=0; i<inputs.size(); ++i) {
-        auto iter = allInputs.find(inputs[i]);
+    if (inferOutputs) {
+        for (int index : outputIdx) {
+            if (!inputIdx.count(index)) {
+                info->outputNames.emplace_back(net->tensorName()->GetAsString(index)->str());
+            }
+        }
+    } else if (info->outputNames.empty()) {
+        for (const auto* name : *net->outputName()) {
+            info->outputNames.emplace_back(name->str());
+        }
+    }
+    info->inputs.resize(info->inputNames.size());
+    for (size_t i = 0; i < info->inputNames.size(); ++i) {
+        auto iter = allInputs.find(info->inputNames[i]);
         if (iter != allInputs.end()) {
             info->inputs[i] = iter->second;
         }
     }
-}
-
-Module* Module::load(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs,
-                     const char* fileName, int64_t offset, int64_t length,
-                     const std::shared_ptr<Executor::RuntimeManager> rtMgr, const Module::Config* config) {
-    if (!fileName || length > INT_MAX) {
-        return nullptr;
-    }
-    const auto region = FileLoader::fileRegion(fileName, offset, length);
-    return region.empty() ? nullptr : load(inputs, outputs, region.c_str(), rtMgr, config);
-}
-
-Module* Module::load(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs, const char* fileName, const std::shared_ptr<MNN::Express::Executor::RuntimeManager> _rtMgr, const Module::Config* config) {
-    if (!fileName) {
-        return nullptr;
-    }
-    AutoStorage<uint8_t> buffer;
-    {
-        FileLoader loader(fileName, true);
-        if (!loader.valid()) {
-            MNN_ERROR("Error for open %s\n", fileName);
-            return nullptr;
-        }
-        if (!loader.read() || !loader.merge(buffer)) {
-            return nullptr;
-        }
-    }
-    auto rtMgr = _rtMgr;
-    if (nullptr == rtMgr.get()) {
-        rtMgr.reset(_createDefaultRuntimeManager(config));
-    }
-    if (!rtMgr) {
-        return nullptr;
-    }
-    bool needReset = false;
-    if (!FileLoader::isFileRegion(fileName) && rtMgr->getInside()->mContent->mExternalFile.empty()) {
-        // Set Default externalFile
-        rtMgr->setExternalFile(std::string(fileName) + ".weight");
-        needReset = true;
-    }
-    auto res = loadInternal(inputs, outputs, buffer.get(), buffer.size(), rtMgr, config);
-    if (needReset) {
-        rtMgr->setExternalFile("");
-    }
-    return res;
-}
-
-Module* Module::load(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs, const uint8_t* buffer, size_t length, const std::shared_ptr<MNN::Express::Executor::RuntimeManager> _rtMgr, const Module::Config* config) {
-    auto rtmgr = _rtMgr;
-    if (nullptr == rtmgr) {
-        rtmgr.reset(_createDefaultRuntimeManager(config));
-    }
-    return loadInternal(inputs, outputs, buffer, length, rtmgr, config);
+    return true;
 }
 
 static bool usesBoundExternalFile(const flatbuffers::Vector<flatbuffers::Offset<Op>>* ops, const std::string& bound) {
@@ -429,29 +420,26 @@ static bool usesBoundExternalFile(const flatbuffers::Vector<flatbuffers::Offset<
     return true;
 }
 
-static Module* loadInternal(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs,
-                            const uint8_t* buffer, size_t length,
-                            const std::shared_ptr<MNN::Express::Executor::RuntimeManager> _rtMgr,
-                            const Module::Config* config) {
+static Module* loadNetModule(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs,
+                             const uint8_t* buffer, size_t length, const std::shared_ptr<Executor::RuntimeManager>& rtMgr,
+                             const Module::Config* config, std::shared_ptr<const ModuleContext> context,
+                             const char* weights = nullptr) {
     // Check if runtime is valid
-    if (nullptr == _rtMgr || _rtMgr->getInside()->mRuntime.first.empty()) {
+    if (nullptr == rtMgr || rtMgr->getInside()->mRuntime.first.empty()) {
         MNN_ERROR("Invalid runtime\n");
         return nullptr;
     }
-    bool checkMNNBuffer = true;
-    if (nullptr != _rtMgr) {
-        checkMNNBuffer = _rtMgr->getInside()->mContent->modes.checkNetBuffer;
-    }
-    bool valid = true;
-    const auto& externalFile = _rtMgr->getInside()->mContent->mExternalFile;
+    const bool checkMNNBuffer = rtMgr->getInside()->mContent->modes.checkNetBuffer;
+    const std::string externalFile = weights ? weights : rtMgr->getInside()->mContent->mExternalFile;
     const bool boundedExternalFile = FileLoader::isFileRegion(externalFile);
-    if (checkMNNBuffer || boundedExternalFile) {
-        valid = OpCommonUtils::checkNet(buffer, length);
-    }
-    if (!valid) {
+    if ((checkMNNBuffer || boundedExternalFile) && !OpCommonUtils::checkNet(buffer, length)) {
         return nullptr;
     }
     auto net = GetNet(buffer);
+    if (!net->oplists() || !net->tensorName()) {
+        MNN_ERROR("Invalid net, for null oplist or tensorName\n");
+        return nullptr;
+    }
     if (boundedExternalFile) {
         bool bound = usesBoundExternalFile(net->oplists(), externalFile);
         if (net->subgraphs()) {
@@ -465,7 +453,7 @@ static Module* loadInternal(const std::vector<std::string>& inputs, const std::v
         }
     }
     Timer _time;
-    std::shared_ptr<Module::Info> info(new Module::Info);
+    std::unique_ptr<Module::Info> info(new Module::Info());
     if (net->mnn_uuid()) {
         info->uuid = net->mnn_uuid()->str();
     }
@@ -490,68 +478,79 @@ static Module* loadInternal(const std::vector<std::string>& inputs, const std::v
     if (net->bizCode()) {
         info->bizCode = net->bizCode()->str();
     }
-    auto rtMgr = _rtMgr;
-    Module::Config defaultConfig;
-    if (nullptr == config) {
-        config = &defaultConfig;
-    }
     info->inputNames = inputs;
     info->outputNames = outputs;
-    if ((!inputs.empty()) && (!outputs.empty())) {
-        _loadInputs(info.get(), inputs, net);
-        info->runTimeManager = rtMgr;
-        std::shared_ptr<Module> m(PipelineModule::load(inputs, outputs, buffer, length, rtMgr, config));
-        if (nullptr == m) {
-            return nullptr;
-        }
-        return new NetModule(m, info, net, length, (float)_time.durationInUs() / 1000.0f);
+    if (!_loadIOInfo(info.get(), net)) {
+        return nullptr;
     }
-    std::set<int> inputIdx, outputIdx, realOutput;
-    std::vector<int> realInput;
-    for (int i=0; i< net->oplists()->size(); ++i) {
-        auto op = net->oplists()->GetAs<Op>(i);
-        if (nullptr != op->inputIndexes()) {
-            auto data = op->inputIndexes()->data();
-            auto size = op->inputIndexes()->size();
-            for (int j=0; j<size; ++j) {
-                inputIdx.insert(data[j]);
-            }
-        }
-        if (nullptr != op->outputIndexes()) {
-            auto data = op->outputIndexes()->data();
-            auto size = op->outputIndexes()->size();
-            for (int j=0; j<size; ++j) {
-                outputIdx.insert(data[j]);
-                if (op->type() == OpType_Input) {
-                    realInput.emplace_back(data[j]);
-                }
-            }
-        }
-    }
-    if (info->inputNames.empty()) {
-        for (auto index : realInput) {
-            info->inputNames.emplace_back(net->tensorName()->GetAsString(index)->str());
-        }
-    }
-    if (info->outputNames.empty()) {
-        if (nullptr != net->outputName()) {
-            for (int i=0; i<net->outputName()->size(); ++i) {
-                info->outputNames.emplace_back(net->outputName()->GetAsString(i)->str());
-            }
-        } else {
-            std::set_difference(outputIdx.begin(), outputIdx.end(), inputIdx.begin(), inputIdx.end(), std::inserter(realOutput, realOutput.begin()));
-            for (auto index : realOutput) {
-                info->outputNames.emplace_back(net->tensorName()->GetAsString(index)->str());
-            }
-        }
-    }
-    std::shared_ptr<Module> m(PipelineModule::load(info->inputNames, info->outputNames, buffer, length, rtMgr, config));
-    _loadInputs(info.get(), info->inputNames, net);
-    info->runTimeManager = rtMgr;
+    std::shared_ptr<Module> m(PipelineModule::load(info->inputNames, info->outputNames, buffer, length,
+                                                   rtMgr, config, {context, externalFile}));
     if (nullptr == m) {
         return nullptr;
     }
-    return new NetModule(m, info, net, length, (float)_time.durationInUs() / 1000.0f);
+    info->runTimeManager = rtMgr;
+    return new NetModule(m, std::move(info), std::move(context), net, length, (float)_time.durationInUs() / 1000.0f);
+}
+
+Module* Module::load(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs,
+                     const char* fileName, int64_t offset, int64_t length,
+                     const std::shared_ptr<Executor::RuntimeManager> rtMgr, const Module::Config* config) {
+    if (!fileName || length > INT_MAX) {
+        return nullptr;
+    }
+    const auto region = FileLoader::fileRegion(fileName, offset, length);
+    return region.empty() ? nullptr : load(inputs, outputs, region.c_str(), rtMgr, config);
+}
+
+Module* Module::load(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs,
+                     const char* fileName, const std::shared_ptr<Executor::RuntimeManager> rtMgr,
+                     const Module::Config* config) {
+    return RuntimeAttr::load(inputs, outputs, fileName, rtMgr, config);
+}
+
+Module* RuntimeAttr::load(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs,
+                          Source source, const std::shared_ptr<Executor::RuntimeManager>& runtime,
+                          const Module::Config* config, std::shared_ptr<const ModuleContext> context) {
+    auto rtMgr = runtime;
+    if (nullptr == rtMgr.get()) {
+        rtMgr.reset(_createDefaultRuntimeManager(config));
+    }
+    if (!rtMgr) {
+        return nullptr;
+    }
+    if (source.data) {
+        return loadNetModule(inputs, outputs, source.data, source.length, rtMgr, config,
+                             std::move(context), source.externalFile);
+    }
+    const auto fileName = source.file;
+    if (!fileName) {
+        return nullptr;
+    }
+    AutoStorage<uint8_t> buffer;
+    {
+        FileLoader loader(fileName, true);
+        if (!loader.valid()) {
+            MNN_ERROR("Error for open %s\n", fileName);
+            return nullptr;
+        }
+        if (!loader.read() || !loader.merge(buffer)) {
+            return nullptr;
+        }
+    }
+    std::string externalFile = source.externalFile ? source.externalFile : rtMgr->getInside()->mContent->mExternalFile;
+    if (!FileLoader::isFileRegion(fileName) && externalFile.empty()) {
+        externalFile = std::string(fileName) + ".weight";
+    }
+    return loadNetModule(inputs, outputs, buffer.get(), buffer.size(), rtMgr, config, std::move(context), externalFile.c_str());
+}
+
+Module* Module::load(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs,
+                     const uint8_t* buffer, size_t length, std::shared_ptr<Executor::RuntimeManager> rtMgr,
+                     const Module::Config* config) {
+    if (!rtMgr) {
+        rtMgr.reset(_createDefaultRuntimeManager(config));
+    }
+    return loadNetModule(inputs, outputs, buffer, length, rtMgr, config, nullptr);
 }
 
 Module* Module::clone(const Module* module, const bool shareParams) {

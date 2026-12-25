@@ -69,7 +69,7 @@ LLM 贪心输出稳定地跨线程档分叉时，先记录相同提示词下的�
   而这在短输入下根本不会发生。
 - **现状参考**：`compute/CommonOptFunction.h` `MNN_FLASH_ATTENTION_BLOCK_SIZE 64`、
   `MNN_FLASH_ATTENTION_BLOCK_DECODE 2048`（后者的声明注释里带实测数字）；
-  物理 chunk 的选择在 `CPUKVCacheManager.hpp flashAttentionChunkKv()`——注意它的启用条件
+  物理 chunk 的选择在 `CPUKVCache.hpp flashAttentionChunkKv()`——注意它的启用条件
   **很窄**（`threadNumber() == 1` 且 V 未量化），三个条件里任何一个不满足就退回 64。
   注释里明写了原因：多线程下宽 chunk 反而回退，而 **V-int8 的 PV 调用点写死了
   `MNN_FLASH_ATTENTION_BLOCK_SIZE`**——这就是"另一处写死了旧值"的活标本。
@@ -96,7 +96,7 @@ LLM 贪心输出稳定地跨线程档分叉时，先记录相同提示词下的�
 - **预检**：改 pack mode / `UNIT` / `SRC_UNIT` / `DST_XUNIT` / `MNNGetGemmUnit` 时**一次改全**——
  改动点清单在 [`cpu/kernel/pack-and-abi.md`](../kernel/pack-and-abi.md) §四（七处同改），
  必须同源的五个量在同一份文档 §一。本文不重列，那边是唯一源。
- 两个最容易漏的：所有 `MNNGetGemmUnit` 的消费者（`CPUAttention.cpp`、`CPUKVCacheManager.cpp`、
+ 两个最容易漏的：所有 `MNNGetGemmUnit` 的消费者（`CPUAttention.cpp`、`CPUKVCache.cpp`、
  `ConvolutionTiledExecutor`、`IdstConvolutionInt8`），以及新增 ISA 层时**手动设**
  `int8MatmulRelatedFunctions.eP`——它不从 `MNNGetGemmUnit` 推导。
 - 详见 [`cpu/kernel/pack-and-abi.md`](../kernel/pack-and-abi.md) §四（packer 与 kernel 的模板参数契约）；
@@ -230,7 +230,7 @@ CPU 侧不需要每次都上 debugger。**扫维度比读代码便宜得多**，
 | kernel 选择（架构分叉） | `ConvInt8TiledExecutor.cpp`（x86_64 `nbits() <= 7` / ARM `OVERFLOW_AWARE`；`Int8GemmKernel_W4` **只在 ARM 分支**） |
 | packer 模板参数 | `compute/Int8FunctionsOpt.cpp`；tile 常量 `Int8FunctionsOpt.h`；int8 表 snapshot 在 `MNNCoreInt8FunctionInit()` 里做两次（第二次覆盖第一次） |
 | 分块常量 | `compute/CommonOptFunction.h`：`MNN_FLASH_ATTENTION_BLOCK_SIZE`（64）、`MNN_FLASH_ATTENTION_BLOCK_DECODE`（2048，声明注释里带实测数字） |
-| 物理 chunk 选择 | `CPUKVCacheManager.hpp flashAttentionChunkKv()`（启用条件很窄；注释里点明 V-int8 调用点写死旧常量） |
+| 物理 chunk 选择 | `CPUKVCache.hpp flashAttentionChunkKv()`（启用条件很窄；注释里点明 V-int8 调用点写死旧常量） |
 | ⚠ arm82 逐字段二级表 | `arm82/Arm82Functions.cpp` + 后续约 120 条 `FUNC_PTR_ASSIGN` |
 | ✅ 对照：整体拷贝的安全写法 | `x86_x64/AVX2Functions.cpp`、`cpu/bf16/BF16Functions.cpp` |
 | `CoreFunctions` 定义（看哪些字段有 NSDMI） | `compute/CommonOptFunction.h` |

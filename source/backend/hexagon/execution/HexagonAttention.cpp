@@ -1,4 +1,7 @@
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+#include "core/StatePolicies.hpp"
 #include "HexagonRuntime.hpp"
+#include "core/AttentionState.hpp"
 #include "HexagonAttention.hpp"
 #include "HexagonAttentionUtils.hpp"
 #include <climits>
@@ -285,7 +288,7 @@ Execution* HexagonAttention::create(Backend* backend, const Op* op, const std::v
                                     const std::vector<Tensor*>& outputs) {
     if (isVisionAttentionShape(inputs, outputs)) {
         auto runtime = static_cast<const HexagonRuntime*>(static_cast<HexagonBackend*>(backend)->getRuntime());
-        if (!validateVisionAttention(runtime, attentionOpKvCache(op), backend->getMetaPtr() != nullptr,
+        if (!validateVisionAttention(runtime, attentionOpKvCache(op), SequenceStatePolicy::fromBackend(backend) != nullptr,
                                      inputs, outputs)) {
             return nullptr;
         }
@@ -295,18 +298,12 @@ Execution* HexagonAttention::create(Backend* backend, const Op* op, const std::v
 
 HexagonAttention::HexagonAttention(Backend *backend, const Op *op) : HexagonExecution(backend) {
     mKvCache = attentionOpKvCache(op);
-    MNN::KVCacheManager::KVCacheConfig kvconfig;
-    mKVCacheManager.reset(new HexagonKVCacheManager(backend, kvconfig));
-    mMeta = (KVMeta*)(backend->getMetaPtr());
 }
 
 HexagonAttention::~HexagonAttention() {
 }
 
 float HexagonAttention::attentionScale(int headDim) const {
-    if (nullptr != mMeta && mMeta->attn_scale > 0.0f) {
-        return mMeta->attn_scale;
-    }
     return 1.0f / std::sqrt(static_cast<float>(headDim));
 }
 
@@ -319,9 +316,6 @@ bool HexagonAttention::onClone(Backend* bn, const Op* op, Execution** dst) {
         return true;
     }
     auto exe = new HexagonAttention(bn, op);
-    if (bn->getMetaPtr() == mMeta && mMeta != nullptr) {
-        exe->mKVCacheManager = mKVCacheManager;
-    }
     *dst = exe;
     return true;
 }
@@ -358,9 +352,9 @@ void HexagonAttention::updatePageTable() {
         return;
     }
     auto pageTable = reinterpret_cast<int32_t*>(HexagonBackend::getPtr(mPageTable.get()));
-    const int pageCount = mKVCacheManager->pageCount();
-    const auto& keyPages = mKVCacheManager->keyPages();
-    const auto& valuePages = mKVCacheManager->valuePages();
+    const int pageCount = mKVStorage->pageCount();
+    const auto& keyPages = mKVStorage->keyPages();
+    const auto& valuePages = mKVStorage->valuePages();
     for (int i = 0; i < pageCount; ++i) {
         auto keyDev = HexagonBackend::getDevicePtr(keyPages[i].get());
         auto valueDev = HexagonBackend::getDevicePtr(valuePages[i].get());
@@ -370,7 +364,7 @@ void HexagonAttention::updatePageTable() {
         pageTable[4 * i + 3] = valueDev.second;
     }
     static_cast<HexagonBackend*>(backend())->markHostInput(mPageTable.get());
-    mSyncedPageGeneration = mKVCacheManager->pageGeneration();
+    mSyncedPageGeneration = mKVStorage->pageGeneration();
 }
 
 ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs,
@@ -384,7 +378,7 @@ ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, cons
         int maskStride = 0;
         Tensor* validMask = nullptr;
         size_t workspaceBytes = 0;
-        if (!validateVisionAttention(runtime, mKvCache, mMeta != nullptr, inputs, outputs,
+        if (!validateVisionAttention(runtime, mKvCache, SequenceStatePolicy::fromBackend(backend()) != nullptr, inputs, outputs,
                                      &maskStride, &validMask, &workspaceBytes)) {
             return NOT_SUPPORT;
         }
@@ -418,7 +412,7 @@ ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, cons
         }
         return NO_ERROR;
     }
-    if (mMeta != nullptr && streamingState) {
+    if (SequenceStatePolicy::fromBackend(backend()) != nullptr && streamingState) {
         return NOT_SUPPORT;
     }
     if (streamingState) {
@@ -519,52 +513,60 @@ ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, cons
 
     int qo_len = Q->length(1);
     int head_dim = Q->length(3);
-    int insert_len = K->length(1);
+    int kvInputLen = K->length(1);
 
     int M = qo_len;
     int K_dim = head_dim;
 
     int n_heads = Q->length(2);
     int n_kv_heads = K->length(2);
-    if (V->length(0) != insert_len || V->length(1) != n_kv_heads * head_dim) {
+    if (V->length(0) != kvInputLen || V->length(1) != n_kv_heads * head_dim) {
         return NOT_SUPPORT;
     }
 
-    mKVCacheManager->onResize(n_kv_heads, head_dim);
-
-    if (mMeta != nullptr) {
-        if (mMeta->previous == mMeta->remove) {
-            mKVCacheManager->onClear();
-            mMeta->block = HEXAGON_KV_PAGE_SIZE;
-            auto kvCode = mKVCacheManager->onAlloc(mMeta, insert_len);
-            if (NO_ERROR != kvCode) {
-                return kvCode;
-            }
-        } else {
-            mMeta->block = HEXAGON_KV_PAGE_SIZE;
-            auto kvCode = mKVCacheManager->onRealloc(mMeta);
-            if (NO_ERROR != kvCode) {
-                return kvCode;
-            }
+    if (!mKVStorage) {
+        if (mKvCache) {
+            return NOT_SUPPORT;
         }
-    } else {
-        mKVCacheManager->onClear();
-        auto kvCode = mKVCacheManager->onAlloc(nullptr, insert_len);
+        mKVStorage = std::make_shared<HexagonKVCache>(backend());
+    }
+    mKVStorage->onResize(n_kv_heads, head_dim);
+
+    int page_size = mKVStorage->pageSize();
+    int seq_current = 0;
+    int seq_add = kvInputLen;
+    int kv_len_now = kvInputLen;
+    int page_count = 1;
+    int max_kv_len = page_size;
+
+    if (SequenceStatePolicy::fromBackend(backend()) != nullptr) {
+        auto kvCode = mKVStorage->peekLengths(backend()->getModuleContext().get(), seq_current, &seq_add);
         if (NO_ERROR != kvCode) {
             return kvCode;
         }
+        kv_len_now = seq_current + seq_add;
+        page_count = std::max(1, (std::max(1, kv_len_now) + page_size - 1) / page_size);
+        max_kv_len = std::max(mKVStorage->maxLength(), page_count * page_size);
+    } else {
+        // Stateless path bypasses KV updates in onExecute, so allocate here.
+        auto kvCode = mKVStorage->update(nullptr, kvInputLen);
+        if (NO_ERROR != kvCode) {
+            return kvCode;
+        }
+        if (!mKVStorage->valid()) {
+            return OUT_OF_MEMORY;
+        }
+        seq_current = static_cast<int>(mKVStorage->lastWriteOffset());
+        seq_add = static_cast<int>(mKVStorage->appendLength());
+        kv_len_now = static_cast<int>(mKVStorage->visibleLength());
+        page_count = mKVStorage->pageCount();
+        max_kv_len = mKVStorage->maxLength();
     }
-    if (!mKVCacheManager->valid()) {
-        return OUT_OF_MEMORY;
-    }
-    int max_kv_len = mKVCacheManager->maxLength();
-    int page_count = mKVCacheManager->pageCount();
-    int page_size = mKVCacheManager->pageSize();
     auto tableCode = ensurePageTableCapacity(page_count);
     if (tableCode != NO_ERROR) {
         return tableCode;
     }
-    if (mSyncedPageGeneration != mKVCacheManager->pageGeneration()) {
+    if (mSyncedPageGeneration != mKVStorage->pageGeneration()) {
         updatePageTable();
     }
 
@@ -589,11 +591,6 @@ ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, cons
     // KV extent up to its limit. max_kv_len is the cache capacity, which sticky pages keep at a past
     // high-water mark, so it cannot be used here. Past the limit the page-by-page path only ever touches
     // one page, hence the old fixed 2048.
-    // Without a KVMeta the DSP sees N = seq_current + seq_add = insert_len, not qo_len.
-    int kv_len_now = insert_len;
-    if (mMeta != nullptr) {
-        kv_len_now = mMeta->previous - mMeta->remove + mMeta->add;
-    }
     const int workspaceKvLen =
         useFixedPageWorkspace
             ? ((kv_len_now > HEXAGON_ATTN_ONLINE_WORKSPACE_KV && kv_len_now <= HEXAGON_ATTN_FIXED_WORKSPACE_KV)
@@ -639,12 +636,6 @@ ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, cons
     auto oDev = HexagonBackend::getDevicePtr(outputs[0]);
     auto workspaceDev = HexagonBackend::getDevicePtr(mWorkspace.get());
 
-    int seq_current = 0;
-    int seq_add = insert_len;
-    if (mMeta != nullptr) {
-        seq_current = mMeta->previous - mMeta->remove;
-        seq_add = mMeta->add;
-    }
     Tensor* maskTensor = nullptr;
     int mask_stride = 0;
     if (inputs.size() > 3 && inputs[3] != nullptr && inputs[3]->dimensions() > 2) {
@@ -687,29 +678,38 @@ ErrorCode HexagonAttention::onExecute(const std::vector<Tensor*>& inputs, const 
     if (!mValid) {
         return NOT_SUPPORT;
     }
+    auto* sequence = SequenceStatePolicy::fromBackend(backend());
     if (mVisionState) {
         // Build-time gate rejects this combination; re-check because a cached command could outlive
         // a meta attachment. Silent current-only attention would violate the kv_cache contract.
-        if (mKvCache && mMeta != nullptr && mMeta->previous > mMeta->remove) {
-            MNN_ERROR("[Hexagon] vision attention cannot serve accumulated KV history\n");
-            return NOT_SUPPORT;
+        if (mKvCache && sequence != nullptr) {
+            SequenceStatePolicy::Step standalone;
+            const auto* history = sequence->resolveStep(standalone);
+            if (!history) {
+                return INPUT_DATA_ERROR;
+            }
+            if (!history->resetsHistory()) {
+                MNN_ERROR("[Hexagon] vision attention cannot serve accumulated KV history\n");
+                return NOT_SUPPORT;
+            }
         }
         return HexagonExecution::onExecute(inputs, outputs);
     }
-    if (mMeta == nullptr) {
+    if (sequence == nullptr) {
         return HexagonExecution::onExecute(inputs, outputs);
     }
-    const int seq_current = (int)mMeta->previous - (int)mMeta->remove;
-    const int seq_add = (int)mMeta->add;
-    auto kvCode = mKVCacheManager->onRealloc(mMeta);
+    const int kvInputLen = inputs[1]->length(1);
+    auto kvCode = mKVStorage->update(sequence, kvInputLen);
     if (NO_ERROR != kvCode) {
         return kvCode;
     }
-    if (!mKVCacheManager->valid()) {
+    const int seq_current = static_cast<int>(mKVStorage->lastWriteOffset());
+    const int seq_add = static_cast<int>(mKVStorage->appendLength());
+    if (!mKVStorage->valid()) {
         return OUT_OF_MEMORY;
     }
     const int oldPageTableCapacity = mPageTableCapacity;
-    auto tableCode = ensurePageTableCapacity(mKVCacheManager->pageCount());
+    auto tableCode = ensurePageTableCapacity(mKVStorage->pageCount());
     if (tableCode != NO_ERROR) {
         return tableCode;
     }
@@ -718,7 +718,7 @@ ErrorCode HexagonAttention::onExecute(const std::vector<Tensor*>& inputs, const 
             cmd.setInputTensor(mPageTable.get(), kFlashAttnPageTableInputIndex);
         }
     }
-    if (mSyncedPageGeneration != mKVCacheManager->pageGeneration()) {
+    if (mSyncedPageGeneration != mKVStorage->pageGeneration()) {
         updatePageTable();
     }
     for (auto& cmd : mCmd) {
@@ -729,9 +729,9 @@ ErrorCode HexagonAttention::onExecute(const std::vector<Tensor*>& inputs, const 
             if (mUseGeneratedCausalMask) {
                 params->mask_stride = -1;
             }
-            params->max_kv_len = mKVCacheManager->maxLength();
-            params->page_count = mKVCacheManager->pageCount();
-            params->page_size = mKVCacheManager->pageSize();
+            params->max_kv_len = mKVStorage->maxLength();
+            params->page_count = mKVStorage->pageCount();
+            params->page_size = mKVStorage->pageSize();
             params->page_table_capacity = mPageTableCapacity;
         }
         cmd.execute(true);
@@ -739,3 +739,4 @@ ErrorCode HexagonAttention::onExecute(const std::vector<Tensor*>& inputs, const 
     return NO_ERROR;
 }
 } // namespace MNN
+#endif // MNN_SUPPORT_TRANSFORMER_FUSE

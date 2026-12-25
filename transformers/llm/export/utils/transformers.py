@@ -313,10 +313,6 @@ class Attention(torch.nn.Module):
                 hasattr(attn, 'query_layernorm') and hasattr(attn, 'key_layernorm')
             )
 
-        # Read attention scaling from the original HF attention module
-        if hasattr(attn, 'scaling'):
-            self.attn_scaling = attn.scaling
-
         # k_eq_v / KV sharing detection (gemma4 and similar models)
         # Mapper key 'k_eq_v' acts as sentinel: its presence means per-layer detection is needed.
         # Detection is structural (works across HF versions):
@@ -338,6 +334,18 @@ class Attention(torch.nn.Module):
                     self.num_key_value_groups = self.num_heads // self.num_key_value_heads
         else:
             self.k_eq_v = False
+
+        # Attention always divides by sqrt(head_dim). Fold the per-layer correction
+        # into Q's gamma without changing the original model or the shared K/V.
+        default_scale = 1.0 / math.sqrt(self.head_dim)
+        scale = getattr(attn, 'scaling', default_scale)
+        if not math.isclose(scale, default_scale, rel_tol=1e-6):
+            norm = getattr(self, 'q_norm', None)
+            if getattr(norm, 'weight', None) is None or getattr(self, 'qk_norm', None) is not None:
+                raise ValueError(f'Layer {layer_id}: attention scale {scale} requires a dedicated Q norm weight')
+            self.q_norm = copy.deepcopy(norm)
+            with torch.no_grad():
+                self.q_norm.weight.mul_(scale / default_scale)
 
         # KV sharing (gemma4): track which layers share KV
         self.is_kv_shared_layer = getattr(attn, 'is_kv_shared_layer', False)
@@ -663,9 +671,6 @@ class Attention(torch.nn.Module):
                     cache[self.layer_id] = (key_states, value_states)
                 if getattr(self.config, 'attention_type', 'full') == 'mix':
                     attention_mask = torch.zeros((), dtype=torch.float32, device=query_states.device)
-                scale = getattr(self, 'attn_scaling', 1.0 / math.sqrt(self.head_dim))
-                if scale != 1.0 / math.sqrt(self.head_dim):
-                    query_states = query_states * (scale * math.sqrt(self.head_dim))
             sink = getattr(self, 'sinks', None)
             attn_output = self.fused_attn(query_states, key_states, value_states, attention_mask,
                                           sink.float() if sink is not None else None, sparse_indices=sparse_indices)
@@ -702,7 +707,7 @@ class Attention(torch.nn.Module):
         value_states = repeat_kv(value_states, self.num_key_value_groups)
         #------- attention ----------
         # query_states @ key_states
-        attn_scaling = getattr(self, 'attn_scaling', 1.0 / math.sqrt(self.head_dim))
+        attn_scaling = 1.0 / math.sqrt(self.head_dim)
         if self.window_size:
             # Eager reference: visit only the causal keys in each query's window.
             past = key_states.shape[-1] - q_len
@@ -1237,7 +1242,7 @@ def qwen38_attention(attention, config, layer_id, kv_cache=True):
 
     The caller supplies current-token partial MRoPE cos/sin [1, L, R] and a
     causal mask [1, 1, L, past+L] (int32 keep-mask or float additive mask).
-    KVMeta controls the fused operator's cache, including the raw indexer keys
+    SequenceStatePolicy describes cache updates for the fused operator, including the raw indexer keys
     and block-start rotary embeddings. Indexer RMSNorm gamma is canonical (1+w).
     Equal block scores prefer lower block IDs; torch.topk does not specify tie order.
     """

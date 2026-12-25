@@ -26,6 +26,7 @@
 
 namespace MNN {
 struct CoreMLLayerState {
+    static constexpr const char* storageType = "MNN.CoreML.Layer";
     std::mutex mutex;
     std::shared_ptr<CoreMLExecutorWrapper> session;
 };
@@ -57,7 +58,7 @@ struct CoreMLProgramContext {
     std::shared_ptr<CoreMLWeights> weights = std::make_shared<CoreMLWeights>();
     std::map<std::string, std::shared_ptr<Tensor>> weightViews;
     std::shared_ptr<CoreMLExecutorWrapper> program, session;
-    std::shared_ptr<CoreMLLayerState> layerState = std::make_shared<CoreMLLayerState>();
+    std::shared_ptr<CoreMLLayerState> layerState;
 };
 
 class CoreMLRuntime : public Runtime {

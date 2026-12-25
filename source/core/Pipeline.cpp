@@ -8,6 +8,7 @@
 
 #include <string.h>
 #include "core/Pipeline.hpp"
+#include "core/SessionState.hpp"
 #include "core/Backend.hpp"
 #include "core/Macro.h"
 #include "core/TensorUtils.hpp"
@@ -167,20 +168,25 @@ void Pipeline::UnitInfo::setUp(const Command& command, int index, const Op* orig
 
 Pipeline::Pipeline(const std::string& externalFile, Schedule::PipelineInfo&& info, bool allocInput, bool outputStatic, const TuningAttr& tune, const Runtime* rt, const Runtime* cpuRt, int geometryMask)
 #ifndef MNN_SKIPBUILD_GEOMETRY
-    : mContext(geometryMask, info.first.cache.second, info.first.cache.first->type(), info.first.info.user ? info.first.info.user->precision :  BackendConfig::Precision_Normal, info.first.info.gpuMode, rt), mUseGeometry(rt->onGetCompilerType()) {
+    : mContext(geometryMask, info.backend.backup, info.backend.primary->type(), info.backend.info.user ? info.backend.info.user->precision :  BackendConfig::Precision_Normal, info.backend.info.gpuMode, rt), mUseGeometry(rt->onGetCompilerType()) {
 #else
 {
 #endif
     mExternalFile = externalFile;
-    rt->onCheckInfo(info.first.info);
+    rt->onCheckInfo(info.backend.info);
     mRuntime = rt;
     mCpuRuntime = cpuRt;
     mTuneAttr = tune;
     mAllocInput    = allocInput;
     mOutputStatic  = outputStatic;
-    mInfo          = std::move(info);
+    // Express stores its config inline. Interpreter can supply an external config.
+    const bool ownsConfig = info.backend.info.user == &info.backend.config;
+    mInfo = std::move(info);
+    if (ownsConfig) {
+        mInfo.backend.info.user = &mInfo.backend.config;
+    }
     mIsQuantModel = false;
-    for (auto& iter : mInfo.second) {
+    for (auto& iter : mInfo.ops) {
         for (auto t : iter.outputs) {
             if (TensorUtils::getDescribe(t)->quantAttr.get() != nullptr) {
                 mIsQuantModel = true;
@@ -202,12 +208,12 @@ Pipeline::Pipeline(const std::string& externalFile, Schedule::PipelineInfo&& inf
 ErrorCode Pipeline::encode(bool supportDebug, bool permitCodegen) {
     mSupportDebug = supportDebug;
     _clearBufferViews();
-    auto& mBackend = mInfo.first.cache.first;
-    auto& mBackupBackend = mInfo.first.cache.second;
+    auto& mBackend = mInfo.backend.primary;
+    auto& mBackupBackend = mInfo.backend.backup;
     // Static Model just copy info to command buffer
-    if (!mInfo.first.needComputeGeometry) {
-        for (int i=0; i<mInfo.second.size(); ++i) {
-            auto& info = mInfo.second[i];
+    if (!mInfo.backend.needComputeGeometry) {
+        for (int i=0; i<mInfo.ops.size(); ++i) {
+            auto& info = mInfo.ops[i];
             std::shared_ptr<Command> cmd(new Command);
             cmd->op      = info.op;
             if (cmd->op->type() == OpType_Raster) {
@@ -233,7 +239,7 @@ ErrorCode Pipeline::encode(bool supportDebug, bool permitCodegen) {
         mContext.mNeedRelease = mGeometryNeedRelease;
         FileLoader l(mExternalFile.c_str());
         /** Size Compute and compute Const Begin */
-        auto res = GeometryComputerUtils::shapeComputeAndGeometryTransform(mCpuRuntime, &l, mInfo.second, mContext, mInfo.first.cache.second, mUseGeometry, !mInfo.first.needComputeShape, permitCodegen);
+        auto res = GeometryComputerUtils::shapeComputeAndGeometryTransform(mCpuRuntime, &l, mInfo.ops, mContext, mInfo.backend.backup, mUseGeometry, !mInfo.backend.needComputeShape, permitCodegen);
         if (res != NO_ERROR) {
             return res;
         }
@@ -260,7 +266,7 @@ ErrorCode Pipeline::encode(bool supportDebug, bool permitCodegen) {
             }
         };
         std::set<OpType> propagateOpTypes = _getQuantPropagateOp(mRuntime->onGetCompilerType());
-        for (auto& info : mInfo.second) {
+        for (auto& info : mInfo.ops) {
             auto& buffer = info.executeBuffer;
             for (const auto& cmdP : buffer.command) {
                 auto& cmd = *cmdP;
@@ -351,7 +357,7 @@ ErrorCode Pipeline::encode(bool supportDebug, bool permitCodegen) {
 
         // Insert cast
         std::map<const Tensor*, Tensor*> cachedCastTensor;
-        for (auto& info : mInfo.second) {
+        for (auto& info : mInfo.ops) {
             auto bufferCommand = std::move(info.executeBuffer.command);
             bool hasConvert = false;
             for (auto cmdP : bufferCommand) {
@@ -413,7 +419,7 @@ ErrorCode Pipeline::encode(bool supportDebug, bool permitCodegen) {
     if (supportDebug) {
         mFlops = 0.0f;
         int totalIndex = 0;
-        for (auto& info : mInfo.second) {
+        for (auto& info : mInfo.ops) {
             auto& buffer = info.executeBuffer;
             int index = 0;
             for (auto& cmdP : buffer.command) {
@@ -430,8 +436,8 @@ ErrorCode Pipeline::encode(bool supportDebug, bool permitCodegen) {
 void Pipeline::_pushTuningTask(std::vector<Schedule::OpCacheInfo>&& initInfos) {
     // Dup Tensors for initInfos;
     std::map<Tensor*, std::shared_ptr<Tensor>> holdTensors;
-    auto& mBackend = mInfo.first.cache.first;
-    auto& mBackupBackend = mInfo.first.cache.second;
+    auto& mBackend = mInfo.backend.primary;
+    auto& mBackupBackend = mInfo.backend.backup;
 
     for (auto& info : initInfos) {
         auto& buffer = info.executeBuffer;
@@ -539,11 +545,9 @@ void Pipeline::_pushTuningTask(std::vector<Schedule::OpCacheInfo>&& initInfos) {
 
 static ErrorCode _createExecutions(Schedule::PipelineInfo& mInfo, const std::string& externalFile, std::vector<std::shared_ptr<BufferStorage>>& extraStorage) {
     FileLoader loader(externalFile.c_str());
-    auto& mBackend = mInfo.first.cache.first;
-    auto& mBackupBackend = mInfo.first.cache.second;
-    // KV Cache sharing: registry of Attention executions by layer_index for clone-based reuse
-    std::map<int, std::shared_ptr<Execution>> kvAttentionRegistry;
-    for (auto& info : mInfo.second) {
+    auto& mBackend = mInfo.backend.primary;
+    auto& mBackupBackend = mInfo.backend.backup;
+    for (auto& info : mInfo.ops) {
         if (!info.computeCache.needComputeShape) {
             continue;
         }
@@ -551,7 +555,7 @@ static ErrorCode _createExecutions(Schedule::PipelineInfo& mInfo, const std::str
             continue;
         }
         auto& buffer = info.executeBuffer;
-        // MNN_PRINT("before resize, mInfo.second size:%lu, command size:%lu,op type:%s, op name:%s\n", mInfo.second.size(), buffer.command.size(), EnumNameOpType(info.op->type()), info.op->name()->c_str());
+        // MNN_PRINT("before resize, mInfo.ops size:%lu, command size:%lu,op type:%s, op name:%s\n", mInfo.ops.size(), buffer.command.size(), EnumNameOpType(info.op->type()), info.op->name()->c_str());
         for (auto& iterP : buffer.command) {
             auto& iter = *iterP;
             // Create exe
@@ -566,37 +570,15 @@ static ErrorCode _createExecutions(Schedule::PipelineInfo& mInfo, const std::str
                 }
             }
             std::shared_ptr<BufferStorage> tmpStorage;
-            if (nullptr == iter.execution) {
-                // KV Cache sharing: clone from source Attention's execution instead of creating new
-                if (iter.op->type() == OpType_Attention && iter.op->main_type() == OpParameter_AttentionParam) {
-                    auto param = iter.op->main_as_AttentionParam();
-                    int kvSharedIdx = param ? param->kv_shared_layer_index() : -1;
-                    if (kvSharedIdx >= 0) {
-                        auto srcIt = kvAttentionRegistry.find(kvSharedIdx);
-                        if (srcIt != kvAttentionRegistry.end()) {
-                            Execution* cloned = nullptr;
-                            if (srcIt->second->onClone(srcIt->second->backend(), iter.op, &cloned) && cloned) {
-                                iter.execution.reset(cloned);
-                            }
-                        }
-                        if (nullptr == iter.execution) {
-                            // A private kvcache would be filled with placeholders and answer garbage.
-                            MNN_ERROR("KV cache sharing failed: layer %d found no execution for layer %d\n",
-                                      param->layer_index(), kvSharedIdx);
-                            return NOT_SUPPORT;
-                        }
-                    }
-                }
-                if (nullptr == iter.execution) {
-                    iter.execution.reset(OpCommonUtils::createExecutionWithExternal(
-                        mBackend.get(), iter.inputs, iter.outputs, iter.op, &loader, tmpStorage));
-                }
+            if (!iter.execution) {
+                iter.execution.reset(OpCommonUtils::createExecutionWithExternal(
+                    mBackend.get(), iter.inputs, iter.outputs, iter.op, &loader, tmpStorage));
             }
             if (nullptr == iter.execution) {
                 // Try Backup
                 iter.execution.reset(OpCommonUtils::createExecutionWithExternal(mBackupBackend.get(), iter.inputs, iter.outputs, iter.op, &loader, tmpStorage));
                 if (nullptr == iter.execution) {
-                    if (mInfo.first.reportError) {
+                    if (mInfo.backend.reportError) {
                         MNN_ERROR("Create execution error : %d\n", iter.op->type());
                     }
                     return NOT_SUPPORT;
@@ -611,14 +593,6 @@ static ErrorCode _createExecutions(Schedule::PipelineInfo& mInfo, const std::str
                 iter.execution = nullptr;
                 return OUT_OF_MEMORY;
             }
-            // Register Attention execution for KV Cache sharing
-            if (iter.op->type() == OpType_Attention && iter.op->main_type() == OpParameter_AttentionParam) {
-                auto param = iter.op->main_as_AttentionParam();
-                int layerIndex = param ? param->layer_index() : -1;
-                if (layerIndex >= 0) {
-                    kvAttentionRegistry[layerIndex] = iter.execution;
-                }
-            }
             if ((!cached) && iter.buffer == nullptr && (iter.op->type() != OpType_Raster) && (iter.op->type() != OpType_BinaryOp)) {
                 info.executionCache.insert(std::make_pair(iter.op, iter.execution));
             }
@@ -628,13 +602,13 @@ static ErrorCode _createExecutions(Schedule::PipelineInfo& mInfo, const std::str
 }
 static void _SetTensorBackend(Schedule::PipelineInfo& mInfo, bool ownInputs) {
     // Clear Valid Tensor's Backend
-    for (int infoIndex=0; infoIndex < mInfo.second.size(); ++infoIndex) {
-        auto& info = mInfo.second[infoIndex];
+    for (int infoIndex=0; infoIndex < mInfo.ops.size(); ++infoIndex) {
+        auto& info = mInfo.ops[infoIndex];
         if (info.type == Schedule::CONSTANT) {
             continue;
         }
         auto& buffer = info.executeBuffer;
-        // MNN_PRINT("before resize, mInfo.second size:%lu, command size:%lu,op type:%s, op name:%s\n", mInfo.second.size(), buffer.command.size(), EnumNameOpType(info.op->type()), info.op->name()->c_str());
+        // MNN_PRINT("before resize, mInfo.ops size:%lu, command size:%lu,op type:%s, op name:%s\n", mInfo.ops.size(), buffer.command.size(), EnumNameOpType(info.op->type()), info.op->name()->c_str());
         for (int iterIndex=0; iterIndex<buffer.command.size(); ++iterIndex) {
             auto& iterP = buffer.command[iterIndex];
             auto& iter = *iterP;
@@ -660,14 +634,14 @@ static void _SetTensorBackend(Schedule::PipelineInfo& mInfo, bool ownInputs) {
     }
 
     // Set Tensor's Backend
-    const auto primaryBackend = mInfo.first.cache.first.get();
+    const auto primaryBackend = mInfo.backend.primary.get();
     bool hasFallback = false;
-    for (auto& info : mInfo.second) {
+    for (auto& info : mInfo.ops) {
         if (info.type == Schedule::CONSTANT) {
             continue;
         }
         auto& buffer = info.executeBuffer;
-        // MNN_PRINT("before resize, mInfo.second size:%lu, command size:%lu,op type:%s, op name:%s\n", mInfo.second.size(), buffer.command.size(), EnumNameOpType(info.op->type()), info.op->name()->c_str());
+        // MNN_PRINT("before resize, mInfo.ops size:%lu, command size:%lu,op type:%s, op name:%s\n", mInfo.ops.size(), buffer.command.size(), EnumNameOpType(info.op->type()), info.op->name()->c_str());
         for (auto& iterP : buffer.command) {
             auto& iter = *iterP;
             if (iter.op->type() == OpType_Copy) {
@@ -726,7 +700,7 @@ static ErrorCode _InsertCopy(Schedule::PipelineInfo& mInfo, std::map<Tensor*, st
         }
         iterP++;
     }
-    for (auto& info : mInfo.second) {
+    for (auto& info : mInfo.ops) {
         if (info.type == Schedule::CONSTANT) {
             continue;
         }
@@ -763,8 +737,8 @@ static ErrorCode _InsertCopy(Schedule::PipelineInfo& mInfo, std::map<Tensor*, st
                         }
                         if (!ownInput) {
                             if (TensorUtils::getDescribe(t)->usage == Tensor::InsideDescribe::INPUT) {
-                                auto inputCacheIter = mInfo.first.inputTensorCopyCache.find(t);
-                                if (inputCacheIter != mInfo.first.inputTensorCopyCache.end()) {
+                                auto inputCacheIter = mInfo.backend.inputTensorCopyCache.find(t);
+                                if (inputCacheIter != mInfo.backend.inputTensorCopyCache.end()) {
                                     auto& tensorCache = inputCacheIter->second;
                                     if (nullptr == std::get<0>(tensorCache) || WrapExecution::needWrap(std::get<0>(tensorCache), curBackend)) {
                                         std::shared_ptr<Tensor> wrapTensor = WrapExecution::makeCopyTensor(t, curBackend);
@@ -812,7 +786,7 @@ static ErrorCode _InsertCopy(Schedule::PipelineInfo& mInfo, std::map<Tensor*, st
                             break;
                         }
                         newMemory->setBackend(curBackend);
-                        auto copyWrap = WrapExecution::makeCopyExecution(curBackend, mInfo.first.cache.second.get());
+                        auto copyWrap = WrapExecution::makeCopyExecution(curBackend, mInfo.backend.backup.get());
                         _makeCopyOp(copyOp);
                         std::shared_ptr<Command> cmdP(new Command);
                         auto& cmd = *cmdP;
@@ -830,7 +804,7 @@ static ErrorCode _InsertCopy(Schedule::PipelineInfo& mInfo, std::map<Tensor*, st
             for (int v=0; v<iter.workOutputs.size(); ++v) {
                 auto t = iter.workOutputs[v];
                 if (WrapExecution::needWrap(t, curBackend)) {
-                    auto copyWrap = WrapExecution::makeCopyExecution(curBackend, mInfo.first.cache.second.get());
+                    auto copyWrap = WrapExecution::makeCopyExecution(curBackend, mInfo.backend.backup.get());
                     std::shared_ptr<Tensor> newTensor(new Tensor);
                     TensorUtils::copyShape(t, newTensor.get(), true, true);
                     iterP->workOutputs[v] = newTensor.get();
@@ -874,7 +848,7 @@ void Pipeline::_recycleDynamicMemory(Command* command) {
 void Pipeline::openResizeCheck() {
 #ifndef MNN_SKIPBUILD_GEOMETRY
     mGeometryNeedRelease = false;
-    for (auto& info : mInfo.second) {
+    for (auto& info : mInfo.ops) {
         info.computeCache.open();
     }
 #endif
@@ -883,7 +857,7 @@ void Pipeline::openResizeCheck() {
 ErrorCode Pipeline::fixResizeCache() {
 #ifndef MNN_SKIPBUILD_GEOMETRY
     // TODO: Recompute release mask and set mGeometryNeedRelease = true
-    for (auto& info : mInfo.second) {
+    for (auto& info : mInfo.ops) {
         if (info.type == Schedule::CONSTANT && (!info.computeCache.needExecuteConst)) {
             info.executeBuffer.command.clear();
             info.executeBuffer.extras.clear();
@@ -891,21 +865,21 @@ ErrorCode Pipeline::fixResizeCache() {
             info.cacheBuffer.extras.clear();
         }
     }
-    mInfo.first.cache.first->onResizeBegin();
-    mInfo.first.cache.first->onResizeEnd();
-    mInfo.first.cache.second->onResizeBegin();
-    mInfo.first.cache.second->onResizeEnd();
-    auto res = mInfo.first.cache.first->onSelectDynamicAllocator(1, 2);
-    res = res && mInfo.first.cache.second->onSelectDynamicAllocator(1, 2);
+    mInfo.backend.primary->onResizeBegin();
+    mInfo.backend.primary->onResizeEnd();
+    mInfo.backend.backup->onResizeBegin();
+    mInfo.backend.backup->onResizeEnd();
+    auto res = mInfo.backend.primary->onSelectDynamicAllocator(1, 2);
+    res = res && mInfo.backend.backup->onSelectDynamicAllocator(1, 2);
     if (!res) {
-        MNN_PRINT("%d backend don't support resize fix optimize\n", mInfo.first.cache.first->type());
+        MNN_PRINT("%d backend don't support resize fix optimize\n", mInfo.backend.primary->type());
         mGeometryNeedRelease = true;
         return NOT_SUPPORT;
     }
     size_t totalNumber = 0;
     size_t fixNumber = 0;
     // Mask begin
-    for (auto& info : mInfo.second) {
+    for (auto& info : mInfo.ops) {
         auto& buffer = info.executeBuffer;
         if (info.type != Schedule::CONSTANT) {
             totalNumber += buffer.command.size();
@@ -915,10 +889,8 @@ ErrorCode Pipeline::fixResizeCache() {
             info.computeCache.close(false);
             continue;
         }
-        // KV-cache attention's onResize bakes meta-driven state (kv length, grid
-        // sizes) that changes every decode step even though tensor shapes are
-        // static — caching it freezes the attention window. Always re-resize.
-        if (info.op->type() == OpType_Attention || info.op->type() == OpType_LinearAttention) {
+        // Step-dependent dispatch can change even when tensor shapes are fixed.
+        if (OpState::describe(info.op).activeStep) {
             info.computeCache.close(false);
             continue;
         }
@@ -927,7 +899,7 @@ ErrorCode Pipeline::fixResizeCache() {
             continue;
         }
         // TODO: OCL and Vulkan don't support input vary
-        bool notSupportInputVarying = !OpCommonUtils::supportDynamicInputMemory(mInfo.first.cache.first->type());
+        bool notSupportInputVarying = !OpCommonUtils::supportDynamicInputMemory(mInfo.backend.primary->type());
         for (int cmdIndex=0; cmdIndex<buffer.command.size(); ++cmdIndex) {
             auto& cmd = *buffer.command[cmdIndex];
             cmd.group = 1;
@@ -964,8 +936,8 @@ ErrorCode Pipeline::fixResizeCache() {
     _planBufferViews();
     auto code = _allocForTensor(1, true);
 
-    mInfo.first.cache.first->onSelectDynamicAllocator(0, 2);
-    mInfo.first.cache.second->onSelectDynamicAllocator(0, 2);
+    mInfo.backend.primary->onSelectDynamicAllocator(0, 2);
+    mInfo.backend.backup->onSelectDynamicAllocator(0, 2);
     if (code != NO_ERROR) {
         return code;
     }
@@ -1016,7 +988,7 @@ void Pipeline::_planBufferViews() {
         return;
     }
     bool hasCandidate = false;
-    for (auto& info : mInfo.second) {
+    for (auto& info : mInfo.ops) {
         if (info.type == Schedule::CONSTANT) {
             continue;
         }
@@ -1037,7 +1009,7 @@ void Pipeline::_planBufferViews() {
     }
     std::map<Tensor*, std::vector<Command*>> consumers;
     std::map<Tensor*, int> writers;
-    for (auto& info : mInfo.second) {
+    for (auto& info : mInfo.ops) {
         for (auto& cmd : info.executeBuffer.command) {
             for (auto t : cmd->workInputs) {
                 consumers[t].push_back(cmd.get());
@@ -1048,7 +1020,7 @@ void Pipeline::_planBufferViews() {
         }
     }
     std::set<Tensor*> produced;
-    for (auto& info : mInfo.second) {
+    for (auto& info : mInfo.ops) {
         if (info.type == Schedule::CONSTANT) {
             continue;
         }
@@ -1134,12 +1106,12 @@ ErrorCode Pipeline::_allocForTensor(int index, bool allocInput, bool reallocPass
     int resizeNumber = 0;
 #endif
     // Compute RefCount Begin
-    for (auto& info : mInfo.second) {
+    for (auto& info : mInfo.ops) {
         if (info.type == Schedule::CONSTANT) {
             continue;
         }
         auto& buffer = info.executeBuffer;
-        // MNN_PRINT("before resize, mInfo.second size:%lu, command size:%lu,op type:%s, op name:%s\n", mInfo.second.size(), buffer.command.size(), EnumNameOpType(info.op->type()), info.op->name()->c_str());
+        // MNN_PRINT("before resize, mInfo.ops size:%lu, command size:%lu,op type:%s, op name:%s\n", mInfo.ops.size(), buffer.command.size(), EnumNameOpType(info.op->type()), info.op->name()->c_str());
         for (auto& iterP : buffer.command) {
             auto& iter = *iterP;
             for (auto t : iter.workInputs) {
@@ -1150,7 +1122,7 @@ ErrorCode Pipeline::_allocForTensor(int index, bool allocInput, bool reallocPass
             }
         }
     }
-    for (auto& info : mInfo.second) {
+    for (auto& info : mInfo.ops) {
         if (info.type == Schedule::CONSTANT) {
             continue;
         }
@@ -1169,8 +1141,8 @@ ErrorCode Pipeline::_allocForTensor(int index, bool allocInput, bool reallocPass
         }
     }
     // Compute RefCount End
-    auto& mBackend = mInfo.first.cache.first;
-    auto& mBackupBackend = mInfo.first.cache.second;
+    auto& mBackend = mInfo.backend.primary;
+    auto& mBackupBackend = mInfo.backend.backup;
     if (reallocPass) {
         mBackend->onReallocResizeBegin();
         mBackupBackend->onReallocResizeBegin();
@@ -1179,7 +1151,7 @@ ErrorCode Pipeline::_allocForTensor(int index, bool allocInput, bool reallocPass
         mBackupBackend->onResizeBegin();
     }
     std::vector<Command*> resizedCommands;
-    for (auto& info : mInfo.second) {
+    for (auto& info : mInfo.ops) {
         if (info.type == Schedule::CONSTANT) {
             continue;
         }
@@ -1258,7 +1230,7 @@ ErrorCode Pipeline::_allocForTensor(int index, bool allocInput, bool reallocPass
         }
     }
     // Recycle All Dynamic Tensor
-    for (auto& info : mInfo.second) {
+    for (auto& info : mInfo.ops) {
         auto& buffer = info.executeBuffer;
         for (auto& c : buffer.command) {
             if (c->group != index) {
@@ -1280,20 +1252,22 @@ ErrorCode Pipeline::_allocForTensor(int index, bool allocInput, bool reallocPass
 ErrorCode Pipeline::allocMemory(bool firstMalloc, bool forbidReplace) {
     // MNN_PRINT("allocMemory mtype:%d, cpubackendType:%d, cpuBackend runtime:%p\n", mBackend->type(), mBackupBackend->type(), mBackupBackend->getRuntime());
     if (!firstMalloc) {
-        if (OpCommonUtils::supportDynamicInputMemory(mInfo.first.cache.first->type()) && (!mInfo.first.inputBackendChange)) {
+        if (OpCommonUtils::supportDynamicInputMemory(mInfo.backend.primary->type()) && (!mInfo.backend.inputBackendChange)) {
             return NO_ERROR;
         }
     }
 
     /* Create Execution Begin */
-    auto& mBackend = mInfo.first.cache.first;
-    auto& mBackupBackend = mInfo.first.cache.second;
-    // Check If we need a lone time for init
-    if (mBackend->type() != MNN_FORWARD_CPU && mBackend->type() != MNN_FORWARD_CPU_EXTENSION && mTuneAttr.autoSetOpType) {
+    auto& mBackend = mInfo.backend.primary;
+    auto& mBackupBackend = mInfo.backend.backup;
+    bool autoSetOpType = mTuneAttr.autoSetOpType;
+    // Persistent state stays bound to the backend selected during session creation.
+    autoSetOpType = autoSetOpType && !mState;
+    if (mBackend->type() != MNN_FORWARD_CPU && mBackend->type() != MNN_FORWARD_CPU_EXTENSION && autoSetOpType) {
         Runtime::OpInfo dstInfo;
         int currentInitCount = 0;
         std::vector<Schedule::OpCacheInfo> initInfos;
-        for (auto& info : mInfo.second) {
+        for (auto& info : mInfo.ops) {
             if (info.type == Schedule::CONSTANT) {
                 continue;
             }
@@ -1315,10 +1289,9 @@ ErrorCode Pipeline::allocMemory(bool firstMalloc, bool forbidReplace) {
         if (currentInitCount > 0) {
             MNN_PRINT("Turn back to cpu\n");
             // Reset execution
-            for (auto& info : mInfo.second) {
+            for (auto& info : mInfo.ops) {
                 info.executionCache.clear();
                 for (auto& iterP : info.executeBuffer.command) {
-                    iterP->execution = nullptr;
                     iterP->execution = nullptr;
                     _recycleDynamicMemory(iterP.get());
                 }
@@ -1327,6 +1300,10 @@ ErrorCode Pipeline::allocMemory(bool firstMalloc, bool forbidReplace) {
                 _pushTuningTask(std::move(initInfos));
             }
             mBackend.reset(mCpuRuntime->onCreate(nullptr, mBackupBackend.get()));
+            if (!mBackend) {
+                return OUT_OF_MEMORY;
+            }
+            mBackend->setModuleContext(mBackupBackend->getModuleContext());
         }
     }
     {
@@ -1355,7 +1332,7 @@ ErrorCode Pipeline::allocMemory(bool firstMalloc, bool forbidReplace) {
 }
 
 void Pipeline::_copyInputs() {
-    for (auto& iter : mInfo.first.inputTensorCopyCache) {
+    for (auto& iter : mInfo.backend.inputTensorCopyCache) {
         auto& tensorCache = iter.second;
         if (std::get<0>(tensorCache) == nullptr) {
             continue;
@@ -1373,9 +1350,9 @@ ErrorCode Pipeline::execute() {
     if (NO_ERROR != enterCode) {
         return enterCode;
     }
-    auto& mBackend = mInfo.first.cache.first;
-    auto& mBackupBackend = mInfo.first.cache.second;
-    for (auto& info : mInfo.second) {
+    auto& mBackend = mInfo.backend.primary;
+    auto& mBackupBackend = mInfo.backend.backup;
+    for (auto& info : mInfo.ops) {
         if (info.type == Schedule::CONSTANT) {
             continue;
         }
@@ -1420,8 +1397,8 @@ ErrorCode Pipeline::execute() {
     return NO_ERROR;
 }
 ErrorCode Pipeline::_enterExecute() {
-    auto& mBackend = mInfo.first.cache.first;
-    auto& mBackupBackend = mInfo.first.cache.second;
+    auto& mBackend = mInfo.backend.primary;
+    auto& mBackupBackend = mInfo.backend.backup;
     mBackend->onExecuteBegin();
     mBackupBackend->onExecuteBegin();
     if (mRuntime->pCurrentStatus != NO_ERROR) {
@@ -1437,8 +1414,8 @@ ErrorCode Pipeline::_enterExecute() {
     return code;
 }
 void Pipeline::_exitExecute() {
-    auto& mBackend = mInfo.first.cache.first;
-    auto& mBackupBackend = mInfo.first.cache.second;
+    auto& mBackend = mInfo.backend.primary;
+    auto& mBackupBackend = mInfo.backend.backup;
     mBackupBackend->onExecuteEnd();
     mBackend->onExecuteEnd();
 }
@@ -1449,9 +1426,9 @@ ErrorCode Pipeline::executeCallBack(const TensorCallBackWithInfo& before, const 
     if (NO_ERROR != enterCode) {
         return enterCode;
     }
-    auto& mBackend = mInfo.first.cache.first;
-    auto& mBackupBackend = mInfo.first.cache.second;
-    for (auto& info : mInfo.second) {
+    auto& mBackend = mInfo.backend.primary;
+    auto& mBackupBackend = mInfo.backend.backup;
+    for (auto& info : mInfo.ops) {
         if (info.type == Schedule::CONSTANT) {
             continue;
         }
@@ -1476,6 +1453,10 @@ ErrorCode Pipeline::executeCallBack(const TensorCallBackWithInfo& before, const 
                 continue;
             }
             auto run = before(cmd.workInputs, cmd.info.get());
+            if (!run && SessionState::abortSkippedStep(mBackend.get(), info.op)) {
+                _exitExecute();
+                return CALL_BACK_STOP;
+            }
             if (run) {
                 auto code = cmd.execution->onExecuteWithCallBack(cmd.workInputs, cmd.workOutputs);
                 if (NO_ERROR != code) {
@@ -1496,11 +1477,11 @@ ErrorCode Pipeline::executeCallBack(const TensorCallBackWithInfo& before, const 
 
 Pipeline::~Pipeline() {
     _clearBufferViews();
-    auto& bn = mInfo.first.cache.first;
-    auto& backupbn = mInfo.first.cache.second;
+    auto& bn = mInfo.backend.primary;
+    auto& backupbn = mInfo.backend.backup;
     bn->onClearBuffer();
     backupbn->onClearBuffer();
-    mInfo.second.clear();
+    mInfo.ops.clear();
     mCacheConstTensors.clear();
     mWrapTensors.clear();
 }

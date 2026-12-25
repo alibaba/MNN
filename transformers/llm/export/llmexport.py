@@ -116,11 +116,7 @@ class LlmExporter(torch.nn.Module):
         max_pos = getattr(self.config, 'max_position_embeddings', None)
         if max_pos:
             self.llm_config['max_position_embeddings'] = max_pos
-        # Attention scaling (gemma4 uses 1.0 instead of 1/sqrt(head_dim))
         if hasattr(self.model, 'blocks') and len(self.model.blocks) > 0:
-            attn = self.model.blocks[0].self_attn
-            if hasattr(attn, 'attn_scaling') and attn.attn_scaling != 1.0 / (self.config.head_dim ** 0.5):
-                self.llm_config['attn_scale'] = attn.attn_scaling
             num_kv_shared = sum(1 for b in self.model.blocks
                                 if getattr(b.self_attn, 'is_kv_shared_layer', False)
                                 and getattr(b.self_attn, 'kv_shared_layer_index', None) is not None)

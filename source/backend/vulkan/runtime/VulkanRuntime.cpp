@@ -179,9 +179,7 @@ Backend* VulkanRuntime::onCreate(const BackendConfig* config, Backend* origin) c
     if (nullptr != config) {
         MNN_ASSERT(config->precision == mPrecision);
     }
-    auto backend = new VulkanBackend(this);
-    backend->setMetaPtr(pMeta);
-    return backend;
+    return new VulkanBackend(this);
 }
 int VulkanRuntime::onGetRuntimeStatus(RuntimeStatus statusEnum) const {
     switch (statusEnum) {

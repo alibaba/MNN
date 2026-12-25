@@ -13,6 +13,7 @@
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
+#include "core/AttentionState.hpp"
 #include <memory>
 #include <vector>
 
@@ -20,7 +21,7 @@
 #include "htp_command.h"
 
 namespace MNN {
-struct KVMeta;
+struct SequenceStatePolicy;
 
 class HexagonLinearAttention : public HexagonExecution {
 public:
@@ -30,23 +31,27 @@ public:
 
     ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     bool onClone(Backend* bn, const Op* op, Execution** dst) override;
+    bool onBindState(StateEntry& entry) override {
+        if (!bindLinearState(entry, mState)) {
+            return false;
+        }
+        mState->allocBackend = entry.backend();
+        return true;
+    }
 
 private:
-    // Persistent per-layer state, shared by the prefill and decode clones (like the CPU StateCache).
-    // These buffers are STATIC, so they must be handed back explicitly. That happens in ~State rather than
-    // in ~HexagonLinearAttention because the clones share one State and only the last reference may free
-    // it. allocBackend is whichever backend actually allocated them (the first execution to resize).
+    // A clone can resize first and die first. Allocate STATIC buffers on the backend retained by Storage.
     struct State {
+        static constexpr const char* storageType = "MNN.Hexagon.Linear";
         ~State();
         Backend* allocBackend = nullptr;
-        std::shared_ptr<Tensor> convState;
-        std::shared_ptr<Tensor> rnnState;
+        std::shared_ptr<Tensor> mConvState;
+        std::shared_ptr<Tensor> mRecurrentState;
         std::shared_ptr<Tensor> gateConst;
         bool needZero = true; // freshly allocated memory is undefined
     };
 
-    HexagonLinearAttention(Backend* backend, const DSPLinearAttnParam& param, std::vector<float> gateConst,
-                           std::shared_ptr<State> state);
+    HexagonLinearAttention(Backend* backend, const DSPLinearAttnParam& param, std::vector<float> gateConst);
     ErrorCode onBuildCmd(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                          std::vector<HexagonCommand>& dst) override;
 
@@ -55,7 +60,6 @@ private:
     std::shared_ptr<State> mState;
     std::vector<HexagonCommand> mZeroCmd;
     std::shared_ptr<Tensor> mWorkspace;
-    KVMeta* mMeta = nullptr;
 };
 
 } // namespace MNN

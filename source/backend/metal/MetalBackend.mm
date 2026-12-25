@@ -2192,9 +2192,7 @@ Backend* MetalRuntime::onCreate(const BackendConfig* config, Backend* origin) co
         memory = config->memory;
     }
     bool useFp16AsFp32 = precision != BackendConfig::Precision_High;
-    auto backend = new MetalBackend(this, useFp16AsFp32, memory);
-    backend->setMetaPtr(pMeta);
-    return backend;
+    return new MetalBackend(this, useFp16AsFp32, memory);
 }
 
 void MetalRuntime::onGabageCollect(int level) {

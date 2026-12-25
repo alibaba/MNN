@@ -13,12 +13,14 @@
 
 #include <memory>
 #include "backend/opencl/execution/image/CommonExecution.hpp"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
+#include "core/AttentionState.hpp"
 
 namespace MNN {
 namespace OpenCL {
 
 struct OpenCLSparseIndexCache {
+    static constexpr const char* storageType = "MNN.OpenCL.Index";
     int length = 0;
     std::shared_ptr<cl::Buffer> tokens;
     std::shared_ptr<cl::Buffer> blocks;
@@ -36,11 +38,12 @@ public:
     virtual ~SparseAttentionIndexerBufExecution() = default;
     virtual ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     virtual ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
+    virtual bool onBindState(StateEntry& entry) override { return mIndexerCache.bindAttentionState(entry); }
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override;
 
 private:
     OpenCLBackend* mOpenCLBackend;
-    RuntimeStateBinding<OpenCLSparseIndexCache> mIndexerCache;
+    SparseCacheBinding<OpenCLSparseIndexCache> mIndexerCache;
     std::shared_ptr<cl::Buffer> mVisibleBuf;
     std::shared_ptr<cl::Buffer> mCountsBuf;
     std::shared_ptr<cl::Buffer> mScoresBuf;

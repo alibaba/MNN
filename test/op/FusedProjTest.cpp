@@ -976,18 +976,19 @@ static std::unique_ptr<Convolution2DT> makeQuantConv(int ic, int oc, int nbits, 
     const float threshold = (float)(1 << (nbits - 1)) - 1.0f;
     const float clampMin  = -threshold - 1.0f;
     const int blocknum    = ic / blocksize;
-    std::vector<float> weight(oc * ic), alpha(2 * oc * blocknum);
+    std::vector<float> alpha(2 * oc * blocknum);
+    std::vector<int8_t> quantized(oc * ic);
     bias.resize(oc);
     recon.resize(oc * ic);
     for (int o = 0; o < oc; ++o) {
         bias[o] = (float)(((o * 5 + seed * 3) % 11) - 5) * 0.013f;
         for (int i = 0; i < ic; ++i) {
-            weight[o * ic + i] = (float)(((o * ic + i) * 7 + seed * 13) % 17 - 8) * 0.021f;
+            recon[o * ic + i] = (float)(((o * ic + i) * 7 + seed * 13) % 17 - 8) * 0.021f;
         }
     }
     for (int o = 0; o < oc; ++o) {
         for (int b = 0; b < blocknum; ++b) {
-            const float* w = weight.data() + o * ic + b * blocksize;
+            auto w = recon.data() + o * ic + b * blocksize;
             float mn = w[0], mx = w[0];
             for (int u = 1; u < blocksize; ++u) {
                 mn = std::min(mn, w[u]);
@@ -999,7 +1000,8 @@ static std::unique_ptr<Convolution2DT> makeQuantConv(int ic, int oc, int nbits, 
             for (int u = 0; u < blocksize; ++u) {
                 int q = (int)std::round((w[u] - mn) / scale) + (int)clampMin;
                 q = std::max((int)clampMin, std::min((int)threshold, q));
-                recon[o * ic + b * blocksize + u] = (q - (int)clampMin) * scale + mn;
+                quantized[o * ic + b * blocksize + u] = static_cast<int8_t>(q);
+                w[u] = (q - (int)clampMin) * scale + mn;
             }
         }
     }
@@ -1009,8 +1011,10 @@ static std::unique_ptr<Convolution2DT> makeQuantConv(int ic, int oc, int nbits, 
     conv->common->kernelY     = 1;
     conv->common->inputCount  = ic;
     conv->common->outputCount = oc;
-    conv->quanParameter = IDSTEncoder::encode(weight.data(), alpha, blocksize, oc * blocknum,
-                                              /*async=*/true, nullptr, (int)clampMin, {nbits, false});
+    // Encode the exact codes used by the reference. Fast math can round ties
+    // differently when a second quantization pass uses a reciprocal multiply.
+    conv->quanParameter = IDSTEncoder::encode(nullptr, alpha, blocksize, oc * blocknum,
+                                              /*async=*/true, quantized.data(), (int)clampMin, {nbits, false});
     conv->bias = bias;
     return conv;
 }

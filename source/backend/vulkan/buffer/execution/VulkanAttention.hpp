@@ -3,7 +3,9 @@
 #ifndef VulkanAttention_hpp
 #define VulkanAttention_hpp
 
+#include "core/AttentionState.hpp"
 #include "VulkanBasicExecution.hpp"
+#include "core/KVCache.hpp"
 #include "core/OpCommonUtils.hpp"
 
 namespace MNN {
@@ -20,6 +22,7 @@ public:
                        const VulkanCommandPool::Buffer* cmdBuffer) override;
     ErrorCode onBeforeExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     bool onClone(Backend* bn, const Op* op, VulkanBasicExecution** dst) override;
+    bool onBindState(StateEntry& entry) override { return entry.acquireStorage(mKVCache); }
 
 private:
     ErrorCode encode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
@@ -32,17 +35,28 @@ private:
         vec4 f0;  // scale, 0, valueC4, outputC4
     };
 
-    struct KVCache {
+    struct VulkanKVCache : private KVCache {
+        static constexpr const char* storageType = "MNN.Vulkan.KV";
         int maxLen = 0;
         int kvHeadNum = 0;
         int headDim = 0;
-        int expandChunk = 64;
+        static constexpr int expandChunk = 64;
         bool fp16 = false;
         std::shared_ptr<VulkanBuffer> key;
         std::shared_ptr<VulkanBuffer> value;
 
-        void reset();
-        void ensureCapacity(VulkanBackend* vkBn, int requiredLen, int kvH, int d, bool useFP16);
+        using KVCache::lastWriteOffset;
+        using KVCache::peekLengths;
+        ErrorCode update(VulkanBackend* vkBn, SequenceStatePolicy* meta, int keyLen, int kvH, int d, bool useFP16);
+
+    private:
+        KVBackendTraits traits() const override;
+        bool isAllocated() const override;
+        size_t physicalCapacity() const override;
+        ErrorCode allocate(size_t targetCapacity, void* ctx) override;
+        ErrorCode growAndCompact(size_t targetCapacity, size_t baseLength, const std::vector<ReserveSpan>& spans,
+                                 void* ctx) override;
+        void clear(void* ctx) override;
     };
 
     const Op* mOp = nullptr;
@@ -51,7 +65,6 @@ private:
     bool mUseFP16 = false;
     bool mValueC4 = false;
     bool mOutputC4 = false;
-    KVMeta* mMeta = nullptr;
 
     int mQueryLen = 0;
     int mKeyLen = 0;
@@ -59,7 +72,7 @@ private:
     int mKvHeadNum = 0;
     int mHeadDim = 0;
 
-    std::shared_ptr<KVCache> mKVCache;
+    std::shared_ptr<VulkanKVCache> mKVCache;
 
     std::shared_ptr<VulkanBuffer> mParam;
     const VulkanPipeline* mAttentionPipeline = nullptr;

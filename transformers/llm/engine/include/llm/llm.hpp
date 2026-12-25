@@ -29,9 +29,8 @@
 #include "attention_mask.hpp"
 
 namespace MNN {
-struct KVMeta;
+struct ModuleContext;
 namespace Transformer {
-using MNN::KVMeta;
 
 // ChatMessage: pair<role, content> for multi-turn conversation.
 //   first  = role: "system", "user", "assistant", "tool", etc.
@@ -44,6 +43,7 @@ using ChatMessages = std::vector<ChatMessage>;
 class Tokenizer;
 class Pipeline;
 class LlmConfig;
+struct LlmAttentionState;
 class DiskEmbedding;
 class NgramEmbedding;
 class Sampler;
@@ -210,6 +210,7 @@ public:
     Express::VARP forward(MNN::Express::VARP input_embeds);
     void switchMode(Stage stage);
     void setKVCacheInfo(size_t add, size_t remove, int* reserve = nullptr, int n_reserve = 0);
+    // KV rows before deferred erases; can include rejected suffix rows after DFlash.
     size_t getCurrentHistory() const;
     void eraseHistory(size_t begin, size_t end);
     bool setPrefixCacheFile(const std::string& filename, int flag = 0);
@@ -266,7 +267,14 @@ protected:
     void initRuntime();
     void setRuntimeHint(std::shared_ptr<Express::Executor::RuntimeManager> &rtg, bool mllm = false);
     std::shared_ptr<LlmContext> mContext;
-    std::shared_ptr<KVMeta> mMeta;
+private:
+    friend class Embedding;
+    friend class Talker;
+    // Keep the original two-word slot before the protected members.
+    std::shared_ptr<ModuleContext> mModuleContext;
+    bool prepareModuleLoad();
+    void clearGenerationHistory();
+protected:
     std::shared_ptr<LlmConfig> mConfig;
     std::shared_ptr<Tokenizer> mTokenizer;
     std::shared_ptr<DiskEmbedding> mDiskEmbedding;
@@ -298,6 +306,7 @@ protected:
     int mSeqLenIndex = 0;
     std::shared_ptr<MNN::Express::Executor> mExecutor;
 protected:
+    friend struct LlmAttentionState;
     friend class LlmDelegate;
     friend class Generation;
     friend class ArGeneration;
@@ -308,16 +317,14 @@ protected:
     friend class Omni;
     std::vector<Express::VARP> forwardVec(const std::vector<int>& input_ids);
     std::vector<Express::VARP> forwardVec(MNN::Express::VARP input_embeds);
-    bool hasPendingHistoryErase() const { return mPendingEraseEnd != 0; }
+    std::vector<Express::VARP> forwardVec(MNN::Express::VARP input_embeds, bool validateLogits);
+    bool hasPendingHistoryErase() const;
     // Validates the evaluated prefix and drops sampled tokens that have no KV entry.
     virtual bool preparePromptCache(const std::string& prompt);
-    // Readies a text-only re-prefill of input_ids; false when they cannot be embedded from token ids alone.
-    virtual bool prepareHistoryReplay(const std::vector<int>& input_ids) {
-        return true;
-    }
+    virtual bool prepareHistoryReplay(const std::vector<int>& input_ids) { return true; }
 private:
     std::shared_ptr<Generation> mGenerationStrategy;
-    void setSpeculativeConfig();
+    void setSpeculativeConfig(const ModuleContext& context);
     void updateContext(int seq_len, int gen_len);
     bool checkFile(const std::string& path, const char* name);
 
@@ -334,16 +341,18 @@ private:
     int mPrefixLength;
     bool mIsPrefixFileExist = false;
     int mPrefixCacheNums = 0;
-    void completePrefixWrite();
+    void completePrefixWrite(const ModuleContext& context);
     bool inspectCacheLayout();
-    bool mCacheInspected = false;
-    bool mHasLinearAttention = false;
-    bool mHasSparseCache = false;
-    std::vector<bool> mPrefixNeedsValue;
-    size_t reusableHistoryPrefix() const;
-    bool replayKeptHistory(size_t begin, size_t end, size_t previous, std::vector<int>* prefill = nullptr);
-    bool replayPendingSuffix(std::vector<int>* prefill = nullptr);
-    size_t mPendingEraseEnd = 0;
+    enum class PrefixSaveMode : uint8_t { Backend, AfterPrefill };
+    PrefixSaveMode mPrefixSaveMode = PrefixSaveMode::Backend;
+    bool mRequiresReset = false;
+    bool mHistoryTokensAligned = true;
+    bool mForwardTracksHistory = false;
+    std::shared_ptr<LlmAttentionState> mAttentionStates;
+    bool canReuseHistoryPrefix() const;
+    bool replayPendingSuffix(std::vector<int>* prefill = nullptr, bool needLogits = false);
+    std::vector<int> generateTokens(const std::vector<int>& input_ids, int max_tokens, size_t promptLength);
+    void replayRecurrentHistory(const ModuleContext& context, size_t begin, size_t end, int acceptedLength);
     // Prompt cache state
     std::string mCachedPromptText;
     void updateCachedPromptText(const ChatMessages& chat_prompts, size_t history_before);

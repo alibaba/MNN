@@ -13,7 +13,8 @@
 #include <MNN/expr/ExecutorScope.hpp>
 #include <MNN/expr/Module.hpp>
 #include "core/OpCommonUtils.hpp"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
+#include "RuntimeAttr.hpp"
 #include "MNNTestSuite.h"
 #include "TestUtils.h"
 #include <chrono>
@@ -1125,10 +1126,8 @@ public:
 
 MNNTestSuiteRegister(LinearAttentionDecodeTest, "op/linear_attention_decode");
 
-// Wires a caller-owned KVMeta through the KVCACHE_INFO hint; must be the real
-// MNN::KVMeta, since a local mirror would be read past its end.
 static std::shared_ptr<Module> _makeLinearAttentionModuleWithMeta(
-    int numKHeads, int numVHeads, int headKDim, int headVDim, bool useL2Norm, MNN::KVMeta* meta,
+    int numKHeads, int numVHeads, int headKDim, int headVDim, bool useL2Norm, const std::shared_ptr<MNN::ModuleContext>& context,
     const std::string& attnType = "gated_delta_rule", const std::string& prefixCacheDir = "") {
     auto qkv = _Input();
     auto gate = _Input();
@@ -1164,11 +1163,10 @@ static std::shared_ptr<Module> _makeLinearAttentionModuleWithMeta(
     if (!rtmgr) {
         return nullptr;
     }
-    rtmgr->setHintPtr(MNN::Interpreter::KVCACHE_INFO, meta);
     if (!prefixCacheDir.empty()) {
         rtmgr->setExternalPath(prefixCacheDir, MNN::Interpreter::EXTERNAL_PATH_PREFIXCACHE_DIR);
     }
-    std::shared_ptr<Module> m(Module::load({}, {}, (uint8_t*)buffer.data(), buffer.size(), rtmgr));
+    std::shared_ptr<Module> m(rtmgr->getInside()->loadModule({}, {}, {(uint8_t*)buffer.data(), buffer.size()}, rtmgr, nullptr, context));
     return m;
 }
 
@@ -1315,10 +1313,11 @@ class LinearAttentionPrefixReadSizeTest : public MNNTestCase {
         if (!files.write(0, {}) || !files.write(1, {}) || (shortConv && !files.erase(1))) {
             return false;
         }
-        MNN::KVMeta meta;
-        meta.layer_nums = 1;
-        meta.file_name = files.name;
-        auto module = _makeLinearAttentionModuleWithMeta(H, H, dk, dv, true, &meta, attnType, ".");
+        auto meta = MNN::makeSequenceContext();
+        auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+        sequence.layerCount = 1;
+        sequence.prefixFileName = files.name;
+        auto module = _makeLinearAttentionModuleWithMeta(H, H, dk, dv, true, meta, attnType, ".");
         if (!module) {
             MNN_ERROR("PrefixReadSize: cannot create %s module\n", attnType);
             return false;
@@ -1345,13 +1344,13 @@ class LinearAttentionPrefixReadSizeTest : public MNNTestCase {
             return true;
         };
         auto requestRead = [&]() {
-            // PendingRead must preserve live state until all files validate, even during rollback.
-            meta.previous = L;
-            meta.remove = L;
-            meta.add = L;
-            meta.layer_index = 0;
-            ++meta.prefix_session_id;
-            meta.file_flag = MNN::KVMeta::PendingRead;
+            // Load must preserve live state until all files validate, even during rollback.
+            sequence.currentLength = L;
+            sequence.erase(sequence.currentLength - (L), L);
+            sequence.setAppend(L);
+            sequence.layerIndex = 0;
+            ++sequence.prefixSessionId;
+            sequence.prefixAction = MNN::SequenceStatePolicy::PrefixAction::Load;
         };
         auto writeStates = [&](bool nonzero) {
             return files.write(0, payload(convCount, nonzero)) &&
@@ -1398,9 +1397,9 @@ class LinearAttentionPrefixReadSizeTest : public MNNTestCase {
                     return false;
                 }
                 if (!shortConv) {
-                    meta.file_flag = MNN::KVMeta::NoChange;
-                    meta.previous = L;
-                    meta.remove = 0;
+                    sequence.prefixAction = MNN::SequenceStatePolicy::PrefixAction::None;
+                    sequence.currentLength = L;
+                    sequence.clearErases();
                     if (!checkForward(continuationExpected, "live state after failed read")) {
                         MNN_ERROR("PrefixReadSize: .%c %s modified live state\n",
                                   file == 0 ? 'k' : 'v', faults[fault]);
@@ -1457,7 +1456,9 @@ class LinearAttentionPrefixWriteTest : public MNNTestCase {
                 }
                 ::closedir(dir);
             }
-            if (::rmdir(directory.c_str()) != 0) MNN_ERROR("PrefixWrite: cannot clean %s\n", directory.c_str());
+            if (::rmdir(directory.c_str()) != 0) {
+                MNN_ERROR("PrefixWrite: cannot clean %s\n", directory.c_str());
+            }
         }
         std::string path(const char* suffix) const { return directory + "/prefix_0" + suffix; }
         bool absent(const char* suffix) const {
@@ -1506,12 +1507,19 @@ class LinearAttentionPrefixWriteTest : public MNNTestCase {
             MNN_ERROR("PrefixWrite: cannot create exclusive temporary directory\n");
             return false;
         }
-        MNN::KVMeta writeMeta, referenceMeta, readMeta, emptyMeta, draftMeta;
-        writeMeta.layer_nums = readMeta.layer_nums = 1;
-        writeMeta.file_name = readMeta.file_name = "prefix";
-        writeMeta.file_flag = MNN::KVMeta::PendingWrite;
-        writeMeta.prefix_session_id = readMeta.prefix_session_id = 1;
-        auto makeModule = [&](MNN::KVMeta* meta) {
+        auto writeMeta = MNN::makeSequenceContext();
+        auto& writeSequence = *writeMeta->get<MNN::SequenceStatePolicy>();
+        auto referenceMeta = MNN::makeSequenceContext();
+        auto& referenceSequence = *referenceMeta->get<MNN::SequenceStatePolicy>();
+        auto readMeta = MNN::makeSequenceContext();
+        auto& readSequence = *readMeta->get<MNN::SequenceStatePolicy>();
+        auto emptyMeta = MNN::makeSequenceContext();
+        auto& emptySequence = *emptyMeta->get<MNN::SequenceStatePolicy>();
+        writeSequence.layerCount = readSequence.layerCount = 1;
+        writeSequence.prefixFileName = readSequence.prefixFileName = "prefix";
+        writeSequence.prefixAction = MNN::SequenceStatePolicy::PrefixAction::Save;
+        writeSequence.prefixSessionId = readSequence.prefixSessionId = 1;
+        auto makeModule = [&](const std::shared_ptr<MNN::ModuleContext>& meta) {
             auto module = _makeLinearAttentionModuleWithMeta(H, H, dk, dv, true, meta, type, files.directory);
             int backends[2] = {-1, -1};
             if (!module || !module->getInfo() || !module->getInfo()->runTimeManager ||
@@ -1522,8 +1530,8 @@ class LinearAttentionPrefixWriteTest : public MNNTestCase {
             }
             return module;
         };
-        auto writer = makeModule(&writeMeta);
-        auto reference = makeModule(&referenceMeta);
+        auto writer = makeModule(writeMeta);
+        auto reference = makeModule(referenceMeta);
         if (!writer || !reference) return false;
         auto weights = _Input({convDim, 1, K}, NCHW, halide_type_of<float>());
         fillConvWeight(weights->writeMap<float>(), convDim * K);
@@ -1578,16 +1586,19 @@ class LinearAttentionPrefixWriteTest : public MNNTestCase {
         StateBytes saved;
         std::vector<float> actual, expected;
         for (int chunk = 0; chunk < chunks; ++chunk) {
-            // Reuse input objects and shapes, including consecutive L=1 PendingWrite calls.
+            // Reuse input objects and shapes, including consecutive L=1 Save calls.
             fillDeterministic(inputs[0]->writeMap<float>(), B * D * L, 0.08f, 0.2f + 0.17f * chunk);
-            writeMeta.add = referenceMeta.add = L;
+            writeSequence.setAppend(L);
+            referenceSequence.setAppend(L);
             if (failWrite && chunk == 1 && !files.blockValue()) return false;
             auto outputs = writer->onForward(inputs);
             if (failWrite && chunk == 1) {
                 const bool rejected = outputs.empty() && files.absent(".k") && files.absent("_sync.k") &&
                                       files.absent("_sync.v");
                 if (!outputs.empty()) readOutput(outputs, L, actual);
-                if (!rejected) MNN_ERROR("PrefixWrite: failed later chunk left output or a usable stale prefix\n");
+                if (!rejected) {
+                    MNN_ERROR("PrefixWrite: failed later chunk left output or a usable stale prefix\n");
+                }
                 return rejected;
             }
             // No tensor access or GPU synchronization before inspecting the published files.
@@ -1596,7 +1607,7 @@ class LinearAttentionPrefixWriteTest : public MNNTestCase {
             const bool validOutput = readOutput(outputs, L, actual);
             if (!ready || !validOutput || !unchanged(current)) {
                 MNN_ERROR("PrefixWrite: %s L=%d chunk=%d ready=%d output=%d layer=%d\n",
-                          type, L, chunk, ready, validOutput, writeMeta.layer_index);
+                          type, L, chunk, ready, validOutput, writeSequence.layerIndex);
                 return false;
             }
             for (size_t i = 0; i < saved.size(); ++i) {
@@ -1609,10 +1620,8 @@ class LinearAttentionPrefixWriteTest : public MNNTestCase {
             if (!readOutput(reference->onForward(inputs), L, expected) || !compare(expected, actual, "chunk")) {
                 return false;
             }
-            writeMeta.sync();
-            referenceMeta.sync();
-            // A shared runtime may switch to draft metadata while this execution retains the main state.
-            writer->getInfo()->runTimeManager->setHintPtr(MNN::Interpreter::KVCACHE_INFO, &draftMeta);
+            writeSequence.sync();
+            referenceSequence.sync();
             // Seed old publication markers; each subsequent chunk must invalidate them.
             if (chunk + 1 < chunks && (!files.create("_sync.k") || (!shortConv && !files.create("_sync.v")))) {
                 return false;
@@ -1620,23 +1629,25 @@ class LinearAttentionPrefixWriteTest : public MNNTestCase {
         }
         auto query = makeInputs(1);
         fillDeterministic(query[0]->writeMap<float>(), B * D, 0.08f, 0.7f);
-        writeMeta.file_flag = MNN::KVMeta::NoChange;
-        writeMeta.add = referenceMeta.add = 1;
+        writeSequence.prefixAction = MNN::SequenceStatePolicy::PrefixAction::None;
+        writeSequence.setAppend(1);
+        referenceSequence.setAppend(1);
         if (!readOutput(writer->onForward(query), 1, actual) || !unchanged(saved) ||
             !readOutput(reference->onForward(query), 1, expected) || !compare(expected, actual, "live query")) {
             return false;
         }
-        readMeta.previous = readMeta.remove = chunks * L;
-        readMeta.seqlen_in_disk = chunks * L;
-        readMeta.add = 1;
-        readMeta.file_flag = MNN::KVMeta::PendingRead;
-        auto reader = makeModule(&readMeta);
+        readSequence.currentLength = chunks * L;
+        readSequence.erase(0, readSequence.currentLength);
+        readSequence.prefixLength = chunks * L;
+        readSequence.setAppend(1);
+        readSequence.prefixAction = MNN::SequenceStatePolicy::PrefixAction::Load;
+        auto reader = makeModule(readMeta);
         if (!reader || !readOutput(reader->onForward(query), 1, actual) ||
             !compare(expected, actual, "restored query") || !unchanged(saved)) {
             return false;
         }
-        emptyMeta.add = 1;
-        auto empty = makeModule(&emptyMeta);
+        emptySequence.setAppend(1);
+        auto empty = makeModule(emptyMeta);
         if (!empty || !readOutput(empty->onForward(query), 1, actual)) return false;
         float stateEffect = 0.0f;
         for (size_t i = 0; i < actual.size(); ++i) {
@@ -1700,13 +1711,15 @@ public:
         fillGate(gate->writeMap<float>(), length);
         fillBeta(beta->writeMap<float>(), length);
         fillConvWeight(weight->writeMap<float>(), channels * 2);
-        auto forward = [&](int flag, float seed) -> std::vector<float> {
-            MNN::KVMeta meta;
-            meta.layer_nums = 1;
-            meta.file_name = "prefix";
-            meta.file_flag = flag;
-            meta.add = length;
-            auto module = _makeLinearAttentionModuleWithMeta(1, 1, dim, dim, true, &meta, "gated_delta_rule", directory.path);
+        using PrefixAction = MNN::SequenceStatePolicy::PrefixAction;
+        auto forward = [&](PrefixAction action, float seed) -> std::vector<float> {
+            auto meta = MNN::makeSequenceContext();
+            auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+            sequence.layerCount = 1;
+            sequence.prefixFileName = "prefix";
+            sequence.prefixAction = action;
+            sequence.setAppend(length);
+            auto module = _makeLinearAttentionModuleWithMeta(1, 1, dim, dim, true, meta, "gated_delta_rule", directory.path);
             if (!module) return {};
             fillDeterministic(qkv->writeMap<float>(), channels * length, 0.1f, seed);
             auto result = module->onForward({qkv, gate, beta, weight});
@@ -1715,9 +1728,8 @@ public:
             if (!ptr) return {};
             return {ptr, ptr + length * dim};
         };
-        using Meta = MNN::KVMeta;
-        MNNTEST_ASSERT(!forward(Meta::PendingWrite, 0.1f).empty());
-        const auto original = forward(Meta::PendingRead, 0.3f);
+        MNNTEST_ASSERT(!forward(PrefixAction::Save, 0.1f).empty());
+        const auto original = forward(PrefixAction::Load, 0.3f);
         MNNTEST_ASSERT(!original.empty());
 
         // The conv state is 192 bytes. The 1024-byte recurrent state must hit a short write.
@@ -1730,26 +1742,26 @@ public:
         auto limit = saved;
         limit.rlim_cur = 256;
         const bool limited = ::setrlimit(RLIMIT_FSIZE, &limit) == 0;
-        const bool rejected = limited && forward(Meta::PendingWrite, 0.8f).empty();
+        const bool rejected = limited && forward(PrefixAction::Save, 0.8f).empty();
         const bool restored = ::setrlimit(RLIMIT_FSIZE, &saved) == 0;
         const bool resetSignal = ::sigaction(SIGXFSZ, &previous, nullptr) == 0;
         MNNTEST_ASSERT(restored && resetSignal && rejected);
-        MNNTEST_ASSERT(forward(Meta::PendingRead, 0.3f) == original);
+        MNNTEST_ASSERT(forward(PrefixAction::Load, 0.3f) == original);
         const std::string base = std::string(directory.path) + "/prefix_0";
         const auto key = base + ".k", value = base + ".v", originalValue = base + ".first";
         MNNTEST_ASSERT(::link(value.c_str(), originalValue.c_str()) == 0);
-        MNNTEST_ASSERT(!forward(Meta::PendingWrite, 0.8f).empty());
-        const auto updated = forward(Meta::PendingRead, 0.3f);
+        MNNTEST_ASSERT(!forward(PrefixAction::Save, 0.8f).empty());
+        const auto updated = forward(PrefixAction::Load, 0.3f);
         MNNTEST_ASSERT(!updated.empty() && updated != original);
 
         // Readers must recover the same pair both before and after replacing the public value.
         MNNTEST_ASSERT(::rename(value.c_str(), (value + ".prev").c_str()) == 0);
-        MNNTEST_ASSERT(forward(Meta::PendingRead, 0.3f) == updated);
+        MNNTEST_ASSERT(forward(PrefixAction::Load, 0.3f) == updated);
         MNNTEST_ASSERT(::rename(key.c_str(), (key + ".prev").c_str()) == 0);
         MNNTEST_ASSERT(::rename(originalValue.c_str(), value.c_str()) == 0);
-        MNNTEST_ASSERT(forward(Meta::PendingRead, 0.3f) == updated);
-        MNNTEST_ASSERT(!forward(Meta::PendingWrite, 0.1f).empty());
-        MNNTEST_ASSERT(forward(Meta::PendingRead, 0.3f) == original);
+        MNNTEST_ASSERT(forward(PrefixAction::Load, 0.3f) == updated);
+        MNNTEST_ASSERT(!forward(PrefixAction::Save, 0.1f).empty());
+        MNNTEST_ASSERT(forward(PrefixAction::Load, 0.3f) == original);
         return true;
     }
 };
@@ -1764,8 +1776,12 @@ class LinearAttentionSpecRejectionTest : public MNNTestCase {
         const float absoluteTolerance = fp32 ? 0.00002f : 0.0005f;
         const float relativeTolerance = fp32 ? 0.0002f : 0.005f;
         const int nextSpecBlock = nextVerify ? blockLength : 0;
-        MNN::KVMeta actualMeta, referenceMeta, freshMeta;
-        auto makeModule = [&](MNN::KVMeta* meta) {
+        auto actualMeta = MNN::makeSequenceContext();
+        auto& actualSequence = *actualMeta->get<MNN::SequenceStatePolicy>();
+        auto referenceMeta = MNN::makeSequenceContext();
+        auto& referenceSequence = *referenceMeta->get<MNN::SequenceStatePolicy>();
+        auto freshMeta = MNN::makeSequenceContext();
+        auto makeModule = [&](const std::shared_ptr<MNN::ModuleContext>& meta) {
             auto module = _makeLinearAttentionModuleWithMeta(H, H, dk, dv, true, meta);
             int backends[2] = {-1, -1};
             if (!module || !module->getInfo() || !module->getInfo()->runTimeManager ||
@@ -1776,9 +1792,9 @@ class LinearAttentionSpecRejectionTest : public MNNTestCase {
             }
             return module;
         };
-        auto actual = makeModule(&actualMeta);
-        auto reference = makeModule(&referenceMeta);
-        auto fresh = makeModule(&freshMeta);
+        auto actual = makeModule(actualMeta);
+        auto reference = makeModule(referenceMeta);
+        auto fresh = makeModule(freshMeta);
         if (!actual || !reference || !fresh) return false;
 
         auto weights = _Input({D, 1, K}, NCHW, halide_type_of<float>());
@@ -1810,11 +1826,12 @@ class LinearAttentionSpecRejectionTest : public MNNTestCase {
             }
             return std::vector<VARP>{qkv, gate, beta, weights};
         };
-        auto forward = [&](const std::shared_ptr<Module>& module, MNN::KVMeta& meta,
-                           const std::vector<VARP>& inputs, int length, int specBlock,
+        auto forward = [&](const std::shared_ptr<Module>& module, const std::shared_ptr<MNN::ModuleContext>& meta,
+                           const std::vector<VARP>& inputs, int length, int verifyLength,
                            std::vector<float>& values, const char* phase) {
-            meta.add = length;
-            meta.spec_block = specBlock;
+            auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+            sequence.setAppend(length);
+            meta->get<MNN::RecurrentStatePolicy>()->verifyLength = verifyLength;
             auto outputs = module->onForward(inputs);
             const int size = B * length * H * dv;
             if (outputs.size() != 1 || !outputs[0].get() || !outputs[0]->getInfo() ||
@@ -1830,8 +1847,8 @@ class LinearAttentionSpecRejectionTest : public MNNTestCase {
             }
             values.assign(data, data + size);
             // Match Llm::forwardVec, then DFlash: evaluate, sync the whole block, clear its tag.
-            meta.sync();
-            meta.spec_block = 0;
+            sequence.sync();
+            meta->get<MNN::RecurrentStatePolicy>()->verifyLength = 0;
             for (int i = 0; i < size; ++i) {
                 if (!std::isfinite(values[i])) {
                     MNN_ERROR("SpecRejection: accepted=%d next=%d spec=%d %s nonfinite index=%d\n",
@@ -1870,8 +1887,20 @@ class LinearAttentionSpecRejectionTest : public MNNTestCase {
             return false;
         }
         // previous includes all eight verified tokens; removing even all eight preserves the five-token prefill.
-        if (actualMeta.previous != prefillLength + blockLength || actualMeta.spec_block != 0) return false;
-        actualMeta.remove = blockLength - accepted;
+        if (actualSequence.currentLength != prefillLength + blockLength || actualMeta->get<MNN::RecurrentStatePolicy>()->verifyLength != 0) {
+            return false;
+        }
+        // Both erases lie in the pending block, but are not a suffix. The
+        // failed step must not disturb the pending state needed by the retry.
+        actualSequence.erase(prefillLength, 1);
+        actualSequence.erase(prefillLength + blockLength - 1, 1);
+        actualSequence.setAppend(1);
+        if (!actual->onForward(makeInputs(1, 3)).empty()) {
+            MNN_ERROR("SpecRejection: sparse pending erase was not rejected\n");
+            return false;
+        }
+        actualSequence.setActions({});
+        actualSequence.erase(actualSequence.currentLength - (blockLength - accepted), blockLength - accepted);
 
         if (accepted > 0) {
             auto prefixQkv = _Input({B, D, accepted}, NCHW, halide_type_of<float>());
@@ -1891,8 +1920,10 @@ class LinearAttentionSpecRejectionTest : public MNNTestCase {
             std::vector<float> acceptedOutput(verifyOutput.begin(), verifyOutput.begin() + accepted * H * dv);
             if (!compare(acceptedOutput, expected, "accepted verify outputs")) return false;
         }
-        if (referenceMeta.previous != prefillLength + accepted ||
-            actualMeta.previous - actualMeta.remove != referenceMeta.previous) return false;
+        if (referenceSequence.currentLength != prefillLength + accepted ||
+            actualSequence.currentLength - actualSequence.totalErased() != referenceSequence.currentLength) {
+            return false;
+        }
 
         // L=4 forces a shape change; L=8 also covers same-shape verify continuation.
         const auto nextInputs = makeInputs(nextLength, 2);
@@ -1909,15 +1940,15 @@ class LinearAttentionSpecRejectionTest : public MNNTestCase {
         }
         if (!forward(actual, actualMeta, nextInputs, nextLength, nextSpecBlock, observed, "post-rejection") ||
             !compare(observed, expected, "post-rejection") ||
-            actualMeta.previous != referenceMeta.previous || actualMeta.remove != 0) return false;
+            actualSequence.currentLength != referenceSequence.currentLength || actualSequence.totalErased() != 0) return false;
         const auto queryInputs = makeInputs(1, 3);
-        actualMeta.remove = nextVerify ? blockLength + 1 : 1;
-        actualMeta.add = 1;
+        actualSequence.erase(actualSequence.currentLength - (nextVerify ? blockLength + 1 : 1), nextVerify ? blockLength + 1 : 1);
+        actualSequence.setAppend(1);
         if (!actual->onForward(queryInputs).empty()) {
             MNN_ERROR("SpecRejection: rollback into committed history was not rejected\n");
             return false;
         }
-        actualMeta.remove = 0;
+        actualSequence.clearErases();
         if (!forward(actual, actualMeta, queryInputs, 1, 0, observed, "after invalid rollback") ||
             !forward(reference, referenceMeta, queryInputs, 1, 0, expected, "reference query") ||
             !compare(observed, expected, "after invalid rollback")) return false;
@@ -1954,9 +1985,9 @@ public:
         int len;
         float scale;
         float offset;
-        size_t previous;
-        size_t remove;
-        int keepTail; // tokens reserved after the removed span, as eraseHistory(0, end) does
+        int previous;
+        int remove;
+        int keepTail; // retained suffix, or -1 for sparse erase
     };
 
     virtual bool run(int precision) {
@@ -1987,6 +2018,9 @@ public:
             }
             if (!expectSame(prefill ? "head rollback prefill" : "head rollback decode", convW,
                             {x, {len, 0.05f, 0.1f, 4, 4, 2}, {len, 0.03f, -0.1f, 4, 0}},
+                            {x, {len, 0.03f, -0.1f, 4, 0}}, {{2, 1}}, 1) ||
+                !expectSame("sparse rollback", convW,
+                            {x, {len, 0.05f, 0.1f, 4, 4, -1}, {len, 0.03f, -0.1f, 4, 0}},
                             {x, {len, 0.03f, -0.1f, 4, 0}}, {{2, 1}}, 1)) {
                 return false;
             }
@@ -2000,18 +2034,25 @@ private:
 
     // Runs steps on a fresh module; a rejected step leaves an empty output.
     static bool runSteps(VARP convW, const std::vector<Step>& steps, std::vector<std::vector<float>>& outs) {
-        MNN::KVMeta meta;
-        auto module = _makeLinearAttentionModuleWithMeta(kKHeads, kVHeads, kHeadDim, kHeadDim, true, &meta);
+        auto meta = MNN::makeSequenceContext();
+        auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+        auto module = _makeLinearAttentionModuleWithMeta(kKHeads, kVHeads, kHeadDim, kHeadDim, true, meta);
         if (!module) {
             return false;
         }
         outs.clear();
         for (const auto& step : steps) {
-            int reserve[2] = {static_cast<int>(step.previous) - step.keepTail, step.keepTail};
-            meta.previous = step.previous;
-            meta.remove = step.remove;
-            meta.reserve = step.keepTail > 0 ? reserve : nullptr;
-            meta.n_reserve = step.keepTail > 0 ? 1 : 0;
+            sequence.setActions({});
+            sequence.currentLength = step.previous;
+            const int eraseBegin = step.previous - step.remove;
+            if (step.keepTail >= 0) {
+                sequence.erase(eraseBegin, step.remove - step.keepTail);
+            } else {
+                // Same removed count as a two-row tail erase, but separated spans.
+                sequence.erase(eraseBegin, 1);
+                sequence.erase(step.previous - 1, 1);
+            }
+            sequence.append(step.len);
             auto qkv = _Input({1, kD, step.len}, NCHW, halide_type_of<float>());
             auto gate = _Input({1, step.len, kVHeads}, NCHW, halide_type_of<float>());
             auto beta = _Input({1, step.len, kVHeads}, NCHW, halide_type_of<float>());
@@ -2019,8 +2060,6 @@ private:
             fillGate(gate->writeMap<float>(), step.len * kVHeads);
             fillBeta(beta->writeMap<float>(), step.len * kVHeads);
             auto outputs = module->onForward({qkv, gate, beta, convW});
-            meta.reserve = nullptr;
-            meta.n_reserve = 0;
             outs.emplace_back();
             if (!outputs.empty()) {
                 const int size = step.len * kVHeads * kHeadDim;
@@ -2070,32 +2109,32 @@ private:
 
 MNNTestSuiteRegister(LinearAttentionRollbackTest, "op/linear_attention_rollback");
 
-// ─── Chunked prefix-cache layer_index drift test ───
+// ─── Chunked prefix-cache layerIndex drift test ───
 //
-// Background: prefix-cache file naming uses mMeta->layer_index as a counter
-// that each layer's onExecute advances by 1, wrapping mod layer_nums. The
-// counter is shared between LinearAttention and CPUKVCacheManager (Full
-// Attention). CPUKVCacheManager advances it ONLY inside onAlloc, which fires
-// on chunk 1 (when mMeta->previous == mMeta->remove); chunks 2..N go through
-// onRealloc, which does NOT touch layer_index.
+// Background: prefix-cache file naming uses mSequence->layerIndex as a counter
+// that each layer's onExecute advances by 1, wrapping mod layerCount. The
+// counter is shared between LinearAttention and CPUKVCache (Full
+// Attention). CPUKVCache advances it ONLY inside onAlloc, which fires
+// on chunk 1 (when history is empty or fully erased); chunks 2..N go through
+// onRealloc, which does NOT touch layerIndex.
 //
-// Before the fix, CPULinearAttention advanced layer_index inside its
-// PendingWrite/PendingRead branches on EVERY chunk's onExecute. In hybrid
+// Before the fix, CPULinearAttention advanced layerIndex inside its
+// Save/Load branches on EVERY chunk's onExecute. In hybrid
 // models (attention_type="mix"), this caused LinearAttention's counter to
 // drift past Full Attention's layer positions on chunks 2..N — LA would
 // compute the wrong file index and overwrite Full Attention's prefix cache
 // .k/.v files, corrupting their live mmap regions and triggering SIGBUS on
 // subsequent FA access.
 //
-// The fix captures layer_index ONCE per session (when previous == remove)
+// The fix captures layerIndex ONCE per session (when previous == remove)
 // into mStateCache->mPrefixLayerIndex; subsequent chunks reuse the cached
-// value and do NOT touch mMeta->layer_index. This mirrors CPUKVCacheManager's
+// value and do NOT touch mSequence->layerIndex. This mirrors CPUKVCache's
 // once-per-session advancement semantics so the two co-exist correctly.
 //
-// This test exercises the layer_index lifecycle directly on a single
+// This test exercises the layerIndex lifecycle directly on a single
 // LinearAttention op (no FA dependency needed to expose the regression):
-//   chunk 1 (previous == remove == 0): expect layer_index to advance by 1.
-//   chunk 2 (previous > 0, remove == 0): expect layer_index UNCHANGED.
+//   chunk 1 (previous == remove == 0): expect layerIndex to advance by 1.
+//   chunk 2 (previous > 0, remove == 0): expect layerIndex UNCHANGED.
 // A failure here means chunks 2..N would clobber some other layer's file.
 class LinearAttentionChunkedLayerIndexTest : public MNNTestCase {
 public:
@@ -2112,13 +2151,13 @@ public:
         // Only CPU (CPULinearAttention.cpp:594-603) and OpenCL
         // (LinearAttentionBufExecution.cpp:1042-1050) implement the linear-attention
         // prefix cache. MetalLinearAttention never persists LA state — it only reads
-        // the PendingRead flag to decide whether to keep the recurrent state — so it
-        // has no layer_index to capture or advance. Asserting the counter there would
+        // the Load flag to decide whether to keep the recurrent state — so it
+        // has no layerIndex to capture or advance. Asserting the counter there would
         // report a missing feature as a wrong result.
         if (MNNTestSuite::get()->pStaus.forwardType == MNN_FORWARD_METAL) {
             return true;
         }
-        // Starting layer_index value chosen to be non-zero so we can
+        // Starting layerIndex value chosen to be non-zero so we can
         // distinguish "no advance" from "reset to zero".
         const int kInitialLayerIndex = 5;
         const int kLayerNums = 24;
@@ -2129,22 +2168,23 @@ public:
 
         // Simulate the meta state at the start of a chunked prefix-cache
         // write session:
-        //   - file_name + file_flag=PendingWrite trigger the prefix-cache
+        //   - prefixFileName + prefixAction=Save trigger the prefix-cache
         //     write branch in CPULinearAttention::onExecute.
-        //   - layer_index = 5 simulates this op being not-first in a multi-
+        //   - layerIndex = 5 simulates this op being not-first in a multi-
         //     layer forward pass (previous layers' onExecute have already
         //     advanced the counter).
         //   - previous = 0, remove = 0 marks "first chunk" — the per-session
         //     capture-and-advance block should fire on this call only.
-        MNN::KVMeta meta;
-        meta.file_name = "test_chunked_layer_index";
-        meta.file_flag = MNN::KVMeta::PendingWrite;
-        meta.layer_index = kInitialLayerIndex;
-        meta.layer_nums = kLayerNums;
-        meta.previous = 0;
-        meta.remove = 0;
+        auto meta = MNN::makeSequenceContext();
+        auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+        sequence.prefixFileName = "test_chunked_layer_index";
+        sequence.prefixAction = MNN::SequenceStatePolicy::PrefixAction::Save;
+        sequence.layerIndex = kInitialLayerIndex;
+        sequence.layerCount = kLayerNums;
+        sequence.currentLength = 0;
+        sequence.clearErases();
 
-        auto module = _makeLinearAttentionModuleWithMeta(numKHeads, numVHeads, headKDim, headVDim, true, &meta);
+        auto module = _makeLinearAttentionModuleWithMeta(numKHeads, numVHeads, headKDim, headVDim, true, meta);
         if (!module) {
             MNN_PRINT("ChunkedLayerIndexTest: failed to create module\n");
             return false;
@@ -2166,45 +2206,45 @@ public:
             return true;
         };
 
-        // ─── Chunk 1: should capture layer_index=5 and advance to 6 ───
+        // ─── Chunk 1: should capture layerIndex=5 and advance to 6 ───
         if (!runChunk(0.0f)) {
             MNN_PRINT("ChunkedLayerIndexTest: chunk 1 forward failed\n");
             return false;
         }
-        if (meta.layer_index != kInitialLayerIndex + 1) {
+        if (sequence.layerIndex != kInitialLayerIndex + 1) {
             MNN_PRINT(
-                "ChunkedLayerIndexTest FAIL: after chunk 1, layer_index = %d, "
+                "ChunkedLayerIndexTest FAIL: after chunk 1, layerIndex = %d, "
                 "expected %d (capture-and-advance must bump once on the first "
-                "PendingWrite call of a session)\n",
-                meta.layer_index, kInitialLayerIndex + 1);
+                "Save call of a session)\n",
+                sequence.layerIndex, kInitialLayerIndex + 1);
             return false;
         }
 
         // ─── Between chunks: simulate the meta updates Llm performs ───
         //   sync() at end of forwardRaw: previous += add (= prefillLen), remove resets
-        // layer_index is intentionally NOT touched here — in real hybrid
+        // layerIndex is intentionally NOT touched here — in real hybrid
         // models, FA layers' onRealloc on chunks 2..N also does NOT touch it.
-        meta.previous = prefillLen;
-        meta.remove = 0;
-        int layer_index_before_chunk2 = meta.layer_index;
+        sequence.currentLength = prefillLen;
+        sequence.clearErases();
+        int layer_index_before_chunk2 = sequence.layerIndex;
 
-        // ─── Chunk 2: must NOT re-advance layer_index ───
+        // ─── Chunk 2: must NOT re-advance layerIndex ───
         if (!runChunk(0.1f)) {
             MNN_PRINT("ChunkedLayerIndexTest: chunk 2 forward failed\n");
             return false;
         }
-        if (meta.layer_index != layer_index_before_chunk2) {
+        if (sequence.layerIndex != layer_index_before_chunk2) {
             MNN_PRINT(
-                "ChunkedLayerIndexTest FAIL: after chunk 2, layer_index = %d, "
+                "ChunkedLayerIndexTest FAIL: after chunk 2, layerIndex = %d, "
                 "expected %d (chunks 2..N must reuse mStateCache->mPrefixLayerIndex "
-                "without re-advancing mMeta->layer_index — the drift was the "
+                "without re-advancing mSequence->layerIndex — the drift was the "
                 "root cause of LA overwriting FA's prefix cache files in hybrid "
                 "models, manifesting as SIGBUS on subsequent FA mmap access)\n",
-                meta.layer_index, layer_index_before_chunk2);
+                sequence.layerIndex, layer_index_before_chunk2);
             return false;
         }
 
-        // Cleanup: PendingWrite branch writes the per-layer prefix cache files
+        // Cleanup: Save branch writes the per-layer prefix cache files
         // as a side effect. Default prefix cache dir relative to CWD is
         // "prefixcache/". Remove them so we don't leave artifacts behind.
         ::remove("prefixcache/test_chunked_layer_index_5.k");
@@ -2217,32 +2257,32 @@ public:
 };
 MNNTestSuiteRegister(LinearAttentionChunkedLayerIndexTest, "op/linear_attention_chunked_layer_index");
 
-// ─── Edge case: PendingWrite when previous != remove (capture must be skipped) ───
+// ─── Edge case: Save when previous != remove (capture must be skipped) ───
 //
 // The capture-and-advance block in CPULinearAttention::onExecute only fires
-// when (file_name set, file_flag in {PendingWrite, PendingRead}, previous ==
+// when (prefixFileName set, prefixAction in {Save, Load}, previous ==
 // remove). The `previous == remove` predicate identifies "first call of a
 // fresh-or-fully-rolled-back session" (chunk 1 of a new write, or chunk 1
 // after eraseHistory(0, previous)).
 //
-// If something triggers PendingWrite/PendingRead outside that entry path
+// If something triggers Save/Load outside that entry path
 // (e.g. partial eraseHistory(begin>0, end) followed by a forced cache write
-// while `mMeta->remove < mMeta->previous`), the capture block is skipped and
+// while some history remains), the capture block is skipped and
 // mStateCache->mPrefixLayerIndex stays at its initial sentinel -1.
 //
-// The PendingWrite branch then constructs a file path using -1 as the layer
+// The Save branch then constructs a file path using -1 as the layer
 // index, writing junk to "<dir>/<name>_-1.k". This corrupts the prefix cache
 // directory layout — silent on success but reads as a phantom layer to any
-// future PendingRead pass.
+// future Load pass.
 //
 // This test pins down the desired behavior on that mismatched-meta path:
-//   (a) mMeta->layer_index must NOT advance (consistent with all advancement
+//   (a) mSequence->layerIndex must NOT advance (consistent with all advancement
 //       being moved into the capture block), and
 //   (b) no junk "_-1.{k,v}" file should be created.
 //
 // Failure on (b) means production code needs either a fallback (use
-// mMeta->layer_index when mPrefixLayerIndex == -1) or an early-out guard
-// inside the PendingWrite/PendingRead branches. The test cleans up any junk
+// mSequence->layerIndex when mPrefixLayerIndex == -1) or an early-out guard
+// inside the Save/Load branches. The test cleans up any junk
 // it may have produced so subsequent runs are not affected by today's bug.
 class LinearAttentionPendingWriteUnsyncedTest : public MNNTestCase {
 public:
@@ -2270,18 +2310,19 @@ public:
         auto convWVar = _Input({D, 1, K_conv}, NCHW, halide_type_of<float>());
         fillConvWeight(convWVar->writeMap<float>(), D * 1 * K_conv);
 
-        // Construct meta where PendingWrite fires but the capture-and-advance
+        // Construct meta where Save fires but the capture-and-advance
         // condition fails (previous != remove). 4/2 mimics a partial
         // eraseHistory(begin=2, end=4) followed by a forced cache write.
-        MNN::KVMeta meta;
-        meta.file_name = cacheName;
-        meta.file_flag = MNN::KVMeta::PendingWrite;
-        meta.layer_index = kInitialLayerIndex;
-        meta.layer_nums = kLayerNums;
-        meta.previous = 4;
-        meta.remove = 2;
+        auto meta = MNN::makeSequenceContext();
+        auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+        sequence.prefixFileName = cacheName;
+        sequence.prefixAction = MNN::SequenceStatePolicy::PrefixAction::Save;
+        sequence.layerIndex = kInitialLayerIndex;
+        sequence.layerCount = kLayerNums;
+        sequence.currentLength = 4;
+        sequence.erase(sequence.currentLength - (2), 2);
 
-        auto module = _makeLinearAttentionModuleWithMeta(numKHeads, numVHeads, headKDim, headVDim, true, &meta);
+        auto module = _makeLinearAttentionModuleWithMeta(numKHeads, numVHeads, headKDim, headVDim, true, meta);
         if (!module) {
             MNN_PRINT("PendingWriteUnsyncedTest: failed to create module\n");
             return false;
@@ -2300,13 +2341,13 @@ public:
             return false;
         }
 
-        // (a) layer_index must NOT have advanced
-        bool layerIndexOk = (meta.layer_index == kInitialLayerIndex);
+        // (a) layerIndex must NOT have advanced
+        bool layerIndexOk = (sequence.layerIndex == kInitialLayerIndex);
         if (!layerIndexOk) {
             MNN_PRINT(
-                "PendingWriteUnsyncedTest FAIL (a): layer_index = %d, expected %d "
+                "PendingWriteUnsyncedTest FAIL (a): layerIndex = %d, expected %d "
                 "(capture-and-advance must not fire when previous != remove)\n",
-                meta.layer_index, kInitialLayerIndex);
+                sequence.layerIndex, kInitialLayerIndex);
         }
 
         // (b) no junk "_-1.{k,v}" file should be written
@@ -2318,7 +2359,7 @@ public:
             MNN_PRINT(
                 "PendingWriteUnsyncedTest FAIL (b): junk files written at sentinel "
                 "index -1: %s=%d %s=%d. Production code should either skip the disk "
-                "write or fall back to mMeta->layer_index when mPrefixLayerIndex is -1.\n",
+                "write or fall back to mSequence->layerIndex when mPrefixLayerIndex is -1.\n",
                 junkK.c_str(), (int)junkKExists, junkV.c_str(), (int)junkVExists);
         }
 
@@ -2328,7 +2369,7 @@ public:
 
         bool ok = layerIndexOk && junkOk;
         if (ok) {
-            MNN_PRINT("LinearAttention PendingWrite-Unsynced (no capture, no junk write) PASSED\n");
+            MNN_PRINT("LinearAttention Save-Unsynced (no capture, no junk write) PASSED\n");
         }
         return ok;
     }
@@ -2521,7 +2562,7 @@ static bool linearAttnRunsFp16() {
 //                   dk==64  -> register-scan prefill (qkv_prep_sg + delta_rule_sg_v2)
 //                   L>=32 && dv%4==0 -> fused_chunk_sg (any other dk)
 //                   else -> qkv_prep_sg + delta_rule_sg (generic)
-//   spec_block>0  : verify_fused_sg lazy path (covered by the spec-verify test below)
+//   verifyLength>0  : verify_fused_sg lazy path (covered by the spec-verify test below)
 // Paths not reachable on M4-class devices (no tensor API) and therefore not
 // cased here: chunk64 flash (tensor ops, M5+), flash_chunk_sgmm (dk==128 is
 // shadowed by the sg_v4 scan), and the scalar fallbacks (devices without
@@ -2771,12 +2812,12 @@ MNNTestSuiteRegister(LinearAttentionShortConvTest, "op/linear_attention_short_co
 
 // ─── Speculative-decode verify path (Metal-only) ───
 //
-// KVMeta::spec_block tags a verify forward. MetalLinearAttention defers the
+// RecurrentStatePolicy::verifyLength tags a verify forward. MetalLinearAttention defers the
 // recurrent-state update: the verify kernel replays the accepted prefix of the
-// previous pending block (meta.remove holds the rejected count), computes the
+// previous pending block (a suffix erase specifies the rejected rows), computes the
 // new block against that state, and saves the new block as pending without
 // persisting its effect. The next non-verify forward flushes the pending
-// block's accepted prefix before running normally. CPU has no spec_block
+// block's accepted prefix before running normally. CPU has no verifyLength
 // support (its recurrent state cannot roll back), so this test is Metal-only.
 struct NaiveSpecVerify {
     NaiveLinearAttention core;
@@ -2959,16 +3000,17 @@ public:
 
     virtual bool run(int precision) {
         if ((MNNForwardType)MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL) {
-            MNN_PRINT("skip: LinearAttention spec-verify is Metal-only (CPU has no spec_block support)\n");
+            MNN_PRINT("skip: LinearAttention spec-verify is Metal-only (CPU has no verifyLength support)\n");
             return true;
         }
-        const int B = 1, numK = 4, numV = 8, dk = 64, dv = 64, K_conv = 4, specBlock = 8;
+        const int B = 1, numK = 4, numV = 8, dk = 64, dv = 64, K_conv = 4, verifyLength = 8;
         const int keyDim = numK * dk, valDim = numV * dv;
         const int D = 2 * keyDim + valDim;
         const float tol = linearAttnRunsFp16() ? 0.02f : 0.002f;
 
-        MNN::KVMeta meta;
-        auto module = _makeLinearAttentionModuleWithMeta(numK, numV, dk, dv, true, &meta);
+        auto meta = MNN::makeSequenceContext();
+        auto& sequence = *meta->get<MNN::SequenceStatePolicy>();
+        auto module = _makeLinearAttentionModuleWithMeta(numK, numV, dk, dv, true, meta);
         if (!module) {
             MNN_PRINT("SpecVerifyTest: failed to create module\n");
             return false;
@@ -2995,37 +3037,42 @@ public:
             return std::make_tuple(qkvVar, gateVar, betaVar, qkv, gate, beta);
         };
 
-        // verify(tag, remove, expectedCommit): run one spec-tagged forward of
-        // specBlock tokens and compare against the naive lazy reference.
-        auto verifyBlock = [&](const char* tag, int remove, int expectedCommit) -> bool {
-            meta.spec_block = specBlock;
-            meta.remove = remove;
-            auto in = makeInputs(specBlock);
+        // Compare each verify step with the naive deferred-state reference.
+        auto verifyBlock = [&](const char* tag, int length, int remove, int expectedCommit) -> bool {
+            meta->get<MNN::RecurrentStatePolicy>()->verifyLength = length;
+            sequence.erase(sequence.currentLength - (remove), remove);
+            sequence.setAppend(length);
+            auto in = makeInputs(length);
             auto expected = naive.lazyForward(std::get<3>(in).data(), std::get<4>(in).data(), std::get<5>(in).data(),
-                                             convWVar->readMap<float>(), specBlock, expectedCommit);
+                                             convWVar->readMap<float>(), length, expectedCommit);
             auto outputs = module->onForward({std::get<0>(in), std::get<1>(in), std::get<2>(in), convWVar});
-            meta.spec_block = 0;
+            meta->get<MNN::RecurrentStatePolicy>()->verifyLength = 0;
             if (outputs.empty()) {
                 MNN_PRINT("SpecVerifyTest: %s returned empty output\n", tag);
                 return false;
             }
             const float* result = outputs[0]->readMap<float>();
-            const int outSize = B * specBlock * numV * dv;
+            if (result == nullptr) {
+                MNN_PRINT("SpecVerifyTest: %s logits unavailable\n", tag);
+                return false;
+            }
+            const int outSize = B * length * numV * dv;
             for (int i = 0; i < outSize; ++i) {
                 float diff = fabs(result[i] - expected[i]);
-                if (diff > tol + 0.02f * fabs(expected[i])) {
+                if (!std::isfinite(result[i]) || diff > tol + 0.02f * fabs(expected[i])) {
                     MNN_PRINT("SpecVerifyTest: %s mismatch at index %d: expected=%f actual=%f diff=%f\n", tag, i,
                               expected[i], result[i], diff);
                     return false;
                 }
             }
-            return true;
+            return sequence.sync() == MNN::SequenceStateError::None;
         };
         // flush(tag, remove, expectedCommit): one ordinary decode forward that
         // must first flush the pending block's accepted prefix.
         auto flushBlock = [&](const char* tag, int remove, int expectedCommit) -> bool {
-            meta.spec_block = 0;
-            meta.remove = remove;
+            meta->get<MNN::RecurrentStatePolicy>()->verifyLength = 0;
+            sequence.erase(sequence.currentLength - (remove), remove);
+            sequence.setAppend(1);
             auto in = makeInputs(1);
             auto expected = naive.flushForward(std::get<3>(in).data(), std::get<4>(in).data(), std::get<5>(in).data(),
                                               convWVar->readMap<float>(), 1, expectedCommit);
@@ -3035,53 +3082,67 @@ public:
                 return false;
             }
             const float* result = outputs[0]->readMap<float>();
+            if (result == nullptr) {
+                MNN_PRINT("SpecVerifyTest: %s logits unavailable\n", tag);
+                return false;
+            }
             const int outSize = B * numV * dv;
             for (int i = 0; i < outSize; ++i) {
                 float diff = fabs(result[i] - expected[i]);
-                if (diff > tol + 0.02f * fabs(expected[i])) {
+                if (!std::isfinite(result[i]) || diff > tol + 0.02f * fabs(expected[i])) {
                     MNN_PRINT("SpecVerifyTest: %s mismatch at index %d: expected=%f actual=%f diff=%f\n", tag, i,
                               expected[i], result[i], diff);
                     return false;
                 }
             }
-            meta.sync();
-            return true;
+            return sequence.sync() == MNN::SequenceStateError::None;
         };
 
         // Cycle 1: first verify block (nothing pending, commit 0), second verify
         // block commits the first block's accepted prefix (3 of 8), then a
         // decode flushes the rest of the second block's accepted prefix (3).
-        meta.previous = 0;
-        meta.remove = 0;
-        bool ok = verifyBlock("verify-A (no pending)", 0, 0);
-        meta.previous = 100;
-        ok &= verifyBlock("verify-B (commit 3)", specBlock - 3, 3);
-        ok &= flushBlock("flush-C (commit 3)", specBlock - 3, 3);
-        // Cycle 2: full reject (remove == specBlock -> commit 0).
-        meta.previous = 100;
-        ok &= verifyBlock("verify-D (no pending)", 0, 0);
-        ok &= verifyBlock("verify-E (full reject)", specBlock, 0);
-        ok &= flushBlock("flush-F (commit 0)", specBlock, 0);
-        // Cycle 3: full accept (remove == 0 -> commit all specBlock tokens).
-        meta.previous = 100;
-        ok &= verifyBlock("verify-G (no pending)", 0, 0);
-        ok &= verifyBlock("verify-H (full accept)", 0, specBlock);
-        ok &= flushBlock("flush-I (commit all)", 0, specBlock);
+        sequence.currentLength = 0;
+        sequence.clearErases();
+        bool ok = verifyBlock("verify-A (no pending)", verifyLength, 0, 0);
+        ok &= verifyBlock("verify-B (commit 3)", verifyLength, verifyLength - 3, 3);
+        ok &= flushBlock("flush-C (commit 3)", verifyLength - 3, 3);
+        // Cycle 2: full reject (remove == verifyLength -> commit 0).
+        sequence.currentLength = 100;
+        ok &= verifyBlock("verify-D (no pending)", verifyLength, 0, 0);
+        ok &= verifyBlock("verify-E (full reject)", verifyLength, verifyLength, 0);
+        ok &= flushBlock("flush-F (commit 0)", verifyLength, 0);
+        // Cycle 3: full accept (remove == 0 -> commit all verifyLength tokens).
+        sequence.currentLength = 100;
+        ok &= verifyBlock("verify-G (no pending)", verifyLength, 0, 0);
+        ok &= verifyBlock("verify-H (full accept)", verifyLength, 0, verifyLength);
+        ok &= flushBlock("flush-I (commit all)", 0, verifyLength);
 
-        // Cycle 4: replay vs spec_block=1 (seqLen stays 1, so mConvOut shape does not
-        // change; replay must bail out when spec_block > 0 or mPendingLen > 0).
+        // Current scratch capacities are 8 per slot. Grow the write slot while
+        // the short block is live, then grow the other slot on a same-shape
+        // verify. Shrinking must use the actual block stride, not capacity.
+        ok &= verifyBlock("varlen-verify-short", 2, 0, 0);
+        ok &= verifyBlock("varlen-verify-long (accept 1 of 2)", 11, 1, 1);
+        ok &= verifyBlock("varlen-verify-long-same (accept 7 of 11)", 11, 4, 7);
+        ok &= verifyBlock("varlen-verify-shrink (accept 6 of 11)", 3, 5, 6);
+        ok &= flushBlock("varlen-flush (accept 2 of 3)", 1, 2);
+        ok &= flushBlock("varlen-ordinary-decode", 0, 0);
+
+        // Cycle 4: replay vs verifyLength=1 (seqLen stays 1, so mConvOut shape does not
+        // change; replay must bail out when verifyLength > 0 or mPendingLen > 0).
         {
-            MNN::KVMeta meta1;
-            auto mod1 = _makeLinearAttentionModuleWithMeta(numK, numV, dk, dv, true, &meta1);
+            auto meta1 = MNN::makeSequenceContext();
+            auto& sequence1 = *meta1->get<MNN::SequenceStatePolicy>();
+            auto mod1 = _makeLinearAttentionModuleWithMeta(numK, numV, dk, dv, true, meta1);
             if (!mod1) {
-                MNN_PRINT("SpecVerifyTest: failed to create spec_block=1 module\n");
+                MNN_PRINT("SpecVerifyTest: failed to create verifyLength=1 module\n");
                 return false;
             }
             NaiveSpecVerify naive1;
             naive1.init(B, D, K_conv, numK, numV, dk, dv);
             auto runStep1 = [&](const char* tag, int sb, int rem, int expCommit, bool lazy) -> bool {
-                meta1.spec_block = sb;
-                meta1.remove = rem;
+                meta1->get<MNN::RecurrentStatePolicy>()->verifyLength = sb;
+                sequence1.erase(sequence1.currentLength - (rem), rem);
+                sequence1.setAppend(1);
                 auto in = makeInputs(1);
                 auto expected = lazy
                     ? naive1.lazyForward(std::get<3>(in).data(), std::get<4>(in).data(), std::get<5>(in).data(),
@@ -3089,7 +3150,7 @@ public:
                     : naive1.flushForward(std::get<3>(in).data(), std::get<4>(in).data(), std::get<5>(in).data(),
                                           convWVar->readMap<float>(), 1, expCommit);
                 auto outputs = mod1->onForward({std::get<0>(in), std::get<1>(in), std::get<2>(in), convWVar});
-                meta1.spec_block = 0;
+                meta1->get<MNN::RecurrentStatePolicy>()->verifyLength = 0;
                 if (outputs.empty()) {
                     MNN_PRINT("SpecVerifyTest: %s empty\n", tag);
                     return false;
@@ -3103,23 +3164,24 @@ public:
                         return false;
                     }
                 }
-                meta1.sync();
+                sequence1.sync();
                 return true;
             };
-            meta1.previous = 0;
+            sequence1.currentLength = 0;
             ok &= runStep1("sb1-decode-0", 0, 0, 0, false);
-            meta1.previous = 1;
+            sequence1.currentLength = 1;
             ok &= runStep1("sb1-decode-1 (record)", 0, 0, 0, false);
-            meta1.previous = 2;
+            sequence1.currentLength = 2;
             ok &= runStep1("sb1-verify (lazy L=1)", 1, 0, 0, true);
-            meta1.previous = 3;
+            sequence1.currentLength = 3;
             ok &= runStep1("sb1-flush (commit 1)", 0, 0, 1, false);
         }
 
-        // Cycle 5: runtime gate/beta chain fold + spec_block verify (tests that
+        // Cycle 5: runtime gate/beta chain fold + verifyLength verify (tests that
         // encodeVerifyFused binds gateSrc/betaSrc rather than raw inputs[1]/inputs[2]).
         {
-            MNN::KVMeta metaFold;
+            auto metaFold = MNN::makeSequenceContext();
+            auto& sequenceFold = *metaFold->get<MNN::SequenceStatePolicy>();
             const int foldBlock = 4;
             std::vector<float> gCoef(numV), gBias(numV);
             for (int h = 0; h < numV; ++h) {
@@ -3163,12 +3225,12 @@ public:
             bconfig.memory = (MNN::BackendConfig::MemoryMode)status.memory;
             sconfig.backendConfig = &bconfig;
             std::shared_ptr<Executor::RuntimeManager> rtmgr(Executor::RuntimeManager::createRuntimeManager(sconfig));
-            rtmgr->setHintPtr(MNN::Interpreter::KVCACHE_INFO, &metaFold);
+            auto context = metaFold;
             Module::Config mconfig;
             mconfig.rearrange = true;
             std::shared_ptr<Module> modFold(
-                Module::load({"qkv", "raw_a", "raw_b", "conv_w"}, {"out"}, (const uint8_t*)buf.data(), buf.size(),
-                             rtmgr, &mconfig));
+                rtmgr->getInside()->loadModule({"qkv", "raw_a", "raw_b", "conv_w"}, {"out"},
+                    {(const uint8_t*)buf.data(), buf.size()}, rtmgr, &mconfig, context));
             if (!modFold) {
                 MNN_PRINT("SpecVerifyTest: failed to load runtime-fold module\n");
                 return false;
@@ -3176,8 +3238,9 @@ public:
             NaiveSpecVerify naiveFold;
             naiveFold.init(B, D, K_conv, numK, numV, dk, dv);
             auto runFoldStep = [&](const char* tag, int L, int sb, int rem, int expCommit, bool lazy) -> bool {
-                metaFold.spec_block = sb;
-                metaFold.remove = rem;
+                context->get<MNN::RecurrentStatePolicy>()->verifyLength = sb;
+                sequenceFold.erase(sequenceFold.currentLength - rem, rem);
+                sequenceFold.setAppend(L);
                 auto qv = _Input({B, D, L}, NCHW, halide_type_of<float>());
                 auto av = _Input({B, L, numV}, NCHW, halide_type_of<float>());
                 auto bv = _Input({B, L, numV}, NCHW, halide_type_of<float>());
@@ -3200,7 +3263,7 @@ public:
                     : naiveFold.flushForward(qkv.data(), gate.data(), beta.data(), convWVar->readMap<float>(), L,
                                              expCommit);
                 auto outputs = modFold->onForward({qv, av, bv, convWVar});
-                metaFold.spec_block = 0;
+                context->get<MNN::RecurrentStatePolicy>()->verifyLength = 0;
                 if (outputs.empty()) {
                     MNN_PRINT("SpecVerifyTest: %s empty\n", tag);
                     return false;
@@ -3214,11 +3277,15 @@ public:
                         return false;
                     }
                 }
+                // Commit this step's length and clear its actions before the next step.
+                const auto error = sequenceFold.sync();
+                if (error != MNN::SequenceStateError::None) {
+                    MNN_PRINT("SpecVerifyTest: %s failed to sync KV actions: %d\n", tag, static_cast<int>(error));
+                    return false;
+                }
                 return true;
             };
-            metaFold.previous = 0;
             ok &= runFoldStep("fold-verify-A", foldBlock, foldBlock, 0, 0, true);
-            metaFold.previous = 10;
             ok &= runFoldStep("fold-verify-B", foldBlock, foldBlock, 2, 2, true);
             ok &= runFoldStep("fold-flush-C", 1, 0, 1, 3, false);
         }
@@ -3288,7 +3355,10 @@ class LinearAttentionC4ModelShapeTest : public MNNTestCase {
             std::vector<float> qkv(D * L), in1(L * Hv), in2(L * Hv), gate(L * Hv), beta(L * Hv);
             for (int i = 0; i < D * L; ++i) {
                 qkv[i] = (float)(((i + base * 7) * 13 % 23) - 11) * 0.03f;
-                if (largeValues && !s && i / L >= 2 * Hk * dk) qkv[i] *= 16000000.f;
+                if (largeValues && !s && i / L >= 2 * Hk * dk) {
+                    // Keep the largest V input (0.33 * scale) representable in half storage.
+                    qkv[i] *= linearAttnRunsFp16() ? 160000.f : 16000000.f;
+                }
             }
             for (int i = 0; i < L * Hv; ++i) {
                 const int h = i % Hv;

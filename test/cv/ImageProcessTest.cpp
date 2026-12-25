@@ -778,6 +778,27 @@ static bool funcToColorResize(int iw, int ih, int ic, int ow, int oh, int oc, Fi
     auto size_ = resizeTensor3->length(0) * resizeTensor3->length(1) * resizeTensor3->length(2) * resizeTensor3->length(3);
     for (int i = 0; i < (int)size_; ++i) {
         if (res1Ptr[i] != res2Ptr[i]) {
+#if defined(MNN_BUILD_FOR_IOS) && defined(__FAST_MATH__)
+            // Reassociation across RGB lanes can round half-way values in either direction.
+            // Verify the tie independently before accepting adjacent bytes.
+            const int c = i % oc;
+            if (filtertype == Filter::BILINEAR && fabsf(res1Ptr[i] - res2Ptr[i]) == config1.normal[c]) {
+                const double x = (i / oc % ow + 0.5) * iw / ow - 0.5;
+                const double y = (i / oc / ow + 0.5) * ih / oh - 0.5;
+                double value = 0.0;
+                for (int v = (int)floor(y); v <= ceil(y); ++v) {
+                    for (int u = (int)floor(x); u <= ceil(x); ++u) {
+                        const int pixel = CLAMP(v, 0, ih - 1) * iw + CLAMP(u, 0, iw - 1);
+                        value += colorTensor2->host<uint8_t>()[pixel * oc + c] * (1 - fabs(x - u)) * (1 - fabs(y - v));
+                    }
+                }
+                const double mid = (res1Ptr[i] + res2Ptr[i]) * 0.5 / config1.normal[c] + config1.mean[c];
+                if (fabs(value - mid) < 1e-8) {
+                    continue;
+                }
+            }
+#endif
+            MNN_ERROR("Color resize %dx%d differs at %d: %f vs %f\n", iw, ih, i, res1Ptr[i], res2Ptr[i]);
             return false;
         }
     }

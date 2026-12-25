@@ -7,6 +7,7 @@
 //
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+#include "core/SessionState.hpp"
 #include <cmath>
 #include <numeric>
 #include <MNN/expr/ExprCreator.hpp>
@@ -14,7 +15,8 @@
 #include <MNN/expr/Module.hpp>
 #include "core/AttentionCommon.hpp"
 #include "core/Backend.hpp"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
+#include "RuntimeAttr.hpp"
 #include "core/TensorUtils.hpp"
 #include "MNN_generated.h"
 #include "MNNTestSuite.h"
@@ -24,7 +26,7 @@ using namespace MNN::Express;
 
 namespace {
 
-static std::shared_ptr<Executor::RuntimeManager> qsaRuntime(KVMeta* meta) {
+static std::shared_ptr<Executor::RuntimeManager> qsaRuntime() {
     ScheduleConfig config;
     BackendConfig backendConfig;
     const auto status = MNNTestSuite::get()->pStaus;
@@ -34,7 +36,6 @@ static std::shared_ptr<Executor::RuntimeManager> qsaRuntime(KVMeta* meta) {
     config.numThread = status.forwardType == MNN_FORWARD_OPENCL ? (MNN_GPU_MEMORY_BUFFER | MNN_GPU_TUNING_NONE)
                                                                 : std::max(status.thread, 1);
     std::shared_ptr<Executor::RuntimeManager> runtime(Executor::RuntimeManager::createRuntimeManager(config));
-    runtime->setHintPtr(Interpreter::KVCACHE_INFO, meta);
     runtime->setMode(Interpreter::Session_Debug);
     return runtime;
 }
@@ -80,8 +81,9 @@ struct QsaBackendCheck {
 
 enum class IndexSource { QSA, Window, Explicit };
 
-static std::shared_ptr<Module> qsaModule(KVMeta* meta, bool cache, int budget = 4,
-                                         IndexSource source = IndexSource::QSA, bool sink = false) {
+static std::shared_ptr<Module> qsaModule(std::shared_ptr<ModuleContext> context, bool cache, bool indexerCache, int budget = 4,
+                                         IndexSource source = IndexSource::QSA, bool sink = false,
+                                         std::shared_ptr<Executor::RuntimeManager> runtime = nullptr) {
     const int count = source == IndexSource::QSA ? 9 : 4 + int(sink || source == IndexSource::Explicit);
     VARPS inputs;
     std::vector<std::string> names;
@@ -96,12 +98,12 @@ static std::shared_ptr<Module> qsaModule(KVMeta* meta, bool cache, int budget = 
         indexer.main.type = OpParameter_SparseAttentionIndexerParam;
         auto param = new SparseAttentionIndexerParamT;
         indexer.main.value = param;
-        param->kv_cache = cache;
+        param->kv_cache = indexerCache;
         if (source == IndexSource::Window) {
             param->algorithm = SparseAttentionAlgorithm_SlidingWindow;
             param->window_size = budget;
             // Fixed resize on OpenCL and Vulkan requires an intermediate input.
-            auto query = meta ? inputs[0] : _Abs(inputs[0]);
+            auto query = context ? inputs[0] : _Abs(inputs[0]);
             auto indices = Variable::create(Expr::create(&indexer, {query}));
             inputs.insert(inputs.begin() + 4, indices);
         } else {
@@ -120,14 +122,17 @@ static std::shared_ptr<Module> qsaModule(KVMeta* meta, bool cache, int budget = 
     output->setName("output");
     auto buffer = Variable::save({output});
     for (auto node : *GetNet(buffer.data())->oplists()) {
-        const bool indexed = node->type() == OpType_Attention ||
-                             (node->type() == OpType_SparseAttentionIndexer && source == IndexSource::QSA);
-        if (usesSparseCache(node) != (cache && indexed)) {
+        const bool expected = node->type() == OpType_Attention ? cache :
+            node->type() == OpType_SparseAttentionIndexer && source == IndexSource::QSA && indexerCache;
+        if (usesSparseCache(node) != expected) {
             return nullptr;
         }
     }
-    return std::shared_ptr<Module>(Module::load(names, {"output"}, reinterpret_cast<const uint8_t*>(buffer.data()),
-                                                buffer.size(), qsaRuntime(meta)));
+    if (!runtime) {
+        runtime = qsaRuntime();
+    }
+    return std::shared_ptr<Module>(runtime->getInside()->loadModule(names, {"output"},
+        {reinterpret_cast<const uint8_t*>(buffer.data()), buffer.size()}, runtime, nullptr, std::move(context)));
 }
 
 static VARP filled(const std::vector<int>& shape, float value = 0.f) {
@@ -174,70 +179,110 @@ class IndexedAttentionTest : public MNNTestCase {
 };
 
 class SparseAttentionStateTest : public MNNTestCase {
+    struct Cache {
+        static constexpr const char* storageType = "Test.Sparse";
+        std::shared_ptr<int> owner;
+        int length = 0;
+    };
+
     bool run(int precision) override {
-        KVMeta request, other;
-        int device = 0, secondDevice = 1;
-        struct Cache {
-            int length = 0;
-        };
-        RuntimeStateBinding<Cache> index, kv, clone, isolated, remote, local, disabled;
-        index.bind(&request, &device);
-        kv.bind(&request, &device, 1);
-        clone.bind(&request, &device);
-        isolated.bind(&other, &device, 1);
-        remote.bind(&request, &secondDevice, 1);
-        local.bind(nullptr, &device);
-        disabled.bind(&request, &device, 1, nullptr, false);
+        auto primary = makeSequenceContext();
+        auto secondary = makeSequenceContext();
+        auto& stream = *primary;
+        auto& other = *secondary;
+        auto& request = *stream.get<MNN::SequenceStatePolicy>();
+        SparseCacheBinding<Cache> index, kv, clone, isolated, remote, local, disabled;
+        // Bound executions keep their shared allocation alive without retaining the graph.
+        {
+            auto owner = std::make_shared<int>(0);
+            std::weak_ptr<int> lifetime = owner;
+            SparseCacheBinding<Cache> writer, reader;
+            {
+                StateEntry entry(nullptr);
+                writer.bind(&stream, true);
+                MNNTEST_ASSERT(writer.bindAttentionState(entry));
+                writer->owner = std::move(owner);
+                reader.bind(&stream, true);
+                MNNTEST_ASSERT(reader.bindAttentionState(entry));
+                StepScope scope;
+                MNNTEST_ASSERT(request.prepare(scope) == MNN::SequenceStateError::None);
+                MNNTEST_ASSERT(scope.beginExecution());
+                writer.stage(5);
+                MNNTEST_ASSERT(scope.commit());
+                MNNTEST_ASSERT(reader.length() == 5 && !lifetime.expired());
+            }
+            MNNTEST_ASSERT(!lifetime.expired() && reader.length() == 5);
+            writer = {};
+            MNNTEST_ASSERT(!lifetime.expired());
+            reader = {};
+            MNNTEST_ASSERT(lifetime.expired());
+        }
+        StateEntry indexEntry(nullptr), kvEntry(nullptr), otherEntry(nullptr), remoteEntry(nullptr), localEntry(nullptr);
+        index.bind(&stream, true);
+        kv.bind(&stream, true);
+        clone.bind(&stream, true);
+        isolated.bind(&other, true);
+        remote.bind(&stream, true);
+        local.bind(nullptr, true);
+        disabled.bind(&stream, false);
+        MNNTEST_ASSERT(index.bindAttentionState(indexEntry) && clone.bindAttentionState(indexEntry));
+        MNNTEST_ASSERT(kv.bindAttentionState(kvEntry) && isolated.bindAttentionState(otherEntry));
+        MNNTEST_ASSERT(remote.bindAttentionState(remoteEntry) && local.bindAttentionState(localEntry));
         local.stage(4);
         disabled.stage(4);
-        MNNTEST_ASSERT(local->length == 4 && disabled->length == 0 && disabled.meta() == nullptr);
-        clone.shareFrom(index);
-        clone.stage(12);
-        MNNTEST_ASSERT(index->length == 0);
-        request.add = 12;
-        request.sync();
-        MNNTEST_ASSERT(index->length == 12 && kv->length == 0);
-        kv.stage(12);
-        request.sync();
+        MNNTEST_ASSERT(local->length == 4 && disabled->length == 0 && disabled.context() == nullptr);
+        request.setAppend(12);
+        {
+            StepScope scope;
+            MNNTEST_ASSERT(request.prepare(scope) == MNN::SequenceStateError::None);
+            MNNTEST_ASSERT(scope.beginExecution());
+            clone.stage(12);
+            kv.stage(12);
+            MNNTEST_ASSERT(index->length == 0 && kv->length == 0);
+            MNNTEST_ASSERT(scope.commit());
+        }
+        MNNTEST_ASSERT(index->length == 12);
         MNNTEST_ASSERT(kv->length == 12 && isolated->length == 0 && remote->length == 0);
 
         SparseAttentionStep step;
-        for (auto flag : {KVMeta::PendingRead, KVMeta::PendingWrite}) {
-            request.file_flag = flag;
-            MNNTEST_ASSERT(planSparseAttention(index.meta(), index.length(), 1, step) == NOT_SUPPORT);
-            MNNTEST_ASSERT(planSparseAttention(disabled.meta(), disabled.length(), 1, step) == NO_ERROR);
+        for (auto flag : {SequenceStatePolicy::PrefixAction::Load, SequenceStatePolicy::PrefixAction::Save}) {
+            request.prefixAction = flag;
+            MNNTEST_ASSERT(planSparseAttention(index.context(), index.length(), 1, step) == NOT_SUPPORT);
+            MNNTEST_ASSERT(planSparseAttention(disabled.context(), disabled.length(), 1, step) == NO_ERROR);
         }
-        request.file_flag = KVMeta::NoChange;
-        // Adjacent retained ranges join the prefix or merge into a single move.
-        int reserve[] = {0, 1, 1, 1, 3, 1, 4, 1};
-        request.remove = 5;
-        request.n_reserve = 4;
-        request.reserve = reserve;
-        request.add = 1;
-        MNNTEST_ASSERT(planSparseAttention(index.meta(), index.length(), 1, step) == NO_ERROR);
+        request.prefixAction = SequenceStatePolicy::PrefixAction::None;
+        // Erase [9, 10) from length 12: prefix [0, 9) stays, [10, 12) shifts to [9, 11).
+        request.eraseHistory(9, 10);
+        request.setAppend(1);
+        MNNTEST_ASSERT(planSparseAttention(index.context(), index.length(), 1, step) == NO_ERROR);
         MNNTEST_ASSERT(step.unchangedPrefixLen == 9 && step.keptLen == 11 && step.reserves.size() == 1);
         MNNTEST_ASSERT(step.committedLen == 12 && step.hasCompaction() && validQSABlocks(step, 3, 4) == 2);
-        reserve[2] = 0;
         std::vector<int> moves;
         step.copyRetained([&](int src, int dst, int count) { moves.insert(moves.end(), {src, dst, count}); });
         MNNTEST_ASSERT(moves == std::vector<int>({0, 0, 9, 10, 9, 2}));
-        MNNTEST_ASSERT(planSparseAttention(index.meta(), index.length(), 1, step) == INPUT_DATA_ERROR);
+        request.erase(10, 5); // out of range
+        MNNTEST_ASSERT(planSparseAttention(index.context(), index.length(), 1, step) == INPUT_DATA_ERROR);
         MNNTEST_ASSERT(planSparseAttention(nullptr, INT_MAX, 1, step) == INPUT_DATA_ERROR);
 
         request.eraseHistory(3, 6);
         request.eraseHistory(7);
-        request.add = 1;
-        MNNTEST_ASSERT(planSparseAttention(index.meta(), index.length(), 1, step) == NO_ERROR &&
+        request.setAppend(1);
+        MNNTEST_ASSERT(planSparseAttention(index.context(), index.length(), 1, step) == NO_ERROR &&
                        step.keptLen == 7);
         MNNTEST_ASSERT(!step.hasCompaction() && validQSABlocks(step, 3, 4) == 1);
-        index.stage(8);
-        request.finishStates(false);
+        {
+            StepScope scope;
+            MNNTEST_ASSERT(request.prepare(scope) == MNN::SequenceStateError::None);
+            MNNTEST_ASSERT(scope.beginExecution());
+            index.stage(8);
+            kv.stage(8);
+        }
         MNNTEST_ASSERT(index->length == 0 && kv->length == 0);
-        MNNTEST_ASSERT(planSparseAttention(index.meta(), index.length(), 1, step) == INPUT_DATA_ERROR);
+        MNNTEST_ASSERT(planSparseAttention(index.context(), index.length(), 1, step) == INPUT_DATA_ERROR);
         request.eraseHistory(3, 6);
         request.eraseHistory();
-        MNNTEST_ASSERT(request.reserve == nullptr && request.n_reserve == 0 && request.add == 0);
-        MNNTEST_ASSERT(planSparseAttention(index.meta(), index.length(), 1, step) == NO_ERROR &&
+        MNNTEST_ASSERT(request.totalErased() == request.currentLength && request.totalAppended() == 0);
+        MNNTEST_ASSERT(planSparseAttention(index.context(), index.length(), 1, step) == NO_ERROR &&
                        step.resetsHistory());
         flatbuffers::FlatBufferBuilder builder;
         builder.Finish(CreateSparseAttentionIndexerParam(builder, SparseAttentionAlgorithm_QSA, true, 4, INT_MAX));
@@ -252,19 +297,23 @@ class QwenSparseAttentionTest : public IndexedAttentionTest {
     enum class Mask { Float, Causal, Bidirectional, Integer };
 
     bool test(QsaBackendCheck& check) override {
+        // Validate both directions even when one side has no persistent state.
+        MNNTEST_ASSERT(!qsaModule(makeSequenceContext(), true, false));
+        MNNTEST_ASSERT(!qsaModule(makeSequenceContext(), false, true));
         for (auto mask : {Mask::Float, Mask::Causal, Mask::Bidirectional, Mask::Integer}) {
             MNNTEST_ASSERT(runCase(check, mask, false));
             MNNTEST_ASSERT(runCase(check, mask, true));
         }
-        return true;
+        return runCase(check, Mask::Causal, true, true);
     }
 
-    bool runCase(QsaBackendCheck& check, Mask mask, bool cache) {
+    bool runCase(QsaBackendCheck& check, Mask mask, bool cache, bool scoped = false) {
         const bool bidirectional = mask == Mask::Bidirectional;
         const bool sentinel = bidirectional || mask == Mask::Causal;
         const bool integerMask = mask == Mask::Integer;
-        KVMeta meta;
-        auto module = qsaModule(&meta, cache);
+        auto context = makeSequenceContext();
+        auto& meta = *context->get<MNN::SequenceStatePolicy>();
+        auto module = qsaModule(context, cache, cache);
         MNNTEST_ASSERT(module != nullptr);
         std::vector<int> history;
         int serial = 0;
@@ -312,7 +361,14 @@ class QwenSparseAttentionTest : public IndexedAttentionTest {
                 const float sum = std::accumulate(visible.begin(), visible.end(), 0.f);
                 expected[query] = visible.empty() ? 0.f : sum / visible.size();
             }
-            meta.add = length;
+            meta.setAppend(length);
+            if (scoped || meta.needsRebuild) {
+                StepScope scope;
+                MNNTEST_ASSERT(meta.prepare(scope) == MNN::SequenceStateError::None);
+                MNNTEST_ASSERT(scope.beginExecution());
+                MNNTEST_ASSERT(checkMeans(module->onForward(inputs), check, shape.heads * shape.dim, expected, 0.025f));
+                return scope.commit();
+            }
             MNNTEST_ASSERT(checkMeans(module->onForward(inputs), check, shape.heads * shape.dim, expected, 0.025f));
             if (cache) {
                 meta.sync();
@@ -325,34 +381,74 @@ class QwenSparseAttentionTest : public IndexedAttentionTest {
             shape = {2, 1, 33, 1, 12, 8};
             return run(257);
         }
+        // A second model on the same runtime must not retarget the first model's clone.
+        std::shared_ptr<Module> draft;
+        std::shared_ptr<ModuleContext> draftContext;
+        if (scoped) {
+            StepScope targetStep;
+            MNNTEST_ASSERT(meta.prepare(targetStep) == MNN::SequenceStateError::None);
+            MNNTEST_ASSERT(meta.busy());
+            draftContext = makeSequenceContext();
+            draft = qsaModule(draftContext, true, true, 4, IndexSource::QSA, false, module->getInfo()->runTimeManager);
+            MNNTEST_ASSERT(draft && draftContext->sessions.size() == 1);
+            MNNTEST_ASSERT(moduleContext(draft) == draftContext.get() && moduleContext(draft) != moduleContext(module));
+            draftContext->get<MNN::SequenceStatePolicy>()->setAppend(1);
+            StepScope draftStep;
+            MNNTEST_ASSERT(draftContext->get<MNN::SequenceStatePolicy>()->prepare(draftStep) == MNN::SequenceStateError::None);
+            MNNTEST_ASSERT(draftStep.beginExecution());
+            MNNTEST_ASSERT(checkMeans(draft->onForward(inputs), check, shape.heads * shape.dim, {float(history.back())}, 0.025f));
+            MNNTEST_ASSERT(draftStep.commit() && meta.busy() && meta.currentLength == int(history.size()));
+        }
         module.reset(Module::clone(module.get()));
         MNNTEST_ASSERT(module && run(4));
-        module.reset();
-        module = qsaModule(&meta, true);
-        MNNTEST_ASSERT(module && run(1));
+        if (scoped) {
+            MNNTEST_ASSERT(moduleContext(module) == context.get() && draftContext->get<MNN::SequenceStatePolicy>()->currentLength == 1);
+            MNNTEST_ASSERT(context->sessions.size() == 1);
+            auto table = context->sessions.front().lock();
+            MNNTEST_ASSERT(table && table->entries.size() == 2);
+            table.reset();
+            module.reset();
+            MNNTEST_ASSERT(context->sessions.front().expired());
+            std::weak_ptr<ModuleContext> released = context;
+            context.reset();
+            MNNTEST_ASSERT(released.expired());
+            MNNTEST_ASSERT(draftContext->sessions.size() == 1 && !draftContext->sessions.front().expired());
+            draft.reset();
+            return draftContext->sessions.front().expired();
+        }
+        MNNTEST_ASSERT(run(1));
 
         meta.eraseHistory(history.size() - 3);
         history.resize(history.size() - 3);
         MNNTEST_ASSERT(run(2));
-        int reserve[] = {0, 1, 2, 1};
-        meta.remove = 3;
-        meta.n_reserve = 2;
-        meta.reserve = reserve;
+        meta.eraseHistory(history.size() - 2, history.size() - 1);
         history.erase(history.end() - 2);
         MNNTEST_ASSERT(run(1));
         const int calls = check.calls;
         if (mask == Mask::Causal) {
             // An interrupted compaction must invalidate both caches.
             meta.eraseHistory(1, 3);
-            meta.add = 1;
-            check.stopAfterIndexer = true;
-            MNNTEST_ASSERT(module->onForward(inputs).empty());
-            check.stopAfterIndexer = false;
-            MNNTEST_ASSERT(check.calls == calls + 1 && meta.previous == history.size());
-            meta.finishStates(false);
+            meta.setAppend(1);
+            {
+                StepScope scope;
+                MNNTEST_ASSERT(meta.prepare(scope) == MNN::SequenceStateError::None);
+                MNNTEST_ASSERT(meta.busy() && !meta.executing());
+                MNNTEST_ASSERT(!scope.commit());
+                {
+                    StepScope nested;
+                    MNNTEST_ASSERT(meta.prepare(nested) == SequenceStateError::TransactionActive);
+                }
+                MNNTEST_ASSERT(scope.beginExecution() && !scope.beginExecution());
+                MNNTEST_ASSERT(meta.executing() == &scope);
+                check.stopAfterIndexer = true;
+                MNNTEST_ASSERT(module->onForward(inputs).empty());
+                check.stopAfterIndexer = false;
+            }
+            MNNTEST_ASSERT(check.calls == calls + 1 && static_cast<size_t>(meta.currentLength) == history.size());
+            MNNTEST_ASSERT(!meta.busy() && meta.needsRebuild);
             MNNTEST_ASSERT(module->onForward(inputs).empty());
         } else if (bidirectional) {
-            meta.add = 1;
+            meta.setAppend(1);
             check.skipAttention = true;
             MNNTEST_ASSERT(!module->onForward(inputs).empty());
             check.skipAttention = false;
@@ -385,8 +481,9 @@ MNNTestSuiteRegister(QwenSparseAttentionTest, "op/qwen_sparse_attention/cache");
 enum class Scores { Tied, Increasing, Rollback };
 
 static bool checkSelection(QsaBackendCheck& check, const QsaShape& shape, int length, int budget, Scores scores) {
-    KVMeta meta;
-    auto module = qsaModule(&meta, true, budget);
+    auto context = makeSequenceContext();
+    auto& meta = *context->get<MNN::SequenceStatePolicy>();
+    auto module = qsaModule(context, true, true, budget);
     MNNTEST_ASSERT(module != nullptr);
     const bool rollback = scores == Scores::Rollback;
     const int stride = shape.kvHeads * shape.dim;
@@ -394,9 +491,9 @@ static bool checkSelection(QsaBackendCheck& check, const QsaShape& shape, int le
     constexpr int decodeSteps = 5;
     std::vector<float> prefix((length + decodeSteps + 1) * stride, 0.f);
     auto run = [&](int n, int remove, bool replace) {
-        const int offset = int(meta.previous) - remove;
-        meta.remove = remove;
-        meta.add = n;
+        const int offset = meta.currentLength - remove;
+        meta.setEraseTail(remove);
+        meta.setAppend(n);
         auto inputs = shape.inputs(n, filled({}));
         auto v = inputs[2]->writeMap<float>();
         auto query = inputs[3]->writeMap<float>();
@@ -488,14 +585,15 @@ class QwenSparseAttentionExplicitShortPrefillTest : public IndexedAttentionTest 
 
     bool checkWindow(QsaBackendCheck& check, bool sink, bool withMeta = true) {
         constexpr int window = 3, heads = 5;
-        KVMeta meta;
+        auto context = makeSequenceContext();
+        auto& meta = *context->get<MNN::SequenceStatePolicy>();
         check.allowSinkFallback = sink;
-        auto module = qsaModule(withMeta ? &meta : nullptr, true, window, IndexSource::Window, sink);
+        auto module = qsaModule(withMeta ? context : nullptr, true, true, window, IndexSource::Window, sink);
         MNNTEST_ASSERT(module != nullptr);
         auto run = [&](int length, int remove) {
-            meta.remove = remove;
-            meta.add = length;
-            const int retained = int(meta.previous) - remove;
+            meta.setEraseTail(remove);
+            meta.setAppend(length);
+            const int retained = meta.currentLength - remove;
             auto args = inputs(length, heads, retained);
             if (sink) {
                 args.push_back(_Const(0.f, {heads}, NCHW));
@@ -510,7 +608,13 @@ class QwenSparseAttentionExplicitShortPrefillTest : public IndexedAttentionTest 
             meta.sync();
             return true;
         };
-        MNNTEST_ASSERT(run(6, 0) && run(1, 0) && run(2, withMeta ? 4 : 0));
+        MNNTEST_ASSERT(run(6, 0));
+        if (!withMeta) {
+            // Without a policy the clone must retain both the indexer's cursor and the KV buffers.
+            module.reset(Module::clone(module.get()));
+            MNNTEST_ASSERT(module != nullptr);
+        }
+        MNNTEST_ASSERT(run(1, 0) && run(2, withMeta ? 4 : 0));
         module->traceOrOptimize(Interpreter::Session_Resize_Check);
         MNNTEST_ASSERT(run(1, 0) && run(1, 0));
         module->traceOrOptimize(Interpreter::Session_Resize_Fix);
@@ -519,8 +623,8 @@ class QwenSparseAttentionExplicitShortPrefillTest : public IndexedAttentionTest 
 
     bool checkRows(QsaBackendCheck& check, int rowStride) {
         constexpr int length = 17, heads = 2;
-        KVMeta meta;
-        auto module = qsaModule(&meta, false, 0, IndexSource::Explicit);
+        auto context = makeSequenceContext();
+        auto module = qsaModule(context, false, false, 0, IndexSource::Explicit);
         MNNTEST_ASSERT(module != nullptr);
         auto args = inputs(length, heads);
         auto indices = _Input({1, length, rowStride}, NCHW, halide_type_of<int>());

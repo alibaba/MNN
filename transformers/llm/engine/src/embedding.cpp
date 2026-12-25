@@ -6,13 +6,14 @@
 //
 
 #include "llm/llm.hpp"
+#include "RuntimeAttr.hpp"
 #if MNN_BUILD_LLM_OMNI
 #include "omni.hpp"
 #endif
 #include "llmconfig.hpp"
 #include "tokenizer/tokenizer.hpp"
 #include "diskembedding.hpp"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
 
 namespace MNN {
 using namespace Express;
@@ -73,6 +74,9 @@ int Embedding::dim() const {
 
 bool Embedding::load() {
     MNN::Express::ExecutorScope s(mExecutor);
+    if (!prepareModuleLoad()) {
+        return false;
+    }
     if (mConfig->config_.value("load_disk_embedding_only", false)) {
         mDiskEmbedding.reset(new DiskEmbedding(mConfig));
         if (!mDiskEmbedding->valid()) {
@@ -105,7 +109,8 @@ bool Embedding::load() {
     auto weight_path = mConfig->llm_weight();
     MNN_PRINT("load %s ... ", model_path.c_str());
     mModule.reset(mConfig->loadModule({"input_ids", "attention_mask", "position_ids"}, {"sentence_embeddings"},
-                                      model_path, mRuntimeManager, &module_config, weight_path));
+                                      model_path, mRuntimeManager, &module_config, weight_path,
+                                      mModuleContext));
     if (nullptr == mModule.get()) {
         return false;
     }
@@ -116,22 +121,25 @@ bool Embedding::load() {
 
 std::vector<Express::VARP> Embedding::forwardRaw(Express::VARP hiddenState, Express::VARP mask, Express::VARP inputPos, Express::VARPS extraArgs) {
     MNN::Express::ExecutorScope s(mExecutor);
+    if (!mModule) {
+        return {};
+    }
     return mModule->onForward({hiddenState, mask, inputPos});
 }
 
 VARP Embedding::ids_embedding(const std::vector<int>& ids) {
-    // Check if already in error state
-    if(mContext->status == LlmStatus::INTERNAL_ERROR) {
+    // Disk-only embeddings have no sentence encoder.
+    if (!mModule || mContext->status == LlmStatus::INTERNAL_ERROR) {
         return nullptr;
     }
     // Reset KV cache and set add length for independent forward passes
-    setKVCacheInfo(0, getCurrentHistory());
+    setKVCacheInfo(0, mModuleContext->get<SequenceStatePolicy>()->currentLength);
     reset();
     mContext->prompt_len = ids.size();
     mContext->all_seq_len = ids.size();
 
     int prompt_len           = ids.size();
-    mMeta->add = prompt_len;
+    mModuleContext->get<SequenceStatePolicy>()->setAppend(prompt_len);
     auto inputs_ids          = embedding(ids);
     auto attention_mask      = gen_attention_mask(prompt_len);
     auto position_ids        = gen_position_ids(prompt_len);

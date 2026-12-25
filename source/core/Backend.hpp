@@ -15,16 +15,22 @@
 #include "Command.hpp"
 #include "NonCopyable.hpp"
 #include "BufferAllocator.hpp"
+#include <memory>
+#include <utility>
+#include <vector>
 #include <future>
 #include <atomic>
 
 namespace MNN {
 
 struct Op;
+struct ModuleContext;
+
 class Execution;
 
 class Runtime;
 class Backend;
+class Tensor;
 struct AttentionConfig {
     enum class Quant : int { None, Int8, TQ3, TQ4 };
     Quant keyCacheQuantMode = Quant::None;
@@ -152,13 +158,15 @@ public:
     };
 
 public:
+    enum class StateBinding : uint8_t { Session, GraphIO };
+
     /**
      * @brief initializer.
      * @param type  forward type.
+     * @param binding  whether state is owned by the session or passed through graph I/O.
      */
-    Backend(MNNForwardType type) : mType(type) {
-        // nothing to do
-    }
+    Backend(MNNForwardType type, StateBinding binding = StateBinding::Session) : mType(type), mStateBinding(binding) {}
+    StateBinding stateBinding() const { return mStateBinding; }
 
     /**
      * @brief deinitializer.
@@ -293,18 +301,19 @@ public:
     }
 
 public:
-    void* getMetaPtr() {
-        return mMetaPtr;
+    const std::shared_ptr<const ModuleContext>& getModuleContext() const {
+        return mModuleContext;
     }
-    void setMetaPtr(void* ptr) {
-        mMetaPtr = ptr;
+    void setModuleContext(std::shared_ptr<const ModuleContext> context) {
+        mModuleContext = std::move(context);
     }
     // path of the NPU model directory
     std::string pNPUModelDirPath = ".";
 
 private:
     const MNNForwardType mType;
-    void* mMetaPtr = nullptr;
+    const StateBinding mStateBinding;
+    std::shared_ptr<const ModuleContext> mModuleContext;
 };
 
 /** Each backend belong to a runtime*/
@@ -426,8 +435,6 @@ public:
     // Returns -1.0f if profiling is not supported or not enabled.
     virtual float onGetLastGpuTimeMs() const { return -1.0f; }
 
-    // TODO: Move to Backend
-    void* pMeta = nullptr;
 private:
     std::future<int> mFuture;
     RuntimeHint mHint;
