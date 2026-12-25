@@ -29,6 +29,7 @@
 #include <ctime>
 #include <iomanip>
 #include <chrono>
+#include <cmath>
 
 // External dependency: nlohmann/json
 #include "../ujson.hpp"
@@ -486,6 +487,7 @@ public:
                         else if (c == '!' && next == '=') op = "!=";
                         else if (c == '<' && next == '=') op = "<=";
                         else if (c == '>' && next == '=') op = ">=";
+                        else if (c == '/' && next == '/') op = "//";
                     }
                     if (op.length() > 1) m_cursor++; // Consume extra char
                     add_token(Token::Operator, op);
@@ -1137,10 +1139,28 @@ struct BinaryExpr : Expr {
                  return 0; // div by zero safety?
             }
         }
-        if (op == "%") {
+        if (op == "%" || op == "//") {
+             // Python semantics: the quotient is floored, the remainder takes the divisor's sign.
              if (l.is_number_integer() && r.is_number_integer()) {
-                 if (r.get<int64_t>() != 0) return l.get<int64_t>() % r.get<int64_t>();
-            }
+                 int64_t a = l.get<int64_t>();
+                 int64_t b = r.get<int64_t>();
+                 if (b != 0) {
+                     int64_t q = a / b;
+                     int64_t m = a % b;
+                     if (m != 0 && ((m < 0) != (b < 0))) {
+                         q -= 1;
+                         m += b;
+                     }
+                     if (op == "%") return m;
+                     return q;
+                 }
+             } else if (l.is_number() && r.is_number() && r.get<double>() != 0) {
+                 double a = l.get<double>();
+                 double b = r.get<double>();
+                 double q = std::floor(a / b);
+                 if (op == "%") return a - q * b;
+                 return q;
+             }
         }
 
         if (op == "==") return l == r;
@@ -1886,8 +1906,20 @@ private:
     }
 
     std::unique_ptr<Expr> parse_add() {
-        auto left = parse_filter();
+        auto left = parse_mul();
         while (check(Token::Operator) && (peek().value == "+" || peek().value == "-" || peek().value == "~")) {
+            std::string op = advance().value;
+            auto right = parse_mul();
+            left = mnn_make_unique<BinaryExpr>(op, std::move(left), std::move(right));
+        }
+        return left;
+    }
+
+    // *, /, // and % bind tighter than + and -, as in Jinja2: loop.index0 % 2 == 0.
+    std::unique_ptr<Expr> parse_mul() {
+        auto left = parse_filter();
+        while (check(Token::Operator) &&
+               (peek().value == "*" || peek().value == "/" || peek().value == "//" || peek().value == "%")) {
             std::string op = advance().value;
             auto right = parse_filter();
             left = mnn_make_unique<BinaryExpr>(op, std::move(left), std::move(right));
