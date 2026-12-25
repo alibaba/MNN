@@ -168,7 +168,9 @@ inline std::string to_python_repr(const json& val) {
     return to_python_string(val);
 }
 
-inline std::string to_json_string(const json& val, int indent = -1, int level = 0) {
+// item_sep / key_sep follow Python's json.dumps(separators=...): None picks ", " (or "," with an indent) and ": ".
+inline std::string to_json_string(const json& val, int indent = -1, int level = 0, const std::string* item_sep = nullptr,
+                                  const std::string* key_sep = nullptr) {
     if (val.is_null()) return "null";
     if (val.is_boolean()) return val.get<bool>() ? "true" : "false";
     if (val.is_number()) return val.dump();
@@ -177,8 +179,9 @@ inline std::string to_json_string(const json& val, int indent = -1, int level = 
     std::string nl = (indent >= 0) ? "\n" : "";
     std::string sp = (indent >= 0) ? std::string((level + 1) * indent, ' ') : "";
     std::string sp_closing = (indent >= 0) ? std::string(level * indent, ' ') : "";
-    std::string sep = (indent >= 0) ? ", " : ", ";
-    if (indent >= 0) sep = "," + nl + sp;
+    std::string sep = item_sep ? *item_sep : (indent >= 0 ? "," : ", ");
+    if (indent >= 0) sep += nl + sp;
+    const std::string colon = key_sep ? *key_sep : ": ";
 
     if (val.is_array()) {
         if (val.empty()) return "[]";
@@ -186,7 +189,7 @@ inline std::string to_json_string(const json& val, int indent = -1, int level = 
         bool first = true;
         for (const auto& el : val) {
             if (!first) res += sep;
-            res += to_json_string(el, indent, level + 1);
+            res += to_json_string(el, indent, level + 1, item_sep, key_sep);
             first = false;
         }
         res += nl + sp_closing + "]";
@@ -222,9 +225,9 @@ inline std::string to_json_string(const json& val, int indent = -1, int level = 
         bool first = true;
         for (const auto& key : keys) {
             if (!first) res += sep;
-            res += "\"" + key + "\": ";
+            res += "\"" + key + "\"" + colon;
             // if (indent >= 0) res += " "; // Already have space in ": "
-            res += to_json_string(val.at(key), indent, level + 1);
+            res += to_json_string(val.at(key), indent, level + 1, item_sep, key_sep);
             first = false;
         }
         res += nl + sp_closing + "}";
@@ -975,15 +978,25 @@ struct FilterExpr : Expr {
             return is_undefined(val) || (boolean && !is_truthy(val)) ? fallback : val;
         } else if (name == "tojson") {
              int indent = -1;
+             std::string item_sep, key_sep;
+             bool has_separators = false;
              for (const auto& arg : args) {
                  if (arg.first == "indent") {
                      json v = arg.second->evaluate(context);
                      if (v.is_number_integer()) indent = v.get<int>();
+                 } else if (arg.first == "separators") {
+                     // tojson(separators=(',', ':')), as Kimi-K2 declares its tools.
+                     json v = arg.second->evaluate(context);
+                     if (v.is_array() && v.size() == 2 && v[0].is_string() && v[1].is_string()) {
+                         item_sep = v[0].get<std::string>();
+                         key_sep = v[1].get<std::string>();
+                         has_separators = true;
+                     }
                  }
              }
-             if (indent >= 0) return to_json_string(val, indent);
              // Use our sorted serialization for default dump to support Tool ordering expectations
-             return to_json_string(val);
+             if (has_separators) return to_json_string(val, indent, 0, &item_sep, &key_sep);
+             return to_json_string(val, indent);
         } else if (name == "string") {
             return to_python_string(val);
         } else if (name == "capitalize") {
