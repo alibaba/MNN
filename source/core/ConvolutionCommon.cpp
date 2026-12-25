@@ -15,6 +15,11 @@
 #include "core/OpCommonUtils.hpp"
 #include "MNNFileUtils.h"
 
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+#include <arm_neon.h>
+#include <type_traits>
+#endif
+
 namespace MNN {
 
 namespace IDSTDecoder {
@@ -582,6 +587,36 @@ static bool externalElementCount(int64_t bytes, size_t elementBytes, int& count)
     return true;
 }
 
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+static float readFp16Weight(const uint8_t* src) {
+    static_assert(sizeof(half_float::half) == 2, "FP16 weights use two-byte values");
+    static_assert(std::is_trivially_copyable<half_float::half>::value, "FP16 weights can be copied as bytes");
+    half_float::half value;
+    ::memcpy(&value, src, sizeof(value));
+    return float(value);
+}
+
+static void widenFp16Weights(const uint8_t* src, float* dst, size_t count) {
+    size_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        const uint16x8_t bits = vreinterpretq_u16_u8(vld1q_u8(src + 2 * i));
+        const uint16x8_t exponents = vandq_u16(bits, vdupq_n_u16(0x7c00));
+        if (vminvq_u16(exponents) == 0 || vmaxvq_u16(exponents) == 0x7c00) {
+            // Preserve the software decoder subnormal and Inf/NaN behavior bit-identically.
+            for (size_t j = i; j < i + 8; ++j) {
+                dst[j] = readFp16Weight(src + 2 * j);
+            }
+        } else {
+            vst1q_f32(dst + i, vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(bits))));
+            vst1q_f32(dst + i + 4, vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(bits))));
+        }
+    }
+    for (; i < count; ++i) {
+        dst[i] = readFp16Weight(src + 2 * i);
+    }
+}
+#endif
+
 std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op* op, Backend* backend, bool forceFloat,
                                                                     bool forceInt8, void* weightPtr, bool allowFp16Alpha) {
     return load(op, backend, forceFloat, forceInt8, weightPtr, allowFp16Alpha, WeightAllocator());
@@ -776,9 +811,6 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
             return result;
         }
         weightLength = buffer_size / sizeof(half_float::half);
-        std::vector<int8_t> tempHalfWeight(buffer_size);
-        ::memcpy(tempHalfWeight.data(), buffer_ptr, buffer_size);
-        auto halfWeight = reinterpret_cast<half_float::half *>(tempHalfWeight.data());
         if(weightPtr != nullptr) {
             result->weightFloat.set((float *)weightPtr, false);
         } else {
@@ -788,8 +820,15 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
             MNN_PRINT("Alloc memory error for extract fp16 back to float\n");
             return nullptr;
         }
+#if defined(__aarch64__) && defined(__AARCH64EL__)
+        widenFp16Weights(reinterpret_cast<const uint8_t*>(buffer_ptr), result->weightFloat.get(), weightLength);
+#else
+        std::vector<int8_t> tempHalfWeight(buffer_size);
+        ::memcpy(tempHalfWeight.data(), buffer_ptr, buffer_size);
+        auto halfWeight = reinterpret_cast<half_float::half *>(tempHalfWeight.data());
         std::transform(halfWeight, halfWeight + weightLength, result->weightFloat.get(),
                        [](half_float::half h) { return float(h); });
+#endif
         return result;
     }
 

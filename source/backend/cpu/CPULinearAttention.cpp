@@ -13,6 +13,9 @@
 #include <cmath>
 #include <vector>
 #include <algorithm>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 #include <atomic>
 #include "CPULinearAttention.hpp"
 #include "CPUBackend.hpp"
@@ -183,6 +186,24 @@ ErrorCode CPULinearAttention::onResize(const std::vector<Tensor*>& inputs, const
         success = backend()->onAcquireBuffer(mDecayBuf.get(), Backend::DYNAMIC);
         if (!success)
             return OUT_OF_MEMORY;
+#ifdef __aarch64__
+        if (mBytes == 4 && seqLen >= 128 && (dv % 16 == 0) && (dk % 4 == 0)) {
+            constexpr int kMaxChunk = 32;
+            const size_t perThrFloats =
+                static_cast<size_t>(seqLen) * (2 * dk + dv) + static_cast<size_t>(3 * kMaxChunk) * dv;
+            const size_t totalBytes = static_cast<size_t>(threadNum) * perThrFloats * sizeof(float);
+            if (totalBytes <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+                mChunkScratchBuf.reset(Tensor::createDevice<int8_t>({static_cast<int>(totalBytes)}));
+                success = backend()->onAcquireBuffer(mChunkScratchBuf.get(), Backend::DYNAMIC);
+                if (!success)
+                    return OUT_OF_MEMORY;
+            } else {
+                mChunkScratchBuf.reset();
+            }
+        } else {
+            mChunkScratchBuf.reset();
+        }
+#endif
 
         // Fold scratch: applyGateFold writes folded gate/beta here (token-major,
         // non-C4, native precision) for gated_delta_rule_mnn to consume.
@@ -270,6 +291,11 @@ ErrorCode CPULinearAttention::onResize(const std::vector<Tensor*>& inputs, const
         backend()->onReleaseBuffer(mBetaFoldBuf.get(), Backend::DYNAMIC);
     }
     if (needRecurrentState) {
+#ifdef __aarch64__
+        if (mChunkScratchBuf.get() != nullptr) {
+            backend()->onReleaseBuffer(mChunkScratchBuf.get(), Backend::DYNAMIC);
+        }
+#endif
         backend()->onReleaseBuffer(mDecayBuf.get(), Backend::DYNAMIC);
         backend()->onReleaseBuffer(mThreadLocalBuf.get(), Backend::DYNAMIC);
     }
@@ -863,6 +889,303 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
 
     const int totalHeads = B * H;
 
+#ifdef __aarch64__
+    if (bytes == 4 && L >= 128 && !betaC4 && mChunkScratchBuf.get() != nullptr && (d_v % 16 == 0) && (d_k % 4 == 0)) {
+        constexpr int kChunk = 16;
+        constexpr int kMaxChunk = 32;
+        const size_t perThrFloats =
+            static_cast<size_t>(L) * (2 * d_k + d_v) + static_cast<size_t>(3 * kMaxChunk) * d_v;
+        float* scratchBase = mChunkScratchBuf->host<float>();
+
+        MNN_CONCURRENCY_BEGIN(tId, threadNum) {
+            float* thrPtr = scratchBase + static_cast<size_t>(tId) * perThrFloats;
+            float* qAll = thrPtr;
+            float* kAll = qAll + static_cast<size_t>(L) * d_k;
+            float* vAll = kAll + static_cast<size_t>(L) * d_k;
+            float* ukChunk = vAll + static_cast<size_t>(L) * d_v;
+            float* uqChunk = ukChunk + static_cast<size_t>(kMaxChunk) * d_v;
+            float* deltaChunk = uqChunk + static_cast<size_t>(kMaxChunk) * d_v;
+            alignas(64) float kkMat[kMaxChunk * kMaxChunk];
+            alignas(64) float qkMat[kMaxChunk * kMaxChunk];
+            alignas(64) float gammaAfter[kMaxChunk];
+
+            for (int idx = (int)tId; idx < totalHeads; idx += threadNum) {
+                const int b = idx / H;
+                const int h = idx % H;
+                const int k_head = h / gqa_factor;
+
+                float* stateF = reinterpret_cast<float*>(rnnStatePtr) + static_cast<size_t>(idx) * d_k * d_v;
+                const float* convBaseF = reinterpret_cast<const float*>(convOut) + static_cast<size_t>(b) * D * L;
+                const float* qBaseF = convBaseF + static_cast<size_t>(k_head) * d_k * L;
+                const float* kBaseF = convBaseF + static_cast<size_t>(key_dim + k_head * d_k) * L;
+                const float* vBaseF = convBaseF + static_cast<size_t>(2 * key_dim + h * d_v) * L;
+
+                auto transposeDimL = [&](const float* srcDimL, float* dstLDim, int dim) {
+                    int i = 0;
+                    for (; i + 4 <= dim; i += 4) {
+                        const float* r0 = srcDimL + static_cast<size_t>(i + 0) * L;
+                        const float* r1 = srcDimL + static_cast<size_t>(i + 1) * L;
+                        const float* r2 = srcDimL + static_cast<size_t>(i + 2) * L;
+                        const float* r3 = srcDimL + static_cast<size_t>(i + 3) * L;
+                        int t = 0;
+                        for (; t + 4 <= L; t += 4) {
+                            float32x4_t v0 = vld1q_f32(r0 + t);
+                            float32x4_t v1 = vld1q_f32(r1 + t);
+                            float32x4_t v2 = vld1q_f32(r2 + t);
+                            float32x4_t v3 = vld1q_f32(r3 + t);
+                            float32x4x2_t t01 = vtrnq_f32(v0, v1);
+                            float32x4x2_t t23 = vtrnq_f32(v2, v3);
+                            vst1q_f32(dstLDim + static_cast<size_t>(t + 0) * dim + i,
+                                      vcombine_f32(vget_low_f32(t01.val[0]), vget_low_f32(t23.val[0])));
+                            vst1q_f32(dstLDim + static_cast<size_t>(t + 1) * dim + i,
+                                      vcombine_f32(vget_low_f32(t01.val[1]), vget_low_f32(t23.val[1])));
+                            vst1q_f32(dstLDim + static_cast<size_t>(t + 2) * dim + i,
+                                      vcombine_f32(vget_high_f32(t01.val[0]), vget_high_f32(t23.val[0])));
+                            vst1q_f32(dstLDim + static_cast<size_t>(t + 3) * dim + i,
+                                      vcombine_f32(vget_high_f32(t01.val[1]), vget_high_f32(t23.val[1])));
+                        }
+                        for (; t < L; ++t) {
+                            float* d = dstLDim + static_cast<size_t>(t) * dim + i;
+                            d[0] = r0[t]; d[1] = r1[t]; d[2] = r2[t]; d[3] = r3[t];
+                        }
+                    }
+                    for (; i < dim; ++i) {
+                        const float* r = srcDimL + static_cast<size_t>(i) * L;
+                        for (int t = 0; t < L; ++t) dstLDim[static_cast<size_t>(t) * dim + i] = r[t];
+                    }
+                };
+
+                transposeDimL(qBaseF, qAll, d_k);
+                transposeDimL(kBaseF, kAll, d_k);
+                transposeDimL(vBaseF, vAll, d_v);
+
+                for (int t = 0; t < L; ++t) {
+                    float* qt = qAll + static_cast<size_t>(t) * d_k;
+                    float* kt = kAll + static_cast<size_t>(t) * d_k;
+                    if (useL2Norm) {
+                        float32x4_t qs = vdupq_n_f32(0.0f), ks = vdupq_n_f32(0.0f);
+                        for (int i = 0; i < d_k; i += 4) {
+                            float32x4_t qv = vld1q_f32(qt + i);
+                            float32x4_t kv = vld1q_f32(kt + i);
+                            qs = vfmaq_f32(qs, qv, qv);
+                            ks = vfmaq_f32(ks, kv, kv);
+                        }
+                        float32x4_t vqs = vdupq_n_f32(qScale / sqrtf(vaddvq_f32(qs) + 1e-6f));
+                        float32x4_t vks = vdupq_n_f32(1.0f / sqrtf(vaddvq_f32(ks) + 1e-6f));
+                        for (int i = 0; i < d_k; i += 4) {
+                            vst1q_f32(qt + i, vmulq_f32(vld1q_f32(qt + i), vqs));
+                            vst1q_f32(kt + i, vmulq_f32(vld1q_f32(kt + i), vks));
+                        }
+                    } else {
+                        float32x4_t vqs = vdupq_n_f32(qScale);
+                        for (int i = 0; i < d_k; i += 4) {
+                            vst1q_f32(qt + i, vmulq_f32(vld1q_f32(qt + i), vqs));
+                        }
+                    }
+                }
+
+                bool stateZero = true;
+                for (int i = 0; i < d_k * d_v; i += 4) {
+                    uint32x4_t u = vreinterpretq_u32_f32(vld1q_f32(stateF + i));
+                    if (vmaxvq_u32(u) != 0) { stateZero = false; break; }
+                }
+
+                const float* betaBaseF = reinterpret_cast<const float*>(betaPtr) + static_cast<size_t>(b) * L * H + h;
+                const float* decayBaseF = decayPtr + static_cast<size_t>(b) * L * H + h;
+                float* outBaseF = reinterpret_cast<float*>(computeOutputPtr) +
+                                  static_cast<size_t>(b) * L * H * d_v + static_cast<size_t>(h) * d_v;
+                const size_t outStep = static_cast<size_t>(H) * d_v;
+
+                for (int t0 = 0; t0 < L; t0 += kChunk) {
+                    const int C = std::min(kChunk, L - t0);
+                    const float* qC = qAll + static_cast<size_t>(t0) * d_k;
+                    const float* kC = kAll + static_cast<size_t>(t0) * d_k;
+                    const float* vC = vAll + static_cast<size_t>(t0) * d_v;
+
+                    if (stateZero) {
+                        ::memset(ukChunk, 0, static_cast<size_t>(C) * d_v * sizeof(float));
+                        ::memset(uqChunk, 0, static_cast<size_t>(C) * d_v * sizeof(float));
+                    } else {
+                        for (int dv0 = 0; dv0 < d_v; dv0 += 16) {
+                            int tc = 0;
+                            for (; tc + 2 <= C; tc += 2) {
+                                float32x4_t uk00 = vdupq_n_f32(0.0f), uk01 = vdupq_n_f32(0.0f), uk02 = vdupq_n_f32(0.0f), uk03 = vdupq_n_f32(0.0f);
+                                float32x4_t uk10 = vdupq_n_f32(0.0f), uk11 = vdupq_n_f32(0.0f), uk12 = vdupq_n_f32(0.0f), uk13 = vdupq_n_f32(0.0f);
+                                float32x4_t uq00 = vdupq_n_f32(0.0f), uq01 = vdupq_n_f32(0.0f), uq02 = vdupq_n_f32(0.0f), uq03 = vdupq_n_f32(0.0f);
+                                float32x4_t uq10 = vdupq_n_f32(0.0f), uq11 = vdupq_n_f32(0.0f), uq12 = vdupq_n_f32(0.0f), uq13 = vdupq_n_f32(0.0f);
+                                const float* k0p = kC + tc * d_k;
+                                const float* k1p = kC + (tc + 1) * d_k;
+                                const float* q0p = qC + tc * d_k;
+                                const float* q1p = qC + (tc + 1) * d_k;
+                                for (int i = 0; i < d_k; ++i) {
+                                    const float* sr = stateF + static_cast<size_t>(i) * d_v + dv0;
+                                    float32x4_t s0 = vld1q_f32(sr + 0), s1 = vld1q_f32(sr + 4), s2 = vld1q_f32(sr + 8), s3 = vld1q_f32(sr + 12);
+                                    float32x4_t kv0 = vdupq_n_f32(k0p[i]), kv1 = vdupq_n_f32(k1p[i]);
+                                    float32x4_t qv0 = vdupq_n_f32(q0p[i]), qv1 = vdupq_n_f32(q1p[i]);
+                                    uk00 = vfmaq_f32(uk00, s0, kv0); uk01 = vfmaq_f32(uk01, s1, kv0); uk02 = vfmaq_f32(uk02, s2, kv0); uk03 = vfmaq_f32(uk03, s3, kv0);
+                                    uk10 = vfmaq_f32(uk10, s0, kv1); uk11 = vfmaq_f32(uk11, s1, kv1); uk12 = vfmaq_f32(uk12, s2, kv1); uk13 = vfmaq_f32(uk13, s3, kv1);
+                                    uq00 = vfmaq_f32(uq00, s0, qv0); uq01 = vfmaq_f32(uq01, s1, qv0); uq02 = vfmaq_f32(uq02, s2, qv0); uq03 = vfmaq_f32(uq03, s3, qv0);
+                                    uq10 = vfmaq_f32(uq10, s0, qv1); uq11 = vfmaq_f32(uq11, s1, qv1); uq12 = vfmaq_f32(uq12, s2, qv1); uq13 = vfmaq_f32(uq13, s3, qv1);
+                                }
+                                float* dk0 = ukChunk + tc * d_v + dv0;
+                                float* dk1 = ukChunk + (tc + 1) * d_v + dv0;
+                                float* dq0 = uqChunk + tc * d_v + dv0;
+                                float* dq1 = uqChunk + (tc + 1) * d_v + dv0;
+                                vst1q_f32(dk0 + 0, uk00); vst1q_f32(dk0 + 4, uk01); vst1q_f32(dk0 + 8, uk02); vst1q_f32(dk0 + 12, uk03);
+                                vst1q_f32(dk1 + 0, uk10); vst1q_f32(dk1 + 4, uk11); vst1q_f32(dk1 + 8, uk12); vst1q_f32(dk1 + 12, uk13);
+                                vst1q_f32(dq0 + 0, uq00); vst1q_f32(dq0 + 4, uq01); vst1q_f32(dq0 + 8, uq02); vst1q_f32(dq0 + 12, uq03);
+                                vst1q_f32(dq1 + 0, uq10); vst1q_f32(dq1 + 4, uq11); vst1q_f32(dq1 + 8, uq12); vst1q_f32(dq1 + 12, uq13);
+                            }
+                            for (; tc < C; ++tc) {
+                                float32x4_t uk0 = vdupq_n_f32(0.0f), uk1 = vdupq_n_f32(0.0f), uk2 = vdupq_n_f32(0.0f), uk3 = vdupq_n_f32(0.0f);
+                                float32x4_t uq0 = vdupq_n_f32(0.0f), uq1 = vdupq_n_f32(0.0f), uq2 = vdupq_n_f32(0.0f), uq3 = vdupq_n_f32(0.0f);
+                                const float* kp = kC + tc * d_k;
+                                const float* qp = qC + tc * d_k;
+                                for (int i = 0; i < d_k; ++i) {
+                                    const float* sr = stateF + static_cast<size_t>(i) * d_v + dv0;
+                                    float32x4_t kv = vdupq_n_f32(kp[i]), qv = vdupq_n_f32(qp[i]);
+                                    uk0 = vfmaq_f32(uk0, vld1q_f32(sr + 0), kv); uk1 = vfmaq_f32(uk1, vld1q_f32(sr + 4), kv);
+                                    uk2 = vfmaq_f32(uk2, vld1q_f32(sr + 8), kv); uk3 = vfmaq_f32(uk3, vld1q_f32(sr + 12), kv);
+                                    uq0 = vfmaq_f32(uq0, vld1q_f32(sr + 0), qv); uq1 = vfmaq_f32(uq1, vld1q_f32(sr + 4), qv);
+                                    uq2 = vfmaq_f32(uq2, vld1q_f32(sr + 8), qv); uq3 = vfmaq_f32(uq3, vld1q_f32(sr + 12), qv);
+                                }
+                                float* dk0 = ukChunk + tc * d_v + dv0;
+                                float* dq0 = uqChunk + tc * d_v + dv0;
+                                vst1q_f32(dk0 + 0, uk0); vst1q_f32(dk0 + 4, uk1); vst1q_f32(dk0 + 8, uk2); vst1q_f32(dk0 + 12, uk3);
+                                vst1q_f32(dq0 + 0, uq0); vst1q_f32(dq0 + 4, uq1); vst1q_f32(dq0 + 8, uq2); vst1q_f32(dq0 + 12, uq3);
+                            }
+                        }
+                    }
+
+                    for (int t = 0; t < C; ++t) {
+                        const float* kt = kC + t * d_k;
+                        const float* qt = qC + t * d_k;
+                        for (int s = 0; s <= t; ++s) {
+                            const float* ks = kC + s * d_k;
+                            float32x4_t accKK = vdupq_n_f32(0.0f), accQK = vdupq_n_f32(0.0f);
+                            for (int i = 0; i < d_k; i += 4) {
+                                float32x4_t vks = vld1q_f32(ks + i);
+                                if (s < t) accKK = vfmaq_f32(accKK, vld1q_f32(kt + i), vks);
+                                accQK = vfmaq_f32(accQK, vld1q_f32(qt + i), vks);
+                            }
+                            if (s < t) kkMat[t * kMaxChunk + s] = vaddvq_f32(accKK);
+                            qkMat[t * kMaxChunk + s] = vaddvq_f32(accQK);
+                        }
+                    }
+
+                    float prod0 = 1.0f;
+                    for (int t = 0; t < C; ++t) {
+                        const float g_t = decayBaseF[static_cast<size_t>(t0 + t) * H];
+                        const float beta_t = betaBaseF[static_cast<size_t>(t0 + t) * H];
+                        prod0 *= g_t;
+                        for (int s = 0; s < t; ++s) gammaAfter[s] *= g_t;
+                        gammaAfter[t] = 1.0f;
+
+                        const float* uk_t = ukChunk + t * d_v;
+                        const float* uq_t = uqChunk + t * d_v;
+                        const float* vt = vC + t * d_v;
+                        float* del_t = deltaChunk + t * d_v;
+                        float* out_t = outBaseF + static_cast<size_t>(t0 + t) * outStep;
+
+                        float32x4_t vG0 = vdupq_n_f32(prod0);
+                        float32x4_t vBeta = vdupq_n_f32(beta_t);
+                        float32x4_t vQKt = vdupq_n_f32(qkMat[t * kMaxChunk + t]);
+
+                        for (int dv0 = 0; dv0 < d_v; dv0 += 16) {
+                            float32x4_t vp0 = vmulq_f32(vG0, vld1q_f32(uk_t + dv0 + 0));
+                            float32x4_t vp1 = vmulq_f32(vG0, vld1q_f32(uk_t + dv0 + 4));
+                            float32x4_t vp2 = vmulq_f32(vG0, vld1q_f32(uk_t + dv0 + 8));
+                            float32x4_t vp3 = vmulq_f32(vG0, vld1q_f32(uk_t + dv0 + 12));
+
+                            float32x4_t vo0 = vmulq_f32(vG0, vld1q_f32(uq_t + dv0 + 0));
+                            float32x4_t vo1 = vmulq_f32(vG0, vld1q_f32(uq_t + dv0 + 4));
+                            float32x4_t vo2 = vmulq_f32(vG0, vld1q_f32(uq_t + dv0 + 8));
+                            float32x4_t vo3 = vmulq_f32(vG0, vld1q_f32(uq_t + dv0 + 12));
+
+                            for (int s = 0; s < t; ++s) {
+                                const float gAfter = gammaAfter[s];
+                                float32x4_t aKK = vdupq_n_f32(gAfter * kkMat[t * kMaxChunk + s]);
+                                float32x4_t aQK = vdupq_n_f32(gAfter * qkMat[t * kMaxChunk + s]);
+                                const float* ds = deltaChunk + s * d_v + dv0;
+                                float32x4_t d0 = vld1q_f32(ds + 0), d1 = vld1q_f32(ds + 4), d2 = vld1q_f32(ds + 8), d3 = vld1q_f32(ds + 12);
+                                vp0 = vfmaq_f32(vp0, d0, aKK); vp1 = vfmaq_f32(vp1, d1, aKK);
+                                vp2 = vfmaq_f32(vp2, d2, aKK); vp3 = vfmaq_f32(vp3, d3, aKK);
+                                vo0 = vfmaq_f32(vo0, d0, aQK); vo1 = vfmaq_f32(vo1, d1, aQK);
+                                vo2 = vfmaq_f32(vo2, d2, aQK); vo3 = vfmaq_f32(vo3, d3, aQK);
+                            }
+
+                            float32x4_t dl0 = vmulq_f32(vBeta, vsubq_f32(vld1q_f32(vt + dv0 + 0), vp0));
+                            float32x4_t dl1 = vmulq_f32(vBeta, vsubq_f32(vld1q_f32(vt + dv0 + 4), vp1));
+                            float32x4_t dl2 = vmulq_f32(vBeta, vsubq_f32(vld1q_f32(vt + dv0 + 8), vp2));
+                            float32x4_t dl3 = vmulq_f32(vBeta, vsubq_f32(vld1q_f32(vt + dv0 + 12), vp3));
+
+                            vst1q_f32(del_t + dv0 + 0, dl0); vst1q_f32(del_t + dv0 + 4, dl1);
+                            vst1q_f32(del_t + dv0 + 8, dl2); vst1q_f32(del_t + dv0 + 12, dl3);
+
+                            vst1q_f32(out_t + dv0 + 0, vfmaq_f32(vo0, dl0, vQKt));
+                            vst1q_f32(out_t + dv0 + 4, vfmaq_f32(vo1, dl1, vQKt));
+                            vst1q_f32(out_t + dv0 + 8, vfmaq_f32(vo2, dl2, vQKt));
+                            vst1q_f32(out_t + dv0 + 12, vfmaq_f32(vo3, dl3, vQKt));
+                        }
+                    }
+
+                    for (int s = 0; s < C - 1; ++s) {
+                        float32x4_t vga = vdupq_n_f32(gammaAfter[s]);
+                        float* ds = deltaChunk + s * d_v;
+                        for (int dv0 = 0; dv0 < d_v; dv0 += 4) {
+                            vst1q_f32(ds + dv0, vmulq_f32(vld1q_f32(ds + dv0), vga));
+                        }
+                    }
+                    const float32x4_t vProd0 = vdupq_n_f32(prod0);
+                    for (int dv0 = 0; dv0 < d_v; dv0 += 16) {
+                        int i = 0;
+                        for (; i + 2 <= d_k; i += 2) {
+                            float* sr0 = stateF + static_cast<size_t>(i) * d_v + dv0;
+                            float* sr1 = stateF + static_cast<size_t>(i + 1) * d_v + dv0;
+                            float32x4_t a00, a01, a02, a03, a10, a11, a12, a13;
+                            if (stateZero) {
+                                a00 = vdupq_n_f32(0.0f); a01 = vdupq_n_f32(0.0f); a02 = vdupq_n_f32(0.0f); a03 = vdupq_n_f32(0.0f);
+                                a10 = vdupq_n_f32(0.0f); a11 = vdupq_n_f32(0.0f); a12 = vdupq_n_f32(0.0f); a13 = vdupq_n_f32(0.0f);
+                            } else {
+                                a00 = vmulq_f32(vProd0, vld1q_f32(sr0 + 0)); a01 = vmulq_f32(vProd0, vld1q_f32(sr0 + 4));
+                                a02 = vmulq_f32(vProd0, vld1q_f32(sr0 + 8)); a03 = vmulq_f32(vProd0, vld1q_f32(sr0 + 12));
+                                a10 = vmulq_f32(vProd0, vld1q_f32(sr1 + 0)); a11 = vmulq_f32(vProd0, vld1q_f32(sr1 + 4));
+                                a12 = vmulq_f32(vProd0, vld1q_f32(sr1 + 8)); a13 = vmulq_f32(vProd0, vld1q_f32(sr1 + 12));
+                            }
+                            for (int s = 0; s < C; ++s) {
+                                const float* ks = kC + s * d_k;
+                                const float* ds = deltaChunk + s * d_v + dv0;
+                                float32x4_t d0 = vld1q_f32(ds + 0), d1 = vld1q_f32(ds + 4), d2 = vld1q_f32(ds + 8), d3 = vld1q_f32(ds + 12);
+                                float32x4_t k0 = vdupq_n_f32(ks[i]), k1 = vdupq_n_f32(ks[i + 1]);
+                                a00 = vfmaq_f32(a00, d0, k0); a01 = vfmaq_f32(a01, d1, k0); a02 = vfmaq_f32(a02, d2, k0); a03 = vfmaq_f32(a03, d3, k0);
+                                a10 = vfmaq_f32(a10, d0, k1); a11 = vfmaq_f32(a11, d1, k1); a12 = vfmaq_f32(a12, d2, k1); a13 = vfmaq_f32(a13, d3, k1);
+                            }
+                            vst1q_f32(sr0 + 0, a00); vst1q_f32(sr0 + 4, a01); vst1q_f32(sr0 + 8, a02); vst1q_f32(sr0 + 12, a03);
+                            vst1q_f32(sr1 + 0, a10); vst1q_f32(sr1 + 4, a11); vst1q_f32(sr1 + 8, a12); vst1q_f32(sr1 + 12, a13);
+                        }
+                        for (; i < d_k; ++i) {
+                            float* sr0 = stateF + static_cast<size_t>(i) * d_v + dv0;
+                            float32x4_t a0 = stateZero ? vdupq_n_f32(0.0f) : vmulq_f32(vProd0, vld1q_f32(sr0 + 0));
+                            float32x4_t a1 = stateZero ? vdupq_n_f32(0.0f) : vmulq_f32(vProd0, vld1q_f32(sr0 + 4));
+                            float32x4_t a2 = stateZero ? vdupq_n_f32(0.0f) : vmulq_f32(vProd0, vld1q_f32(sr0 + 8));
+                            float32x4_t a3 = stateZero ? vdupq_n_f32(0.0f) : vmulq_f32(vProd0, vld1q_f32(sr0 + 12));
+                            for (int s = 0; s < C; ++s) {
+                                const float* ds = deltaChunk + s * d_v + dv0;
+                                float32x4_t k0 = vdupq_n_f32(kC[s * d_k + i]);
+                                a0 = vfmaq_f32(a0, vld1q_f32(ds + 0), k0); a1 = vfmaq_f32(a1, vld1q_f32(ds + 4), k0);
+                                a2 = vfmaq_f32(a2, vld1q_f32(ds + 8), k0); a3 = vfmaq_f32(a3, vld1q_f32(ds + 12), k0);
+                            }
+                            vst1q_f32(sr0 + 0, a0); vst1q_f32(sr0 + 4, a1); vst1q_f32(sr0 + 8, a2); vst1q_f32(sr0 + 12, a3);
+                        }
+                    }
+                    stateZero = false;
+                }
+            }
+        }
+        MNN_CONCURRENCY_END();
+    } else
+#endif
+    {
     int8_t* threadBufBase = mThreadLocalBuf->host<int8_t>();
     // Prefill uses fused kernel (only first 2*dk+dv touched); the per-thread
     // stride must match the allocation (2*dk+3*dv native + 2*dk fp32 scratch).
@@ -945,6 +1268,7 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
         } // end head
     }
     MNN_CONCURRENCY_END();
+    }
     if (outputC4) {
         int offsets[2] = {d_v, tokenCount * H};
         core->MNNPackCUnitTranspose(reinterpret_cast<float*>(outPtr), reinterpret_cast<const float*>(computeOutputPtr),
