@@ -6,6 +6,7 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -78,8 +79,27 @@ public:
             // ReduceLogSum(x) = Log(Sum(x))
             y = _Log(reduceSum(x));
         } else if (type == "ReduceLogSumExp") {
-            // ReduceLogSumExp(x) = Log(Sum(Exp(x)))
-            y = _Log(reduceSum(_Exp(x)));
+            const auto inputInfo = x->getInfo();
+            if (inputInfo && inputInfo->type.code != halide_type_float) {
+                // Keep the existing lowering for integer inputs. Subtracting
+                // their maximum could overflow before the exponential.
+                y = _Log(reduceSum(_Exp(x)));
+            } else if (noopWithEmptyAxes && axis.empty()) {
+                OpT identity;
+                identity.type = OpType_Identity;
+                y = Variable::create(Expr::create(&identity, {x}));
+            } else {
+                // Keep the reduced dimensions so each slice gets its own shift.
+                auto maximum = _ReduceMax(x, axis, true);
+                // An infinite maximum is already the result. Avoid inf - inf.
+                auto infinite = _Greater(_Abs(maximum), _Scalar<float>(std::numeric_limits<float>::max()));
+                auto shift = _Select(infinite, _Scalar<float>(0.0f), maximum);
+                auto sum = _ReduceSum(_Exp(_Subtract(x, shift)), axis, true);
+                y = _Add(maximum, _Log(sum));
+                if (!keepDims) {
+                    y = _Squeeze(y, axis);
+                }
+            }
         } else if (type == "ReduceSumSquare") {
             y = reduceSum(_Multiply(x, x));
         }
