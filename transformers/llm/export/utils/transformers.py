@@ -63,6 +63,44 @@ class RMSNorm(torch.nn.Module):
             hidden_states = hidden_states * (torch.sigmoid(gate) if self.gate_activation == 'sigmoid' else F.silu(gate))
         return hidden_states.to(input_dtype)
 
+def reject_export_args(config, names, reason):
+    """Stop instead of silently exporting a wrong model when an option does not fit the model type."""
+    for name in names:
+        if getattr(getattr(config, 'export_args', None), name, None):
+            raise ValueError(f'--{name} is not supported for {config.model_type}: {reason}')
+
+def rewrite_linear(linear, config, index=None, scale=1.0):
+    """Copy a projection with its output channels taken from index and multiplied by scale.
+
+    Folding model-specific layouts and multipliers into the weights keeps them out of
+    the graph, so the converter still matches the standard fused transformer block.
+    """
+    reject_export_args(config, ('lora_split', 'gptq_path', 'qat'),
+                       'it refers to the checkpoint projections, which the exporter rewrites')
+    def rewrite(tensor):
+        tensor = tensor.detach().float()
+        return ((tensor if index is None else tensor[index]) * scale).to(linear.weight.dtype)
+    weight = rewrite(linear.weight)
+    with no_init_weights():
+        rewritten = torch.nn.Linear(linear.in_features, weight.shape[0], linear.bias is not None)
+    rewritten.weight = torch.nn.Parameter(weight, requires_grad=False)
+    if linear.bias is not None:
+        rewritten.bias = torch.nn.Parameter(rewrite(linear.bias), requires_grad=False)
+    return rewritten
+
+class GatedMlp(torch.nn.Module):
+    """SwiGLU whose checkpoint stores gate and up in one projection, spelled out as gate / up / down."""
+    def __init__(self, gate_up_proj, down_proj, act_fn, config):
+        super().__init__()
+        size = gate_up_proj.out_features // 2
+        self.gate_proj = rewrite_linear(gate_up_proj, config, slice(0, size))
+        self.up_proj = rewrite_linear(gate_up_proj, config, slice(size, None))
+        self.down_proj = down_proj
+        self.act_fn = act_fn
+
+    def forward(self, x):
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
 def canonical_rms_norm(norm, weight_offset=0.0):
     """Convert model-specific RMSNorm weight semantics to an explicit gamma."""
     if norm is None or not hasattr(norm, 'weight') or norm.weight is None:
@@ -299,6 +337,11 @@ class Attention(torch.nn.Module):
         ModelMapper.do_map(self, attn, mapper['attention'])
         if not getattr(attn, 'use_rope', True):
             self.rotary = None
+        elif config.model_type == 'granitemoehybrid' and config.position_embedding_type != 'rope':
+            self.rotary = None
+        elif config.model_type == 'exaone4' and attn.sliding_window is not None and not attn.is_sliding:
+            # Hybrid EXAONE 4 rotates the sliding layers only.
+            self.rotary = None
         if config.model_type == 'mobilemoe' and attn.attn_temperature_tuning and not attn.use_rope:
             raise ValueError('MobileMoE attention temperature tuning is not supported')
         if config.model_type in ['qwen3_5', 'qwen3_5_moe', 'qwen3_5_text', 'minicpmv4_7', 'minicpm_ocr',
@@ -312,6 +355,9 @@ class Attention(torch.nn.Module):
             self.qk_norm_after_rope = (
                 hasattr(attn, 'query_layernorm') and hasattr(attn, 'key_layernorm')
             )
+
+        # OLMo 2 normalizes the whole projection, before it is split into heads.
+        self.qk_norm_before_split = config.model_type == 'olmo2'
 
         # k_eq_v / KV sharing detection (gemma4 and similar models)
         # Mapper key 'k_eq_v' acts as sentinel: its presence means per-layer detection is needed.
@@ -341,11 +387,15 @@ class Attention(torch.nn.Module):
         scale = getattr(attn, 'scaling', default_scale)
         if not math.isclose(scale, default_scale, rel_tol=1e-6):
             norm = getattr(self, 'q_norm', None)
-            if getattr(norm, 'weight', None) is None or getattr(self, 'qk_norm', None) is not None:
+            if config.model_type in ('granite', 'granitemoehybrid'):
+                # Granite has no Q norm to carry the correction, q_proj is linear and takes it instead.
+                self.q_proj = rewrite_linear(self.q_proj, config, scale=scale / default_scale)
+            elif getattr(norm, 'weight', None) is None or getattr(self, 'qk_norm', None) is not None:
                 raise ValueError(f'Layer {layer_id}: attention scale {scale} requires a dedicated Q norm weight')
-            self.q_norm = copy.deepcopy(norm)
-            with torch.no_grad():
-                self.q_norm.weight.mul_(scale / default_scale)
+            else:
+                self.q_norm = copy.deepcopy(norm)
+                with torch.no_grad():
+                    self.q_norm.weight.mul_(scale / default_scale)
 
         # KV sharing (gemma4): track which layers share KV
         self.is_kv_shared_layer = getattr(attn, 'is_kv_shared_layer', False)
@@ -357,6 +407,16 @@ class Attention(torch.nn.Module):
                                    'cannot be determined, so the export would drop the sharing '
                                    'and the layer has no key / value of its own')
         self.store_full_length_kv = getattr(attn, 'store_full_length_kv', False)
+
+        if config.model_type in ('glm', 'glm4'):
+            # GLM rotates the channel pairs (0, 1), (2, 3), ... of each head. Q @ K does not depend on the
+            # channel order, so store them as (0, 2, ..., 1, 3, ...) and use the half-split RoPE.
+            order = torch.arange(self.head_dim)
+            rotary_dim = self.rotary.rotary_dim
+            order[:rotary_dim] = torch.arange(rotary_dim).view(-1, 2).T.reshape(-1)
+            for name, heads in (('q_proj', self.num_heads), ('k_proj', self.num_key_value_heads)):
+                index = (torch.arange(heads).view(-1, 1) * self.head_dim + order).reshape(-1)
+                setattr(self, name, rewrite_linear(getattr(self, name), config, index))
 
         self.rope_cut_head_dim = min(int(getattr(self.rotary, 'rotary_dim', self.head_dim)), self.head_dim)
         self.fused_rope = FusedRoPE(
@@ -550,8 +610,12 @@ class Attention(torch.nn.Module):
             gate = None
 
         qk_norm_after_rope = getattr(self, 'qk_norm_after_rope', getattr(self.config, 'qk_norm_after_rope', False))
+        qk_norm_before_split = getattr(self, 'qk_norm_before_split', False)
+        if qk_norm_before_split:
+            query_states = self.q_norm(query_states)
         query_states = query_states.view(bsz, q_len, self.num_heads, self.head_dim)
-        q_norm_before_rope = not qk_norm_after_rope and hasattr(self, 'q_norm') and self.q_norm is not None
+        q_norm_before_rope = (not qk_norm_after_rope and not qk_norm_before_split
+                              and hasattr(self, 'q_norm') and self.q_norm is not None)
 
         # KV sharing: for shared layers, reuse KV from source layer (test mode only)
         shared_kv_cache = getattr(self, '_shared_kv_cache', None)
@@ -568,9 +632,12 @@ class Attention(torch.nn.Module):
                 value_states = key_states.clone()
             else:
                 value_states = self.v_proj(hidden_states)
+            if qk_norm_before_split:
+                key_states = self.k_norm(key_states)
             key_states = key_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim)
             value_states = value_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim)
-            k_norm_before_rope = not qk_norm_after_rope and hasattr(self, 'k_norm') and self.k_norm is not None
+            k_norm_before_rope = (not qk_norm_after_rope and not qk_norm_before_split
+                                  and hasattr(self, 'k_norm') and self.k_norm is not None)
             # gemma4 has v_norm (RMSNorm without scale)
             if hasattr(self, 'v_norm') and self.v_norm is not None:
                 value_states = self.v_norm(value_states)
@@ -1408,6 +1475,10 @@ class Rotary(torch.nn.Module):
                     self.partial_rotary_factor = rp['partial_rotary_factor']
                     self.rotary_dim = int(self.rotary_dim * self.partial_rotary_factor)
                 config.rope_scaling = rp
+        if not hasattr(self, 'partial_rotary_factor') and getattr(config, 'partial_rotary_factor', None) is not None:
+            # transformers 4.x keeps the factor at the top level of the config (phi3, stablelm, glm)
+            self.partial_rotary_factor = config.partial_rotary_factor
+            self.rotary_dim = int(self.rotary_dim * self.partial_rotary_factor)
 
         self.mrope_section = None
         self.theta_sections = None
@@ -2021,6 +2092,13 @@ class Decoder(torch.nn.Module):
         if 'mlp' in mapper and hasattr(self.mlp, 'experts'):
             self.mlp = Mlp(self.mlp, mapper, layer_id, config.model_type)
 
+        if hasattr(self.mlp, 'gate_up_proj') and config.model_type in ('glm', 'glm4'):
+            self.mlp = GatedMlp(self.mlp.gate_up_proj, self.mlp.down_proj, self.mlp.activation_fn, config)
+        elif config.model_type == 'granitemoehybrid':
+            if getattr(decoder, 'mamba', None) is not None or getattr(decoder, 'block_sparse_moe', None) is not None:
+                raise ValueError(f'Layer {layer_id}: Granite Mamba and MoE layers are not supported')
+            self.mlp = GatedMlp(self.mlp.input_linear, self.mlp.output_linear, self.mlp.activation, config)
+
         # Dense SwiGLU gate/up stays spelled out (gate/up Linears + SILU + MUL);
         # MNNConvert's FuseTransformerC4 folds the pair into one act_silu_mul
         # FusedLinear at convert time (--transformerFuseGateUpProj).
@@ -2062,9 +2140,25 @@ class Decoder(torch.nn.Module):
         self.layer_type = 'full_attention'
         if hasattr(self, 'self_attn') and self.self_attn is not None:
             self.self_attn = Attention(self.self_attn, layer_id, config, rotary, mapper)
+        residual_multiplier = getattr(self, 'residual_multiplier', 1.0)
+        if residual_multiplier != 1.0:
+            # Granite scales both branch outputs before the residual add. The MLP takes the multiplier in up_proj
+            # because the gate * up product of Granite 4.0 350m reaches 9.6e4, which overflows fp16 inference.
+            self.self_attn.o_proj = rewrite_linear(self.self_attn.o_proj, config, scale=residual_multiplier)
+            name = 'up_proj' if self.mlp.down_proj.bias is None else 'down_proj'
+            setattr(self.mlp, name, rewrite_linear(getattr(self.mlp, name), config, scale=residual_multiplier))
         if hasattr(self, 'linear_attn') and self.linear_attn is not None:
             self.self_attn = create_linear_attention(self.linear_attn, layer_id, config, rotary, mapper)
             self.layer_type = 'linear_attention'
+
+        if config.model_type in ('olmo2', 'exaone4', 'glm4'):
+            reject_export_args(config, ('awq', 'smooth', 'omni'),
+                               'calibration rescales post_attention_layernorm as the norm in front of the MLP')
+        if hasattr(self, 'post_feedforward_layernorm'):
+            # Post-norm blocks (OLMo 2, EXAONE 4) have no norm in front of the branches.
+            for name in ('input_layernorm', 'pre_feedforward_layernorm'):
+                if getattr(self, name, None) is None:
+                    setattr(self, name, torch.nn.Identity())
 
         self.hidden_size = config.hidden_size
         self.hyper_connection = getattr(self, 'attn_hyper_connection', None) is not None
@@ -2214,13 +2308,17 @@ class Decoder(torch.nn.Module):
         return hidden_states
 
 class Lm(torch.nn.Module):
-    def __init__(self, lm_, final_logit_softcapping=None):
+    def __init__(self, lm_, final_logit_softcapping=None, logits_scaling=None):
         super().__init__()
         self.lm = lm_
         self.final_logit_softcapping = final_logit_softcapping
+        self.logits_scaling = logits_scaling
 
     def forward(self, hidden_states):
         m_logits = self.lm(hidden_states)
+        if self.logits_scaling is not None and self.logits_scaling != 1.0:
+            # granite
+            m_logits = m_logits / self.logits_scaling
         if self.final_logit_softcapping is not None:
             m_logits = m_logits / self.final_logit_softcapping
             m_logits = torch.tanh(m_logits)

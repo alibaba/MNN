@@ -865,6 +865,66 @@ class ModelMapper:
         }
         self.regist('gpt_oss', gpt_osss_map)
 
+    def regist_granite(self):
+        granite_config = copy.deepcopy(self.default_config)
+        granite_config['scale_emb'] = 'embedding_multiplier'
+        granite_config['logits_scaling'] = 'logits_scaling'
+        granite_decoder = copy.deepcopy(self.default_decoder)
+        granite_decoder['residual_multiplier'] = 'residual_multiplier'
+        granite_map = {
+            'config': granite_config,
+            'model': self.default_model,
+            'decoder': granite_decoder,
+            'attention': self.default_attention
+        }
+        self.regist('granite', granite_map)
+        # Granite 4.0 without Mamba layers and experts: the same block, the MLP is named shared_mlp.
+        granite_hybrid_map = copy.deepcopy(granite_map)
+        granite_hybrid_map['config']['position_embedding_type'] = 'position_embedding_type'
+        granite_hybrid_map['decoder']['mlp'] = 'shared_mlp'
+        self.regist('granitemoehybrid', granite_hybrid_map)
+
+    def regist_post_norm(self):
+        # The norms sit on the branch outputs only, there is no input_layernorm.
+        post_norm_decoder = {
+            'self_attn': 'self_attn',
+            'mlp': 'mlp',
+            'post_attention_layernorm': 'post_attention_layernorm',
+            'post_feedforward_layernorm': 'post_feedforward_layernorm'
+        }
+        post_norm_map = {
+            'config': self.default_config,
+            'model': self.default_model,
+            'decoder': post_norm_decoder,
+            'attention': self.default_attention
+        }
+        self.regist('olmo2', post_norm_map)
+        exaone4_map = copy.deepcopy(post_norm_map)
+        exaone4_map['config']['layer_types'] = 'layer_types'
+        exaone4_map['config']['sliding_window'] = 'sliding_window'
+        self.regist('exaone4', exaone4_map)
+
+    def regist_glm4(self):
+        glm4_config = copy.deepcopy(self.default_config)
+        glm4_config['rope_parameters'] = 'rope_parameters'
+        glm4_map = {
+            'config': glm4_config,
+            'model': self.default_model,
+            'decoder': {
+                'self_attn': 'self_attn',
+                'mlp': 'mlp',
+                'input_layernorm': 'input_layernorm',
+                'post_attention_layernorm': 'post_self_attn_layernorm',
+                'pre_feedforward_layernorm': 'post_attention_layernorm',
+                'post_feedforward_layernorm': 'post_mlp_layernorm'
+            },
+            'attention': self.default_attention
+        }
+        self.regist('glm4', glm4_map)
+        glm_map = copy.deepcopy(glm4_map)
+        glm_map['decoder'] = self.default_decoder
+        self.regist('glm', glm_map)
+
     def regist_minicpm(self):
         minicpm_config = copy.deepcopy(self.default_config)
         minicpm_config['scale_emb'] = 'scale_emb'
@@ -1378,6 +1438,7 @@ class ModelMapper:
             'num_key_value_heads': 'num_key_value_heads',
             'rope_theta': 'rope_theta',
             'rope_scaling': 'rope_scaling',
+            'partial_rotary_factor': 'partial_rotary_factor',
             'max_position_embeddings': 'max_position_embeddings'
         }
         self.default_model = {
