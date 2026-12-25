@@ -738,7 +738,8 @@ bool Cli::convertModel(modelConfig& modelPath) {
     }
     if (modelPath.testDir.size() > 0) {
         std::cout << "Check convert result by " << modelPath.testDir << ", thredhold is " << modelPath.testThredhold << std::endl;
-        Cli::testconvert(modelPath.MNNModel, modelPath.testDir, modelPath.testThredhold, modelPath.testConfig);
+        return Cli::testconvert(modelPath.MNNModel, modelPath.testDir, modelPath.testThredhold, modelPath.testConfig) ==
+               0;
     }
     return true;
 }
@@ -838,7 +839,7 @@ int Cli::testconvert(const std::string& defaultCacheFile, const std::string& dir
         document.Parse(outputStr.c_str());
         if (document.HasParseError()) {
             MNN_ERROR("Invalid json\n");
-            return 0;
+            return 1;
         }
         if (document.HasMember("inputs")) {
             auto inputsInfo = document["inputs"].GetArray();
@@ -1044,7 +1045,7 @@ int Cli::testconvert(const std::string& defaultCacheFile, const std::string& dir
             outputs.emplace_back(v);
         }
         MNN::Express::Variable::save(outputs, ".Error.mnn");
-        return 0;
+        return 1;
     }
     MNN_PRINT("TEST_SUCCESS\n");
     return 0;
