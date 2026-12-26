@@ -790,6 +790,30 @@ void ConvBufLowMemoryExecution::setGeneralWeightLowMemory() {
         }
     }
 }
+
+// Keep prebuild, tuning and dispatch in sync. Return a tuning suffix because
+// the local work size cache does not include the kernel build options.
+static const char* configureConv3x3Window(std::set<std::string>& options, const ConvBufResource& resource,
+                                          OpenCLBackend* backend, int itemC, int outputWidth) {
+    if (itemC != 8 || resource.mKernelWidth != 3 || resource.mKernelHeight != 3 ||
+        resource.mStrides[0] != 1 || resource.mStrides[1] != 1 ||
+        resource.mDilations[0] != 1 || resource.mDilations[1] != 1) {
+        return "";
+    }
+    // Normal stores half values but computes in float. On Adreno 740 the
+    // window also regressed at widths 8 and 16 with 8x8 work groups.
+    const bool adreno = backend->getOpenCLRuntime()->getGpuType() == GpuType::ADRENO;
+    if (adreno && (backend->getPrecision() != BackendConfig::Precision_Low || outputWidth < 32)) {
+        return "";
+    }
+    options.emplace("-DCONV_3X3_S1");
+    if (adreno && resource.mBlockSize == 1) {
+        options.emplace("-DSINGLE_QUANT_BLOCK");
+        return "_window_single";
+    }
+    return "_window";
+}
+
 // select the fastest kernel for the general cases by tuning
 void ConvBufLowMemoryExecution::tuneGeneralCaseLowMemory(Tensor* input, Tensor* output) {
     mUnits.resize(1);
@@ -831,7 +855,8 @@ void ConvBufLowMemoryExecution::tuneGeneralCaseLowMemory(Tensor* input, Tensor* 
     mLocalWorkSize = {0, 0};
     // MNN_PRINT("Checking kernel %d.\n", knlCheck);
     for (int knl_idx = 0; knl_idx < actual_kernel; knl_idx++) {
-        std::set<std::string> buildOption = mResource->mBuildOptions;
+        auto buildOption = mResource->mBuildOptions;
+        const auto suffix = configureConv3x3Window(buildOption, *mResource, mOpenCLBackend, itemC[knl_idx], width);
         if (itemC[knl_idx] == 8 && outputShape.at(3) % itemC[knl_idx] > 0 && outputShape.at(3) % itemC[knl_idx] <= 4) {
             buildOption.emplace("-DCHANNEL_BOUNDARY_PROTECT");
         }
@@ -883,7 +908,7 @@ void ConvBufLowMemoryExecution::tuneGeneralCaseLowMemory(Tensor* input, Tensor* 
         MNN_CHECK_CL_SUCCESS(ret, "setArg ConvBufLowMemory Kernel Select");
         std::pair<std::vector<uint32_t>, uint32_t> retTune;
         retTune = localWS2DDefault(globalWorkSize[knl_idx], maxWorkGroupSize, mOpenCLBackend->getOpenCLRuntime(),
-                                   kernelName[knl_idx] + info, kernel[knl_idx], mOpenCLBackend->getCLTuneLevel(),
+                                   kernelName[knl_idx] + info + suffix, kernel[knl_idx], mOpenCLBackend->getCLTuneLevel(),
                                    "conv_2d_int_buf");
         if (min_cost.first > retTune.second) {
             min_cost.first = retTune.second;
@@ -902,7 +927,8 @@ void ConvBufLowMemoryExecution::tuneGeneralCaseLowMemory(Tensor* input, Tensor* 
     }
     mGlobalWorkSize = {globalWorkSize[min_index][0], globalWorkSize[min_index][1]};
 
-    std::set<std::string> buildOption = mResource->mBuildOptions;
+    auto buildOption = mResource->mBuildOptions;
+    configureConv3x3Window(buildOption, *mResource, mOpenCLBackend, itemC[min_index], width);
     if (itemC[min_index] == 8 && outputShape.at(3) % itemC[min_index] > 0 &&
         outputShape.at(3) % itemC[min_index] <= 4) {
         buildOption.emplace("-DCHANNEL_BOUNDARY_PROTECT");
@@ -1695,6 +1721,7 @@ void ConvBufLowMemoryExecution::submitPrebuildPrograms(const std::vector<Tensor*
         const int itemW[] = {1, 2, 4, 4};
         for (int i = 0; i < 4; ++i) {
             auto options = mResource->mBuildOptions;
+            configureConv3x3Window(options, *mResource, mOpenCLBackend, itemC[i], outputShape[2]);
             if (itemC[i] == 8 && outputShape[3] % itemC[i] > 0 && outputShape[3] % itemC[i] <= 4) {
                 options.emplace("-DCHANNEL_BOUNDARY_PROTECT");
             }
