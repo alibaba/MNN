@@ -57,10 +57,13 @@ class AwqQuantizer:
             clip_max = offset - 1
             clip_min = -offset
             scales = (max_val - min_val) / (clip_max - clip_min)
-            zeros =  - torch.round(min_val / scales) + clip_min
-            qw = torch.round(w / scales) + zeros
+            # A constant group is represented by its minimum and a zero scale.
+            constant = scales == 0
+            divisor = scales.masked_fill(constant, 1)
+            zeros = -torch.round(min_val / divisor) + clip_min
+            qw = torch.round(w / divisor) + zeros
             qw = torch.clamp(qw, clip_min, clip_max)
-            w = (qw - zeros) * scales
+            w = torch.where(constant, min_val, (qw - zeros) * scales)
             zeros = min_val.view(org_w_shape[0], -1)
         else:
             abs_max = w.abs().amax(dim=1, keepdim=True)
@@ -68,7 +71,8 @@ class AwqQuantizer:
             clip_max = offset - 1
             clip_min = -clip_max
             scales = abs_max / clip_max
-            w = torch.clamp(torch.round(w / scales), clip_min, clip_max)  * scales
+            divisor = scales.masked_fill(scales == 0, 1)
+            w = torch.clamp(torch.round(w / divisor), clip_min, clip_max) * scales
             zeros = None
 
         assert torch.isnan(scales).sum() == 0
