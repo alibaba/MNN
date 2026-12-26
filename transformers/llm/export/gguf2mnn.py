@@ -514,13 +514,25 @@ def convert(args):
     mnnconvert.convert(convert_args)
     os.remove(dst_json)
 
-if __name__ == '__main__':
+def parse_bool(value):
+    if value.lower() in ('true', '1', 'yes', 'on'):
+        return True
+    if value.lower() in ('false', '0', 'no', 'off'):
+        return False
+    raise argparse.ArgumentTypeError('expected a boolean value')
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description='gguf2mnn', formatter_class=argparse.RawTextHelpFormatter)    
     parser.add_argument('--gguf', type=str, required=True,help='src gguf model')
     parser.add_argument('--mnn_dir', type=str, required=True,help='mnn llm dir')
-    parser.add_argument('--load_token', type=bool, default = False, help='Override tokenizer.txt from gguf')
+    parser.add_argument('--load_token', type=parse_bool, default=False, help='Override tokenizer.txt from gguf')
     parser.add_argument('--scale_bit', type=int, default=16, choices=[16, 32], help='Bit-width for quant scale/zero-point storage. Currently supports 16 (fp16, default) and 32 (fp32); 8/4 reserved for future.')
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+if __name__ == '__main__':
+    args = parse_args()
     import time
     sta = time.time()
     convert(args)
