@@ -22,6 +22,12 @@
 
 #include "MNNSpacemitIme2Half.hpp"
 
+extern void MNNSpacemitIme2GemmInt8AddBiasScaleW4(int8_t*, const int8_t*, const int8_t*, size_t, size_t, size_t,
+                                                  const QuanPostTreatParameters*, size_t);
+extern void MNNSpacemitIme2GemmInt8AddBiasScaleW4OnWorker(int8_t*, const int8_t*, const int8_t*, size_t, size_t, size_t,
+                                                          const QuanPostTreatParameters*, size_t);
+using MNNSpacemitIme2Task = void (*)(size_t, void*, size_t, void*);
+extern "C" size_t MNNSpacemitIme2RunTcmTasks(size_t, MNNSpacemitIme2Task, void*);
 extern "C" void* MNNSpacemitIme2CreateLinearResource();
 extern "C" void MNNSpacemitIme2DestroyLinearResource(void* context);
 extern "C" int MNNSpacemitIme2BindLinearWeight(void* context, const int8_t* weight);
@@ -599,6 +605,20 @@ ErrorCode SpacemitIme2ConvInt8Executor::onExecute(const std::vector<Tensor*>& in
         return NO_ERROR;
     }
     return DenseConvInt8TiledExecutor::onExecute(inputs, outputs);
+}
+
+void SpacemitIme2ConvInt8Executor::runGemmTasks(int threads, int rows, int depthQuads, GemmTask task) {
+    const auto dynamicOption = static_cast<CPUBackend*>(backend())->getRuntime()->hint().dynamicQuantOption % 8;
+    if (mGemmKernel == MNNSpacemitIme2GemmInt8AddBiasScaleW4 && rows >= 4 && mUseBatchQuan && dynamicOption != 2 &&
+        depthQuads >= 2 && depthQuads <= 128 && (depthQuads & (depthQuads - 1)) == 0) {
+        auto run = [](size_t index, void*, size_t, void* context) {
+            (*static_cast<GemmTask*>(context))(static_cast<int>(index), MNNSpacemitIme2GemmInt8AddBiasScaleW4OnWorker);
+        };
+        if (MNNSpacemitIme2RunTcmTasks(threads, run, &task) != 0) {
+            return;
+        }
+    }
+    DenseConvInt8TiledExecutor::runGemmTasks(threads, rows, depthQuads, std::move(task));
 }
 
 bool SpacemitIme2ConvInt8Executor::tryExecuteNarrowPrefill(const std::vector<Tensor*>& inputs,
