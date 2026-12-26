@@ -360,7 +360,7 @@ ConvertMatMulToConv2D::ConvertMatMulToConv2D() {
                 reshapeVar = _Squeeze(reshapeVar, {0});
             }
             if (needSqueezeB) {
-                reshapeVar = _Squeeze(reshapeVar, {1});
+                reshapeVar = _Squeeze(reshapeVar, {-1});
             }
             reshapeVar->setName(expr->outputName(0));
             Expr::replace(expr, reshapeVar->expr().first);
