@@ -63,7 +63,11 @@ public:
     MNNForwardType getMainForwardType() const  {
         return mInfo.backend.primary->type();
     }
-    typedef std::map<std::pair<Tensor::InsideDescribe::NativeInsideDescribe*, Backend*>, std::pair<std::weak_ptr<Tensor::InsideDescribe::NativeInsideDescribe>, std::shared_ptr<Tensor>>> WrapTensorCache;
+    // Module outputs of different forwards can share one describe, so the key also needs the tensor.
+    typedef std::map<std::tuple<Tensor::InsideDescribe::NativeInsideDescribe*, Tensor*, Backend*>,
+                     std::pair<std::weak_ptr<Tensor::InsideDescribe::NativeInsideDescribe>, std::shared_ptr<Tensor>>>
+        WrapTensorCache;
+
 private:
     ErrorCode _allocForTensor(int index, bool allocInput, bool reallocPass = false);
     ErrorCode _enterExecute();

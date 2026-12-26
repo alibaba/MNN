@@ -13,8 +13,9 @@
 #include "VulkanImage.hpp"
 #include "VulkanBuffer.hpp"
 #include <array>
+#include <memory>
 namespace MNN {
-class VulkanTensor : public NonCopyable {
+class VulkanTensor : public NonCopyable, public std::enable_shared_from_this<VulkanTensor> {
 public:
     ~VulkanTensor() {
     }
