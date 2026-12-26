@@ -326,7 +326,7 @@ public:
             auto gamma = builder.CreateVector(std::vector<float>(gammaSize, 1.0f));
             auto beta = builder.CreateVector(std::vector<float>(betaSize, 0.0f));
             auto norm = CreateLayerNorm(builder, axis, 1e-5f, gamma, beta);
-            builder.Finish(CreateOp(builder, OpType_LayerNorm, 0, 0, 0, OpParameter_LayerNorm, norm.Union()));
+            builder.Finish(CreateOp(builder, 0, OpParameter_LayerNorm, norm.Union(), 0, 0, OpType_LayerNorm));
             auto op = flatbuffers::GetRoot<Op>(builder.GetBufferPointer());
             std::unique_ptr<Execution> execution(backend->onCreate({&input}, {&output}, op));
             return execution != nullptr;
