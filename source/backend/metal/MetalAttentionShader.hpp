@@ -1770,16 +1770,16 @@ kernel void prefill_qkv(const device ftype* input0 [[buffer(0)]],
             xy_out[3] =  ((threadgroup float*)sdata)[sindex_base + 3];
         }
         if(hm * 16 + kl * 8 + 4 < head_dim) {
-            xy_out[q_seq_len * 4 + 0] =  ((threadgroup float*)sdata)[sindex_base + 4];
+            xy_out[(long)param.batch * q_seq_len * 4 + 0] =  ((threadgroup float*)sdata)[sindex_base + 4];
         }
         if(hm * 16 + kl * 8 + 5 < head_dim) {
-            xy_out[q_seq_len * 4 + 1] =  ((threadgroup float*)sdata)[sindex_base + 5];
+            xy_out[(long)param.batch * q_seq_len * 4 + 1] =  ((threadgroup float*)sdata)[sindex_base + 5];
         }
         if(hm * 16 + kl * 8 + 6 < head_dim) {
-            xy_out[q_seq_len * 4 + 2] =  ((threadgroup float*)sdata)[sindex_base + 6];
+            xy_out[(long)param.batch * q_seq_len * 4 + 2] =  ((threadgroup float*)sdata)[sindex_base + 6];
         }
         if(hm * 16 + kl * 8 + 7 < head_dim) {
-            xy_out[q_seq_len * 4 + 3] =  ((threadgroup float*)sdata)[sindex_base + 7];
+            xy_out[(long)param.batch * q_seq_len * 4 + 3] =  ((threadgroup float*)sdata)[sindex_base + 7];
         }
     }
 #else
