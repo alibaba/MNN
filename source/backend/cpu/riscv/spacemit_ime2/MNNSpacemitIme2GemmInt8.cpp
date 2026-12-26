@@ -6238,25 +6238,30 @@ static bool MNNGemmInt8AddBiasScale_16x4_w4_Decode_RVV(int8_t* dst, const int8_t
     return true;
 }
 
-void MNNSpacemitIme2GemmInt8AddBiasScaleW4(int8_t* dst, const int8_t* src, const int8_t* weight, size_t src_depth_quad,
-                                           size_t dst_step, size_t dst_depth_quad, const QuanPostTreatParameters* post,
-                                           size_t realCount) {
+#if defined(MNN_USE_SPACEMIT_IME2)
+static inline void dotW4Batch(const int8_t* src, const int8_t* weight, int32_t* tile, size_t depthQuads, size_t rows);
+#endif
+
+template <bool UseIme>
+static void w4Gemm(int8_t* dst, const int8_t* src, const int8_t* weight, size_t src_depth_quad, size_t dst_step,
+                   size_t dst_depth_quad, const QuanPostTreatParameters* post, size_t realCount) {
     const int bytes = 4;
     float fp32min = 0.f;
     float fp32max = 0.f;
     const int weight_step_Y = (GEMM_INT8_UNIT * GEMM_INT8_SRC_UNIT) / 2;
     const int weight_step_Z = weight_step_Y * src_depth_quad + 4 * 2 * GEMM_INT8_UNIT;
     MNN_ASSERT(post->useInt8 == 0);
-    const bool decodeBiasPost = MNNSpacemitIme2UseDecodeBiasPost(post);
-    if (MNNSpacemitIme2Enabled() && MNNGemmInt8AddBiasScale_16x4_w4_Unit_IME2(
-                                        dst, src, weight, src_depth_quad, dst_step, dst_depth_quad, post, realCount)) {
+    const bool decodeBiasPost = !UseIme && MNNSpacemitIme2UseDecodeBiasPost(post);
+    if (!UseIme && MNNSpacemitIme2Enabled() &&
+        MNNGemmInt8AddBiasScale_16x4_w4_Unit_IME2(dst, src, weight, src_depth_quad, dst_step, dst_depth_quad, post,
+                                                  realCount)) {
         return;
     }
-    if (!decodeBiasPost && realCount == 1 &&
+    if (!UseIme && !decodeBiasPost && realCount == 1 &&
         MNNGemmInt8AddBiasScale_16x4_w4_Decode_RVV(dst, src, weight, src_depth_quad, dst_step, dst_depth_quad, post)) {
         return;
     }
-    if (!decodeBiasPost &&
+    if (!UseIme && !decodeBiasPost &&
         (src_depth_quad == 2 || src_depth_quad == 4 || src_depth_quad == 8 || src_depth_quad == 16 ||
          src_depth_quad == 32 || src_depth_quad == 64 || src_depth_quad == 128) &&
         MNNGemmInt8AddBiasScale_16x4_w4_BatchS4FastPost_RVV(dst, src, weight, src_depth_quad, dst_step, dst_depth_quad,
@@ -6270,6 +6275,7 @@ void MNNSpacemitIme2GemmInt8AddBiasScaleW4(int8_t* dst, const int8_t* src, const
     const float* biasPtr = post->biasFloat;
     auto accumbuff = post->accumBuffer;
     auto blockNum = post->blockNum;
+    alignas(128) int32_t tile[64];
 
     for (int dz = 0; dz < dst_depth_quad; ++dz) {
         auto dst_z = dst + dz * dst_step;
@@ -6278,21 +6284,30 @@ void MNNSpacemitIme2GemmInt8AddBiasScaleW4(int8_t* dst, const int8_t* src, const
             const auto weight_dz = weight + dz * blockNum * weight_step_Z + bk * weight_step_Z;
             const float* scale_dz = reinterpret_cast<const float*>(weight_dz + src_depth_quad * weight_step_Y);
             const auto weightBias_dz = scale_dz + GEMM_INT8_UNIT;
-            const auto bias_dz = biasPtr + dz * GEMM_INT8_UNIT;
+            const auto bias_dz = biasPtr ? biasPtr + dz * GEMM_INT8_UNIT : nullptr;
             const auto srcSumPtr = post->srcKernelSum + bk * realCount;
             const auto inputScalePtr = post->inputBias ? post->inputScale + bk * realCount : post->inputScale;
-            const auto weightKernelSum = post->weightKernelSum + dz * (blockNum * GEMM_INT8_UNIT) + bk * GEMM_INT8_UNIT;
+            const auto weightKernelSum =
+                post->inputBias ? post->weightKernelSum + (dz * blockNum + bk) * GEMM_INT8_UNIT : nullptr;
+            const auto srcBlock = src + bk * src_depth_quad * GEMM_INT8_SRC_UNIT * realCount;
+#if defined(MNN_USE_SPACEMIT_IME2)
+            if (UseIme) {
+                dotW4Batch(srcBlock, weight_dz, tile, src_depth_quad, realCount);
+            }
+#endif
 
             for (int w = 0; w < realCount; ++w) {
-                const auto src_x = src + bk * src_depth_quad * GEMM_INT8_SRC_UNIT * realCount + w * GEMM_INT8_SRC_UNIT;
+                const auto src_x = srcBlock + w * GEMM_INT8_SRC_UNIT;
                 auto dst_x = dst_z + w * GEMM_INT8_UNIT * bytes;
-                auto accum_x = accum_z + w * GEMM_INT8_UNIT;
-                int32_t acc[4] = {0, 0, 0, 0};
-
-                for (int sz = 0; sz < src_depth_quad; ++sz) {
-                    const auto weight_sz = reinterpret_cast<const uint8_t*>(weight_dz + weight_step_Y * sz);
-                    const auto src_z = src_x + sz * realCount * GEMM_INT8_SRC_UNIT;
-                    MNNRVVDotI8U4_16x4(acc, src_z, weight_sz);
+                auto accum_x = blockNum > 1 ? accum_z + w * GEMM_INT8_UNIT : nullptr;
+                int32_t rvv[4] = {};
+                int32_t* acc = UseIme ? tile + w * 8 : rvv;
+                if (!UseIme) {
+                    for (int sz = 0; sz < src_depth_quad; ++sz) {
+                        const auto weight_sz = reinterpret_cast<const uint8_t*>(weight_dz + weight_step_Y * sz);
+                        const auto src_z = src_x + sz * realCount * GEMM_INT8_SRC_UNIT;
+                        MNNRVVDotI8U4_16x4(acc, src_z, weight_sz);
+                    }
                 }
 
                 for (int j = 0; j < GEMM_INT8_UNIT; ++j) {
@@ -6325,3 +6340,96 @@ void MNNSpacemitIme2GemmInt8AddBiasScaleW4(int8_t* dst, const int8_t* src, const
         }
     }
 }
+
+void MNNSpacemitIme2GemmInt8AddBiasScaleW4(int8_t* dst, const int8_t* src, const int8_t* weight, size_t src_depth_quad,
+                                           size_t dst_step, size_t dst_depth_quad, const QuanPostTreatParameters* post,
+                                           size_t realCount) {
+    w4Gemm<false>(dst, src, weight, src_depth_quad, dst_step, dst_depth_quad, post, realCount);
+}
+
+#if defined(MNN_USE_SPACEMIT_IME2)
+static constexpr size_t kW4BatchMaxDepthQuads = 128;
+static constexpr size_t kW4BatchWeightBytes = GEMM_INT8_UNIT * GEMM_INT8_SRC_UNIT / 2;
+
+// A100: expand two high-nibble and two low-nibble columns in registers.
+// Only the leading rows x 4 elements of the 8 x 8 result are used.
+static inline void dotW4Batch(const int8_t* src, const int8_t* weight, int32_t* tile, size_t depthQuads, size_t rows) {
+    asm volatile(
+        "vsetvli t0, zero, e32, m2, ta, ma\n\t"
+        "vmv.v.i v16, 0\n\t"
+        "vsetvli t0, zero, e8, m1, ta, ma\n\t"
+        "vmv.v.i v2, 0\n\t"
+        "vmv.v.i v9, 0\n\t"
+        "li t1, 32\n\t"
+        "1:\n\t"
+        "vsetvli t0, %[stride], e8, m1, tu, ma\n\t"
+        "vle8.v v2, (%[src])\n\t"
+        "vsetvli t0, t1, e8, m1, tu, ma\n\t"
+        "vle8.v v9, (%[weight])\n\t"
+        "vsrl.vi v8, v9, 4\n\t"
+        "vand.vi v9, v9, 15\n\t"
+        "vsetvli t0, zero, e8, m1, ta, ma\n\t"
+        "vslideup.vx v8, v9, t1\n\t"
+        "vsetvli t0, zero, e32, m1, ta, ma\n\t"
+        ".word 0xe281382b\n\t" // smt.vmadot v16, v2, v8, i8
+        "add %[src], %[src], %[stride]\n\t"
+        "addi %[weight], %[weight], 32\n\t"
+        "addi %[depth], %[depth], -1\n\t"
+        "bnez %[depth], 1b\n\t"
+        "vsetvli t0, zero, e32, m2, ta, ma\n\t"
+        "vse32.v v16, (%[tile])"
+        : [src] "+&r"(src), [weight] "+&r"(weight), [depth] "+&r"(depthQuads)
+        : [tile] "r"(tile), [stride] "r"(rows * GEMM_INT8_SRC_UNIT)
+        : "t0", "t1", "v2", "v8", "v9", "v16", "v17", "vl", "vtype", "memory");
+}
+
+void MNNSpacemitIme2GemmInt8AddBiasScaleW4OnWorker(int8_t* dst, const int8_t* src, const int8_t* weight,
+                                                  size_t depthQuads, size_t dstStep, size_t dstDepthQuad,
+                                                  const QuanPostTreatParameters* post, size_t rows) {
+    if (rows < 4 || rows > 8 || depthQuads < 2 || depthQuads > kW4BatchMaxDepthQuads ||
+        (depthQuads & (depthQuads - 1)) != 0 || post->useInt8 != 0 || post->weightQuantInfoMode != 0 ||
+        post->inputScale == nullptr || post->biasFloat == nullptr || post->fp32minmax == nullptr ||
+        MNNSpacemitIme2UseDecodeBiasPost(post)) {
+        MNNSpacemitIme2GemmInt8AddBiasScaleW4(dst, src, weight, depthQuads, dstStep, dstDepthQuad, post, rows);
+        return;
+    }
+    if (post->inputBias != nullptr) {
+        w4Gemm<true>(dst, src, weight, depthQuads, dstStep, dstDepthQuad, post, rows);
+        return;
+    }
+    const size_t vl = __riscv_vsetvl_e32m1(GEMM_INT8_UNIT);
+    const size_t packedBytes = depthQuads * kW4BatchWeightBytes;
+    const size_t weightStride = packedBytes + 2 * GEMM_INT8_UNIT * sizeof(float);
+    const size_t srcBlockStride = depthQuads * rows * GEMM_INT8_SRC_UNIT;
+    alignas(128) int32_t tile[64];
+    const bool clamp = !MNNRvvFp32MinMaxIsFullRange(post->fp32minmax[0], post->fp32minmax[1]);
+    for (size_t dz = 0; dz < dstDepthQuad; ++dz) {
+        float partial[8][4] = {};
+        for (ssize_t bk = 0; bk < post->blockNum; ++bk) {
+            const int8_t* block = weight + (dz * post->blockNum + bk) * weightStride;
+            dotW4Batch(src + bk * srcBlockStride, block, tile, depthQuads, rows);
+            const float* metadata = reinterpret_cast<const float*>(block + packedBytes);
+            const auto scale = __riscv_vle32_v_f32m1(metadata, vl);
+            const auto offset = __riscv_vle32_v_f32m1(metadata + 4, vl);
+            for (size_t row = 0; row < rows; ++row) {
+                auto value = __riscv_vfcvt_f_x_v_f32m1(__riscv_vle32_v_i32m1(tile + row * 8, vl), vl);
+                value = __riscv_vfmul_vv_f32m1(value, scale, vl);
+                value = __riscv_vfmul_vf_f32m1(value, post->inputScale[row], vl);
+                value = __riscv_vfmacc_vf_f32m1(value, post->srcKernelSum[bk * rows + row], offset, vl);
+                const auto sum = __riscv_vfadd_vv_f32m1(__riscv_vle32_v_f32m1(partial[row], vl), value, vl);
+                __riscv_vse32_v_f32m1(partial[row], sum, vl);
+            }
+        }
+        const auto bias = __riscv_vle32_v_f32m1(post->biasFloat + dz * 4, vl);
+        for (size_t row = 0; row < rows; ++row) {
+            auto value = __riscv_vfadd_vv_f32m1(__riscv_vle32_v_f32m1(partial[row], vl), bias, vl);
+            if (clamp) {
+                value = __riscv_vfmax_vf_f32m1(value, post->fp32minmax[0], vl);
+                value = __riscv_vfmin_vf_f32m1(value, post->fp32minmax[1], vl);
+            }
+            __riscv_vse32_v_f32m1(reinterpret_cast<float*>(dst + dz * dstStep) + row * 4, value, vl);
+        }
+    }
+}
+
+#endif
