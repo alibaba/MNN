@@ -420,3 +420,26 @@ public:
 
 };
 MNNTestSuiteRegister(TransposeC4Test, "op/transpose_c4");
+
+class BlitC4StrideTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        const int n = 33;
+        auto input = _Input({1, 4, 1, 2 * n}, NC4HW4);
+        auto src = input->writeMap<float>();
+        for (int i = 0; i < 8 * n; ++i) {
+            src[i] = i;
+        }
+        input->unMap();
+        auto output = _RasterRaw({input}, {0, 2 * n, 0, 2, 0, n, 0, 1, 4, 1, n},
+                                 {1, 4, 1, n}, halide_type_of<float>(), NC4HW4);
+        auto dst = output->readMap<float>();
+        for (int i = 0; i < 4 * n; ++i) {
+            if (dst[i] != (i / 4) * 8 + i % 4) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(BlitC4StrideTest, "op/blitc4_stride");

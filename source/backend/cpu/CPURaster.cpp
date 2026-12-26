@@ -7,6 +7,9 @@
 //
 
 #include "CPURaster.hpp"
+#if defined(__riscv) && defined(MNN_USE_RVV)
+#include "riscv/rvv/MNNRvvC4Functions.hpp"
+#endif
 #include "compute/CommonOptFunction.h"
 #include "CPUTensorConvert.hpp"
 #include "math/Vec.hpp"
@@ -114,6 +117,11 @@ void CPURaster::executeFaster(const std::vector<Tensor *> &inputs, const std::ve
     switch (byteC4) {
         case 16:
             C4proc = _4BitcopyWithStrideC4;
+#if defined(__riscv) && defined(MNN_USE_RVV)
+            if (core->supportRVV && core->pack == 4) {
+                C4proc = MNNBlitC4_RVV;
+            }
+#endif
             break;
         case 8:
             C4proc = _2BitcopyWithStrideC4;

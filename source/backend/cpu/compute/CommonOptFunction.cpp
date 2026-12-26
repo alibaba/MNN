@@ -5564,6 +5564,7 @@ void MNNCoreFunctionInit() {
 
 #if defined(__riscv) && defined(MNN_USE_RVV)
     if (gCoreFunction->supportRVV) {
+        gCoreFunction->MNNCopyC4WithStride = MNNCopyC4WithStride_RVV;
         gCoreFunction->MNNScaleAndAddBias = MNNScaleAndAddBias_RVV;
         gCoreFunction->MNNReluWithSlopeChannel = MNNReluWithSlopeChannel_RVV;
         gCoreFunction->MNNComputeMatMulForE_1 = MNNComputeMatMulForE_1_RVV;
