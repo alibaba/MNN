@@ -6,6 +6,20 @@ import onnx
 import onnxruntime as ort
 import numpy as np
 
+def make_test_input(tensor_type, shape):
+    dtype_name = tensor_type[len("tensor("):-1]
+    if dtype_name == "bool":
+        return np.random.randint(0, 2, size=shape).astype(np.bool_)
+    if dtype_name in ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"):
+        dtype = np.dtype(dtype_name)
+        return np.random.randint(0, 12, size=shape).astype(dtype)
+    float_types = {"float16": np.float16, "float": np.float32, "double": np.float64}
+    if dtype_name in float_types:
+        dtype = float_types[dtype_name]
+        return np.random.uniform(0.1, 1.2, size=shape).astype(dtype)
+    raise ValueError("Unsupported ONNX input type: " + tensor_type)
+
+
 def makeDirForPath(filename):
     if filename.find('/') < 0:
         return
@@ -142,17 +156,7 @@ class TestModel():
                     shapes[i] = 1
             inp['shape'] = shapes
             print(inputVar.type)
-            if inputVar.type.find("int64") >= 0:
-                inputs[inputVar.name] = np.random.uniform(0, 12, shapes).astype(np.int64)
-            elif inputVar.type.find("int32") >=0:
-                inputs[inputVar.name] = np.random.uniform(0, 12, shapes).astype(np.int32)
-            elif inputVar.type.find('bool') >=0:
-                inputs[inputVar.name] = np.random.uniform(0, 1, shapes).astype(np.bool_)
-            else:
-                # Float
-                inputs[inputVar.name] = np.random.uniform(0.1, 1.2, shapes).astype(np.float32)
-            if inputVar.type.find("float16") >= 0:
-                inputs[inputVar.name] = inputs[inputVar.name].astype(np.float16)
+            inputs[inputVar.name] = make_test_input(inputVar.type, shapes)
             jsonDict['inputs'].append(inp)
         print([output.name for output in self.model.graph.output])
         for output in self.model.graph.output:
