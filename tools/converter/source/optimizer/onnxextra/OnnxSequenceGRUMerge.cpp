@@ -17,11 +17,25 @@ static VARP _SliceConst(VARP x, const std::vector<int>& starts, const std::vecto
     return _Slice(x, startVAR, sizeVAR);
 }
 
-static VARP _computeRecMain(VARP Gate, VARP HI, VARP R_zrh, VARP BR, VARP BRH, int hiddenSize, int direction) {
+static VARP _computeRecMain(VARP Gate, VARP HI, VARP R_zrh, VARP BR, bool linearBeforeReset, int hiddenSize,
+                            int direction) {
+    VARP Rh, BRh;
+    if (!linearBeforeReset) {
+        // Only the update and reset gates can project the unmodified hidden state.
+        const INTS sizes = {2 * hiddenSize, hiddenSize};
+        auto weights = _Split(R_zrh, sizes, 1);
+        R_zrh = weights[0];
+        Rh = weights[1];
+        if (nullptr != BR) {
+            auto biases = _Split(BR, sizes, 1);
+            BR = biases[0];
+            BRh = biases[1];
+        }
+    }
     VARP Z;
     VARP R;
     VARP HR = _makeConvForRStep(HI, R_zrh, hiddenSize, direction, BR);
-    auto splitsR = _Split(HR, {3}, 1);
+    auto splitsR = _Split(HR, {linearBeforeReset ? 3 : 2}, 1);
     auto splits = _Split(Gate, {3}, 1);
     /**
      zt = f(Xt*(Wz^T) + Ht-1*(Rz^T) + Wbz + Rbz)
@@ -37,11 +51,10 @@ static VARP _computeRecMain(VARP Gate, VARP HI, VARP R_zrh, VARP BR, VARP BRH, i
     Z = _Sigmoid(splits[0] + splitsR[0]);
     R = _Sigmoid(splits[1] + splitsR[1]);
     VARP H;
-    if (nullptr == BRH) {
+    if (linearBeforeReset) {
         H = _Tanh(splits[2] + R * splitsR[2]);
     } else {
-        // rnnGRUParam->linearBeforeReset
-        H = _Tanh(splits[2] + R * splitsR[2] - R * BRH + BRH);
+        H = _Tanh(splits[2] + _makeConvForRStep(R * HI, Rh, hiddenSize, direction, BRh));
     }
     H = H - Z *(H-HI);
     return H;
@@ -68,7 +81,6 @@ public:
         }
         VARP BW = nullptr;
         VARP BR = nullptr;
-        VARP BRH = nullptr;
         auto rnnGRUParam = gru->main.AsRNNParam();
         int directionNumer = rnnGRUParam->isBidirectionalRNN ? 2 : 1;
         auto W_info = W_zrh->getInfo();
@@ -79,11 +91,6 @@ public:
             auto BSplit = _Split(B_2rzh, {2}, 1);
             BW = BSplit[0];
             BR = BSplit[1];
-            if (!rnnGRUParam->linearBeforeReset) {
-                BRH = _Split(BR, {3}, 1)[2];
-                BRH = _Reshape(BRH, {1, hiddenSize, 1, 1}, NCHW);
-                BRH.fix(VARP::CONSTANT);
-            }
         }
         std::vector<VARP> O_InitGroup;
         if (nullptr == O_InitOrigin) {
@@ -115,7 +122,8 @@ public:
             // Gate: seqLength * batch, N * hiddenSize, 1, 1
             VARP FullGate = _makeConvForW(W_zrh, BW, inputs[0], inputSize, i);
             if (singleSeq) {
-                auto H = _computeRecMain(FullGate, O_InitGroup[i], R_zrh, BR, BRH,hiddenSize, i);
+                auto H =
+                    _computeRecMain(FullGate, O_InitGroup[i], R_zrh, BR, rnnGRUParam->linearBeforeReset, hiddenSize, i);
                 Output.emplace_back(_Unsqueeze(H, {0}));
                 OLast.emplace_back(H);
                 continue;
@@ -145,7 +153,7 @@ public:
                 VARP R;
                 VARP HI = _Input({-1, hiddenSize, 1, 1}, NCHW);
                 HI->setName("H");
-                auto H = _computeRecMain(Gate, HI, R_zrh, BR, BRH,hiddenSize, i);
+                auto H = _computeRecMain(Gate, HI, R_zrh, BR, rnnGRUParam->linearBeforeReset, hiddenSize, i);
                 H->setName("O_next");
                 auto cond = _Input({}, NCHW, halide_type_of<int>());
                 cond->setName("cond");
