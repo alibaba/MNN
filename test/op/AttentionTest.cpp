@@ -2213,6 +2213,13 @@ public:
         if (!runAgainstReference(8, 4, 60, 10, "t4 three wide tiles")) return false;
         HeadDim = 128;
 
+        // A matching query should still select its key after TurboQuant compression.
+        // Keep V unquantized and the history short to isolate the QK scale.
+        if (!runAgainstReference(11, 1, 2, 1, "TQ3 key scale") ||
+            !runAgainstReference(13, 1, 2, 1, "TQ4 key scale")) {
+            return false;
+        }
+
         // K-int8 KV cache: wide block is gated separately, use the flash on/off differential.
         if (!runFlashOnOffDiff(1, 1, 2040, 10, "quantK t1 kv crossing 2048"))
             return false;
