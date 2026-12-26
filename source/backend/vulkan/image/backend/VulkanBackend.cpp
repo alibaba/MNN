@@ -349,7 +349,8 @@ void VulkanBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTenso
         tempTensor->buffer().host = (uint8_t*)mHostBuffer->map();
         MNNCPUCopyBuffer(srcTensor, tempTensor.get());
         mHostBuffer->unmap();
-        auto key    = std::make_tuple(TensorUtils::getDescribe(dstTensor), true, format);
+        auto vkTensor = reinterpret_cast<VulkanTensor*>(dstTensor->deviceId());
+        auto key    = VulkanTensorConvertKey(vkTensor, true, format);
         auto iter   = mConverters.find(key);
         if (iter != mConverters.end() && std::get<2>(iter->second).lock() == nullptr) {
             mConverters.erase(iter);
@@ -363,7 +364,6 @@ void VulkanBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTenso
             std::shared_ptr<VulkanCommandPool::Buffer> convertorBuffer(
                                                                        const_cast<VulkanCommandPool::Buffer*>(getPool().allocBuffer()));
             convertorBuffer->begin(0);
-            auto vkTensor = reinterpret_cast<VulkanTensor*>(dstTensor->deviceId());
             for (int i=0; i<vkTensor->imageSize(); ++i) {
                 vkTensor->image(i)->barrierWrite(convertorBuffer->get());
             }
@@ -374,7 +374,7 @@ void VulkanBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTenso
                 vkTensor->image(i)->barrierRead(convertorBuffer->get());
             }
             convertorBuffer->end();
-            mConverters.insert(std::make_pair(key, std::make_tuple(converter, convertorBuffer, std::weak_ptr<Tensor::InsideDescribe::NativeInsideDescribe>(TensorUtils::getDescribeOrigin(dstTensor)->mContent))));
+            mConverters.insert(std::make_pair(key, std::make_tuple(converter, convertorBuffer, std::weak_ptr<VulkanTensor>(vkTensor->shared_from_this()))));
             iter = mConverters.find(key);
         }
         mCmdBuffers.push_back(std::get<1>(iter->second)->get());
@@ -387,7 +387,8 @@ void VulkanBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTenso
         _finish();
         _allocHostBuffer(size);
         auto format = TensorUtils::getDescribe(srcTensor)->dimensionFormat;
-        auto key    = std::make_tuple(TensorUtils::getDescribe(srcTensor), false, format);
+        auto vkTensor = reinterpret_cast<VulkanTensor*>(srcTensor->deviceId());
+        auto key    = VulkanTensorConvertKey(vkTensor, false, format);
 
         auto iter = mConverters.find(key);
         if (iter != mConverters.end() && std::get<2>(iter->second).lock() == nullptr) {
@@ -406,7 +407,7 @@ void VulkanBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTenso
                                             format,
                                             convertorBuffer.get());
             convertorBuffer->end();
-            mConverters.insert(std::make_pair(key, std::make_tuple(converter, convertorBuffer, std::weak_ptr<Tensor::InsideDescribe::NativeInsideDescribe>(TensorUtils::getDescribeOrigin(srcTensor)->mContent))));
+            mConverters.insert(std::make_pair(key, std::make_tuple(converter, convertorBuffer, std::weak_ptr<VulkanTensor>(vkTensor->shared_from_this()))));
             iter = mConverters.find(key);
         }
         mCmdBuffers.push_back(std::get<1>(iter->second)->get());

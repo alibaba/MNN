@@ -23,8 +23,9 @@
 namespace MNN {
 class VulkanImageConverter;
 class VulkanBasicExecution;
-typedef std::tuple<const Tensor::InsideDescribe::NativeInsideDescribe*, bool, MNN_DATA_FORMAT> VulkanTensorConvertKey;
-typedef std::tuple<std::shared_ptr<VulkanImageConverter>, std::shared_ptr<VulkanCommandPool::Buffer>, std::weak_ptr<Tensor::InsideDescribe::NativeInsideDescribe>>  VulkanTensorConvertValue;
+// The recorded copy is bound to one VulkanTensor. Tensors with their own memory can share a describe.
+typedef std::tuple<const VulkanTensor*, bool, MNN_DATA_FORMAT> VulkanTensorConvertKey;
+typedef std::tuple<std::shared_ptr<VulkanImageConverter>, std::shared_ptr<VulkanCommandPool::Buffer>, std::weak_ptr<VulkanTensor>> VulkanTensorConvertValue;
 
 class VulkanBackend : public Backend {
 public:
