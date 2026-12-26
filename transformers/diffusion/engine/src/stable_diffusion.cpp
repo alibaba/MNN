@@ -120,7 +120,7 @@ bool StableDiffusion::load() {
     
     // tokenizer loading
     if (mModelType == STABLE_DIFFUSION_1_5) {
-        mTokenizer.reset(new MtokTokenizer(MtokTokenizer::Style::kPair, 49406, 49407));
+        mTokenizer.reset(new MtokTokenizer(MtokTokenizer::Style::kPair, 49406, 49407, 49407));
     } else if (mModelType == STABLE_DIFFUSION_TAIYI_CHINESE) {
         mTokenizer.reset(new MtokTokenizer(MtokTokenizer::Style::kPair, 101, 102));
     } else {
