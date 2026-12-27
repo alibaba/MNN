@@ -1,3 +1,27 @@
+static void MNNGridSampleComputeCordReflect(FLOAT* dst, const FLOAT* src, const int* sizes, int dims, size_t area,
+                                            bool alignCorners) {
+    float scale[3], bias[3];
+    for (int d = 0; d < dims; ++d) {
+        scale[d] = 0.5f * (sizes[d] - (alignCorners ? 1 : 0));
+        bias[d] = 0.5f * (sizes[d] - 1);
+    }
+    for (size_t i = 0; i < area; ++i) {
+        for (int d = 0; d < dims; ++d) {
+            float x = *src++;
+            // Reflect in normalized space, where both align_corners modes have period 4.
+            if (x < -1.0f || x > 1.0f) {
+                x = ::remainderf(x, 4.0f);
+                if (x > 1.0f) {
+                    x = 2.0f - x;
+                } else if (x < -1.0f) {
+                    x = -2.0f - x;
+                }
+            }
+            *dst++ = scale[d] * x + bias[d];
+        }
+    }
+}
+
 static int MNNGridSampleComputeOffset(int h, int w, int height, int width, bool padMode) {
     if (padMode == true) { //padMode == BorderMode_ZEROS
         if (h < 0 || h >= height || w < 0 || w >= width) {

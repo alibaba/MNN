@@ -213,6 +213,9 @@ public:
 
             std::vector<InterpolationMethod> modes({BILINEAR});
             std::vector<GridSamplePaddingMode> paddingModes({GRID_SAMPLE_PADDING_ZEROS, GRID_SAMPLE_PADDING_BORDER});
+            if (type == MNN_FORWARD_CPU && config == configs.front()) {
+                paddingModes.push_back(GRID_SAMPLE_PADDING_REFLECTION);
+            }
             std::vector<int> alignCornersVec = {1, 0};
             std::vector<float> expectedOutput;
             for (auto mode : modes) {
