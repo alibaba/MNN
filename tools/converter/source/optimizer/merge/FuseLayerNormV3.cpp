@@ -90,7 +90,7 @@ FuseLayerNormV3::FuseLayerNormV3() {
         x_var_       = x_var;
         mAxis        = variance_axis;
         epsilon_var_ = add->inputs().at(1);
-        return true;
+        return !has_gamma_ || helpers::MatchesLayerNormWeight(x_var_, mAxis, gamma_var_);
     };
 
     auto fold = [this](EXPRP expr) -> bool {

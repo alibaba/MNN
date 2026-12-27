@@ -48,6 +48,8 @@ bool IsUnaryNeg(Express::EXPRP expr);
 // Match a mean whose result broadcasts over the axes normalized by LayerNorm or RMSNorm.
 bool GetLayerNormAxes(Express::EXPRP expr, std::vector<int>& axes);
 
+bool MatchesLayerNormWeight(Express::VARP input, const std::vector<int>& axes, Express::VARP weight);
+
 bool IsConvolution(Express::EXPRP expr);
 
 bool IsExpandDims(Express::EXPRP expr);

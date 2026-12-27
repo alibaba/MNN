@@ -35,8 +35,10 @@ FuseLayerNorm::FuseLayerNorm() {
         }
         EXPRP mul_3 = expr->inputs().at(0)->expr().first;
         EXPRP beta  = expr->inputs().at(1)->expr().first;
+        int beta_index = 1;
         if(helpers::IsBinaryMul(beta) && helpers::IsConstant(mul_3)) {
             auto temp = beta;
+            beta_index = 0;
             beta = mul_3;
             mul_3 = temp;
         }
@@ -91,9 +93,10 @@ FuseLayerNorm::FuseLayerNorm() {
         // Cache the variables to build layer normalization.
         x_var_       = x_var;
         gamma_var_   = mul_3->inputs().at(gamma_index);
-        beta_var_    = expr->inputs().at(1);
+        beta_var_    = expr->inputs().at(beta_index);
         epsilon_var_ = add_2->inputs().at(1);
-        return true;
+        return helpers::MatchesLayerNormWeight(x_var_, axis_var_, gamma_var_) &&
+               helpers::MatchesLayerNormWeight(x_var_, axis_var_, beta_var_);
     };
 
     auto fold = [this](EXPRP expr) -> bool {

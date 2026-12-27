@@ -170,6 +170,34 @@ bool IsUnaryNeg(EXPRP expr) {
 #undef IS_BINARY_OP_TYPE
 #undef IS_UNARY_OP_TYPE
 
+bool MatchesLayerNormWeight(VARP input, const std::vector<int>& axes, VARP weight) {
+    const auto* x = input->getInfo();
+    const auto* w = weight->getInfo();
+    if (!x || !w || axes.empty() || w->dim.size() > x->dim.size()) {
+        return false;
+    }
+    // Geometry moves the normalized dimensions to the end. The original
+    // right-aligned broadcast must already vary over exactly those dimensions.
+    const int rank = static_cast<int>(x->dim.size());
+    const int offset = rank - static_cast<int>(w->dim.size());
+    std::vector<int> expected(rank, 1);
+    for (int axis : axes) {
+        if (axis < 0) {
+            axis += rank;
+        }
+        if (axis < 0 || axis >= rank || x->dim[axis] <= 0) {
+            return false;
+        }
+        expected[axis] = x->dim[axis];
+    }
+    for (int i = 0; i < rank; ++i) {
+        if (expected[i] != (i < offset ? 1 : w->dim[i - offset])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool GetLayerNormAxes(EXPRP expr, std::vector<int>& axes) {
     const auto* op = expr->get();
     if (!op || op->type() != OpType_Reduction || expr->inputs().empty()) {

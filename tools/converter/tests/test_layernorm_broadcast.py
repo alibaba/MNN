@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[3]
 BUILD = Path(os.environ.get('MNN_CONVERTER_TEST_BUILD', ROOT / 'build')).resolve()
 
 
-def make_model(shape, axes, first, second, form='plain'):
+def make_model(shape, axes, first, second, form='plain', variance_axes=None):
     node = helper.make_node
 
     def scalar(name, value):
@@ -47,7 +47,9 @@ def make_model(shape, axes, first, second, form='plain'):
     else:
         constants.append(scalar('two', 2.))
         nodes.append(node('Pow', [centered, 'two'], ['square']))
-    nodes += [node('ReduceMean', ['square'], ['variance'], axes=axes, keepdims=second),
+    if variance_axes is None:
+        variance_axes = axes
+    nodes += [node('ReduceMean', ['square'], ['variance'], axes=variance_axes, keepdims=second),
               node('Add', ['variance', 'eps'], ['shifted']),
               node('Sqrt', ['shifted'], ['denominator'])]
 
@@ -87,9 +89,9 @@ class LayerNormBroadcastTest(unittest.TestCase):
             if not (BUILD / name).is_file():
                 raise unittest.SkipTest(f'Build {name} or set MNN_CONVERTER_TEST_BUILD: {BUILD}')
 
-    def check_case(self, data, axes, first, second, form='plain'):
+    def check_case(self, data, axes, first, second, form='plain', variance_axes=None):
         x = np.asarray(data, dtype=np.float32)
-        model = make_model(x.shape, axes, first, second, form)
+        model = make_model(x.shape, axes, first, second, form, variance_axes)
         onnx.checker.check_model(model, full_check=True)
         expected, = ReferenceEvaluator(model).run(None, {'X': x})
         with tempfile.TemporaryDirectory(dir=BUILD) as directory:
@@ -143,6 +145,14 @@ class LayerNormBroadcastTest(unittest.TestCase):
                 self.assertEqual(len(norms), 1)
         # The fused operator cannot normalize disjoint axes.
         self.assertEqual(self.check_case(x, [0, 2], 1, 1), [])
+
+    def test_affine_broadcast(self):
+        # Weights vary over axis 2, even though axes 0 and 1 also contain three values.
+        x = np.arange(9, dtype=np.float32).reshape(1, 3, 3)
+        for form in ('expanded_affine', 'affine'):
+            with self.subTest(form=form):
+                self.check_case(x, [0, 1], 1, 1, form, variance_axes=[1, 0])
+                self.assertEqual(len(self.check_case(x, [-1], 1, 1, form)), 1)
 
     def test_rms_tail(self):
         for second in (0, 1):

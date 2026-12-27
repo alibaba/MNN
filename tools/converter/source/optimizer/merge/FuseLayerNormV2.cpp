@@ -93,7 +93,8 @@ FuseLayerNormV2::FuseLayerNormV2() {
         gamma_var_   = mul->inputs().at(1);
         beta_var_    = sub->inputs().at(0);
         epsilon_var_ = add->inputs().at(1);
-        return true;
+        return helpers::MatchesLayerNormWeight(x_var_, mAxis, gamma_var_) &&
+               helpers::MatchesLayerNormWeight(x_var_, mAxis, beta_var_);
     };
 
     auto fold = [this](EXPRP expr) -> bool {

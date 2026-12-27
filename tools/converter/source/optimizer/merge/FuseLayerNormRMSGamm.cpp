@@ -68,14 +68,10 @@ FuseLayerNormRMSGamma::FuseLayerNormRMSGamma() {
         layernorm->epsilon = params->epsilon;
         layernorm->useRMSNorm = params->useRMSNorm;
         auto gammaVar = expr->inputs().at(k);
+        if (!helpers::MatchesLayerNormWeight(mulexpr->inputs().at(0), params->axis, gammaVar)) {
+            return false;
+        }
         auto gammasize = gammaVar->getInfo()->size;
-        // if (expr->inputs().at(1 - k)->getInfo() == nullptr) {
-        //     return false;
-        // }
-        // auto reducesize = expr->inputs().at(1 - k)->getInfo()->dim[expr->inputs().at(1 - k)->getInfo()->dim.size() - 1];
-        // if (reducesize != gammasize) {
-        //     return false;
-        // }
         layernorm->gamma.resize(gammasize);
         ::memcpy(layernorm->gamma.data(), gammaVar->readMap<float>(), gammasize * sizeof(float));
         layernorm->beta.resize(gammasize);
