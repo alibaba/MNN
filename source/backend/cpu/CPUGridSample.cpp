@@ -76,9 +76,11 @@ ErrorCode CPUGridSample::onExecute(const std::vector<Tensor *> &inputs, const st
             auto _outputPtr = outputPtr + b * outH * outW * core->pack * core->bytes;
             if (mPaddingMode == BorderMode_REFLECTION) {
                 const int sizes[] = {inW, inH};
-                core->MNNGridSampleComputeCordReflect((float *)cordPtr, (const float *)_gridPtr, sizes, 2, outH * outW, mAlignCorners);
+                core->MNNGridSampleComputeCordReflect((float*)cordPtr, (const float*)_gridPtr, sizes, 2, outH * outW,
+                                                      mAlignCorners);
             } else {
-                core->MNNGridSampleComputeCord((float *)cordPtr, (const float *)_gridPtr, inH, inW, outH, outW, mAlignCorners);
+                core->MNNGridSampleComputeCord((float*)cordPtr, (const float*)_gridPtr, inH, inW, outH, outW,
+                                               mAlignCorners);
             }
             // Compute cord
             MNN_CONCURRENCY_BEGIN(tId, threadCount) {
@@ -112,9 +114,11 @@ ErrorCode CPUGridSample::onExecute(const std::vector<Tensor *> &inputs, const st
             auto _outputPtr = outputPtr + b * outD * outH * outW * core->pack * core->bytes;
             if (mPaddingMode == BorderMode_REFLECTION) {
                 const int sizes[] = {inW, inH, inD};
-                core->MNNGridSampleComputeCordReflect((float *)cordPtr, (const float *)_gridPtr, sizes, 3, outD * outH * outW, mAlignCorners);
+                core->MNNGridSampleComputeCordReflect((float*)cordPtr, (const float*)_gridPtr, sizes, 3,
+                                                      outD * outH * outW, mAlignCorners);
             } else {
-                core->MNNGridSampleComputeCord3D((float *)cordPtr, (const float *)_gridPtr, inD, inH, inW, outD, outH, outW, mAlignCorners);
+                core->MNNGridSampleComputeCord3D((float*)cordPtr, (const float*)_gridPtr, inD, inH, inW, outD, outH,
+                                                 outW, mAlignCorners);
             }
             // Compute cord
             MNN_CONCURRENCY_BEGIN(tId, threadCount) {
@@ -197,9 +201,11 @@ public:
             auto _outputPtr = outputPtr + b * outH * outW * core->pack * core->bytes;
             if (mPaddingMode == BorderMode_REFLECTION) {
                 const int sizes[] = {inW, inH};
-                core->MNNGridSampleComputeCordReflect((float *)cordPtr, (const float *)_gridPtr, sizes, 2, outH * outW, mAlignCorners);
+                core->MNNGridSampleComputeCordReflect((float*)cordPtr, (const float*)_gridPtr, sizes, 2, outH * outW,
+                                                      mAlignCorners);
             } else {
-                core->MNNGridSampleComputeCord((float *)cordPtr, (const float *)_gridPtr, inH, inW, outH, outW, mAlignCorners);
+                core->MNNGridSampleComputeCord((float*)cordPtr, (const float*)_gridPtr, inH, inW, outH, outW,
+                                               mAlignCorners);
             }
             // Compute cord
             for (int index=0; index < tileCount; index++) {

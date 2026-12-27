@@ -136,7 +136,8 @@ public:
             std::vector<float> expected;
             for (auto mode : {BILINEAR, NEAREST}) {
                 for (bool alignCorners : {true, false}) {
-                    reference_grid_sample(row, coords, expected, 1, 1, 5, 1, 9, 1, mode, GRID_SAMPLE_PADDING_REFLECTION, alignCorners);
+                    reference_grid_sample(row, coords, expected, 1, 1, 5, 1, 9, 1, mode, GRID_SAMPLE_PADDING_REFLECTION,
+                                          alignCorners);
                     auto output = _GridSample(input, grid, mode, GRID_SAMPLE_PADDING_REFLECTION, alignCorners);
                     output = _Convert(output, NCHW);
                     if (!checkVector<float>(output->readMap<float>(), expected.data(), expected.size(), 0.001f)) {
