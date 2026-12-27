@@ -21,6 +21,89 @@
 #include "onnxConverter.hpp"
 #include "onnxOpConverter.hpp"
 
+static std::string onnxNodeDisplayName(const onnx::NodeProto& node) {
+    if (!node.name().empty()) {
+        return node.name();
+    }
+    if (node.output_size() > 0) {
+        return node.output(0);
+    }
+    return "<unnamed>";
+}
+
+static int validateOnnxGraph(const onnx::GraphProto& graph);
+
+// Reject attributes that the MNN runtime cannot represent instead of silently
+// converting them with different semantics.
+static int validateOnnxNode(const onnx::NodeProto& node) {
+    const auto& opType = node.op_type();
+    const auto nodeName = onnxNodeDisplayName(node);
+    if (opType == "ScatterElements" || opType == "Scatter") {
+        for (int i = 0; i < node.attribute_size(); ++i) {
+            const auto& attr = node.attribute(i);
+            if (attr.name() == "reduction") {
+                const auto& reduction = attr.s();
+                if (reduction != "none" && reduction != "add" && reduction != "mul") {
+                    MNN_ERROR("[ONNX] Node %s: %s reduction=\"%s\" is not supported, MNN supports none, add and mul\n",
+                              nodeName.c_str(), opType.c_str(), reduction.c_str());
+                    return 1;
+                }
+            }
+        }
+    } else if (opType == "GridSample") {
+        for (int i = 0; i < node.attribute_size(); ++i) {
+            const auto& attr = node.attribute(i);
+            if (attr.name() == "mode") {
+                const auto& mode = attr.s();
+                if (mode != "bilinear" && mode != "linear" && mode != "nearest") {
+                    MNN_ERROR("[ONNX] Node %s: GridSample mode=\"%s\" is not supported, MNN supports bilinear, linear and nearest\n",
+                              nodeName.c_str(), mode.c_str());
+                    return 1;
+                }
+            }
+        }
+    } else if (opType == "Resize") {
+        for (int i = 0; i < node.attribute_size(); ++i) {
+            const auto& attr = node.attribute(i);
+            if (attr.name() == "antialias" && attr.i() != 0) {
+                MNN_ERROR("[ONNX] Node %s: Resize antialias is not supported by MNN\n", nodeName.c_str());
+                return 1;
+            }
+            if (attr.name() == "keep_aspect_ratio_policy") {
+                const auto& policy = attr.s();
+                if (policy != "stretch") {
+                    MNN_ERROR("[ONNX] Node %s: Resize keep_aspect_ratio_policy=\"%s\" is not supported, MNN supports stretch\n",
+                              nodeName.c_str(), policy.c_str());
+                    return 1;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < node.attribute_size(); ++i) {
+        const auto& attr = node.attribute(i);
+        if (attr.has_g()) {
+            if (validateOnnxGraph(attr.g())) {
+                return 1;
+            }
+        }
+        for (int j = 0; j < attr.graphs_size(); ++j) {
+            if (validateOnnxGraph(attr.graphs(j))) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int validateOnnxGraph(const onnx::GraphProto& graph) {
+    for (int i = 0; i < graph.node_size(); ++i) {
+        if (validateOnnxNode(graph.node(i))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int onnx2MNNNet(const std::string inputModel, const std::string bizCode,
                 std::unique_ptr<MNN::NetT>& netT, MNN::OpT* meta, std::vector<std::string>& inputNames) {
     std::string modelDir;
@@ -64,6 +147,9 @@ int onnx2MNNNet(const std::string inputModel, const std::string bizCode,
     const int nodeCount   = onnxGraph.node_size();
     if (0 == nodeCount) {
         MNN_ERROR("[ERROR] Invalid ONNX Model:%s\n", inputModel.c_str());
+        return 1;
+    }
+    if (validateOnnxGraph(onnxGraph)) {
         return 1;
     }
     for (int i=0; i<onnxGraph.input_size(); ++i) {
