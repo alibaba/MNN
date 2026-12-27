@@ -30,7 +30,7 @@ void GridSampleOnnxClassic::run(MNN::OpT *dstOp, const onnx::NodeProto *onnxNode
         const auto &attributeName  = attributeProto.name();
         if (attributeName == "mode") {
             gridSampleParam->mode = MNN::SampleMode_BILINEAR;
-            if (attributeProto.s() == "bilinear") {
+            if (attributeProto.s() == "bilinear" || attributeProto.s() == "linear") {
                 gridSampleParam->mode = MNN::SampleMode_BILINEAR;
             } else if (attributeProto.s() == "nearest") {
                 gridSampleParam->mode = MNN::SampleMode_NEAREST;
