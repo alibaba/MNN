@@ -24,22 +24,23 @@ public:
         BinaryOpOperation binaryOp = BinaryOpOperation_ADD;
 
         if (op->type() == OpType_CumSum) {
-            axis = (inputs[1]->host<int>()[0] + shape.size()) % shape.size();
+            axis = inputs[1]->host<int>()[0];
             exclusive = op->main_as_CumSum()->exclusive();
             reverse = op->main_as_CumSum()->reverse();
             binaryOp = BinaryOpOperation_ADD;
         } else {
             axis = op->main_as_Axis()->axis();
-            if (axis < 0) {
-                axis += shape.size();
-            }
             binaryOp = BinaryOpOperation_MUL;
         }
-        if (axis < 0 || axis >= (int)shape.size()) {
-            MNN_ERROR("CumSum/CumProd: axis %d out of range [0, %d)\n", axis, (int)shape.size());
+        const int rank = static_cast<int>(shape.size());
+        if (axis < -rank || axis >= rank) {
+            MNN_ERROR("CumSum/CumProd: axis %d out of range [%d, %d)\n", axis, -rank, rank);
             return false;
         }
 
+        if (axis < 0) {
+            axis += rank;
+        }
         int outside = std::accumulate(shape.begin(), shape.begin() + axis, 1, [](int a, int b) { return a * b; });
         int inside = std::accumulate(shape.begin() + axis + 1, shape.end(), 1, [](int a, int b) { return a * b; });
 
