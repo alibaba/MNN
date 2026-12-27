@@ -45,7 +45,8 @@ bool IsUnarySqrt(Express::EXPRP expr);
 bool IsUnaryRsqrt(Express::EXPRP expr);
 bool IsUnaryNeg(Express::EXPRP expr);
 
-bool IsReductionMean(Express::EXPRP expr);
+// Match a mean whose result broadcasts over the axes normalized by LayerNorm or RMSNorm.
+bool GetLayerNormAxes(Express::EXPRP expr, std::vector<int>& axes);
 
 bool IsConvolution(Express::EXPRP expr);
 

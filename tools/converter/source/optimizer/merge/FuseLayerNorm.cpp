@@ -16,31 +16,6 @@
 namespace MNN {
 namespace Express {
 
-static bool loadAxisFromReduction(EXPRP mean_3, std::vector<int>& axis_var_) {
-    if (mean_3->inputs().size() > 1) {
-        EXPRP axis     = mean_3->inputs().at(1)->expr().first;
-        auto axis_var = mean_3->inputs().at(1);
-        if (!helpers::IsConstant(axis)) {
-            return false;
-        }
-        auto info = axis_var->getInfo();
-        auto dim = axis_var->readMap<int>();
-        axis_var_.resize(info->size);
-        ::memcpy(axis_var_.data(), dim, info->size * sizeof(int));
-    } else {
-        auto reduc = mean_3->get()->main_as_ReductionParam();
-        if (nullptr == reduc) {
-            return false;
-        }
-        if (reduc->dim() == nullptr) {
-            return false;
-        }
-        axis_var_.resize(reduc->dim()->size());
-        ::memcpy(axis_var_.data(), reduc->dim()->data(), reduc->dim()->size() * sizeof(int));
-    }
-    return true;
-}
-
 class FuseLayerNorm {
 public:
     FuseLayerNorm();
@@ -91,24 +66,20 @@ FuseLayerNorm::FuseLayerNorm() {
         }
         EXPRP mean_3  = add_2->inputs().at(0)->expr().first;
         EXPRP epsilon = add_2->inputs().at(1)->expr().first;
-        if (!helpers::IsReductionMean(mean_3) || !helpers::IsConstant(epsilon)) {
+        if (!helpers::IsConstant(epsilon) || !helpers::GetLayerNormAxes(mean_3, axis_var_)) {
             return false;
         }
         EXPRP square_1 = mean_3->inputs().at(0)->expr().first;
         if (!helpers::IsUnarySquare(square_1)) {
             return false;
         }
-        auto axisLoad = loadAxisFromReduction(mean_3, axis_var_);
-        if (!axisLoad) {
-            return false;
-        }
         VARP sub_2_var = mul_2->inputs().at(0);
         if (square_1->inputs().at(0).get() != sub_2_var.get()) {
             return false;
         }
-        EXPRP x      = sub_2->inputs().at(0)->expr().first;
         EXPRP mean_2 = sub_2->inputs().at(1)->expr().first;
-        if (!helpers::IsReductionMean(mean_2)) {
+        std::vector<int> meanAxes;
+        if (!helpers::GetLayerNormAxes(mean_2, meanAxes) || meanAxes != axis_var_) {
             return false;
         }
 
@@ -116,38 +87,6 @@ FuseLayerNorm::FuseLayerNorm() {
         if (mean_2->inputs().at(0).get() != x_var.get()) {
             return false;
         }
-        std::vector<int> axisV2;
-        axisLoad = loadAxisFromReduction(mean_2, axisV2);
-        if (!axisLoad) {
-            return false;
-        }
-        if (axisV2 != axis_var_) {
-            return false;
-        }
-
-        // TODO(): Check if axis is satisfied or not.
-        // auto* x_info = x_var->getInfo();
-        // if (!x_info) {
-        //     return false;
-        // }
-        // const int rank = x_info->dim.size();
-        // auto* axis_info = axis_var->getInfo();
-        // if (!axis_info) {
-        //     return false;
-        // }
-        // std::vector<int> axes(axis_info->size);
-        // for (int i = 0; i < axis_info->size; ++i) {
-        //     axes[i] = axis_var->readMap<int>()[i];
-        //     if (axes[i] < 0) {
-        //         axes[i] += rank;
-        //     }
-        // }
-        // std::sort(axes.begin(), axes.end());
-        // for (int i = 0; i < axes.size(); ++i) {
-        //     if (axes.at(i) != rank - axes.size() + i) {
-        //         return false;
-        //     }
-        // }
 
         // Cache the variables to build layer normalization.
         x_var_       = x_var;

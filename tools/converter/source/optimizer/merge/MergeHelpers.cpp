@@ -6,6 +6,7 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 
+#include <algorithm>
 #include <unordered_map>
 #include <vector>
 
@@ -169,13 +170,62 @@ bool IsUnaryNeg(EXPRP expr) {
 #undef IS_BINARY_OP_TYPE
 #undef IS_UNARY_OP_TYPE
 
-bool IsReductionMean(EXPRP expr) {
-    const Op* op = expr->get();
-    if (!op || op->type() != OpType_Reduction) {
+bool GetLayerNormAxes(EXPRP expr, std::vector<int>& axes) {
+    const auto* op = expr->get();
+    if (!op || op->type() != OpType_Reduction || expr->inputs().empty()) {
         return false;
     }
-    int type = op->main_as_ReductionParam()->operation();
-    return type == ReductionType_MEAN;
+    const auto* param = op->main_as_ReductionParam();
+    if (!param || param->operation() != ReductionType_MEAN) {
+        return false;
+    }
+    if (expr->inputs().size() > 1) {
+        auto input = expr->inputs().at(1);
+        if (!IsConstant(input->expr().first)) {
+            return false;
+        }
+        const auto* info = input->getInfo();
+        if (!info || info->size <= 0 || info->type != halide_type_of<int>()) {
+            return false;
+        }
+        const auto* data = input->readMap<int>();
+        if (!data) {
+            return false;
+        }
+        axes.assign(data, data + info->size);
+    } else {
+        const auto* dims = param->dim();
+        if (!dims || dims->size() == 0) {
+            return false;
+        }
+        axes.assign(dims->begin(), dims->end());
+    }
+    if (param->keepDims() && axes.size() == 1) {
+        return true;
+    }
+
+    // LayerNorm geometry expects a contiguous range in increasing order.
+    // ONNX allows the same reduction axes to be listed in any order.
+    if (std::any_of(axes.begin(), axes.end(), [](int axis) { return axis < 0; })) {
+        const auto* info = expr->inputs().at(0)->getInfo();
+        if (!info) {
+            return false;
+        }
+        for (auto& axis : axes) {
+            if (axis < 0) {
+                axis += static_cast<int>(info->dim.size());
+            }
+        }
+    }
+    std::sort(axes.begin(), axes.end());
+    for (size_t i = 1; i < axes.size(); ++i) {
+        if (axes[i] != axes[i - 1] + 1) {
+            return false;
+        }
+    }
+    // Broadcasting pads on the left. Only leading axes can be dropped
+    // without shifting the remaining dimensions, even if extents match.
+    return param->keepDims() || axes.front() == 0;
 }
 
 bool IsConvolution(EXPRP expr) {

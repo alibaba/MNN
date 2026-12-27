@@ -27,28 +27,6 @@ private:
     VARP gamma_var_;
     VARP epsilon_var_;
 };
-static std::vector<int> _getReduceDims(EXPRP variance, bool& success) {
-    std::vector<int> varianceDims;
-    if (variance->inputs().size() >= 2) {
-        auto variance_axis = variance->inputs().at(1);
-        auto variance_axis_info = variance_axis->getInfo();
-        auto variance_axis_ptr = variance_axis->readMap<int>();
-        if (nullptr == variance_axis_info || nullptr == variance_axis_ptr) {
-            success = false;
-            return varianceDims;
-        }
-        varianceDims.resize(variance_axis_info->size);
-        ::memcpy(varianceDims.data(), variance_axis_ptr, variance_axis_info->size*sizeof(int));
-    } else {
-        auto red = variance->get()->main_as_ReductionParam();
-        if (red->dim() != nullptr) {
-            varianceDims.resize(red->dim()->size());
-            ::memcpy(varianceDims.data(), red->dim()->data(), varianceDims.size() * sizeof(int));
-        }
-    }
-    success = true;
-    return varianceDims;
-}
 
 FuseLayerNormV3::FuseLayerNormV3() {
     auto match = [this](EXPRP expr) -> bool {
@@ -80,12 +58,8 @@ FuseLayerNormV3::FuseLayerNormV3() {
         }
         EXPRP variance = add->inputs().at(0)->expr().first;
         EXPRP epsilon  = add->inputs().at(1)->expr().first;
-        if (!helpers::IsReductionMean(variance) || !helpers::IsConstant(epsilon)) {
-            return false;
-        }
-        bool success = true;
-        std::vector<int> variance_axis = _getReduceDims(variance, success);
-        if (!success) {
+        std::vector<int> variance_axis;
+        if (!helpers::IsConstant(epsilon) || !helpers::GetLayerNormAxes(variance, variance_axis)) {
             return false;
         }
         EXPRP square_diff   = variance->inputs().at(0)->expr().first;
@@ -98,23 +72,12 @@ FuseLayerNormV3::FuseLayerNormV3() {
             return false;
         }
         EXPRP mean = square_diff->inputs().at(1)->expr().first;
-        if (!helpers::IsReductionMean(mean)) {
+        std::vector<int> mean_axis;
+        if (!helpers::GetLayerNormAxes(mean, mean_axis) || mean_axis != variance_axis) {
             return false;
         }
         if (x_var.get() != mean->inputs().at(0).get()) {
             return false;
-        }
-        std::vector<int> mean_axis = _getReduceDims(mean, success);
-        if (!success) {
-            return false;
-        }
-        if (mean_axis.size() != variance_axis.size()) {
-            return false;
-        }
-        for (int i=0; i<mean_axis.size(); ++i) {
-            if (mean_axis[i] != variance_axis[i]) {
-                return false;
-            }
         }
         EXPRP neg = mul_2->inputs().at(0)->expr().first;
         if (!helpers::IsUnaryNeg(neg) || mul_2->inputs().at(1).get() != mul_1->inputs().at(1).get()) {

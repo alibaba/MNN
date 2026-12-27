@@ -30,31 +30,6 @@ static bool isConstantScalar(VARP var, float expect) {
     return nullptr != value && fabsf(value[0] - expect) < 1e-6f;
 }
 
-static bool loadAxisFromReduction(EXPRP mean_3, std::vector<int>& axis_var_) {
-    if (mean_3->inputs().size() > 1) {
-        EXPRP axis     = mean_3->inputs().at(1)->expr().first;
-        auto axis_var = mean_3->inputs().at(1);
-        if (!helpers::IsConstant(axis)) {
-            return false;
-        }
-        auto info = axis_var->getInfo();
-        auto dim = axis_var->readMap<int>();
-        axis_var_.resize(info->size);
-        ::memcpy(axis_var_.data(), dim, info->size * sizeof(int));
-    } else {
-        auto reduc = mean_3->get()->main_as_ReductionParam();
-        if (nullptr == reduc) {
-            return false;
-        }
-        if (reduc->dim() == nullptr) {
-            return false;
-        }
-        axis_var_.resize(reduc->dim()->size());
-        ::memcpy(axis_var_.data(), reduc->dim()->data(), reduc->dim()->size() * sizeof(int));
-    }
-    return true;
-}
-
 class FuseLayerNormRMS {
 public:
     FuseLayerNormRMS();
@@ -91,11 +66,7 @@ FuseLayerNormRMS::FuseLayerNormRMS() {
         }
         EXPRP mean = add->inputs().at(0)->expr().first;
         EXPRP epsilon = add->inputs().at(1)->expr().first;
-        if (!helpers::IsReductionMean(mean) || !helpers::IsConstant(epsilon)) {
-            return false;
-        }
-        auto axisLoad = loadAxisFromReduction(mean, axis_var_);
-        if (!axisLoad) {
+        if (!helpers::IsConstant(epsilon) || !helpers::GetLayerNormAxes(mean, axis_var_)) {
             return false;
         }
         EXPRP pow = mean->inputs().at(0)->expr().first;
