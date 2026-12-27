@@ -12,6 +12,8 @@
 #include <MNN/expr/Executor.hpp>
 #include "core/MNNFileUtils.h"
 #include "MNNTestSuite.h"
+#include "MNN_generated.h"
+#include <set>
 
 using namespace MNN::Express;
 
@@ -123,3 +125,38 @@ public:
     }
 };
 MNNTestSuiteRegister(LoadMapOutputReadMapTest, "expr/LoadMapOutputReadMap");
+
+// A named output must not be shadowed by an unnamed intermediate whose op name
+// happens to be the output name, including an already occupied generated suffix.
+class SaveTensorNameTest : public MNNTestCase {
+public:
+    virtual bool run(int precision) override {
+        auto x = _Input({1, 3, 1}, NCHW);
+        x->setName("input");
+        auto intermediate = _Relu(x);
+        intermediate->expr().first->setName("result");
+        auto output = _Squeeze(intermediate, {2});
+        output->setName("result");
+        auto occupied = _Negative(output);
+        occupied->setName("result__mnn_internal_1");
+
+        MNN::NetT net;
+        Variable::save({output, occupied}, &net);
+        std::set<std::string> names(net.tensorName.begin(), net.tensorName.end());
+        if (names.size() != net.tensorName.size() || names.count("input") != 1 || names.count("result") != 1 ||
+            names.count("result__mnn_internal_1") != 1) {
+            MNN_ERROR("SaveTensorNameTest: serialized tensor names are not unique\n");
+            return false;
+        }
+        for (const auto& op : net.oplists) {
+            if (op->type == MNN::OpType_ReLU &&
+                (op->name != "result" || net.tensorName[op->outputIndexes[0]] == "result" ||
+                 net.tensorName[op->outputIndexes[0]] == "result__mnn_internal_1")) {
+                MNN_ERROR("SaveTensorNameTest: intermediate shadows named output\n");
+                return false;
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(SaveTensorNameTest, "expr/SaveTensorName");
