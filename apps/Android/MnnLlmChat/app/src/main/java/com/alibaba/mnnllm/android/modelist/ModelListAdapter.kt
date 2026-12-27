@@ -234,10 +234,10 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
         return source.filter { modelWrapper ->
             val modelItem = modelWrapper.modelItem
             val modelNameLowerCase = modelItem.modelName?.lowercase(Locale.getDefault()) ?: ""
-            val modelIdLowerCase = modelItem.modelId?.lowercase(Locale.getDefault()).orEmpty()
+            val modelId = modelItem.modelId.orEmpty()
 
             for ((key, value) in queryMap) {
-                if (value.isEmpty()) {
+                if (value.isEmpty() || value == "-1") {
                     continue
                 }
                 when (key) {
@@ -248,7 +248,7 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
                         }
                     }
                     "modality" -> {
-                        if (!Modality.checkModality(modelIdLowerCase, value)) {
+                        if (!Modality.checkModality(modelId, value)) {
                             return@filter false
                         }
                     }
@@ -398,7 +398,8 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
                     oldWrapper.downloadSize == newWrapper.downloadSize &&
                     oldWrapper.lastChatTime == newWrapper.lastChatTime &&
                     oldWrapper.downloadTime == newWrapper.downloadTime &&
-                    oldWrapper.isPinned == newWrapper.isPinned // Include pin state comparison
+                    oldWrapper.isPinned == newWrapper.isPinned && // Include pin state comparison
+                    oldWrapper.hasUpdate == newWrapper.hasUpdate
         }
         
         override fun getChangePayload(oldItemPosition: Int, newItemPosition: Int): Any? {
@@ -414,6 +415,7 @@ class ModelListAdapter(private val items: MutableList<ModelItemWrapper>) :
             // Create payload for specific changes to enable smooth animations
             return when {
                 oldItem.modelName != newItem.modelName -> null // Full rebind needed
+                oldWrapper.hasUpdate != newWrapper.hasUpdate -> null // Full rebind needed
                 oldWrapper.isPinned != newWrapper.isPinned -> "PIN_STATE_UPDATE"
                 oldWrapper.lastChatTime != newWrapper.lastChatTime -> "TIME_UPDATE"
                 oldWrapper.downloadSize != newWrapper.downloadSize -> "SIZE_UPDATE"

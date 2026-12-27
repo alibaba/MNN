@@ -8,6 +8,8 @@
 
 #include "MNNTestSuite.h"
 #include <cmath>
+#include <cstdio>
+#include <fstream>
 #include <MNN/Tensor.hpp>
 #include "core/IDSTEncoder.hpp"
 #include "core/ConvolutionCommon.hpp"
@@ -112,6 +114,45 @@ class IDSTFp16MetadataTest : public MNNTestCase {
             MNNTEST_ASSERT(std::isfinite(floats->weightFloat.get()[i]));
             MNNTEST_ASSERT(std::fabs(floats->weightFloat.get()[i] - expected) < 1e-6f);
         }
+        // Verify externalized weight + FP16 scales (buffer/alphaFp16 cleared, only scaleStorage remains).
+        const char* extPath = "./idst_ext_fp16_test.weight";
+        struct TempFileGuard {
+            const char* path;
+            ~TempFileGuard() {
+                std::remove(path);
+            }
+        } guard{extPath};
+        const auto savedAlphaFp16 = quan->alphaFp16;
+        const size_t bufBytes = quan->buffer.size();
+        const size_t alphaBytes = savedAlphaFp16.size() * sizeof(savedAlphaFp16[0]);
+        {
+            std::ofstream out(extPath, std::ios::binary | std::ios::trunc);
+            MNNTEST_ASSERT(out.is_open());
+            out.write(reinterpret_cast<const char*>(quan->buffer.data()), static_cast<std::streamsize>(bufBytes));
+            out.write(reinterpret_cast<const char*>(savedAlphaFp16.data()), static_cast<std::streamsize>(alphaBytes));
+            MNNTEST_ASSERT(out.good());
+        }
+        quan->buffer.clear();
+        quan->alphaFp16.clear();
+        conv->external = {0, static_cast<int64_t>(bufBytes), static_cast<int64_t>(alphaBytes)};
+        opT.externalPath = extPath;
+        flatbuffers::FlatBufferBuilder extBuilder;
+        extBuilder.Finish(Op::Pack(extBuilder, &opT));
+        auto extOp = flatbuffers::GetRoot<Op>(extBuilder.GetBufferPointer());
+        auto extLazy = ConvolutionCommon::load(extOp, nullptr, false, true, nullptr, true);
+        MNNTEST_ASSERT(extLazy && extLazy->alphaIsFp16 && extLazy->alphaHalf.get());
+        MNNTEST_ASSERT(extLazy->alphaSize == alpha.size());
+        MNNTEST_ASSERT(0 == ::memcmp(extLazy->alphaHalf.get(), savedAlphaFp16.data(), alphaBytes));
+        MNNTEST_ASSERT(extLazy->weight.get() && extLazy->weight.size() == codes.size());
+        MNNTEST_ASSERT(0 == ::memcmp(extLazy->weight.get(), codes.data(), codes.size()));
+        auto extFloats = ConvolutionCommon::load(extOp, nullptr, true, false, nullptr, true);
+        MNNTEST_ASSERT(extFloats && extFloats->weightFloat.get() && extFloats->weightFloat.size() == codes.size());
+        for (int i = 0; i < codes.size(); ++i) {
+            const int b = i / blockSize;
+            const float expected = asymmetric ? codes[i] * alpha[2 * b + 1] + alpha[2 * b] : codes[i] * alpha[b];
+            MNNTEST_ASSERT(std::isfinite(extFloats->weightFloat.get()[i]));
+            MNNTEST_ASSERT(std::fabs(extFloats->weightFloat.get()[i] - expected) < 1e-6f);
+        }
         return true;
     }
 
@@ -142,20 +183,51 @@ public:
         MNNTEST_ASSERT(smallLoader.read(dst, 2));
         MNNTEST_ASSERT(!smallLoader.read(dst, 1));
 
-        // Null/empty buffer without externalPath and truncated IDST type-1 buffer must fail cleanly.
-        for (const auto& payload : std::vector<std::vector<int8_t>>{{}, {2}}) {
+        // Null/empty buffer without externalPath and truncated IDST type-1/type-2 buffers must fail cleanly.
+        for (int qtype : {1, 2}) {
+            for (const auto& payload : std::vector<std::vector<int8_t>>{{}, {2}}) {
+                OpT opT;
+                opT.type = OpType_Convolution;
+                opT.main.type = OpParameter_Convolution2D;
+                auto conv = new Convolution2DT;
+                conv->common.reset(new Convolution2DCommonT);
+                conv->common->outputCount = 1;
+                conv->quanParameter.reset(new IDSTQuanT);
+                conv->quanParameter->type = qtype;
+                conv->quanParameter->buffer = payload;
+                opT.main.value = conv;
+                flatbuffers::FlatBufferBuilder builder;
+                builder.Finish(Op::Pack(builder, &opT));
+                auto op = flatbuffers::GetRoot<Op>(builder.GetBufferPointer());
+                MNNTEST_ASSERT(ConvolutionCommon::load(op) == nullptr);
+                std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon;
+                const float* originWeight = nullptr;
+                int originWeightSize = 0;
+                ConvolutionCommon::getConvParameters(&quanCommon, nullptr, op, &originWeight, &originWeightSize);
+                MNNTEST_ASSERT(originWeight == nullptr && originWeightSize == 0);
+                const int8_t* int8Weight = nullptr;
+                int int8WeightSize = 0;
+                float scale = 0.0f;
+                int32_t bias = 0;
+                MNNTEST_ASSERT(!ConvolutionCommon::getConvInt8Parameters(op, quanCommon, nullptr, int8Weight, int8WeightSize, &scale, &bias, 1));
+            }
+        }
+        // type-4 with forceFloat=true and empty alpha must fail cleanly instead of dividing by zero.
+        {
             OpT opT;
             opT.type = OpType_Convolution;
             opT.main.type = OpParameter_Convolution2D;
             auto conv = new Convolution2DT;
+            conv->common.reset(new Convolution2DCommonT);
+            conv->common->outputCount = 1;
             conv->quanParameter.reset(new IDSTQuanT);
-            conv->quanParameter->type = 1;
-            conv->quanParameter->buffer = payload;
+            conv->quanParameter->type = 4;
+            conv->quanParameter->buffer = {1, 2, 3, 4};
             opT.main.value = conv;
             flatbuffers::FlatBufferBuilder builder;
             builder.Finish(Op::Pack(builder, &opT));
             auto op = flatbuffers::GetRoot<Op>(builder.GetBufferPointer());
-            MNNTEST_ASSERT(ConvolutionCommon::load(op) == nullptr);
+            MNNTEST_ASSERT(ConvolutionCommon::load(op, nullptr, true) == nullptr);
         }
         return true;
     }

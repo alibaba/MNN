@@ -13,6 +13,13 @@
 -keep class com.alibaba.mnnllm.android.utils.CrashReportContext { *; }
 -keep class com.alibaba.mnnllm.android.modelmarket.** { *; }
 -keep class com.alibaba.mnnllm.android.chat.model.** { *; }
+-keep class com.alibaba.mnnllm.android.modelsettings.ModelConfig { *; }
+-keep class com.alibaba.mnnllm.android.modelsettings.Jinja* { *; }
+-keep class com.alibaba.mnnllm.android.modelist.ModelListManager$ModelItemCacheDTO { *; }
+-keep class com.alibaba.mnnllm.android.modelist.ModelListManager$ModelListCache { *; }
+-keep class com.alibaba.mnnllm.android.utils.FileSplitter$SplitInfo { *; }
+-keep class com.alibaba.mnnllm.android.utils.FileSplitter$ChunkInfo { *; }
+-keep class com.alibaba.mnnllm.android.chat.agent.AgentMemory* { *; }
 -keep class com.alibaba.mnnllm.android.update.** { *; }
 -keep class com.alibaba.mnnllm.api.openai.** { *; }
 -keep class com.alibaba.mls.api.** { *; }
@@ -51,11 +58,25 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 
-# Retrofit and Gson type metadata.
+# Retrofit 2.9.0 and Gson 2.10.1 R8 full-mode generic signature rules.
+-keep,allowobfuscation,allowshrinking interface retrofit2.Call
+-keep,allowobfuscation,allowshrinking class retrofit2.Response
+-keep,allowobfuscation,allowshrinking class kotlin.coroutines.Continuation
+-keep,allowobfuscation,allowshrinking class com.google.gson.reflect.TypeToken
+-keep,allowobfuscation,allowshrinking class * extends com.google.gson.reflect.TypeToken
+-keep,allowobfuscation,allowshrinking class com.google.gson.JsonElement
 -keepclassmembers,allowobfuscation,allowshrinking class * {
     @com.google.gson.annotations.SerializedName <fields>;
+    @com.google.gson.annotations.Expose <fields>;
+    @com.google.gson.annotations.JsonAdapter <fields>;
 }
--keepattributes RuntimeVisibleAnnotations,AnnotationDefault
+-if class * {
+    @com.google.gson.annotations.SerializedName <fields>;
+}
+-keepclassmembers,allowobfuscation,allowshrinking class <1> {
+    <init>();
+}
+-keepattributes RuntimeVisibleAnnotations,RuntimeVisibleParameterAnnotations,AnnotationDefault
 
 # Optional desktop/JVM-only classes referenced by Netty and Ktor on Android.
 -dontwarn io.netty.internal.tcnative.AsyncSSLPrivateKeyMethod

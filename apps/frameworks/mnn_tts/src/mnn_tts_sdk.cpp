@@ -82,6 +82,9 @@ MNNTTSSDK::MNNTTSSDK(const std::string &config_folder, const std::string &params
 }
 std::tuple<int, Audio> MNNTTSSDK::Process(const std::string &text)
 {
+  if (!impl_) {
+    return std::make_tuple(sample_rate_, Audio{});
+  }
   return impl_->Process(text);
 }
 

@@ -1,10 +1,12 @@
 package com.taobao.meta.avatar.tts
 
+import android.os.Looper
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 
 class TtsService {
     private val lock = Any()
@@ -19,12 +21,20 @@ class TtsService {
     }
 
     fun destroy() {
-        synchronized(lock) {
+        val ptr = synchronized(lock) {
             isLoaded = false
             initDeferred = null
-            if (ttsServiceNative != 0L) {
-                nativeDestroy(ttsServiceNative)
-                ttsServiceNative = 0
+            val current = ttsServiceNative
+            ttsServiceNative = 0L
+            current
+        }
+        if (ptr != 0L) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                CoroutineScope(Dispatchers.IO).launch {
+                    nativeDestroy(ptr)
+                }
+            } else {
+                nativeDestroy(ptr)
             }
         }
     }
@@ -74,12 +84,18 @@ class TtsService {
     }
 
     fun process(text: String, id: Int): ShortArray {
-        synchronized(lock) {
-            if (!isLoaded || ttsServiceNative == 0L) {
-                return ShortArray(0)
+        val ptr = synchronized(lock) {
+            if (!isLoaded) {
+                0L
+            } else {
+                ttsServiceNative
             }
-            return nativeProcess(ttsServiceNative, text, id)
         }
+        if (ptr == 0L) {
+            return ShortArray(0)
+        }
+        // Native side serializes execution under its mutex so destroy() is never blocked by lock.
+        return nativeProcess(ptr, text, id)
     }
 
     fun setSpeakerId(speakerId: String) {

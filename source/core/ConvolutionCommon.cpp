@@ -262,8 +262,9 @@ static int8_t* ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int
         }
         result->weightMap.resize(sampleCnt);
         auto samples = result->weightMap.data();
-        if (samples == nullptr)
+        if (samples == nullptr) {
             break;
+        }
         if (!s->read((char*)samples, sampleCnt)) {
             break;
         }
@@ -422,8 +423,9 @@ static int8_t* ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int
         }
     } while (0);
 
-    if (idxBuf != nullptr)
+    if (idxBuf != nullptr) {
         MNNMemoryFreeAlign(idxBuf);
+    }
 
     return blob;
 }
@@ -483,7 +485,7 @@ static bool MeasureQuanHead(const uint8_t* head, size_t bytes, int64_t count, bo
 #endif
 
 static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float* alpha_ptr, size_t alpha_size, ConvolutionCommon::Int8Common* result, const IDSTQuan* quan, bool forceQuant, bool forceFloat, void* outputPtr) {
-    unsigned int shape[32];
+    unsigned int shape[32] = {0};
     uint32_t ucMapSize = 0;
     bool useInt32 = quan->shapeInt32();
     PSIMPLE_SET setWeight = CreateSimpleSet(256);
@@ -491,8 +493,8 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
         return nullptr;
     }
     std::shared_ptr<unsigned int> __autoReleaseSetWeight(nullptr, [setWeight](void *) { DestorySimpleSet(setWeight); });
-    unsigned int nnz;
-    unsigned char iIdxNeedBits;
+    unsigned int nnz = 0;
+    unsigned char iIdxNeedBits = 0;
     int8_t *blob = nullptr;
     // 1. weights blob shape(unsigned int32)
     int ShapeDim = ReadBlobDim(myfile, shape, 32, useInt32);
@@ -515,8 +517,9 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
     } else {
         blob = (int8_t *)MNNMemoryAllocAlignZeroAlign((size_t)Size);
     }
-    if (blob == nullptr)
+    if (blob == nullptr) {
         return nullptr;
+    }
     auto freeBlob = [&]() {
         if (!canSetOutputPtr && blob != nullptr) {
             MNNMemoryFreeAlign(blob);
@@ -567,7 +570,7 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
     result->weightMap.resize(ucMapSize);
     // 6. valueset(signed char * valueset_size)
     for (uint32_t i = 0; i < ucMapSize; i++) {
-        int8_t tmp;
+        int8_t tmp = 0;
         if (!myfile->read((char*)&tmp, 1)) {
             freeBlob();
             return nullptr;
@@ -650,6 +653,7 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
         }
     }
     *len = Size;
+    ownedBlob.release();
     return blob;
 }
 
@@ -910,7 +914,7 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
             std::unique_ptr<void, decltype(&MNNMemoryFreeAlign)> decodedBuffer(
                 buffer == weightPtr ? nullptr : buffer, MNNMemoryFreeAlign);
             if (0 != alpha_size) {
-                if (alphaIsFp16 && nullptr != quan->alphaFp16()) {
+                if (alphaIsFp16) {
                     result->alphaIsFp16 = true;
                     result->alphaHalf.reset(alphaCount);
                     if (nullptr == result->alphaHalf.get()) {
@@ -1003,16 +1007,17 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
         return result;
     }
 
-    if (!useCachedMmap && (nullptr == buffer_ptr || 0 == buffer_size)) {
+    if (!useCachedMmap && weightLength == 0 && (nullptr == buffer_ptr || 0 == buffer_size)) {
         return nullptr;
     }
-    std::unique_ptr<MemoryLoader> originBuffer(new MemoryLoader((unsigned char*)buffer_ptr, buffer_size));
-    if (1 == quan->type() && weightLength == 0) {
-        buffer = IDSTDecoder::ReadQuanData_c(originBuffer.get(), &weightLength, result.get(), quan->shapeInt32(),
-                                             quan->has_scaleInt(), forceInt8, forceFloat, weightPtr, allocWeight);
-    }
-    if (2 == quan->type() && weightLength == 0) {
-        buffer = IDSTDecoder::ReadSparseQuanData_c(originBuffer.get(), &weightLength, alpha_ptr, alpha_size, result.get(), quan, forceInt8, forceFloat, weightPtr);
+    if ((1 == quan->type() || 2 == quan->type()) && weightLength == 0) {
+        std::unique_ptr<MemoryLoader> originBuffer(new MemoryLoader((unsigned char*)buffer_ptr, buffer_size));
+        if (1 == quan->type()) {
+            buffer = IDSTDecoder::ReadQuanData_c(originBuffer.get(), &weightLength, result.get(), quan->shapeInt32(),
+                                                 quan->has_scaleInt(), forceInt8, forceFloat, weightPtr, allocWeight);
+        } else {
+            buffer = IDSTDecoder::ReadSparseQuanData_c(originBuffer.get(), &weightLength, alpha_ptr, alpha_size, result.get(), quan, forceInt8, forceFloat, weightPtr);
+        }
     }
     // read fp16 data
     if (3 == quan->type()) {
@@ -1022,6 +1027,9 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
                 result->weightFloat.set((float *)weightPtr, false);
             } else {
                 result->weightFloat.reset((int)weightLength);
+            }
+            if (nullptr == result->weightFloat.get()) {
+                return nullptr;
             }
             return result;
         }
@@ -1099,6 +1107,9 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
         }
         // forceFloat needs fp32 alpha; lazy-fill from alphaHalf if disk was fp16.
         auto alphaF = result->getAlphaFloat();
+        if (outputCount <= 0 || nullptr == alphaF || (!useCachedMmap && nullptr == result->weight.get())) {
+            return nullptr;
+        }
         int partWeightSize = (int)weightLength / outputCount;
         for (int o = 0; o < outputCount; ++o) {
             float min = 0.0f;

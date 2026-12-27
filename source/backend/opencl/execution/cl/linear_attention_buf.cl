@@ -62,6 +62,8 @@ inline float linear_attn_beta_fold(float b) {
 }
 #endif
 
+#ifndef SHORT_CONV
+
 // Kernel 1: Depthwise Conv1D + SiLU
 // Each work-item processes one (batch*channel, seq_pos) element.
 // Input:  qkv [B, D, L], conv_state [B, D, conv_state_size], conv_weight [D, 1, K]
@@ -354,6 +356,8 @@ __kernel void l2_norm(__global const FLOAT* input,
 #endif
 }
 
+#else // SHORT_CONV
+
 inline float linear_attn_short_input(__global const FLOAT* qkv, int b, int h, int l, int batch, int conv_dim,
                                      int seq_len, int hidden) {
     float b_value =
@@ -376,7 +380,9 @@ __kernel void linear_attn_short_conv_nosilu(
     __private const int conv_state_size,
     __private const int hidden) {
     const int gid = get_global_id(0);
-    if (gid >= global_dim0) return;
+    if (gid >= global_dim0) {
+        return;
+    }
     const int l = gid % seq_len;
     const int bh = gid / seq_len;
     const int b = bh / hidden;
@@ -404,7 +410,9 @@ __kernel void linear_attn_short_conv_state_update(
     __private const int conv_state_size,
     __private const int hidden) {
     const int gid = get_global_id(0);
-    if (gid >= global_dim0) return;
+    if (gid >= global_dim0) {
+        return;
+    }
     const int b = gid / hidden;
     const int h = gid % hidden;
     __global FLOAT* state = conv_state + gid * conv_state_size;
@@ -426,7 +434,9 @@ __kernel void linear_attn_short_conv_output(
     __private const int seq_len,
     __private const int hidden) {
     const int gid = get_global_id(0);
-    if (gid >= global_dim0) return;
+    if (gid >= global_dim0) {
+        return;
+    }
     const int l = gid % seq_len;
     const int bh = gid / seq_len;
     const int b = bh / hidden;
@@ -441,6 +451,8 @@ __kernel void linear_attn_short_conv_output(
 #endif
     attn_out[output_index] = (FLOAT)(c_value * conv_value);
 }
+
+#endif // SHORT_CONV
 
 #ifdef CHUNK_PREFILL
 
