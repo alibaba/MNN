@@ -78,6 +78,9 @@ FuseLayerNormV4::FuseLayerNormV4() {
         if (!axisLoad) {
             return false;
         }
+        if (!helpers::ReductionBroadcastsOverAxes(mean_3, axis_var_)) {
+            return false;
+        }
         VARP sub_2_var = expr->inputs().at(0);
         if (square_1->inputs().at(0).get() != sub_2_var.get()) {
             return false;
@@ -98,6 +101,9 @@ FuseLayerNormV4::FuseLayerNormV4() {
             return false;
         }
         if (axisV2 != axis_var_) {
+            return false;
+        }
+        if (!helpers::ReductionBroadcastsOverAxes(mean_2, axisV2)) {
             return false;
         }
         x_var_       = x_var;

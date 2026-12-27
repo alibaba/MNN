@@ -98,6 +98,9 @@ FuseLayerNormRMS::FuseLayerNormRMS() {
         if (!axisLoad) {
             return false;
         }
+        if (!helpers::ReductionBroadcastsOverAxes(mean, axis_var_)) {
+            return false;
+        }
         EXPRP pow = mean->inputs().at(0)->expr().first;
         if (!helpers::IsUnarySquare(pow)) {
             return false;

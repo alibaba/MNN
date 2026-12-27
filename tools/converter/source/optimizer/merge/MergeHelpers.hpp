@@ -46,6 +46,7 @@ bool IsUnaryRsqrt(Express::EXPRP expr);
 bool IsUnaryNeg(Express::EXPRP expr);
 
 bool IsReductionMean(Express::EXPRP expr);
+bool ReductionBroadcastsOverAxes(Express::EXPRP expr, const std::vector<int>& axes);
 
 bool IsConvolution(Express::EXPRP expr);
 

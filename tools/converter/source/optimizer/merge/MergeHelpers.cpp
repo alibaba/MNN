@@ -6,6 +6,7 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 
+#include <algorithm>
 #include <unordered_map>
 #include <vector>
 
@@ -176,6 +177,34 @@ bool IsReductionMean(EXPRP expr) {
     }
     int type = op->main_as_ReductionParam()->operation();
     return type == ReductionType_MEAN;
+}
+
+// With keepDims=false, NumPy/ONNX right-aligned broadcasting aligns the reduced
+// shape with the trailing dimensions of the input, which matches the reduced axes
+// only when the dropped axes form a leading prefix {0, ..., n - 1}.
+bool ReductionBroadcastsOverAxes(EXPRP expr, const std::vector<int>& axes) {
+    if (nullptr == expr || nullptr == expr->get()) {
+        return false;
+    }
+    const auto* param = expr->get()->main_as_ReductionParam();
+    if (nullptr == param) {
+        return false;
+    }
+    if (param->keepDims()) {
+        return true;
+    }
+    if (axes.empty()) {
+        return false;
+    }
+    std::vector<int> sortedAxes = axes;
+    std::sort(sortedAxes.begin(), sortedAxes.end());
+    sortedAxes.erase(std::unique(sortedAxes.begin(), sortedAxes.end()), sortedAxes.end());
+    for (int i = 0; i < static_cast<int>(sortedAxes.size()); ++i) {
+        if (sortedAxes[i] != i) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool IsConvolution(EXPRP expr) {
