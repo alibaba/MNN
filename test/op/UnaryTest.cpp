@@ -938,6 +938,30 @@ public:
                     {10}, {10});
     }
 };
+class GeluStandAccuracyTest : public UnaryTestCommon {
+public:
+    virtual ~GeluStandAccuracyTest() = default;
+    virtual bool run(int precision) {
+        MNNTEST_CPU_ONLY();
+        const std::vector<float> input = {-6.0f, -5.5f, -4.914062f, -3.0f, -1.1126f, -0.9805f, -0.25f, 0.0f, 0.1681f,
+                                          0.5f,  0.9805f, 1.5448f, 3.0f, 4.0f, 5.075f, 5.999f, -1.0f};
+        std::vector<float> expected(input.size());
+        float tolerance = 2e-7f;
+        if (precision == MNN::BackendConfig::Precision_Low) {
+            // FP16 kernels round inputs and outputs to half precision.
+            tolerance = 1e-3f;
+        } else if (precision == MNN::BackendConfig::Precision_Low_BF16) {
+            // BF16 kernels round inputs and outputs to bfloat16 precision.
+            tolerance = 1e-2f;
+        }
+        for (size_t i = 0; i < input.size(); ++i) {
+            const double x = input[i];
+            expected[i] = static_cast<float>(0.5 * x * std::erfc(-x / std::sqrt(2.0)));
+        }
+        return test<float, float>(_GeluStand, "GeluStandardAccuracyTest", tolerance, input, expected,
+                                  {static_cast<int>(input.size())}, {static_cast<int>(input.size())});
+    }
+};
 /* Unary Int8 test*/
 class AbsTestInt8 : public UnaryTestCommon {
 public:
@@ -1269,6 +1293,7 @@ MNNTestSuiteRegister(Expm1Test, "op/unary/expm1");
 MNNTestSuiteRegister(SinhTest, "op/unary/sinh");
 MNNTestSuiteRegister(GeluTest, "op/unary/gelu");
 MNNTestSuiteRegister(GeluStandTest, "op/unary/gelustandard");
+MNNTestSuiteRegister(GeluStandAccuracyTest, "op/unary/gelustandard_accuracy");
 MNNTestSuiteRegister(SiluTest, "op/unary/silu");
 MNNTestSuiteRegister(AbsTestInt8, "op/unary/absInt8");
 MNNTestSuiteRegister(SignTestInt8, "op/unary/signInt8");

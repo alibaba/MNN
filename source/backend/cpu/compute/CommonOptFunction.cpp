@@ -4210,8 +4210,87 @@ void MNNGeluStandardCommon(float* dst, const float* src, size_t size) {
         return;
     }
 #endif
-    for (int i = 0; i < size; i++) {
-        dst[i] = (erf(src[i] * 0.7071067932881648) + 1) * src[i] * 0.5;
+    const float invSqrt2 = 0.7071067932881648f;
+    size_t offset = 0;
+#if defined(MNN_USE_NEON) && defined(__aarch64__)
+    // erf is approximated through erfc with t = 1 / (1 + 0.5 * |z|):
+    // erfc(z) ~= t * exp(poly(t) - z * z). The polynomial and exp error keep
+    // GELU_STANDARD within ~5e-7 of the double-precision reference.
+    size_t sizeQuad = size / 4;
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t half = vdupq_n_f32(0.5f);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t limit = vdupq_n_f32(6.0f);
+    const float32x4_t invSqrt2Vec = vdupq_n_f32(invSqrt2);
+    const float32x4_t ln2 = vdupq_n_f32(0.6931471805599453f);
+    const float32x4_t invLn2 = vdupq_n_f32(1.4426950408889634f);
+    const float32x4_t expMin = vdupq_n_f32(-88.0f);
+    const float32x4_t expMax = vdupq_n_f32(88.0f);
+    const float32x4_t erfcC9 = vdupq_n_f32(0.17087277f);
+    const float32x4_t erfcC8 = vdupq_n_f32(-0.82215223f);
+    const float32x4_t erfcC7 = vdupq_n_f32(1.48851587f);
+    const float32x4_t erfcC6 = vdupq_n_f32(-1.13520398f);
+    const float32x4_t erfcC5 = vdupq_n_f32(0.27886807f);
+    const float32x4_t erfcC4 = vdupq_n_f32(-0.18628806f);
+    const float32x4_t erfcC3 = vdupq_n_f32(0.09678418f);
+    const float32x4_t erfcC2 = vdupq_n_f32(0.37409196f);
+    const float32x4_t erfcC1 = vdupq_n_f32(1.00002368f);
+    const float32x4_t erfcC0 = vdupq_n_f32(-1.26551223f);
+    // exp polynomial coefficients of degree 7, r in [-ln2 / 2, ln2 / 2]
+    const float32x4_t expC7 = vdupq_n_f32(1.0f / 5040.0f);
+    const float32x4_t expC6 = vdupq_n_f32(1.0f / 720.0f);
+    const float32x4_t expC5 = vdupq_n_f32(1.0f / 120.0f);
+    const float32x4_t expC4 = vdupq_n_f32(1.0f / 24.0f);
+    const float32x4_t expC3 = vdupq_n_f32(1.0f / 6.0f);
+    const float32x4_t expC2 = vdupq_n_f32(0.5f);
+    const float32x4_t expC1 = one;
+    const float32x4_t expC0 = one;
+    for (size_t i = 0; i < sizeQuad; ++i) {
+        float32x4_t x = vld1q_f32(src + 4 * i);
+        float32x4_t z = vmulq_f32(x, invSqrt2Vec);
+        float32x4_t az = vabsq_f32(z);
+        float32x4_t t = vdivq_f32(one, vfmaq_f32(one, az, half));
+        float32x4_t p = erfcC9;
+        p = vfmaq_f32(erfcC8, p, t);
+        p = vfmaq_f32(erfcC7, p, t);
+        p = vfmaq_f32(erfcC6, p, t);
+        p = vfmaq_f32(erfcC5, p, t);
+        p = vfmaq_f32(erfcC4, p, t);
+        p = vfmaq_f32(erfcC3, p, t);
+        p = vfmaq_f32(erfcC2, p, t);
+        p = vfmaq_f32(erfcC1, p, t);
+        p = vfmaq_f32(erfcC0, p, t);
+        float32x4_t e = vsubq_f32(p, vmulq_f32(z, z));
+        e = vminq_f32(vmaxq_f32(e, expMin), expMax);
+        float32x4_t k = vrndaq_f32(vmulq_f32(e, invLn2));
+        float32x4_t r = vfmsq_f32(e, k, ln2);
+        float32x4_t ep = expC7;
+        ep = vfmaq_f32(expC6, ep, r);
+        ep = vfmaq_f32(expC5, ep, r);
+        ep = vfmaq_f32(expC4, ep, r);
+        ep = vfmaq_f32(expC3, ep, r);
+        ep = vfmaq_f32(expC2, ep, r);
+        ep = vfmaq_f32(expC1, ep, r);
+        ep = vfmaq_f32(expC0, ep, r);
+        int32x4_t expBits = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(k), vdupq_n_s32(127)), 23);
+        float32x4_t erfcAz = vmulq_f32(t, vmulq_f32(ep, vreinterpretq_f32_s32(expBits)));
+        float32x4_t erfz = vbslq_f32(vcgeq_f32(z, zero), vsubq_f32(one, erfcAz), vsubq_f32(erfcAz, one));
+        float32x4_t g = vmulq_f32(vmulq_f32(half, x), vaddq_f32(one, erfz));
+        g = vbslq_f32(vcgeq_f32(x, limit), x, g);
+        g = vbslq_f32(vcleq_f32(x, vnegq_f32(limit)), zero, g);
+        vst1q_f32(dst + 4 * i, g);
+    }
+    offset = sizeQuad * 4;
+#endif
+    for (size_t i = offset; i < size; i++) {
+        float x = src[i];
+        if (x >= 6.0f) {
+            dst[i] = x;
+        } else if (x <= -6.0f) {
+            dst[i] = 0.0f;
+        } else {
+            dst[i] = 0.5f * x * (erf(x * invSqrt2) + 1.0f);
+        }
     }
 }
 
