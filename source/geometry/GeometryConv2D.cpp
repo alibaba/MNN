@@ -31,7 +31,11 @@ class GeometryConvTranspose2D : public GeometryConv2D {
 public:
     virtual bool onCompute(const Op* op, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                            Context& context, CommandBuffer& res) const override {
-        if (op->main_as_Convolution2D()->common()->hasOutputShape()) {
+        auto conv2d = op->main_as_Convolution2D();
+        if (conv2d != nullptr && conv2d->common() != nullptr && conv2d->common()->hasOutputShape()) {
+            if (inputs.size() < 2) {
+                return false;
+            }
             const std::vector<Tensor*> newInputs(inputs.begin(), inputs.end() - 1);
             // Origin convolution with format converter
             return GeometryConvUtils::computeSingle(op, newInputs, outputs, context, res);
@@ -210,7 +214,7 @@ static void _create() {
     GeometryComputer::registerGeometryComputer(comp, {OpType_Convolution});
 
     std::shared_ptr<GeometryComputer> comp2(new GeometryConvTranspose2D);
-    GeometryComputer::registerGeometryComputer(comp2, {OpType_Deconvolution});
+    GeometryComputer::registerGeometryComputer(comp2, {OpType_Deconvolution, OpType_DeconvolutionDepthwise});
 
     std::shared_ptr<GeometryComputer> comp3(new GeometryIm2Col);
     GeometryComputer::registerGeometryComputer(comp3, {OpType_Im2Col});

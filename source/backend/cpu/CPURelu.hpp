@@ -36,6 +36,7 @@ public:
     virtual ErrorCode onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
 private:
     Tensor mSlope;
+    int mSlopeCount = 0;
     int mUseInt8 = 0;
     std::vector<float> mQuanScalesInput;
     std::vector<float> mQuanScalesOutput;

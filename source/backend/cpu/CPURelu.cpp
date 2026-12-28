@@ -182,9 +182,14 @@ ErrorCode CPURelu6::onExecute(const std::vector<Tensor*>& inputs, const std::vec
 
 CPUPRelu::CPUPRelu(Backend* b, const Op* op) : MNN::Execution(b) {
     auto c = op->main_as_PRelu();
+    if (nullptr == c || nullptr == c->slope() || c->slopeCount() <= 0 || (int)c->slope()->size() < c->slopeCount()) {
+        mValid = false;
+        return;
+    }
+    mSlopeCount = c->slopeCount();
     auto core = static_cast<CPUBackend*>(b)->functions();
     mSlope.buffer().dimensions = 1;
-    mSlope.buffer().dim[0].extent = UP_DIV(c->slopeCount(), core->pack) * core->pack;
+    mSlope.buffer().dim[0].extent = UP_DIV(mSlopeCount, core->pack) * core->pack;
     mValid = b->onAcquireBuffer(&mSlope, Backend::STATIC);
     if (!mValid) {
         return;
@@ -192,9 +197,9 @@ CPUPRelu::CPUPRelu(Backend* b, const Op* op) : MNN::Execution(b) {
     ::memset(mSlope.host<void>(), 0, mSlope.length(0) * core->bytes);
     if (core->bytes < 4) {
         // For Lowp
-        core->MNNFp32ToLowp(c->slope()->data(), mSlope.host<int16_t>(), c->slopeCount());
+        core->MNNFp32ToLowp(c->slope()->data(), mSlope.host<int16_t>(), mSlopeCount);
     } else {
-        ::memcpy(mSlope.host<void>(), c->slope()->data(), c->slopeCount() * sizeof(float));
+        ::memcpy(mSlope.host<void>(), c->slope()->data(), mSlopeCount * sizeof(float));
     }
 }
 CPUPRelu::~CPUPRelu() {
@@ -204,8 +209,21 @@ CPUPRelu::~CPUPRelu() {
 }
 
 ErrorCode CPUPRelu::onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+    if (!mValid || inputs.empty() || outputs.empty() || inputs[0]->dimensions() < 2) {
+        MNN_ERROR("CPUPRelu: invalid slope buffer or input dimensions\n");
+        return INPUT_DATA_ERROR;
+    }
+    const int channel = inputs[0]->channel();
+    if (channel < 0 || channel > mSlopeCount) {
+        MNN_ERROR("CPUPRelu: input channel %d exceeds slopeCount %d\n", channel, mSlopeCount);
+        return INPUT_DATA_ERROR;
+    }
     auto core = static_cast<CPUBackend*>(backend())->functions();
     if (CPUBackend::getDataType(inputs[0]) == DataType_DT_INT8 || inputs[0]->getType().bytes() == 1) {
+        if (TensorUtils::getDescribe(inputs[0])->quantAttr == nullptr ||
+            TensorUtils::getDescribe(outputs[0])->quantAttr == nullptr) {
+            return INPUT_DATA_ERROR;
+        }
         mUseInt8 = 1;
         float inputScale = TensorUtils::getDescribe(inputs[0])->quantAttr->scale;
         float outputScale = TensorUtils::getDescribe(outputs[0])->quantAttr->scale;
@@ -299,8 +317,14 @@ public:
             return new CPURelu(backend, slope);
         }
         MNN_ASSERT(op->type() == OpType_PReLU);
-        if (op->main_as_PRelu()->slopeCount() == 1) {
-            return new CPURelu(backend, op->main_as_PRelu()->slope()->data()[0]);
+        auto prelu = op->main_as_PRelu();
+        if (nullptr == prelu || nullptr == prelu->slope() || prelu->slopeCount() <= 0 ||
+            (int)prelu->slope()->size() < prelu->slopeCount()) {
+            MNN_ERROR("CPUReluCreator: invalid PReLU parameters\n");
+            return nullptr;
+        }
+        if (prelu->slopeCount() == 1) {
+            return new CPURelu(backend, prelu->slope()->data()[0]);
         }
         return new CPUPRelu(backend, op);
     }

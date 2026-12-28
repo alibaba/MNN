@@ -27,7 +27,6 @@ public:
             res->setName(expr->outputName(0));
             return res->expr().first;
         }
-        auto config = Global<modelConfig>::Get();
         auto dimSize = slopeInfo->dim.size();
         const int slopeSize = (int)slopeInfo->size;
         if (1 == slopeSize) {
@@ -35,31 +34,30 @@ public:
             res->setName(expr->outputName(0));
             return res->expr().first;
         }
-        bool needPermute = false;
-        std::vector<int> permuteDims;
         int slopAxis = -1;
-        for (int i=0; i<dimSize; ++i) {
+        for (int i = 0; i < (int)dimSize; ++i) {
             if (slopeInfo->dim[i] == slopeSize) {
                 slopAxis = i;
                 break;
             }
         }
+        // ONNX PRelu broadcasts slope right-aligned to input; OpType_PReLU applies per-channel slope on axis 1.
+        auto inputInfo = inputs[0]->getInfo();
+        int targetAxis = -1;
+        bool canUsePReLU = false;
+        if (inputInfo != nullptr && slopAxis >= 0 && inputInfo->dim.size() >= dimSize && inputInfo->dim.size() >= 2) {
+            const int inputRank = (int)inputInfo->dim.size();
+            targetAxis = slopAxis + (inputRank - (int)dimSize);
+            if (targetAxis >= 0 && targetAxis < inputRank && inputInfo->dim[targetAxis] == slopeSize) {
+                canUsePReLU = true;
+            }
+        }
         auto input = inputs[0];
-        if (dimSize >= 2 && 1 != slopAxis) {
-            if (config->optimizeLevel < 2 || slopAxis == -1) {
-                auto k = _Select(_Less(inputs[0], _Scalar<float>(0)), slope, _Scalar<float>(1));
-                auto res = _Multiply(inputs[0], k);
-                res->setName(expr->outputName(0));
-                return res->expr().first;
-            }
-            needPermute = true;
-            permuteDims.resize(dimSize);
-            for (int i=0; i<dimSize; ++i) {
-                permuteDims[i] = i;
-            }
-            permuteDims[1] = slopAxis;
-            permuteDims[slopAxis] = 1;
-            input = _Transpose(input, permuteDims);
+        if (!canUsePReLU || targetAxis != 1) {
+            auto k = _Select(_Less(inputs[0], _Scalar<float>(0)), slope, _Scalar<float>(1));
+            auto res = _Multiply(inputs[0], k);
+            res->setName(expr->outputName(0));
+            return res->expr().first;
         }
         std::unique_ptr<PReluT> preluParam(new PReluT);
 
@@ -74,11 +72,7 @@ public:
         mergedOp->type       = OpType_PReLU;
         mergedOp->main.type  = OpParameter_PRelu;
         mergedOp->main.value = preluParam.release();
-        auto newExpr         = Expr::create(mergedOp.get(), {input});
-        if (needPermute) {
-            auto output = _Transpose(Variable::create(newExpr), permuteDims);
-            newExpr = output->expr().first;
-        }
+        auto newExpr = Expr::create(mergedOp.get(), {input});
         newExpr->setName(expr->name());
         return newExpr;
     }

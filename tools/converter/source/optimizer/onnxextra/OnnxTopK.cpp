@@ -64,8 +64,10 @@ public:
         }
         EXPRP output = Expr::create(onnxTopKOp.get(), {inputs[0], kVar, _Scalar<int>(axis)}, 2);
         output->setName(expr->name());
-        Variable::create(output, 0)->setName(expr->outputName(0));
-        Variable::create(output, 1)->setName(expr->outputName(1));
+        const int outputSize = std::min(expr->outputSize(), output->outputSize());
+        for (int i = 0; i < outputSize; ++i) {
+            Variable::create(output, i)->setName(expr->outputName(i));
+        }
         return output;
     }
 };

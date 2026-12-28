@@ -765,6 +765,58 @@ public:
         return true;
     }
 };
+class DeconvolutionDepthwiseOutputShapeTest : public MNNTestCase {
+public:
+    virtual ~DeconvolutionDepthwiseOutputShapeTest() = default;
+    virtual bool run(int precision) {
+        std::vector<float> inputData = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        std::vector<float> weight = inputData;
+        std::vector<float> bias = {0.0f};
+        auto input = _Input({1, 1, 3, 3}, NCHW);
+        ::memcpy(input->writeMap<float>(), inputData.data(), inputData.size() * sizeof(float));
+        int outShapeData[4] = {1, 7, 7, 1};
+        auto outShape = _Const(outShapeData, {4}, NHWC, halide_type_of<int>());
+
+        OpT op;
+        op.type = OpType_DeconvolutionDepthwise;
+        op.main.type = OpParameter_Convolution2D;
+        op.main.value = new Convolution2DT;
+        auto conv = op.main.AsConvolution2D();
+        conv->common.reset(new Convolution2DCommonT);
+        auto& common = *conv->common;
+        common.inputCount = 1;
+        common.outputCount = 1;
+        common.group = 1;
+        common.kernelY = 3;
+        common.kernelX = 3;
+        common.strideY = 2;
+        common.strideX = 2;
+        common.dilateY = 1;
+        common.dilateX = 1;
+        common.padMode = PadMode_SAME;
+        common.hasOutputShape = true;
+        conv->weight = weight;
+        conv->bias = bias;
+
+        auto output = _Convert(Variable::create(Expr::create(&op, {_Convert(input, NC4HW4), outShape})), NCHW);
+        auto info = output->getInfo();
+        if (info == nullptr || info->dim.size() != 4 || info->dim[2] != 7 || info->dim[3] != 7) {
+            MNN_ERROR("DeconvolutionDepthwiseOutputShapeTest unexpected output shape\n");
+            return false;
+        }
+        std::vector<float> expected;
+        reference_deconv2d(inputData.data(), weight, bias, expected, 1, 1, 1, 3, 3, 0, 0, 3, 3, 2, 2, 1, 0, 0);
+        auto result = output->readMap<float>();
+        const float tolerance = precision <= BackendConfig::Precision_High ? 0.005f : 0.1f;
+        if (result == nullptr ||
+            !checkVectorByRelativeError<float>(result, expected.data(), expected.size(), tolerance)) {
+            MNN_ERROR("DeconvolutionDepthwiseOutputShapeTest failed!\n");
+            return false;
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(DeconvolutionDepthwiseOutputShapeTest, "op/DeconvolutionDepthwiseOutputShape");
 MNNTestSuiteRegister(DeconvolutionSharedOutputTest, "op/DeconvolutionSharedOutput");
 MNNTestSuiteRegister(DeconvolutionFullTest, "op/Deconvolutionfull");
 MNNTestSuiteRegister(DeconvolutionTest, "op/Deconvolution");

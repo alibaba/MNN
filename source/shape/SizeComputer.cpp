@@ -231,7 +231,8 @@ std::vector<int> SizeComputer::needInputContent(const MNN::Op* op, int inputSize
     // When op is nullptr, it means a copy op
     if (nullptr != op) {
         // when hasOutputShape = true, deconv last is outputShape
-        if (op->type() == OpType_Deconvolution && op->main_as_Convolution2D() && op->main_as_Convolution2D()->common()) {
+        if ((op->type() == OpType_Deconvolution || op->type() == OpType_DeconvolutionDepthwise) &&
+            op->main_as_Convolution2D() && op->main_as_Convolution2D()->common()) {
             if (op->main_as_Convolution2D()->common()->hasOutputShape()) {
                 return std::vector<int>{ inputSize - 1 };
             }
