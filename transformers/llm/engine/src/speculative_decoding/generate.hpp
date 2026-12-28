@@ -143,9 +143,9 @@ private:
     DraftInfo topkGenerate(const std::vector<int>& inputIds, MNN::Express::VARP hiddenStates, MNN::Express::VARP inputEmbeds = nullptr);
     Express::VARPS treeDecoding(const DraftInfo& draftInfo, SequenceStatePolicy& sequence);
     AcceptInfo evaluatePosterior(const DraftInfo& drafInfo, Express::VARP logits);
-    DraftInfo updateDraft(const AcceptInfo& acceptInfo, Express::VARP hiddenStates, SequenceStatePolicy& sequence);
+    DraftInfo updateDraft(const AcceptInfo& acceptInfo, Express::VARP hiddenStates);
+    void commitAccepted(const AcceptInfo& acceptInfo, int verified, int emitted);
     MNN::Express::VARP getMask(std::vector<std::vector<bool>> mask, int seqLen);
-    bool processTokens(const std::vector<int>& accpetTokens);
     void setPosition(int position);
     std::string tokenStr(int token);
     std::shared_ptr<Express::Module> mEagleModule, mHiddenProjection;
