@@ -117,8 +117,13 @@ static void htp_ops_global_backend_setup() {
   worker_pool_global_init();
 }
 
+extern "C" void htp_ops_indexed_linear_release_scratch(void);
+extern "C" void htp_ops_topk_release_scratch(void);
+
 static void htp_ops_global_backend_reset() {
   worker_pool_global_deinit();
+  htp_ops_indexed_linear_release_scratch();
+  htp_ops_topk_release_scratch();
   mmap_manager_release_all();
 
   hmx_queue_reset();
@@ -312,9 +317,10 @@ static AEEResult htp_ops_getInfo_impl_internal(uint8_t *p0, bool benchmark_flops
     dst[i] = 0;  // reserved
   }
   dst[19] = DSP_CAP_GEMV_I8_FUSED | DSP_CAP_LINEAR_ATTN | DSP_CAP_GATED_RMS_NORM | DSP_CAP_Q4_ROW_WINDOW |
-            DSP_CAP_DECONV_S2_PHASE | DSP_CAP_CONV_DENSEK_SMALLIC | DSP_CAP_CONV_CROUTON |
-            DSP_CAP_INTERP | DSP_CAP_CONCAT_C64 | DSP_CAP_TOPKV2 | DSP_CAP_IM2COL_ABI_V2 |
-            DSP_CAP_ATTN_VFIX | DSP_CAP_SOFTMAX_PADZERO | DSP_CAP_HYPER_CONNECTION | DSP_CAP_GEMV_I8_FIVE;
+            DSP_CAP_DECONV_S2_PHASE | DSP_CAP_CONV_DENSEK_SMALLIC | DSP_CAP_CONV_CROUTON | DSP_CAP_INTERP |
+            DSP_CAP_CONCAT_C64 | DSP_CAP_TOPKV2 | DSP_CAP_IM2COL_ABI_V2 | DSP_CAP_ATTN_VFIX | DSP_CAP_SOFTMAX_PADZERO |
+            DSP_CAP_HYPER_CONNECTION | DSP_CAP_GEMV_I8_FIVE | DSP_CAP_TOPKV2_SMALL | DSP_CAP_INDEXED_LINEAR |
+            DSP_CAP_ROPE_ILV | DSP_CAP_Q4_BLOCK_GATEUP | DSP_CAP_ATTN_KV_QUANT | DSP_CAP_TOPKV2_ARGMAX;
 
   qurt_mem_cache_clean((qurt_addr_t) dst, 256, QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
   return 0;

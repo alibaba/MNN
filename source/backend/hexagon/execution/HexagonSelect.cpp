@@ -106,6 +106,9 @@ bool HexagonSelect::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (dst == nullptr) {
         return true;
     }
+    if (!canCloneTo(bn)) {
+        return false;
+    }
     *dst = new HexagonSelect(bn);
     return true;
 }

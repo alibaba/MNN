@@ -29,19 +29,22 @@ HexagonCommand& HexagonCommand::operator=(HexagonCommand&& other) noexcept {
     mParamData = std::move(other.mParamData);
     mInputFdOffsets = std::move(other.mInputFdOffsets);
     mOutputFdOffsets = std::move(other.mOutputFdOffsets);
+    mInputFdSizes = std::move(other.mInputFdSizes);
+    mOutputFdSizes = std::move(other.mOutputFdSizes);
     mLastQueuedSerial = other.mLastQueuedSerial;
     mDirty = other.mDirty;
     mInputTensorIndexes = std::move(other.mInputTensorIndexes);
     mOutputTensorIndexes = std::move(other.mOutputTensorIndexes);
     mInputDevicePtrs = std::move(other.mInputDevicePtrs);
     mOutputDevicePtrs = std::move(other.mOutputDevicePtrs);
+    mOutputSizes = std::move(other.mOutputSizes);
 
     other.mBackend = nullptr;
     other.mCommandChunk = MemChunk();
     other.mCmdSize = 0;
     other.mCommandCapacity = 0;
     other.mOpType = 0;
-    other.mLastQueuedSerial = 0;
+    other.mLastQueuedSerial = -1;
     other.mDirty = true;
     return *this;
 }
@@ -66,14 +69,18 @@ void HexagonCommand::build(HexagonBackend* backend, int opType, const void* para
     mOutputTensorIndexes.clear();
     mInputDevicePtrs.clear();
     mOutputDevicePtrs.clear();
+    mOutputSizes.clear();
 
     if (mBackend != nullptr && mCommandChunk.first != nullptr) {
+        if (mLastQueuedSerial == mBackend->commandSerial()) {
+            mBackend->flushCommand();
+        }
         mBackend->freeCommandSlot(mCommandChunk);
         mCommandChunk = MemChunk();
         mCommandCapacity = 0;
     }
     mBackend = backend;
-    mLastQueuedSerial = 0;
+    mLastQueuedSerial = -1;
     mDirty = true;
     mOpType = opType;
     mParamData.clear();
@@ -83,7 +90,8 @@ void HexagonCommand::build(HexagonBackend* backend, int opType, const void* para
     }
     mInputFdOffsets = inputFdOffsets;
     mOutputFdOffsets = outputFdOffsets;
-    encode(mInputFdOffsets, mOutputFdOffsets);
+    mInputFdSizes.assign(inputFdOffsets.size(), 0);
+    mOutputFdSizes.assign(outputFdOffsets.size(), 0);
 
     std::vector<uint8_t> usedInputs(inputFdOffsets.size(), 0);
     for (size_t i = 0; i < inputs.size(); ++i) {
@@ -98,6 +106,7 @@ void HexagonCommand::build(HexagonBackend* backend, int opType, const void* para
             if (dev.first == inputFdOffsets[j].first && dev.second == inputFdOffsets[j].second) {
                 mInputTensorIndexes.emplace_back(inputs[i], (int)j);
                 mInputDevicePtrs.emplace_back(dev);
+                mInputFdSizes[j] = mBackend != nullptr ? (int)mBackend->getSize(inputs[i]) : 0;
                 usedInputs[j] = 1;
                 break;
             }
@@ -114,13 +123,17 @@ void HexagonCommand::build(HexagonBackend* backend, int opType, const void* para
                 continue;
             }
             if (dev.first == outputFdOffsets[j].first && dev.second == outputFdOffsets[j].second) {
+                const int sz = mBackend != nullptr ? (int)mBackend->getSize(outputs[i]) : 0;
                 mOutputTensorIndexes.emplace_back(outputs[i], (int)j);
                 mOutputDevicePtrs.emplace_back(dev);
+                mOutputSizes.emplace_back(sz);
+                mOutputFdSizes[j] = sz;
                 usedOutputs[j] = 1;
                 break;
             }
         }
     }
+    encode(mInputFdOffsets, mOutputFdOffsets);
 }
 
 void HexagonCommand::encode(const std::vector<std::pair<int, int>>& inputFdOffsets,
@@ -130,14 +143,16 @@ void HexagonCommand::encode(const std::vector<std::pair<int, int>>& inputFdOffse
     std::vector<flatbuffers::Offset<DSPCOMMAND::Tensor>> inputTensors;
     inputTensors.reserve(inputFdOffsets.size());
     for (size_t i = 0; i < inputFdOffsets.size(); i++) {
-        auto tensor = DSPCOMMAND::CreateTensor(builder, inputFdOffsets[i].first, inputFdOffsets[i].second, 0);
+        const int sz = i < mInputFdSizes.size() ? mInputFdSizes[i] : 0;
+        auto tensor = DSPCOMMAND::CreateTensor(builder, inputFdOffsets[i].first, inputFdOffsets[i].second, sz);
         inputTensors.push_back(tensor);
     }
 
     std::vector<flatbuffers::Offset<DSPCOMMAND::Tensor>> outputTensors;
     outputTensors.reserve(outputFdOffsets.size());
     for (size_t i = 0; i < outputFdOffsets.size(); i++) {
-        auto tensor = DSPCOMMAND::CreateTensor(builder, outputFdOffsets[i].first, outputFdOffsets[i].second, 0);
+        const int sz = i < mOutputFdSizes.size() ? mOutputFdSizes[i] : 0;
+        auto tensor = DSPCOMMAND::CreateTensor(builder, outputFdOffsets[i].first, outputFdOffsets[i].second, sz);
         outputTensors.push_back(tensor);
     }
 
@@ -169,7 +184,8 @@ void HexagonCommand::encode(const std::vector<std::pair<int, int>>& inputFdOffse
 int HexagonCommand::execute(bool forceCopy) {
     MNN_ASSERT(mCommandChunk.first != nullptr);
     bool needPatch = mInputDevicePtrs.size() != mInputTensorIndexes.size() ||
-                     mOutputDevicePtrs.size() != mOutputTensorIndexes.size();
+                     mOutputDevicePtrs.size() != mOutputTensorIndexes.size() ||
+                     mOutputSizes.size() != mOutputTensorIndexes.size();
     if (!needPatch) {
         for (size_t i = 0; i < mInputTensorIndexes.size(); ++i) {
             auto dev = HexagonBackend::getDevicePtr(mInputTensorIndexes[i].first);
@@ -189,6 +205,11 @@ int HexagonCommand::execute(bool forceCopy) {
         }
     }
     if (needPatch) {
+        if (mBackend != nullptr && mLastQueuedSerial == mBackend->commandSerial()) {
+            if (!mBackend->flushCommand()) {
+                return -1;
+            }
+        }
         {
             auto cmdPtr = HexagonBackend::getPtr(mCommandChunk);
             auto command = flatbuffers::GetRoot<DSPCOMMAND::Command>(cmdPtr);
@@ -208,20 +229,30 @@ int HexagonCommand::execute(bool forceCopy) {
             auto dev = HexagonBackend::getDevicePtr(tensor);
             if (idx >= 0 && idx < inputFdOffsets.size()) {
                 inputFdOffsets[idx] = dev;
+                if (idx < (int)mInputFdSizes.size()) {
+                    mInputFdSizes[idx] =
+                        (tensor != nullptr && mBackend != nullptr) ? (int)mBackend->getSize(tensor) : 0;
+                }
             }
             mInputDevicePtrs[i] = dev;
             mDirty = true;
         }
 
         mOutputDevicePtrs.resize(mOutputTensorIndexes.size());
+        mOutputSizes.resize(mOutputTensorIndexes.size());
         for (size_t i = 0; i < mOutputTensorIndexes.size(); ++i) {
             auto tensor = mOutputTensorIndexes[i].first;
             int idx = mOutputTensorIndexes[i].second;
             auto dev = HexagonBackend::getDevicePtr(tensor);
+            const int sz = (tensor != nullptr && mBackend != nullptr) ? (int)mBackend->getSize(tensor) : 0;
             if (idx >= 0 && idx < outputFdOffsets.size()) {
                 outputFdOffsets[idx] = dev;
+                if (idx < (int)mOutputFdSizes.size()) {
+                    mOutputFdSizes[idx] = sz;
+                }
             }
             mOutputDevicePtrs[i] = dev;
+            mOutputSizes[i] = sz;
             mDirty = true;
         }
         encode(inputFdOffsets, outputFdOffsets);
@@ -233,16 +264,27 @@ int HexagonCommand::execute(bool forceCopy) {
         return -1;
     }
     // Record the DSP writes only once the command is actually queued.
-    for (const auto& output : mOutputTensorIndexes) {
-        mBackend->markHexagonOutput(output.first);
+    for (size_t i = 0; i < mOutputDevicePtrs.size(); ++i) {
+        const int sz = mOutputSizes[i];
+        if (sz > 0) {
+            mBackend->markHexagonOutput(mOutputDevicePtrs[i].first, mOutputDevicePtrs[i].second, sz);
+        }
     }
     mDirty = false;
-    mLastQueuedSerial = mBackend->commandSerial();
+    // pushCommand() may have flushed an earlier batch (advancing commandSerial) before enqueuing
+    // this command into the new batch. Track the current pending batch whenever mCommandChunk itself
+    // (i.e. !needCopy) is queued.
+    mLastQueuedSerial = (!needCopy && mBackend->hasPendingCommand()) ? mBackend->commandSerial() : -1;
     return 0;
 }
 
 void* HexagonCommand::getParam() {
     if (mCommandChunk.first == nullptr) return nullptr;
+    if (mBackend != nullptr && mLastQueuedSerial == mBackend->commandSerial()) {
+        if (!mBackend->flushCommand()) {
+            return nullptr;
+        }
+    }
     auto cmdPtr = HexagonBackend::getPtr(mCommandChunk);
     auto command = flatbuffers::GetRoot<DSPCOMMAND::Command>(cmdPtr);
     auto params = command->params();

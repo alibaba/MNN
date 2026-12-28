@@ -130,11 +130,14 @@ ErrorCode HexagonPRelu::onBuildCmd(const std::vector<Tensor*>& inputs, const std
 }
 
 bool HexagonPRelu::onClone(Backend* bn, const Op* op, Execution** dst) {
-    if (mSlope == nullptr || mSlopeCount <= 0 || bn == nullptr || op == nullptr || op->type() != OpType_PReLU) {
+    if (mSlope == nullptr || mSlopeCount <= 0 || op == nullptr || op->type() != OpType_PReLU) {
         return false;
     }
     if (dst == nullptr) {
         return true;
+    }
+    if (!canCloneTo(bn)) {
+        return false;
     }
     auto runtime = static_cast<const HexagonRuntime*>(bn->getRuntime());
     int pack = runtime->info().vectorSize;

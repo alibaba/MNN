@@ -1,4 +1,5 @@
 #include "HexagonExecution.hpp"
+#include "core/Backend.hpp"
 #ifdef MNN_HEXAGON_ASAN
 #include "backend/hexagon/backend/HexagonBackend.hpp"
 #include "backend/hexagon/backend/HexagonRuntime.hpp"
@@ -7,6 +8,13 @@
 namespace MNN {
 
 HexagonExecution::HexagonExecution(Backend* backend) : Execution(backend) {
+}
+
+bool HexagonExecution::canCloneTo(Backend* bn, bool requireSameRuntime) const {
+    if (bn == nullptr || bn->type() != MNN_FORWARD_HEXAGON) {
+        return false;
+    }
+    return !requireSameRuntime || bn->getRuntime() == backend()->getRuntime();
 }
 
 ErrorCode HexagonExecution::onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {

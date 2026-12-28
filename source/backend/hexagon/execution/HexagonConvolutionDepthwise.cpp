@@ -98,6 +98,9 @@ bool HexagonConvolutionDepthwise::onClone(Backend* bn, const Op* op, Execution**
     if (nullptr == dst) {
         return true;
     }
+    if (!canCloneTo(bn, true)) {
+        return false;
+    }
     auto exe = new HexagonConvolutionDepthwise(bn, mResource);
     exe->mKernelX = mKernelX;
     exe->mKernelY = mKernelY;

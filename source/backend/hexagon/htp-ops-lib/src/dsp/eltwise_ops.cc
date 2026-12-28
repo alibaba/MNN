@@ -13,6 +13,7 @@
 #include "dsp/hvx_math.h"
 #include "dsp/hvx_utils.h"
 #include "dsp/mmap_mgr.h"
+#include "dsp/ops.h"
 #include "dsp/pwl.h"
 #include "dsp/vtcm_mgr.h"
 #include "dsp/worker_pool.h"
@@ -36,14 +37,42 @@ typedef enum {
   HTP_OPS_BINARY_LESS               = 10,
   HTP_OPS_BINARY_SQUARED_DIFFERENCE = 11,
   HTP_OPS_BINARY_MOD                = 12,
+  HTP_OPS_BINARY_MUL_SIGMOID        = 13,
 } HtpOpsBinaryOpType;
 
 #define HTP_OPS_BINARY_DMA_CHUNK_BYTES (16 * 1024)
-#define HTP_OPS_BINARY_DMA_NUM_BUFS 2
+#define HTP_OPS_BINARY_DMA_NUM_BUFS         2
 #define HTP_OPS_BINARY_MT_MIN_FP16_ELEMS 2048
 #define HTP_OPS_BINARY_MT_MIN_INT32_ELEMS 1024
 #define HTP_OPS_BINARY_MT_FP16_GRAIN_ELEMS (128 / (int)sizeof(__fp16))
 #define HTP_OPS_BINARY_MT_INT32_GRAIN_ELEMS 128
+#define HTP_OPS_BINARY_DMA_MAX_WORKERS      16
+#define HTP_OPS_BINARY_DMA_MIN_FP16_ELEMS   (128 * 1024)
+
+static _Alignas(64) dma_desc_1d_t g_bin_dma_descs[HTP_OPS_BINARY_DMA_MAX_WORKERS][4];
+
+static inline void bin_prep_1d(dma_desc_1d_t *d, const void *src, void *dst, size_t len, int src_bypass, int dst_bypass,
+                               dma_desc_1d_t *next) {
+  memset(d, 0, sizeof(*d));
+  d->length     = (uint32_t) len;
+  d->src        = (uint32_t) (uintptr_t) src;
+  d->dst        = (uint32_t) (uintptr_t) dst;
+  d->next       = (uint32_t) (uintptr_t) next;
+  d->type       = DMA_DESC_TYPE_1D;
+  d->src_bypass = (unsigned) src_bypass;
+  d->dst_bypass = (unsigned) dst_bypass;
+  d->ordered    = 1;
+  d->dstate     = DMA_DESC_DSTATE_PENDING;
+}
+
+static inline void bin_dmstart_chain(dma_desc_1d_t *descs, int nd) {
+  const uintptr_t start = (uintptr_t) descs & ~(uintptr_t) 63;
+  const uintptr_t end   = ((uintptr_t) (descs + nd) + 63) & ~(uintptr_t) 63;
+  for (uintptr_t p = start; p < end; p += 64) {
+    asm volatile("release(%0):at" ::"r"(p) : "memory");
+  }
+  Q6_dmstart_A(descs);
+}
 
 typedef enum {
   HTP_OPS_BINARY_TASK_FP16 = 0,
@@ -145,6 +174,12 @@ static inline _Float16 htp_ops_binary_apply_fp16(_Float16 a, _Float16 b, int opT
       float sig_b = 1.0f / (1.0f + expf(-b_f));
       return (_Float16)(a_f * b_f * sig_b);
     }
+    case HTP_OPS_BINARY_MUL_SIGMOID:
+      {
+        float a_f = (float) a;
+        float b_f = (float) b;
+        return (_Float16) (a_f / (1.0f + expf(-b_f)));
+      }
     case HTP_OPS_BINARY_MOD:
       {
         // Truncated remainder, i.e. fmodf semantics, matching the CPU backend's BinaryMod. Spelled
@@ -460,7 +495,198 @@ static inline int htp_ops_binary_pick_task_count(int size, int bytes) {
   return task_count;
 }
 
+typedef struct {
+  const HtpOpsBinaryTaskState *state;
+  uint8_t                     *vtcm_base;
+  size_t                       worker_bytes;
+  size_t                       slot_bytes;
+  size_t                       buf_bytes;
+  int                          blk_elems;
+  int                          start;
+  int                          count;
+  int                          slot_id;
+  worker_synctoken_t          *sync;
+} HtpOpsBinaryFp16DmaTask;
+
+static inline bool htp_ops_binary_dma_op_supported(int opType) {
+  return opType == HTP_OPS_BINARY_ADD || opType == HTP_OPS_BINARY_ADD_RELU || opType == HTP_OPS_BINARY_SUB ||
+         opType == HTP_OPS_BINARY_MUL || opType == HTP_OPS_BINARY_MAX || opType == HTP_OPS_BINARY_MIN ||
+         opType == HTP_OPS_BINARY_MUL_SILU || opType == HTP_OPS_BINARY_MUL_SIGMOID ||
+         opType == HTP_OPS_BINARY_SQUARED_DIFFERENCE;
+}
+
+static void htp_ops_binary_fp16_dma_worker(void *data, int worker_index) {
+  (void) worker_index;
+  const HtpOpsBinaryFp16DmaTask *t = (const HtpOpsBinaryFp16DmaTask *) data;
+  if (t->count > 0) {
+    const HtpOpsBinaryTaskState *st        = t->state;
+    const int                    blk_elems = t->blk_elems;
+    const int                    n_blocks  = (t->count + blk_elems - 1) / blk_elems;
+    uint8_t                     *wbase     = t->vtcm_base + (size_t) t->slot_id * t->worker_bytes;
+    __fp16                      *s0[3];
+    __fp16                      *s1[3];
+    __fp16                      *dst[3];
+    for (int s = 0; s < 3; ++s) {
+      uint8_t *sb = wbase + (size_t) s * t->slot_bytes;
+      s0[s]       = (__fp16 *) sb;
+      s1[s]       = (__fp16 *) (sb + t->buf_bytes);
+      dst[s]      = (__fp16 *) (sb + 2 * t->buf_bytes);
+    }
+    dma_desc_1d_t *descs = g_bin_dma_descs[t->slot_id];
+
+    // Prime block 0 IN into slot 0.
+    const int    b0_elems = t->count < blk_elems ? t->count : blk_elems;
+    const size_t b0_bytes = (size_t) b0_elems * sizeof(__fp16);
+    bin_prep_1d(&descs[0], st->fp16_src0 + t->start, s0[0], b0_bytes, 0, 1, &descs[1]);
+    bin_prep_1d(&descs[1], st->fp16_src1 + t->start, s1[0], b0_bytes, 0, 1, NULL);
+    bin_dmstart_chain(descs, 2);
+    dma_wait_for_idle();
+
+    for (int blk = 0; blk < n_blocks; ++blk) {
+      const int cur   = blk % 3;
+      const int nxt   = (blk + 1) % 3;
+      const int prv   = (blk + 2) % 3;
+      const int off   = t->start + blk * blk_elems;
+      const int rem   = t->count - blk * blk_elems;
+      const int elems = rem < blk_elems ? rem : blk_elems;
+
+      int nd = 0;
+      if (blk > 0) {
+        const int    p_off   = t->start + (blk - 1) * blk_elems;
+        const size_t p_bytes = (size_t) blk_elems * sizeof(__fp16);
+        bin_prep_1d(&descs[nd], dst[prv], st->fp16_dst + p_off, p_bytes, 0, 0, NULL);
+        ++nd;
+      }
+      if (blk + 1 < n_blocks) {
+        const int    n_off   = t->start + (blk + 1) * blk_elems;
+        const int    n_rem   = t->count - (blk + 1) * blk_elems;
+        const int    n_elems = n_rem < blk_elems ? n_rem : blk_elems;
+        const size_t n_bytes = (size_t) n_elems * sizeof(__fp16);
+        bin_prep_1d(&descs[nd], st->fp16_src0 + n_off, s0[nxt], n_bytes, 0, 1, NULL);
+        if (nd > 0) {
+          descs[nd - 1].next = (uint32_t) (uintptr_t) &descs[nd];
+        }
+        ++nd;
+        bin_prep_1d(&descs[nd], st->fp16_src1 + n_off, s1[nxt], n_bytes, 0, 1, NULL);
+        descs[nd - 1].next = (uint32_t) (uintptr_t) &descs[nd];
+        ++nd;
+      }
+      if (nd > 0) {
+        bin_dmstart_chain(descs, nd);
+      }
+      htp_ops_binary_compute_fp16_chunk(dst[cur], s0[cur], s1[cur], elems, st->opType);
+      if (nd > 0) {
+        dma_wait_for_idle();
+      }
+      if (blk + 1 >= n_blocks) {
+        bin_prep_1d(&descs[0], dst[cur], st->fp16_dst + off, (size_t) elems * sizeof(__fp16), 0, 0, NULL);
+        bin_dmstart_chain(descs, 1);
+        dma_wait_for_idle();
+      }
+    }
+  }
+  if (t->sync != NULL) {
+    worker_pool_synctoken_jobdone(t->sync);
+  }
+}
+
+static inline bool htp_ops_binary_try_fp16_vtcm_dma(HtpOpsBinaryTaskState *state, int size) {
+  if (state->kind != HTP_OPS_BINARY_TASK_FP16 || size < HTP_OPS_BINARY_DMA_MIN_FP16_ELEMS ||
+      !htp_ops_binary_dma_op_supported(state->opType)) {
+    return false;
+  }
+  const size_t    total_bytes = (size_t) size * sizeof(__fp16);
+  const uintptr_t d_addr      = (uintptr_t) state->fp16_dst;
+  const uintptr_t s0_addr     = (uintptr_t) state->fp16_src0;
+  const uintptr_t s1_addr     = (uintptr_t) state->fp16_src1;
+  // Disjoint or exact in-place aliasing is safe across 3-slot blocks; reject partial overlap.
+  const bool      s0_ok = (d_addr == s0_addr) || (d_addr + total_bytes <= s0_addr) || (s0_addr + total_bytes <= d_addr);
+  const bool      s1_ok = (d_addr == s1_addr) || (d_addr + total_bytes <= s1_addr) || (s1_addr + total_bytes <= d_addr);
+  if (!s0_ok || !s1_ok) {
+    return false;
+  }
+  const size_t vtcm_size = (size_t) vtcm_manager_get_vtcm_size();
+  uint8_t     *vtcm_base = (uint8_t *) vtcm_manager_get_vtcm_base();
+  if (vtcm_base == NULL || vtcm_size < 256u * 1024u) {
+    return false;
+  }
+  int n_tasks = htp_ops_binary_pick_task_count(size, 2);
+  if (n_tasks > HTP_OPS_BINARY_DMA_MAX_WORKERS) {
+    n_tasks = HTP_OPS_BINARY_DMA_MAX_WORKERS;
+  }
+  if (n_tasks < 1) {
+    n_tasks = 1;
+  }
+  size_t buf_bytes = HTP_OPS_BINARY_DMA_CHUNK_BYTES;
+  while (buf_bytes >= 4096u && (size_t) n_tasks * 3u * 3u * buf_bytes + 4096u > vtcm_size) {
+    buf_bytes >>= 1;
+  }
+  if (buf_bytes < 4096u) {
+    return false;
+  }
+  const size_t slot_bytes   = 3u * buf_bytes;
+  const size_t worker_bytes = 3u * slot_bytes;
+  const int    blk_elems    = (int) (buf_bytes / sizeof(__fp16));
+
+  const int total_blocks    = (size + HTP_OPS_BINARY_MT_FP16_GRAIN_ELEMS - 1) / HTP_OPS_BINARY_MT_FP16_GRAIN_ELEMS;
+  const int blocks_per_task = (total_blocks + n_tasks - 1) / n_tasks;
+
+  HtpOpsBinaryFp16DmaTask tasks[HTP_OPS_BINARY_DMA_MAX_WORKERS];
+  worker_pool_job_t       jobs[HTP_OPS_BINARY_DMA_MAX_WORKERS];
+  worker_synctoken_t      sync_ctx;
+  const int               n_remote = n_tasks - 1;
+  if (n_remote > 0) {
+    worker_pool_synctoken_init(&sync_ctx, (unsigned int) n_remote);
+  }
+  for (int i = 0; i < n_tasks; ++i) {
+    const int start_block = i * blocks_per_task;
+    int       end_block   = start_block + blocks_per_task;
+    if (end_block > total_blocks) {
+      end_block = total_blocks;
+    }
+    const int start = start_block * HTP_OPS_BINARY_MT_FP16_GRAIN_ELEMS;
+    int       end   = end_block * HTP_OPS_BINARY_MT_FP16_GRAIN_ELEMS;
+    if (end > size) {
+      end = size;
+    }
+    tasks[i].state        = state;
+    tasks[i].vtcm_base    = vtcm_base;
+    tasks[i].worker_bytes = worker_bytes;
+    tasks[i].slot_bytes   = slot_bytes;
+    tasks[i].buf_bytes    = buf_bytes;
+    tasks[i].blk_elems    = blk_elems;
+    tasks[i].start        = start;
+    tasks[i].count        = end > start ? (end - start) : 0;
+    tasks[i].slot_id      = i;
+    tasks[i].sync         = (i > 0) ? &sync_ctx : NULL;
+    if (i > 0) {
+      jobs[i - 1].fptr = htp_ops_binary_fp16_dma_worker;
+      jobs[i - 1].dptr = &tasks[i];
+    }
+  }
+  int submitted = 1;
+  if (n_remote > 0) {
+    submitted = (n_remote == 1) ? (worker_pool_submit(NULL, jobs[0]) == 0) :
+                                  (worker_pool_enqueue_batch(NULL, jobs, (unsigned int) n_remote) == 0);
+  }
+  htp_ops_binary_fp16_dma_worker(&tasks[0], 0);
+  if (n_remote > 0) {
+    if (submitted) {
+      worker_pool_synctoken_wait(&sync_ctx);
+    } else {
+      for (int i = 1; i < n_tasks; ++i) {
+        htp_ops_binary_fp16_dma_worker(&tasks[i], 0);
+      }
+      worker_pool_synctoken_wait(&sync_ctx);
+    }
+  }
+  return true;
+}
+
 static inline void htp_ops_binary_run_task(HtpOpsBinaryTaskState* state, int size, int bytes) {
+  if (bytes == 2 && htp_ops_binary_try_fp16_vtcm_dma(state, size)) {
+    return;
+  }
   state->task_id = 0;
   state->size = size;
   state->grain = (bytes == 2) ? HTP_OPS_BINARY_MT_FP16_GRAIN_ELEMS : HTP_OPS_BINARY_MT_INT32_GRAIN_ELEMS;
@@ -475,8 +701,10 @@ static inline void htp_ops_binary_run_task(HtpOpsBinaryTaskState* state, int siz
   worker_pool_job_t job;
   job.fptr = htp_ops_binary_fixed_worker;
 
-  worker_pool_synctoken_init(&(state->sync_ctx), n_tasks);
+  const int n_remote = n_tasks - 1;
+  worker_pool_synctoken_init(&(state->sync_ctx), n_remote);
   HtpOpsBinaryFixedTask* tasks = WORKER_POOL_STACK_ALLOC(HtpOpsBinaryFixedTask, n_tasks);
+  worker_pool_job_t     *jobs            = WORKER_POOL_STACK_ALLOC(worker_pool_job_t, n_remote);
   const int total_blocks = (size + state->grain - 1) / state->grain;
   const int blocks_per_task = (total_blocks + n_tasks - 1) / n_tasks;
   for (int i = 0; i < n_tasks; ++i) {
@@ -493,10 +721,28 @@ static inline void htp_ops_binary_run_task(HtpOpsBinaryTaskState* state, int siz
     tasks[i].state = state;
     tasks[i].start = start;
     tasks[i].count = end - start;
-    job.dptr = tasks + i;
-    worker_pool_submit(NULL, job);
+    if (i > 0) {
+      jobs[i - 1].fptr = htp_ops_binary_fixed_worker;
+      jobs[i - 1].dptr = tasks + i;
+    }
   }
-  worker_pool_synctoken_wait(&(state->sync_ctx));
+  const int submitted = (n_remote == 1) ? (worker_pool_submit(NULL, jobs[0]) == 0) :
+                                          (worker_pool_enqueue_batch(NULL, jobs, (unsigned int) n_remote) == 0);
+  // Run slice 0 inline on Thread 0 while remote workers wake up and process slices 1..n_tasks-1.
+  if (tasks[0].count > 0) {
+    htp_ops_binary_dispatch_task_range(state, tasks[0].start, tasks[0].count);
+  }
+  if (submitted) {
+    worker_pool_synctoken_wait(&(state->sync_ctx));
+  } else {
+    for (int i = 1; i < n_tasks; ++i) {
+      if (tasks[i].count > 0) {
+        htp_ops_binary_dispatch_task_range(state, tasks[i].start, tasks[i].count);
+      }
+      worker_pool_synctoken_jobdone(&(state->sync_ctx));
+    }
+    worker_pool_synctoken_wait(&(state->sync_ctx));
+  }
 }
 
 static inline HVX_Vector htp_ops_binary_mul_silu_fp16_vec(HVX_Vector v0, HVX_Vector v1) {
@@ -515,11 +761,9 @@ static inline HVX_Vector htp_ops_binary_squared_difference_fp16_vec(HVX_Vector v
 }
 
 static inline bool htp_ops_binary_supports_fp16_vector_tail(int opType) {
-  return opType == HTP_OPS_BINARY_ADD || opType == HTP_OPS_BINARY_ADD_RELU ||
-         opType == HTP_OPS_BINARY_SUB || opType == HTP_OPS_BINARY_MUL ||
-         opType == HTP_OPS_BINARY_SQUARED_DIFFERENCE ||
-         opType == HTP_OPS_BINARY_MAX || opType == HTP_OPS_BINARY_MIN ||
-         opType == HTP_OPS_BINARY_MUL_SILU;
+  return opType == HTP_OPS_BINARY_ADD || opType == HTP_OPS_BINARY_ADD_RELU || opType == HTP_OPS_BINARY_SUB ||
+         opType == HTP_OPS_BINARY_MUL || opType == HTP_OPS_BINARY_SQUARED_DIFFERENCE || opType == HTP_OPS_BINARY_MAX ||
+         opType == HTP_OPS_BINARY_MIN || opType == HTP_OPS_BINARY_MUL_SILU || opType == HTP_OPS_BINARY_MUL_SIGMOID;
 }
 
 static inline HVX_Vector htp_ops_binary_compute_fp16_vector(HVX_Vector v0, HVX_Vector v1, int opType) {
@@ -548,6 +792,11 @@ static inline HVX_Vector htp_ops_binary_compute_fp16_vector(HVX_Vector v0, HVX_V
     case HTP_OPS_BINARY_MUL_SILU: {
       return htp_ops_binary_mul_silu_fp16_vec(v0, v1);
     }
+    case HTP_OPS_BINARY_MUL_SIGMOID:
+      {
+        HVX_Vector sig_v1 = htp_ops_sigmoid_fp16_pwl_vec(v1, Q6_V_vzero(), Q6_Vh_vsplat_R(0x3c00));
+        return Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v0, sig_v1));
+      }
     default:
       return v0;
   }
@@ -573,10 +822,10 @@ static inline bool htp_ops_binary_store_fp16_tail(__fp16* dst, HVX_Vector vr, in
 
 static inline bool htp_ops_binary_compute_fp16_tail(__fp16* dst, const __fp16* src0,
                                                    const __fp16* src1, int remain, int opType) {
-  if (!htp_ops_binary_supports_fp16_vector_tail(opType)) {
+  const int vec_len = 128 / (int) sizeof(__fp16);
+  if (remain <= 0 || remain >= vec_len || !htp_ops_binary_supports_fp16_vector_tail(opType)) {
     return false;
   }
-  const int vec_len = 128 / (int)sizeof(__fp16);
   __fp16 tmp0[vec_len] __attribute__((aligned(128))) = {};
   __fp16 tmp1[vec_len] __attribute__((aligned(128))) = {};
   for (int j = 0; j < remain; ++j) {
@@ -591,10 +840,10 @@ static inline bool htp_ops_binary_compute_fp16_tail(__fp16* dst, const __fp16* s
 
 static inline bool htp_ops_binary_compute_fp16_rhs_scalar_tail(__fp16* dst, const __fp16* src0,
                                                                _Float16 val1, int remain, int opType) {
-  if (!htp_ops_binary_supports_fp16_vector_tail(opType)) {
+  const int vec_len = 128 / (int) sizeof(__fp16);
+  if (remain <= 0 || remain >= vec_len || !htp_ops_binary_supports_fp16_vector_tail(opType)) {
     return false;
   }
-  const int vec_len = 128 / (int)sizeof(__fp16);
   __fp16 tmp0[vec_len] __attribute__((aligned(128))) = {};
   for (int j = 0; j < remain; ++j) {
     tmp0[j] = src0[j];
@@ -661,10 +910,10 @@ static inline bool htp_ops_binary_compute_fp16_rhs_scalar_short_pair(__fp16* dst
 
 static inline bool htp_ops_binary_compute_fp16_lhs_scalar_tail(__fp16* dst, _Float16 val0,
                                                                const __fp16* src1, int remain, int opType) {
-  if (!htp_ops_binary_supports_fp16_vector_tail(opType)) {
+  const int vec_len = 128 / (int) sizeof(__fp16);
+  if (remain <= 0 || remain >= vec_len || !htp_ops_binary_supports_fp16_vector_tail(opType)) {
     return false;
   }
-  const int vec_len = 128 / (int)sizeof(__fp16);
   __fp16 tmp1[vec_len] __attribute__((aligned(128))) = {};
   for (int j = 0; j < remain; ++j) {
     tmp1[j] = src1[j];
@@ -687,6 +936,25 @@ static inline void htp_ops_binary_compute_fp16_chunk(__fp16* __restrict dst,
     const __fp16* src0_ptr = src0;
     const __fp16* src1_ptr = src1;
     __fp16* dst_ptr = dst;
+    const int     vec4_len = vec_len * 4;
+    const int     vec4_end = vec_end & -vec4_len;
+    for (; i < vec4_end; i += vec4_len) {
+      HVX_Vector a0               = vmem(src0_ptr);
+      HVX_Vector b0               = vmem(src1_ptr);
+      HVX_Vector a1               = vmem(src0_ptr + vec_len);
+      HVX_Vector b1               = vmem(src1_ptr + vec_len);
+      HVX_Vector a2               = vmem(src0_ptr + vec_len * 2);
+      HVX_Vector b2               = vmem(src1_ptr + vec_len * 2);
+      HVX_Vector a3               = vmem(src0_ptr + vec_len * 3);
+      HVX_Vector b3               = vmem(src1_ptr + vec_len * 3);
+      vmem(dst_ptr)               = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(a0, b0));
+      vmem(dst_ptr + vec_len)     = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(a1, b1));
+      vmem(dst_ptr + vec_len * 2) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(a2, b2));
+      vmem(dst_ptr + vec_len * 3) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(a3, b3));
+      src0_ptr += vec4_len;
+      src1_ptr += vec4_len;
+      dst_ptr += vec4_len;
+    }
     for (; i < vec_end; i += vec_len) {
       HVX_Vector v0 = vmem(src0_ptr);
       HVX_Vector v1 = vmem(src1_ptr);
@@ -727,6 +995,25 @@ static inline void htp_ops_binary_compute_fp16_chunk(__fp16* __restrict dst,
     const __fp16* src0_ptr = src0;
     const __fp16* src1_ptr = src1;
     __fp16* dst_ptr = dst;
+    const int     vec4_len = vec_len * 4;
+    const int     vec4_end = vec_end & -vec4_len;
+    for (; i < vec4_end; i += vec4_len) {
+      HVX_Vector a0               = vmem(src0_ptr);
+      HVX_Vector b0               = vmem(src1_ptr);
+      HVX_Vector a1               = vmem(src0_ptr + vec_len);
+      HVX_Vector b1               = vmem(src1_ptr + vec_len);
+      HVX_Vector a2               = vmem(src0_ptr + vec_len * 2);
+      HVX_Vector b2               = vmem(src1_ptr + vec_len * 2);
+      HVX_Vector a3               = vmem(src0_ptr + vec_len * 3);
+      HVX_Vector b3               = vmem(src1_ptr + vec_len * 3);
+      vmem(dst_ptr)               = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a0, b0));
+      vmem(dst_ptr + vec_len)     = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a1, b1));
+      vmem(dst_ptr + vec_len * 2) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a2, b2));
+      vmem(dst_ptr + vec_len * 3) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a3, b3));
+      src0_ptr += vec4_len;
+      src1_ptr += vec4_len;
+      dst_ptr += vec4_len;
+    }
     for (; i < vec_end; i += vec_len) {
       HVX_Vector v0 = vmem(src0_ptr);
       HVX_Vector v1 = vmem(src1_ptr);
@@ -776,17 +1063,26 @@ static inline void htp_ops_binary_compute_fp16_chunk(__fp16* __restrict dst,
     const __fp16* src0_ptr = src0;
     const __fp16* src1_ptr = src1;
     __fp16* dst_ptr = dst;
+#if HTP_OPS_PWL_LEARNED8
+    const HVX_Vector lut_idx   = *((const HVX_Vector *) htp_ops_silu_learned_index_lut);
+    const HVX_Vector lut_slope = *((const HVX_Vector *) htp_ops_silu_learned_slope);
+    const HVX_Vector lut_bias  = *((const HVX_Vector *) htp_ops_silu_learned_bias);
+#else
+    const HVX_Vector lut_idx   = Q6_V_vzero();
+    const HVX_Vector lut_slope = Q6_V_vzero();
+    const HVX_Vector lut_bias  = Q6_V_vzero();
+#endif
     const int vec2_len = vec_len * 2;
     const int vec2_end = vec_end & -vec2_len;
     for (; i < vec2_end; i += vec2_len) {
-      HVX_Vector v0 = vmem(src0_ptr);
-      HVX_Vector v1 = vmem(src1_ptr);
+      HVX_Vector v0           = vmem(src0_ptr);
+      HVX_Vector v1           = vmem(src1_ptr);
       HVX_Vector v0_next = vmem(src0_ptr + vec_len);
       HVX_Vector v1_next = vmem(src1_ptr + vec_len);
-      HVX_Vector vr = htp_ops_binary_mul_silu_fp16_vec(v0, v1);
-      HVX_Vector vr_next = htp_ops_binary_mul_silu_fp16_vec(v0_next, v1_next);
-      vmem(dst_ptr) = vr;
-      vmem(dst_ptr + vec_len) = vr_next;
+      HVX_Vector s0           = htp_ops_silu_pwl_fp16_vec_preloaded(v1, lut_idx, lut_slope, lut_bias);
+      HVX_Vector s1           = htp_ops_silu_pwl_fp16_vec_preloaded(v1_next, lut_idx, lut_slope, lut_bias);
+      vmem(dst_ptr)           = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v0, s0));
+      vmem(dst_ptr + vec_len) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v0_next, s1));
       src0_ptr += vec2_len;
       src1_ptr += vec2_len;
       dst_ptr += vec2_len;
@@ -794,11 +1090,55 @@ static inline void htp_ops_binary_compute_fp16_chunk(__fp16* __restrict dst,
     for (; i < vec_end; i += vec_len) {
       HVX_Vector v0 = vmem(src0_ptr);
       HVX_Vector v1 = vmem(src1_ptr);
-      HVX_Vector vr = htp_ops_binary_mul_silu_fp16_vec(v0, v1);
-      vmem(dst_ptr) = vr;
+      HVX_Vector s0 = htp_ops_silu_pwl_fp16_vec_preloaded(v1, lut_idx, lut_slope, lut_bias);
+      vmem(dst_ptr) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v0, s0));
       src0_ptr += vec_len;
       src1_ptr += vec_len;
       dst_ptr += vec_len;
+    }
+  } else if (opType == HTP_OPS_BINARY_MUL_SIGMOID) {
+    const __fp16    *src0_ptr = src0;
+    const __fp16    *src1_ptr = src1;
+    __fp16          *dst_ptr  = dst;
+    const HVX_Vector zero_v   = Q6_V_vzero();
+    const HVX_Vector one_v    = Q6_Vh_vsplat_R(0x3c00);
+    const int        vec2_len = vec_len * 2;
+    const int        vec2_end = vec_end & -vec2_len;
+    const bool       aligned =
+      htp_ops_binary_is_aligned_128(dst) && htp_ops_binary_is_aligned_128(src0) && htp_ops_binary_is_aligned_128(src1);
+    if (aligned) {
+      for (; i < vec2_end; i += vec2_len) {
+        HVX_Vector a0           = vmem(src0_ptr);
+        HVX_Vector b0           = vmem(src1_ptr);
+        HVX_Vector a1           = vmem(src0_ptr + vec_len);
+        HVX_Vector b1           = vmem(src1_ptr + vec_len);
+        HVX_Vector s0           = htp_ops_sigmoid_fp16_pwl_vec(b0, zero_v, one_v);
+        HVX_Vector s1           = htp_ops_sigmoid_fp16_pwl_vec(b1, zero_v, one_v);
+        vmem(dst_ptr)           = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a0, s0));
+        vmem(dst_ptr + vec_len) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a1, s1));
+        src0_ptr += vec2_len;
+        src1_ptr += vec2_len;
+        dst_ptr += vec2_len;
+      }
+      for (; i < vec_end; i += vec_len) {
+        HVX_Vector a0 = vmem(src0_ptr);
+        HVX_Vector b0 = vmem(src1_ptr);
+        HVX_Vector s0 = htp_ops_sigmoid_fp16_pwl_vec(b0, zero_v, one_v);
+        vmem(dst_ptr) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a0, s0));
+        src0_ptr += vec_len;
+        src1_ptr += vec_len;
+        dst_ptr += vec_len;
+      }
+    } else {
+      for (; i < vec_end; i += vec_len) {
+        HVX_Vector a0                 = vmemu((const HVX_Vector *) src0_ptr);
+        HVX_Vector b0                 = vmemu((const HVX_Vector *) src1_ptr);
+        HVX_Vector s0                 = htp_ops_sigmoid_fp16_pwl_vec(b0, zero_v, one_v);
+        vmemu((HVX_Vector *) dst_ptr) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a0, s0));
+        src0_ptr += vec_len;
+        src1_ptr += vec_len;
+        dst_ptr += vec_len;
+      }
     }
   }
   if (i < size && htp_ops_binary_compute_fp16_tail(dst + i, src0 + i, src1 + i, size - i, opType)) {
@@ -862,6 +1202,12 @@ static inline void htp_ops_binary_compute_fp16_rhs_scalar_chunk(__fp16* dst, con
       HVX_Vector vr = htp_ops_binary_mul_silu_fp16_vec(v0, v1_vec);
       vmemu(dst + i) = vr;
     }
+  } else if (opType == HTP_OPS_BINARY_MUL_SIGMOID) {
+    HVX_Vector sig_v1 = htp_ops_sigmoid_fp16_pwl_vec(v1_vec, Q6_V_vzero(), Q6_Vh_vsplat_R(0x3c00));
+    for (; i <= size - vec_len; i += vec_len) {
+      HVX_Vector v0  = memLoadFunc((const HVX_Vector *) (src0 + i));
+      vmemu(dst + i) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v0, sig_v1));
+    }
   }
   if (i < size && htp_ops_binary_compute_fp16_rhs_scalar_tail(dst + i, src0 + i, val1, size - i, opType)) {
     return;
@@ -924,6 +1270,14 @@ static inline void htp_ops_binary_compute_fp16_lhs_scalar_chunk(__fp16* dst, _Fl
       HVX_Vector vr = htp_ops_binary_mul_silu_fp16_vec(v0_vec, v1);
       vmemu(dst + i) = vr;
     }
+  } else if (opType == HTP_OPS_BINARY_MUL_SIGMOID) {
+    HVX_Vector zero_v = Q6_V_vzero();
+    HVX_Vector one_v  = Q6_Vh_vsplat_R(0x3c00);
+    for (; i <= size - vec_len; i += vec_len) {
+      HVX_Vector v1     = memLoadFunc((const HVX_Vector *) (src1 + i));
+      HVX_Vector sig_v1 = htp_ops_sigmoid_fp16_pwl_vec(v1, zero_v, one_v);
+      vmemu(dst + i)    = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v0_vec, sig_v1));
+    }
   }
   if (i < size && htp_ops_binary_compute_fp16_lhs_scalar_tail(dst + i, val0, src1 + i, size - i, opType)) {
     return;
@@ -963,6 +1317,290 @@ static inline int htp_ops_binary_broadcast_offset(int index, int dims, const int
     offset += coord * strides[d];
   }
   return offset;
+}
+
+typedef struct {
+  __fp16            *dst;
+  const __fp16      *src0;
+  const __fp16      *src1;
+  int32_t            outer_dims[8];
+  int32_t            outer_s0[8];
+  int32_t            outer_s1[8];
+  int                outer_nd;
+  int                inner;
+  int                mode;  // 0: rhs_scalar (1,0), 1: lhs_scalar (0,1), 2: vec_vec (1,1)
+  int                opType;
+  worker_synctoken_t sync_ctx;
+} HtpOpsBinaryBcastFp16State;
+
+typedef struct {
+  const HtpOpsBinaryBcastFp16State *state;
+  int                               row_begin;
+  int                               row_end;
+  worker_synctoken_t               *sync;
+} HtpOpsBinaryBcastFp16Task;
+
+static inline void htp_ops_binary_compute_fp16_unaligned_vec_row(__fp16 *dst, const __fp16 *src0, const __fp16 *src1,
+                                                                 int size, int opType) {
+  int i = 0;
+  if (htp_ops_binary_supports_fp16_vector_tail(opType)) {
+    const int vec_len = 128 / (int) sizeof(__fp16);
+    const int vec_end = size & -vec_len;
+    for (; i < vec_end; i += vec_len) {
+      HVX_Vector v0                   = vmemu((const HVX_Vector *) (src0 + i));
+      HVX_Vector v1                   = vmemu((const HVX_Vector *) (src1 + i));
+      vmemu((HVX_Vector *) (dst + i)) = htp_ops_binary_compute_fp16_vector(v0, v1, opType);
+    }
+    if (i < size && htp_ops_binary_compute_fp16_tail(dst + i, src0 + i, src1 + i, size - i, opType)) {
+      return;
+    }
+  }
+  for (; i < size; ++i) {
+    dst[i] = htp_ops_binary_apply_fp16(src0[i], src1[i], opType);
+  }
+}
+
+static void htp_ops_binary_bcast_fp16_worker(void *data, int worker_index) {
+  (void) worker_index;
+  const HtpOpsBinaryBcastFp16Task  *task = (const HtpOpsBinaryBcastFp16Task *) data;
+  const HtpOpsBinaryBcastFp16State *st   = task->state;
+
+  const int row_begin = task->row_begin;
+  const int row_end   = task->row_end;
+  const int inner     = st->inner;
+  const int opType    = st->opType;
+  const int outer_nd  = st->outer_nd;
+
+  if (row_begin < row_end) {
+    int32_t coord[8] = { 0 };
+    int64_t off0     = 0;
+    int64_t off1     = 0;
+    int     idx      = row_begin;
+    for (int d = outer_nd - 1; d >= 0; --d) {
+      const int c = idx % st->outer_dims[d];
+      idx /= st->outer_dims[d];
+      coord[d] = c;
+      off0 += (int64_t) c * st->outer_s0[d];
+      off1 += (int64_t) c * st->outer_s1[d];
+    }
+
+    const bool fast_vec64 = (inner == 64 && htp_ops_binary_supports_fp16_vector_tail(opType));
+    for (int r = row_begin; r < row_end; ++r) {
+      __fp16       *dst_row = st->dst + (int64_t) r * inner;
+      const __fp16 *s0_row  = st->src0 + off0;
+      const __fp16 *s1_row  = st->src1 + off1;
+
+      if (st->mode == 0) {
+        if (fast_vec64) {
+          uint16_t u16;
+          memcpy(&u16, s1_row, sizeof(u16));
+          HVX_Vector v0                 = vmemu((const HVX_Vector *) s0_row);
+          HVX_Vector v1                 = Q6_Vh_vsplat_R(u16);
+          vmemu((HVX_Vector *) dst_row) = htp_ops_binary_compute_fp16_vector(v0, v1, opType);
+        } else {
+          htp_ops_binary_compute_fp16_rhs_scalar_chunk(dst_row, s0_row, *s1_row, inner, opType,
+                                                       htp_ops_binary_pick_load_func(s0_row));
+        }
+      } else if (st->mode == 1) {
+        if (fast_vec64) {
+          uint16_t u16;
+          memcpy(&u16, s0_row, sizeof(u16));
+          HVX_Vector v0                 = Q6_Vh_vsplat_R(u16);
+          HVX_Vector v1                 = vmemu((const HVX_Vector *) s1_row);
+          vmemu((HVX_Vector *) dst_row) = htp_ops_binary_compute_fp16_vector(v0, v1, opType);
+        } else {
+          htp_ops_binary_compute_fp16_lhs_scalar_chunk(dst_row, *s0_row, s1_row, inner, opType,
+                                                       htp_ops_binary_pick_load_func(s1_row));
+        }
+      } else {
+        htp_ops_binary_compute_fp16_unaligned_vec_row(dst_row, s0_row, s1_row, inner, opType);
+      }
+
+      if (r + 1 < row_end) {
+        for (int d = outer_nd - 1; d >= 0; --d) {
+          coord[d]++;
+          off0 += st->outer_s0[d];
+          off1 += st->outer_s1[d];
+          if (coord[d] < st->outer_dims[d]) {
+            break;
+          }
+          off0 -= (int64_t) coord[d] * st->outer_s0[d];
+          off1 -= (int64_t) coord[d] * st->outer_s1[d];
+          coord[d] = 0;
+        }
+      }
+    }
+  }
+
+  if (task->sync != NULL) {
+    worker_pool_synctoken_jobdone(task->sync);
+  }
+}
+
+static inline bool htp_ops_binary_try_broadcast_fp16_fast(__fp16 *dst, const __fp16 *src0, const __fp16 *src1,
+                                                          int32_t outSize, int32_t opType, int dims,
+                                                          const int32_t *outDims, const int32_t *in0Strides,
+                                                          const int32_t *in1Strides) {
+  if (!htp_ops_binary_supports_fp16_vector_tail(opType)) {
+    return false;
+  }
+
+  // Collapse unit dimensions (size == 1) and merge adjacent contiguous dimensions.
+  int32_t cDims[8];
+  int32_t cS0[8];
+  int32_t cS1[8];
+  int     nd = 0;
+  for (int d = 0; d < dims; ++d) {
+    if (in0Strides[d] < 0 || in1Strides[d] < 0) {
+      return false;
+    }
+    if (outDims[d] == 1) {
+      continue;
+    }
+    if (nd > 0 && (int64_t) cS0[nd - 1] == (int64_t) in0Strides[d] * outDims[d] &&
+        (int64_t) cS1[nd - 1] == (int64_t) in1Strides[d] * outDims[d]) {
+      cDims[nd - 1] *= outDims[d];
+      cS0[nd - 1] = in0Strides[d];
+      cS1[nd - 1] = in1Strides[d];
+    } else {
+      cDims[nd] = outDims[d];
+      cS0[nd]   = in0Strides[d];
+      cS1[nd]   = in1Strides[d];
+      ++nd;
+    }
+  }
+  if (nd == 0) {
+    dst[0] = htp_ops_binary_apply_fp16(src0[0], src1[0], opType);
+    return true;
+  }
+
+  const int last = nd - 1;
+  int       mode = -1;
+  if (cS0[last] == 1 && cS1[last] == 0) {
+    mode = 0;
+  } else if (cS0[last] == 0 && cS1[last] == 1) {
+    mode = 1;
+  } else if (cS0[last] == 1 && cS1[last] == 1) {
+    mode = 2;
+  } else {
+    return false;
+  }
+
+  // Verify aliasing safety for in-place / parallel execution.
+  bool    s0_identity = true;
+  bool    s1_identity = true;
+  int64_t expect_s    = 1;
+  int64_t max_off0    = 0;
+  int64_t max_off1    = 0;
+  for (int d = nd - 1; d >= 0; --d) {
+    if (cS0[d] != expect_s) {
+      s0_identity = false;
+    }
+    if (cS1[d] != expect_s) {
+      s1_identity = false;
+    }
+    expect_s *= cDims[d];
+    max_off0 += (int64_t) (cDims[d] - 1) * cS0[d];
+    max_off1 += (int64_t) (cDims[d] - 1) * cS1[d];
+  }
+  const uintptr_t dst_lo = (uintptr_t) dst;
+  const uintptr_t dst_hi = dst_lo + (size_t) outSize * sizeof(__fp16);
+  const uintptr_t s0_lo  = (uintptr_t) src0;
+  const uintptr_t s0_hi  = s0_lo + (size_t) (max_off0 + 1) * sizeof(__fp16);
+  const uintptr_t s1_lo  = (uintptr_t) src1;
+  const uintptr_t s1_hi  = s1_lo + (size_t) (max_off1 + 1) * sizeof(__fp16);
+  const bool      s0_ov  = !(s0_hi <= dst_lo || dst_hi <= s0_lo);
+  const bool      s1_ov  = !(s1_hi <= dst_lo || dst_hi <= s1_lo);
+  if ((s0_ov && !(dst == src0 && s0_identity)) || (s1_ov && !(dst == src1 && s1_identity))) {
+    return false;
+  }
+
+  // Single collapsed contiguous dimension (e.g. decode row_mul [16, 1, 64] -> [1024] with scalar rhs).
+  if (nd == 1) {
+    if (mode == 2 && (!htp_ops_binary_is_aligned_128(dst) || !htp_ops_binary_is_aligned_128(src0) ||
+                      !htp_ops_binary_is_aligned_128(src1))) {
+      htp_ops_binary_compute_fp16_unaligned_vec_row(dst, src0, src1, outSize, opType);
+      return true;
+    }
+    HtpOpsBinaryTaskState task_state = {};
+    task_state.opType                = opType;
+    task_state.fp16_dst              = dst;
+    if (mode == 0) {
+      task_state.kind        = HTP_OPS_BINARY_TASK_FP16_RHS_SCALAR;
+      task_state.fp16_src0   = src0;
+      task_state.fp16_scalar = src1[0];
+    } else if (mode == 1) {
+      task_state.kind        = HTP_OPS_BINARY_TASK_FP16_LHS_SCALAR;
+      task_state.fp16_src1   = src1;
+      task_state.fp16_scalar = src0[0];
+    } else {
+      task_state.kind      = HTP_OPS_BINARY_TASK_FP16;
+      task_state.fp16_src0 = src0;
+      task_state.fp16_src1 = src1;
+    }
+    htp_ops_binary_run_task(&task_state, outSize, 2);
+    return true;
+  }
+
+  const int inner = cDims[last];
+  const int outer = outSize / inner;
+
+  HtpOpsBinaryBcastFp16State st = {};
+  st.dst                        = dst;
+  st.src0                       = src0;
+  st.src1                       = src1;
+  st.outer_nd                   = nd - 1;
+  for (int d = 0; d < st.outer_nd; ++d) {
+    st.outer_dims[d] = cDims[d];
+    st.outer_s0[d]   = cS0[d];
+    st.outer_s1[d]   = cS1[d];
+  }
+  st.inner  = inner;
+  st.mode   = mode;
+  st.opType = opType;
+
+  int n_tasks = htp_ops_binary_pick_task_count(outSize, 2);
+  if (n_tasks > outer) {
+    n_tasks = outer;
+  }
+  if (n_tasks <= 1) {
+    HtpOpsBinaryBcastFp16Task task = { &st, 0, outer, NULL };
+    htp_ops_binary_bcast_fp16_worker(&task, 0);
+    return true;
+  }
+
+  const int n_remote = n_tasks - 1;
+  worker_pool_synctoken_init(&st.sync_ctx, n_remote);
+  HtpOpsBinaryBcastFp16Task *tasks         = WORKER_POOL_STACK_ALLOC(HtpOpsBinaryBcastFp16Task, n_tasks);
+  worker_pool_job_t         *jobs          = WORKER_POOL_STACK_ALLOC(worker_pool_job_t, n_remote);
+  const int                  rows_per_task = (outer + n_tasks - 1) / n_tasks;
+  for (int i = 0; i < n_tasks; ++i) {
+    const int r0 = i * rows_per_task;
+    int       r1 = r0 + rows_per_task;
+    if (r1 > outer) {
+      r1 = outer;
+    }
+    tasks[i].state     = &st;
+    tasks[i].row_begin = r0;
+    tasks[i].row_end   = r1;
+    tasks[i].sync      = (i > 0) ? &st.sync_ctx : NULL;
+    if (i > 0) {
+      jobs[i - 1].fptr = htp_ops_binary_bcast_fp16_worker;
+      jobs[i - 1].dptr = &tasks[i];
+    }
+  }
+  const int submitted = (n_remote == 1) ? (worker_pool_submit(NULL, jobs[0]) == 0) :
+                                          (worker_pool_enqueue_batch(NULL, jobs, (unsigned int) n_remote) == 0);
+  htp_ops_binary_bcast_fp16_worker(&tasks[0], 0);
+  if (submitted) {
+    worker_pool_synctoken_wait(&st.sync_ctx);
+  } else {
+    for (int i = 1; i < n_tasks; ++i) {
+      htp_ops_binary_bcast_fp16_worker(&tasks[i], 0);
+    }
+    worker_pool_synctoken_wait(&st.sync_ctx);
+  }
+  return true;
 }
 
 static inline bool htp_ops_binary_try_broadcast(uint8_t* dst, const uint8_t* src0, const uint8_t* src1,
@@ -1030,6 +1668,10 @@ static inline bool htp_ops_binary_try_broadcast(uint8_t* dst, const uint8_t* src
       return false;
     }
     __fp16* out = (__fp16*)dst;
+    if (htp_ops_binary_try_broadcast_fp16_fast(out, src0_fp16, src1_fp16, outSize, opType, dims, outDims, in0Strides,
+                                               in1Strides)) {
+      return true;
+    }
     for (int i = 0; i < outSize; ++i) {
       const int off0 = htp_ops_binary_broadcast_offset(i, dims, outDims, in0Strides);
       const int off1 = htp_ops_binary_broadcast_offset(i, dims, outDims, in1Strides);
@@ -1349,6 +1991,25 @@ static inline void htp_ops_binary_blit_run_rows(HtpOpsBinaryBlitTaskState* state
       state->bytes == 2 && r->size[2] > 0 && r->size[2] < vec_len_fp16 &&
       r->dstStride[2] == 2 && r->src0Stride[2] == 2 && r->src1Stride[2] == 0 &&
       htp_ops_binary_supports_fp16_vector_tail(state->opType);
+  // Hexagon has no integer divide, so a runtime divisor is a library call per row. Carry (z, y)
+  // incrementally; the short-row path below needs lookahead indices and keeps the divides.
+  if (!short_rhs_scalar_fp16) {
+    const int ySize = r->size[1];
+    int       z     = begin / ySize;
+    int       y     = begin - z * ySize;
+    for (int index = begin; index < end; ++index) {
+      const uint8_t *src0Y = state->src0Base + z * r->src0Stride[0] + y * r->src0Stride[1];
+      const uint8_t *src1Y = state->src1Base + z * r->src1Stride[0] + y * r->src1Stride[1];
+      uint8_t       *dstY  = state->dstBase + z * r->dstStride[0] + y * r->dstStride[1];
+      htp_ops_binary_blit_run_row(dstY, src0Y, src1Y, r->size[2], r->src0Stride[2], r->src1Stride[2], state->bytes,
+                                  state->opType);
+      if (++y == ySize) {
+        y = 0;
+        ++z;
+      }
+    }
+    return;
+  }
   for (int index = begin; index < end; ++index) {
     const int z = index / r->size[1];
     const int y = index - z * r->size[1];
@@ -3019,6 +3680,59 @@ AEEResult htp_ops_prelu(uint8_t* dst, const uint8_t* src, const uint8_t* slope, 
   }
   worker_pool_synctoken_wait(&(state.sync_ctx));
   return AEE_SUCCESS;
+}
+
+// ---- Fused dst[i] = a[i] * sigmoid(b[i]) for flat FP16 (FullAttn output gating) ----
+// Routes through htp_ops_binary_elementwise so large tensors automatically use the 8-worker
+// 3-slot VTCM 1D-DMA pipeline.
+AEEResult htp_ops_binary_mul_sigmoid_fp16(uint8_t *dst, const uint8_t *a, const uint8_t *b, int32_t size) {
+  if (size <= 0) {
+    return 0;
+  }
+  if (dst == NULL || a == NULL || b == NULL) {
+    return -1;
+  }
+  return htp_ops_binary_elementwise(dst, (uint8_t *) a, (uint8_t *) b, size, size, size, HTP_OPS_BINARY_MUL_SIGMOID, 2,
+                                    2, 1, 1, NULL, 0);
+}
+
+// ---- Fused NC4HW4(C=1)->NCHW + Sigmoid + NCHW->NC4HW4(C=1) for MoE shared_expert_gate ----
+// Computes dst[t*64 + 0] = sigmoid(src[t*64 + 0]) and zeroes lanes 1..63 for all t in [0, batch).
+// Safe when dst == src (reads 64-token chunk into local aligned buffer before writing).
+AEEResult htp_ops_c64_c1_sigmoid_fp16(uint8_t *dst, const uint8_t *src, int32_t batch) {
+  if (batch <= 0) {
+    return 0;
+  }
+  if (dst == NULL || src == NULL) {
+    return -1;
+  }
+  const __fp16    *sp    = (const __fp16 *) src;
+  __fp16          *dp    = (__fp16 *) dst;
+  const HVX_Vector vZero = Q6_V_vzero();
+  const HVX_Vector vOne  = Q6_Vh_vsplat_R(0x3c00);
+  const HVX_Vector sLo   = *((const HVX_Vector *) htp_ops_sigmoid_slope_lo);
+  const HVX_Vector bLo   = *((const HVX_Vector *) htp_ops_sigmoid_bias_lo);
+  const HVX_Vector sHi   = *((const HVX_Vector *) htp_ops_sigmoid_slope_hi);
+  const HVX_Vector bHi   = *((const HVX_Vector *) htp_ops_sigmoid_bias_hi);
+  __fp16 inBuf[64] __attribute__((aligned(128)));
+  __fp16 outBuf[64] __attribute__((aligned(128)));
+  for (int32_t t0 = 0; t0 < batch; t0 += 64) {
+    const int32_t n = (batch - t0 < 64) ? (batch - t0) : 64;
+    for (int32_t k = 0; k < n; ++k) {
+      inBuf[k] = sp[(size_t) (t0 + k) * 64u];
+    }
+    for (int32_t k = n; k < 64; ++k) {
+      inBuf[k] = (__fp16) 0.0f;
+    }
+    vmem((HVX_Vector *) outBuf) =
+      htp_ops_sigmoid_fp16_pwl_vec_preloaded(vmem((const HVX_Vector *) inBuf), vZero, vOne, sLo, bLo, sHi, bHi);
+    for (int32_t k = 0; k < n; ++k) {
+      __fp16 *row               = dp + (size_t) (t0 + k) * 64u;
+      vmemu((HVX_Vector *) row) = vZero;
+      row[0]                    = outBuf[k];
+    }
+  }
+  return 0;
 }
 
 }  // extern "C"

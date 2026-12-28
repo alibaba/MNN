@@ -60,63 +60,12 @@ static inline float htp_ops_lstm_tanh(float x) {
   return 2.0f * htp_ops_lstm_sigmoid(2.0f * x) - 1.0f;
 }
 
-static const uint32_t htp_ops_lstm_sigmoid_slope_lo[32] __attribute__((aligned(128))) = {
-    0x33f5, 0x33b7, 0x3343, 0x32a4, 0x31eb, 0x3128, 0x3067, 0x2f62,
-    0x2e1b, 0x2cfd, 0x2c0a, 0x2a7b, 0x292c, 0x281a, 0x267d, 0x251c};
-static const uint32_t htp_ops_lstm_sigmoid_bias_lo[32] __attribute__((aligned(128))) = {
-    0x3800, 0x3804, 0x3812, 0x3830, 0x385e, 0x389b, 0x38e4, 0x3933,
-    0x3985, 0x39d5, 0x3a22, 0x3a68, 0x3aa7, 0x3ade, 0x3b0e, 0x3b38};
-static const uint32_t htp_ops_lstm_sigmoid_slope_hi[32] __attribute__((aligned(128))) = {
-    0x21c8, 0x1c52, 0x1665, 0x10b7};
-static const uint32_t htp_ops_lstm_sigmoid_bias_hi[32] __attribute__((aligned(128))) = {
-    0x3b7f, 0x3bc7, 0x3be8, 0x3bf6};
-
-// Match the original strict `x > edge` PWL intervals: ceil(scaled) - 1.
-// This matters for recurrent state because FP16 values often land exactly on segment boundaries.
-static inline HVX_Vector htp_ops_lstm_pwl_strict_index16(HVX_Vector x, uint16_t scale_bits) {
-  const HVX_Vector zero_v = Q6_V_vzero();
-  HVX_Vector scaled = Q6_Vhf_vmpy_VhfVhf(x, Q6_Vh_vsplat_R(scale_bits));
-  const HVX_Vector max_index_v = Q6_Vh_vsplat_R(0x4b80);
-  scaled = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(scaled, max_index_v), max_index_v, scaled);
-  const HVX_Vector floor_index = Q6_Vh_equals_Vhf(scaled);
-  const HVX_Vector floor_value = Q6_Vhf_equals_Vh(floor_index);
-  const HVX_Vector previous_index = Q6_Vh_vsub_VhVh(floor_index, Q6_Vh_vsplat_R(1));
-  const HVX_VectorPred has_fraction = Q6_Q_vcmp_gt_VhfVhf(scaled, floor_value);
-  const HVX_Vector index = Q6_V_vmux_QVV(has_fraction, floor_index, previous_index);
-  const HVX_VectorPred positive = Q6_Q_vcmp_gt_VhVh(floor_index, zero_v);
-  return Q6_V_vmux_QVV(positive, index, zero_v);
-}
-
-static inline HVX_Vector htp_ops_lstm_sigmoid_fp16_pwl_vec(HVX_Vector v,
-                                                           HVX_Vector zero_v,
-                                                           HVX_Vector one_v) {
-  const HVX_Vector four_v = Q6_Vh_vsplat_R(0x4400);
-  const HVX_Vector eight_v = Q6_Vh_vsplat_R(0x4800);
-  const HVX_VectorPred negative = Q6_Q_vcmp_gt_VhfVhf(zero_v, v);
-  const HVX_Vector abs_v = Q6_V_vmux_QVV(negative, Q6_Vhf_vsub_VhfVhf(zero_v, v), v);
-  const HVX_VectorPred high_bank = Q6_Q_vcmp_gt_VhfVhf(abs_v, four_v);
-  const HVX_Vector high_x = Q6_Vhf_vsub_VhfVhf(abs_v, four_v);
-  const HVX_Vector low_index = htp_ops_lstm_pwl_strict_index16(abs_v, 0x4400);
-  const HVX_Vector high_index = htp_ops_lstm_pwl_strict_index16(high_x, 0x3c00);
-  HVX_Vector slope = htp_ops_pwl_lookup16(low_index, htp_ops_lstm_sigmoid_slope_lo);
-  HVX_Vector bias = htp_ops_pwl_lookup16(low_index, htp_ops_lstm_sigmoid_bias_lo);
-  slope = Q6_V_vmux_QVV(high_bank,
-                        htp_ops_pwl_lookup16(high_index, htp_ops_lstm_sigmoid_slope_hi), slope);
-  bias = Q6_V_vmux_QVV(high_bank,
-                       htp_ops_pwl_lookup16(high_index, htp_ops_lstm_sigmoid_bias_hi), bias);
-  HVX_Vector y = Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vmpy_VhfVhf(abs_v, slope), bias);
-  const HVX_VectorPred saturated = Q6_Q_not_Q(Q6_Q_vcmp_gt_VhfVhf(eight_v, abs_v));
-  y = Q6_V_vmux_QVV(saturated, one_v, y);
-  const HVX_Vector y_neg = Q6_Vhf_vsub_VhfVhf(one_v, y);
-  return Q6_V_vmux_QVV(negative, y_neg, y);
-}
-
 static inline HVX_Vector htp_ops_lstm_tanh_fp16_pwl_vec(HVX_Vector v,
                                                         HVX_Vector zero_v,
                                                         HVX_Vector one_v,
                                                         HVX_Vector two_v) {
   HVX_Vector two_x = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v, two_v));
-  HVX_Vector sig = htp_ops_lstm_sigmoid_fp16_pwl_vec(two_x, zero_v, one_v);
+  HVX_Vector sig   = htp_ops_sigmoid_fp16_pwl_vec(two_x, zero_v, one_v);
   return Q6_Vhf_vsub_VhfVhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(sig, two_v)), one_v);
 }
 
@@ -218,9 +167,9 @@ static inline void htp_ops_lstm_gate_update_range(const HtpOpsLstmGateTask* task
       HVX_Vector gateO = Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vadd_VhfVhf(inputO, recurO), biasO);
       HVX_Vector gateF = Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vadd_VhfVhf(inputF, recurF), biasF);
       HVX_Vector gateC = Q6_Vhf_vadd_VhfVhf(Q6_Vhf_vadd_VhfVhf(inputC, recurC), biasC);
-      HVX_Vector inputGateValue = htp_ops_lstm_sigmoid_fp16_pwl_vec(gateI, task->zero_v, task->one_v);
-      HVX_Vector outputGateValue = htp_ops_lstm_sigmoid_fp16_pwl_vec(gateO, task->zero_v, task->one_v);
-      HVX_Vector forgetGateValue = htp_ops_lstm_sigmoid_fp16_pwl_vec(gateF, task->zero_v, task->one_v);
+      HVX_Vector inputGateValue  = htp_ops_sigmoid_fp16_pwl_vec(gateI, task->zero_v, task->one_v);
+      HVX_Vector outputGateValue = htp_ops_sigmoid_fp16_pwl_vec(gateO, task->zero_v, task->one_v);
+      HVX_Vector forgetGateValue = htp_ops_sigmoid_fp16_pwl_vec(gateF, task->zero_v, task->one_v);
       HVX_Vector cellGate = htp_ops_lstm_tanh_fp16_pwl_vec(gateC, task->zero_v, task->one_v, task->two_v);
       HVX_Vector oldCell = vmemu((const HVX_Vector*)(task->cell + stateIndex));
       HVX_Vector forgetPart = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(forgetGateValue, oldCell));

@@ -25,12 +25,24 @@
 #include "utils/InitNet.hpp"
 
 namespace MNN {
+static std::shared_ptr<Runtime> _findPipelineRuntime(const RuntimeInfo& runtime, MNNForwardType type) {
+    auto iter = runtime.first.find(type);
+    if (iter != runtime.first.end() && iter->second != nullptr) {
+        return iter->second;
+    }
+    return nullptr;
+}
+
 void Session::createPipelineBackend(Schedule::BackendCache& backend, RuntimeInfo& runtime,
                                     std::shared_ptr<const ModuleContext> context) {
     if (backend.primary != nullptr) {
         return;
     }
-    auto rt           = runtime.first.find(backend.info.type)->second.get();
+    auto rt = _findPipelineRuntime(runtime, backend.info.type);
+    if (rt == nullptr) {
+        MNN_ERROR("Can't find valid runtime for backend type=%d\n", (int)backend.info.type);
+        return;
+    }
     auto cpuRuntime   = runtime.second;
     bool specialUsage = false;
     if (backend.info.user != nullptr) {
@@ -52,7 +64,7 @@ void Session::createPipelineBackend(Schedule::BackendCache& backend, RuntimeInfo
             defaultConfig.power  = backend.info.user->power;
         }
         Backend* origin = nullptr;
-        if (cpuRuntime.get() == rt) {
+        if (cpuRuntime.get() == rt.get()) {
             origin = backend.primary.get();
         }
         backend.backup.reset(cpuRuntime->onCreate(&defaultConfig, origin));
@@ -172,10 +184,14 @@ Session::Session(Schedule::ScheduleInfo&& info, const ModeGroup& mode, RuntimeIn
     mInfo = std::move(info);
     for (auto& iter : mInfo.pipelines) {
         createPipelineBackend(iter.backend, mRuntime);
+        auto rt = _findPipelineRuntime(mRuntime, iter.backend.info.type);
+        if (rt == nullptr || iter.backend.primary == nullptr) {
+            mValid = false;
+            return;
+        }
         Pipeline::TuningAttr attr;
         attr.maxTuningNumber = mode.maxTuningNumber;
-        attr.autoSetOpType   = mode.backendMode == Interpreter::Session_Backend_Auto;
-        const auto& rt       = mRuntime.first.find(iter.backend.info.type)->second;
+        attr.autoSetOpType = mode.backendMode == Interpreter::Session_Backend_Auto;
         const auto& cpuRuntime = mRuntime.second;
         auto geoMask         = mMode.geometryMask;
         if (rt->onGetCompilerType() != Runtime::Compiler_Loop) {
@@ -609,17 +625,30 @@ Session* Session::clone(RuntimeInfo&& runtime, const Schedule::SharedConstResour
     backend.info = source.backend.info;
     backend.config = source.backend.config;
     backend.info.user = &backend.config;
+    if (_findPipelineRuntime(runtime, backend.info.type) == nullptr) {
+        for (const auto& entry : runtime.first) {
+            if (entry.second != nullptr) {
+                backend.info.type = entry.first;
+                break;
+            }
+        }
+    }
     auto& opCaches = source.ops;
     auto& oplists = pipeline.ops;
     oplists.resize(opCaches.size());
     createPipelineBackend(backend, runtime, context ? std::move(context) : source.backend.primary->getModuleContext());
+    if (backend.primary == nullptr) {
+        scheduleInfo.pipelines.clear();
+        return new Session(std::move(scheduleInfo), mMode, std::move(runtime), this);
+    }
     const auto& primary = backend.primary;
     const auto& backup = backend.backup;
     for (int i = 0; i < opCaches.size(); ++i) {
         auto& srcOpInfo = opCaches[i];
         auto& opInfo    = oplists[i];
-        opInfo.op       = opCaches[i].op;
-        opInfo.type     = srcOpInfo.type;
+        opInfo.op = opCaches[i].op;
+        opInfo.type = srcOpInfo.type;
+        opInfo.strippedInlineParams = srcOpInfo.strippedInlineParams;
         opInfo.computeCache.copyImmutable(srcOpInfo.computeCache);
         auto op = opInfo.op;
         if (nullptr != op->outputIndexes()) {
@@ -652,13 +681,18 @@ Session* Session::clone(RuntimeInfo&& runtime, const Schedule::SharedConstResour
             bool valid               = false;
             if (primary->type() == iter.second->backend()->type()) {
                 valid = iter.second->onClone(primary.get(), iter.first, &copyExecution);
-            } else {
+            } else if (backup->type() == iter.second->backend()->type()) {
                 valid = iter.second->onClone(backup.get(), iter.first, &copyExecution);
             }
             if (valid) {
                 std::shared_ptr<Execution> copyExeWrap(copyExecution);
                 opInfo.executionCache.insert(std::make_pair(iter.first, copyExeWrap));
             }
+        }
+        if (srcOpInfo.strippedInlineParams && opInfo.executionCache.find(opInfo.op) == opInfo.executionCache.end()) {
+            MNN_ERROR("Can't clone execution with stripped inline params onto incompatible backend/runtime\n");
+            scheduleInfo.pipelines.clear();
+            return new Session(std::move(scheduleInfo), mMode, std::move(runtime), this);
         }
     }
     return new Session(std::move(scheduleInfo), mMode, std::move(runtime), this);

@@ -46,20 +46,175 @@ static inline dma_desc_1d_t* attn_prepare_chained_dma_desc_2d(dma_desc_1d_t* cur
 }
 #pragma clang diagnostic pop
 
-static inline dma_desc_1d_t* attn_prepare_weight_dma_descs(dma_desc_1d_t* current_descs, dma_desc_2d_t* weight_descs,
-                                                           const uint8_t* b, __fp16* vtcm_weight_buf, int oy_start, int oy_end,
-                                                           int kp, int weightLayoutType, int kv_head, int n_kv_heads, int k_icP,
-                                                           int v_ocP) {
+static inline HVX_Vector attn_vhf_to_h_round(HVX_Vector s) {
+#if defined(HTP_OPS_SKEL_ARCH) && (HTP_OPS_SKEL_ARCH >= 0x81)
+  return Q6_Vh_vcvt_Vhf(s);
+#else
+  return Q6_Vh_equals_Vhf(s);
+#endif
+}
+
+static inline uint16_t attn_fp16_bits(float v) {
+  __fp16 h      = (__fp16) v;
+  uint16_t bits = 0;
+  memcpy(&bits, &h, sizeof(bits));
+  return bits;
+}
+
+static inline int8_t attn_quant_fp16_to_i8(float val, float inv_scale) {
+  float q  = val * inv_scale;
+  int   qi = (int) (q >= 0.0f ? (q + 0.5f) : (q - 0.5f));
+  if (qi > 127) {
+    qi = 127;
+  }
+  if (qi < -127) {
+    qi = -127;
+  }
+  return (int8_t) qi;
+}
+
+// In-place backward dequantization of INT8 K tiles [0..N*1024) -> HMX FP16 tiles [0..N*2048) in VTCM.
+// Preloading all 8 source vectors of a tile into HVX registers before issuing any store eliminates
+// compiler src/dst aliasing stalls for every tile (including t == 0) with zero register spills.
+static inline void attn_dequant_k_tiles_inplace(__fp16 *vtcm_buf, const uint8_t *page_base, size_t k_scale_offset,
+                                                int oy_start, int oy_end, int kp, int kv_head, int n_kv_heads,
+                                                int k_icP) {
+  const float *k_scales = (const float *) (page_base + k_scale_offset);
+  if (oy_end > oy_start) {
+    const size_t t0    = attn_hmx_k_tile_index(oy_start, kv_head, 0, n_kv_heads, k_icP);
+    const size_t bytes = (size_t) (oy_end - oy_start) * (size_t) k_icP * 128u;
+    l2fetch(k_scales + t0 * 32u, (uint32_t) bytes, (uint32_t) bytes, 1, 0);
+  }
+  uint8_t *vtcm_u8 = (uint8_t *) vtcm_buf;
+  for (int oy = oy_end - 1; oy >= oy_start; --oy) {
+    const size_t oy_tile_base = attn_hmx_k_tile_index(oy, kv_head, 0, n_kv_heads, k_icP);
+    for (int kx = kp - 1; kx >= 0; --kx) {
+      const int        t    = (oy - oy_start) * kp + kx;
+      const uint8_t   *src  = vtcm_u8 + (size_t) t * 1024u;
+      uint8_t         *dst  = vtcm_u8 + (size_t) t * 2048u;
+      const HVX_Vector v_sf = vmemu(k_scales + (oy_tile_base + (size_t) kx) * 32u);
+      // Q6_Vhf_vcvt_VsfVsf(v_sf, v_sf) directly emits interleaved [s0, s0, s1, s1, ..., s31, s31].
+      const HVX_Vector v_sp = Q6_Vhf_vcvt_VsfVsf(v_sf, v_sf);
+      const HVX_Vector vb0  = vmem(src + 0u * 128u);
+      const HVX_Vector vb1  = vmem(src + 1u * 128u);
+      const HVX_Vector vb2  = vmem(src + 2u * 128u);
+      const HVX_Vector vb3  = vmem(src + 3u * 128u);
+      const HVX_Vector vb4  = vmem(src + 4u * 128u);
+      const HVX_Vector vb5  = vmem(src + 5u * 128u);
+      const HVX_Vector vb6  = vmem(src + 6u * 128u);
+      const HVX_Vector vb7  = vmem(src + 7u * 128u);
+
+#define DEQUANT_K_PAIR(va, vb, out_idx)                                             \
+  do {                                                                              \
+    const HVX_VectorPair _e0                    = Q6_Wh_vsxt_Vb(va);                \
+    const HVX_VectorPair _e1                    = Q6_Wh_vsxt_Vb(vb);                \
+    const HVX_Vector     _f0a                   = Q6_Vhf_vcvt_Vh(Q6_V_lo_W(_e0));   \
+    const HVX_Vector     _f0b                   = Q6_Vhf_vcvt_Vh(Q6_V_hi_W(_e0));   \
+    const HVX_Vector     _f1a                   = Q6_Vhf_vcvt_Vh(Q6_V_lo_W(_e1));   \
+    const HVX_Vector     _f1b                   = Q6_Vhf_vcvt_Vh(Q6_V_hi_W(_e1));   \
+    const HVX_Vector     _q0a                   = Q6_Vqf16_vmpy_VhfVhf(_f0a, v_sp); \
+    const HVX_Vector     _q0b                   = Q6_Vqf16_vmpy_VhfVhf(_f0b, v_sp); \
+    const HVX_Vector     _q1a                   = Q6_Vqf16_vmpy_VhfVhf(_f1a, v_sp); \
+    const HVX_Vector     _q1b                   = Q6_Vqf16_vmpy_VhfVhf(_f1b, v_sp); \
+    vmem(dst + (size_t) ((out_idx) + 0) * 128u) = Q6_Vhf_equals_Vqf16(_q0a);        \
+    vmem(dst + (size_t) ((out_idx) + 1) * 128u) = Q6_Vhf_equals_Vqf16(_q0b);        \
+    vmem(dst + (size_t) ((out_idx) + 2) * 128u) = Q6_Vhf_equals_Vqf16(_q1a);        \
+    vmem(dst + (size_t) ((out_idx) + 3) * 128u) = Q6_Vhf_equals_Vqf16(_q1b);        \
+  } while (0)
+
+      DEQUANT_K_PAIR(vb0, vb1, 0);
+      DEQUANT_K_PAIR(vb2, vb3, 4);
+      DEQUANT_K_PAIR(vb4, vb5, 8);
+      DEQUANT_K_PAIR(vb6, vb7, 12);
+#undef DEQUANT_K_PAIR
+    }
+  }
+}
+
+// In-place backward dequantization of INT8 V tiles [0..N*1024) -> HMX FP16 tiles [0..N*2048) in VTCM.
+static inline void attn_dequant_v_tiles_inplace(__fp16 *vtcm_buf, const uint8_t *page_base, size_t v_scale_offset,
+                                                int oy_start, int oy_end, int kp, int kv_head, int n_kv_heads) {
+  const float *v_scales = (const float *) (page_base + v_scale_offset);
+  HVX_Vector   v_hf_kt[ATTN_HMX_KV_BLOCK_TILES];
+  const int    cached_kp = kp <= ATTN_HMX_KV_BLOCK_TILES ? kp : ATTN_HMX_KV_BLOCK_TILES;
+  for (int kt = 0; kt < cached_kp; ++kt) {
+    const HVX_Vector v_sf = vmemu(v_scales + ((size_t) kt * n_kv_heads + kv_head) * 32u);
+    v_hf_kt[kt]           = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(v_sf, v_sf));
+  }
+  uint8_t *vtcm_u8 = (uint8_t *) vtcm_buf;
+  for (int oy = oy_end - 1; oy >= oy_start; --oy) {
+    for (int kt = kp - 1; kt >= 0; --kt) {
+      const int      t   = (oy - oy_start) * kp + kt;
+      const uint8_t *src = vtcm_u8 + (size_t) t * 1024u;
+      uint8_t       *dst = vtcm_u8 + (size_t) t * 2048u;
+      HVX_Vector     v_hf;
+      if (kt < cached_kp) {
+        v_hf = v_hf_kt[kt];
+      } else {
+        const HVX_Vector v_sf = vmemu(v_scales + ((size_t) kt * n_kv_heads + kv_head) * 32u);
+        v_hf                  = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(v_sf, v_sf));
+      }
+      const HVX_Vector vb0    = vmem(src + 0u * 128u);
+      const HVX_Vector vb1    = vmem(src + 1u * 128u);
+      const HVX_Vector vb2    = vmem(src + 2u * 128u);
+      const HVX_Vector vb3    = vmem(src + 3u * 128u);
+      const HVX_Vector vb4    = vmem(src + 4u * 128u);
+      const HVX_Vector vb5    = vmem(src + 5u * 128u);
+      const HVX_Vector vb6    = vmem(src + 6u * 128u);
+      const HVX_Vector vb7    = vmem(src + 7u * 128u);
+      const HVX_Vector vbs[8] = { vb0, vb1, vb2, vb3, vb4, vb5, vb6, vb7 };
+      for (int g = 0; g < 8; ++g) {
+        const HVX_VectorPair ext                = Q6_Wh_vsxt_Vb(vbs[g]);
+        const HVX_Vector     f0                 = Q6_Vhf_vcvt_Vh(Q6_V_lo_W(ext));
+        const HVX_Vector     f1                 = Q6_Vhf_vcvt_Vh(Q6_V_hi_W(ext));
+        const HVX_Vector     s01                = Q6_V_vsplat_R(Q6_R_vextract_VR(v_hf, g * 8 + 0));
+        const HVX_Vector     s23                = Q6_V_vsplat_R(Q6_R_vextract_VR(v_hf, g * 8 + 4));
+        vmem(dst + (size_t) (2 * g + 0) * 128u) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(f0, s01));
+        vmem(dst + (size_t) (2 * g + 1) * 128u) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(f1, s23));
+      }
+    }
+  }
+}
+
+static inline dma_desc_1d_t *attn_prepare_weight_dma_descs(dma_desc_1d_t *current_descs, dma_desc_2d_t *weight_descs,
+                                                           const uint8_t *b, __fp16 *vtcm_weight_buf, int oy_start,
+                                                           int oy_end, int kp, int weightLayoutType, int kv_head,
+                                                           int n_kv_heads, int k_icP, int v_ocP, int kv_quant = 0) {
   int weight_desc_count = 0;
+  const uint32_t tile_bytes        = kv_quant ? 1024u : 2048u;
   if (weightLayoutType == ATTN_HMX_WEIGHT_LAYOUT_K_BLOCK256) {
-    int weight_dma_count = oy_end - oy_start;
-    const __fp16* weightSrc = (const __fp16*)b + attn_hmx_k_tile_index(oy_start, kv_head, 0, n_kv_heads, k_icP) * 1024;
-    current_descs = attn_prepare_chained_dma_desc_2d(current_descs, &weight_descs[weight_desc_count], weightSrc, vtcm_weight_buf,
-                                                     16 * kp * 64 * sizeof(int16_t), weight_dma_count,
-                                                     k_icP * 1024 * sizeof(__fp16), 1024 * kp * sizeof(int16_t));
-    // K pages may have just been written by DSP push_kv; let DMA allocate source lines for coherent QK reads.
-    weight_descs[weight_desc_count].cache_alloc = DMA_DESC_CACHEALLOC_READONLY;
-    ++weight_desc_count;
+    int            weight_dma_count = oy_end - oy_start;
+    const uint32_t row_bytes        = (uint32_t) kp * tile_bytes;
+    const uint32_t src_stride_bytes = (uint32_t) k_icP * tile_bytes;
+    if (row_bytes <= 65535u && src_stride_bytes <= 65535u) {
+      const uint8_t *weightSrc = b + attn_hmx_k_tile_index(oy_start, kv_head, 0, n_kv_heads, k_icP) * tile_bytes;
+      current_descs =
+        attn_prepare_chained_dma_desc_2d(current_descs, &weight_descs[weight_desc_count], weightSrc, vtcm_weight_buf,
+                                         row_bytes, weight_dma_count, src_stride_bytes, row_bytes);
+      // K pages may have just been written by DSP push_kv; let DMA allocate source lines for coherent QK reads.
+      weight_descs[weight_desc_count].cache_alloc = DMA_DESC_CACHEALLOC_READONLY;
+      ++weight_desc_count;
+    } else {
+      const int max_chunk_tiles = (int) (65535u / tile_bytes);
+      for (int oy = oy_start; oy < oy_end; ++oy) {
+        for (int kt = 0; kt < kp; kt += max_chunk_tiles) {
+          if (weight_desc_count >= ATTN_HMX_MAX_WEIGHT_DESCS) {
+            FARF(ERROR, "attn k-weight descs overflow: kp=%d oy=%d..%d", kp, oy_start, oy_end);
+            return current_descs;
+          }
+          int tiles = kp - kt;
+          if (tiles > max_chunk_tiles) {
+            tiles = max_chunk_tiles;
+          }
+          const uint8_t *weightSrc = b + attn_hmx_k_tile_index(oy, kv_head, kt, n_kv_heads, k_icP) * tile_bytes;
+          uint8_t       *weightDst = (uint8_t *) vtcm_weight_buf + ((size_t) (oy - oy_start) * kp + kt) * tile_bytes;
+          current_descs = attn_prepare_chained_dma_desc_2d(current_descs, &weight_descs[weight_desc_count], weightSrc,
+                                                           weightDst, (uint32_t) tiles * tile_bytes, 1, 0, 0);
+          weight_descs[weight_desc_count].cache_alloc = DMA_DESC_CACHEALLOC_READONLY;
+          ++weight_desc_count;
+        }
+      }
+    }
   } else {
     // One roi_height=1 descriptor per (k_tile block, oy): the kp*1024-element row pitch overflows
     // the uint16 dst_stride at kp>=32, so the row offset goes in the full-width dst pointer instead.
@@ -71,10 +226,10 @@ static inline dma_desc_1d_t* attn_prepare_weight_dma_descs(dma_desc_1d_t* curren
           FARF(ERROR, "attn v-weight descs overflow: kp=%d oy=%d..%d", kp, oy_start, oy_end);
           return current_descs;
         }
-        const __fp16* weightSrc = (const __fp16*)b + attn_hmx_v_tile_index(oy, k_tile_base, kv_head, n_kv_heads, v_ocP) * 1024;
+        const uint8_t *weightSrc = b + attn_hmx_v_tile_index(oy, k_tile_base, kv_head, n_kv_heads, v_ocP) * tile_bytes;
+        uint8_t *weightDst = (uint8_t *) vtcm_weight_buf + ((size_t) (oy - oy_start) * kp + k_tile_base) * tile_bytes;
         current_descs = attn_prepare_chained_dma_desc_2d(current_descs, &weight_descs[weight_desc_count], weightSrc,
-                                                         vtcm_weight_buf + (size_t)(oy - oy_start) * kp * 1024 + k_tile_base * 1024,
-                                                         (uint32_t)(tiles * 1024 * sizeof(int16_t)), 1, 0, 0);
+                                                         weightDst, (uint32_t) tiles * tile_bytes, 1, 0, 0);
         ++weight_desc_count;
       }
     }
@@ -337,7 +492,7 @@ static inline void sync_attention_wait_async_push(const SyncAttentionTaskState* 
   if (push == NULL) {
     return;
   }
-  while (!push->done) {
+  while (__atomic_load_n(&push->done, __ATOMIC_ACQUIRE) == 0) {
     asm volatile("pause(#8)" ::: "memory");
   }
 }
@@ -379,9 +534,14 @@ static inline float sync_attention_max_f32(const float* row_scores, int N) {
   v_max = Q6_Vsf_vmax_VsfVsf(v_max, Q6_V_vror_VR(v_max, 16));
   v_max = Q6_Vsf_vmax_VsfVsf(v_max, Q6_V_vror_VR(v_max, 8));
   v_max = Q6_Vsf_vmax_VsfVsf(v_max, Q6_V_vror_VR(v_max, 4));
-  float max_arr[32] __attribute__((aligned(128)));
-  *(HVX_Vector*)max_arr = v_max;
-  return max_arr[0];
+
+  union {
+    int32_t i;
+    float   f;
+  } u;
+
+  u.i = Q6_R_vextract_VR(v_max, 0);
+  return u.f;
 }
 
 static inline float sync_attention_exp_and_sum(float* row_scores, int N, float max_value) {
@@ -415,9 +575,13 @@ static inline float sync_attention_exp_and_sum(float* row_scores, int N, float m
   v_sum = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v_sum, Q6_V_vror_VR(v_sum, 8)));
   v_sum = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(v_sum, Q6_V_vror_VR(v_sum, 4)));
 
-  float sum_arr[32] __attribute__((aligned(128)));
-  *(HVX_Vector*)sum_arr = v_sum;
-  return sum_arr[0];
+  union {
+    int32_t i;
+    float   f;
+  } u;
+
+  u.i = Q6_R_vextract_VR(v_sum, 0);
+  return u.f;
 }
 
 static inline void sync_attention_store_fp16_tail(__fp16* dst, HVX_Vector value, int elems) {
@@ -629,7 +793,8 @@ static inline void sync_attention_store_output_value(const SyncAttentionTaskStat
 
 static inline int sync_attention_try_page_causal_len2(const SyncAttentionTaskState* state, int head_id, int worker_index) {
   if (state->page_count <= 0 || state->mask_stride >= 0 || state->qo_len != 2 || state->seq_current != 0 ||
-      state->N != 2 || state->head_dim <= 0 || (state->head_dim % 64) != 0 || state->decode_grouped) {
+      state->N != 2 || state->head_dim <= 0 || (state->head_dim % 64) != 0 || state->decode_grouped ||
+      (state->kv_quant_v && state->kv_quant_start_page <= 0)) {
     return 0;
   }
   const int h_kv = head_id / state->gqa_factor;

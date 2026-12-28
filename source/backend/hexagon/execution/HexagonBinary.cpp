@@ -298,6 +298,9 @@ bool HexagonBinary::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (dst == nullptr) {
         return true;
     }
+    if (!canCloneTo(bn)) {
+        return false;
+    }
     *dst = new HexagonBinary(bn, mDspOpType);
     return true;
 }

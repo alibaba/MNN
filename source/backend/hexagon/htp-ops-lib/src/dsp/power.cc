@@ -2,6 +2,10 @@
 
 #include <HAP_farf.h>
 #include <HAP_power.h>
+#include <qurt_mutex.h>
+
+#include "dsp/mmap_mgr.h"
+#include "dsp/vtcm_mgr.h"
 #if defined(__has_include)
 #if __has_include(<HAP_dcvs.h>)
 #include <HAP_dcvs.h>
@@ -11,8 +15,26 @@
 
 #include <string.h>
 
-static int power_ctx;
-static volatile int power_ref_count = 0;
+static int          power_ctx;
+static volatile int power_ref_count  = 0;
+static volatile int power_exec_count = 0;
+static qurt_mutex_t power_mutex;
+static int          power_mutex_init = 0;
+
+static void ensure_power_mutex() {
+  int state = __atomic_load_n(&power_mutex_init, __ATOMIC_ACQUIRE);
+  if (state == 2) {
+    return;
+  }
+  if (__sync_bool_compare_and_swap(&power_mutex_init, 0, 1)) {
+    qurt_mutex_init(&power_mutex);
+    __atomic_store_n(&power_mutex_init, 2, __ATOMIC_RELEASE);
+    return;
+  }
+  while (__atomic_load_n(&power_mutex_init, __ATOMIC_ACQUIRE) != 2) {
+    asm volatile("pause(#8)" ::: "memory");
+  }
+}
 
 // TODO(hzx): maybe we should set params according to SoC model
 void power_setup() {
@@ -88,6 +110,11 @@ void power_setup() {
 }
 
 void power_reset() {
+  mmap_manager_release_all();
+  if (__atomic_load_n(&power_exec_count, __ATOMIC_SEQ_CST) == 0) {
+    vtcm_manager_release();
+  }
+
   HAP_power_request_t req;
 
   memset(&req, 0, sizeof(req));
@@ -106,43 +133,69 @@ void power_reset() {
 }
 
 void power_acquire() {
-  while (true) {
-    int state = __atomic_load_n(&power_ref_count, __ATOMIC_ACQUIRE);
-    if (state > 0) {
-      if (__sync_bool_compare_and_swap(&power_ref_count, state, state + 1)) {
-        return;
-      }
-      continue;
-    }
-    if (__sync_bool_compare_and_swap(&power_ref_count, 0, 1)) {
-      power_setup();
-      return;
-    }
+  ensure_power_mutex();
+  qurt_mutex_lock(&power_mutex);
+  const int prev = __atomic_fetch_add(&power_ref_count, 1, __ATOMIC_ACQ_REL);
+  if (prev == 0) {
+    power_setup();
   }
+  qurt_mutex_unlock(&power_mutex);
 }
 
 void power_release() {
-  while (true) {
-    int state = __atomic_load_n(&power_ref_count, __ATOMIC_ACQUIRE);
-    if (state <= 0) {
-      return;
-    }
-    if (state > 1) {
-      if (__sync_bool_compare_and_swap(&power_ref_count, state, state - 1)) {
-        return;
-      }
-      continue;
-    }
-    if (__sync_bool_compare_and_swap(&power_ref_count, 1, 0)) {
-      power_reset();
-      return;
-    }
+  ensure_power_mutex();
+  qurt_mutex_lock(&power_mutex);
+  const int cur = __atomic_load_n(&power_ref_count, __ATOMIC_ACQUIRE);
+  if (cur <= 0) {
+    qurt_mutex_unlock(&power_mutex);
+    return;
   }
+  const int next = __atomic_sub_fetch(&power_ref_count, 1, __ATOMIC_ACQ_REL);
+  if (next == 0) {
+    power_reset();
+  }
+  qurt_mutex_unlock(&power_mutex);
 }
 
 void power_release_all() {
-  int state = __atomic_exchange_n(&power_ref_count, 0, __ATOMIC_ACQ_REL);
+  ensure_power_mutex();
+  qurt_mutex_lock(&power_mutex);
+  const int state = __atomic_exchange_n(&power_ref_count, 0, __ATOMIC_ACQ_REL);
   if (state > 0) {
     power_reset();
   }
+  qurt_mutex_unlock(&power_mutex);
+}
+
+int power_is_acquired() {
+  return __atomic_load_n(&power_ref_count, __ATOMIC_SEQ_CST) > 0 ? 1 : 0;
+}
+
+void power_exec_enter() {
+  ensure_power_mutex();
+  qurt_mutex_lock(&power_mutex);
+  __atomic_add_fetch(&power_exec_count, 1, __ATOMIC_SEQ_CST);
+  qurt_mutex_unlock(&power_mutex);
+}
+
+void power_exec_exit() {
+  ensure_power_mutex();
+  qurt_mutex_lock(&power_mutex);
+  __atomic_sub_fetch(&power_exec_count, 1, __ATOMIC_SEQ_CST);
+  qurt_mutex_unlock(&power_mutex);
+}
+
+void power_exec_exit_release_vtcm(int need_release) {
+  ensure_power_mutex();
+  qurt_mutex_lock(&power_mutex);
+  const int rem = __atomic_sub_fetch(&power_exec_count, 1, __ATOMIC_SEQ_CST);
+  if (rem == 0 && vtcm_manager_is_acquired() &&
+      (need_release || __atomic_load_n(&power_ref_count, __ATOMIC_SEQ_CST) <= 0)) {
+    vtcm_manager_release();
+  }
+  qurt_mutex_unlock(&power_mutex);
+}
+
+int power_exec_active() {
+  return __atomic_load_n(&power_exec_count, __ATOMIC_SEQ_CST);
 }

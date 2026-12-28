@@ -164,21 +164,20 @@ adb shell "cd ${ANDROID_WORKING_DIR} && export LD_LIBRARY_PATH=.:${ANDROID_LD_LI
   - 编译MNN主库本身不需要Hexagon SDK，普通的Android交叉编译环境即可。
   - 远程编译方式下，本机还需要`ssh`、`scp`、`zip`，远程机器需要`unzip`；本机装了`adb`的话可以顺带把产物推到设备。
 - Device
-  - 一台搭载骁龙8 Gen 2及以上SoC的Android设备，即Hexagon v73及以上。
+  - 一台搭载高通 Hexagon DSP（支持 FP16 HMX）的 Android arm64-v8a 设备；当前默认打包并验证的架构为骁龙 8 Gen 3 及以上（v75 / v79 / v81），实际支持的架构范围由编译期打入 `libMNN_htpops_skel.bundle` 的架构条目自动决定，未打包的设备自动回退 CPU。
   - 实现依赖FP16 HMX，部分中低端机型即使SoC达标也可能没有该单元，此时后端不可用。
 
 #### 明确硬件架构
 
-DSP侧的skel按Hexagon arch分别编译，一份产物不能跨代复用，所以编译和部署前都要先确定设备的arch。常见机型的对应关系如下：
+DSP侧的skel按Hexagon arch分别编译，一份产物不能跨代复用，打包成单个 `libMNN_htpops_skel.bundle` 后嵌入 Host 侧二进制。常见机型的对应关系如下：
 
 | 硬件 | SoC | DSP arch | skel文件名 |
 | :------ | :----- | :----------- | :---------- |
-| 8 Gen 2 | SM8550 | v73 | `libMNN_htpops_skelV73.so` |
 | 8 Gen 3 | SM8650 | v75 | `libMNN_htpops_skelV75.so` |
 | 8 Elite | SM8750 | v79 | `libMNN_htpops_skelV79.so` |
-| — | SM8850 | v81 | `libMNN_htpops_skelV81.so` |
+| 8 Elite Gen 5 | SM8850 | v81 | `libMNN_htpops_skelV81.so` |
 
-8 Gen 1（SM8450，v69）及更早的设备不支持。Android App侧可以用`Build.SOC_MODEL`读到SoC型号（API 31 / Android 12 及以上才有该字段），`HexagonModule.kt`里已经内置了这张表。
+默认打包并验证 v75 / v79 / v81（如需兼容 8 Gen 2 / v73，可在打包 `.bundle` 时一并传入 `v73`）。未包含在 `.bundle` 中的设备会自动安全回退 CPU。Android App侧可以用`Build.SOC_MODEL`读到SoC型号（API 31 / Android 12 及以上才有该字段），`HexagonModule.kt`里已经内置了这张表。
 
 #### 获得Hexagon SDK依赖
 
@@ -192,29 +191,27 @@ export HTP_OPS_SDK_ENV=/home/yourname/third/hexagon/Hexagon_SDK/6.0.0.2/setup_sd
 export HEXAGON_SDK_ROOT=/home/yourname/third/hexagon/Hexagon_SDK/6.0.0.2
 ```
 
-- 同一台机器上还需要Android NDK，用于编译aarch64侧的stub；NDK路径可以用`HTP_OPS_ANDROID_ROOT`指定。
+- 编译 DSP `skel` 仅需 Hexagon SDK，无需再单独编译外置 aarch64 stub（`libMNN_htpops.so`）。
 
-SDK的许可不允许我们把工具链产物提交进仓库，所以`htp-ops-lib/outputs/`下的`.so`不入库，每个人都要自己编一次。
+SDK的许可不允许我们把工具链产物提交进仓库，所以`htp-ops-lib/outputs/`下的`.so` / `.bundle`不入库，每个人都要自己编一次。
 
 ### 编译DSP算子库
 
-产物有两个，分别在CPU和cDSP上运行，可以用`ldd`区分：
+当前所有构建形态均内嵌 FastRPC host stub 与多架构 `.bundle`，编译 DSP 算子库只需产出各架构的 cDSP `skel` 并打包为 `libMNN_htpops_skel.bundle`：
 
-- `libMNN_htpops.so`：aarch64 stub，由`libMNN.so`在运行时按soname `dlopen`。
-- `libMNN_htpops_skelV${ARCH}.so`：DSP skel，由FastRPC按arch后缀查找并加载到cDSP。
-
-只有v79会额外复制一份不带后缀的`libMNN_htpops_skel.so`，其他arch部署时必须使用带`V${ARCH}`后缀的文件名。
+- `libMNN_htpops_skelV${ARCH}.so`：各架构 cDSP skel（供打包脚本合入 `.bundle`，无需单独部署）。
+- `libMNN_htpops_skel.bundle`：编译期中间归档文件（由 `sync_remote_build.sh` 默认自动打包，嵌入 `libMNN_Backend_Hexagon.so` 或 `libMNN.so` 的 `.rodata` 段）。
 
 #### 方式一，在装有SDK的Linux机器上编译
 
 ```
 cd source/backend/hexagon/htp-ops-lib
-bash build.sh v75 # modify this variable according to your device
+HTP_OPS_BUILD_ANDROID=0 bash build.sh v75 # modify this variable according to your device
 ```
 
-不传arch时默认v79。产物输出到`htp-ops-lib/outputs/`。脚本结束时会调用`check_so_symbols.sh`检查skel的未定义符号，检查不通过会直接以非0退出——这类符号会让DSP侧`dlopen`失败，并在FastRPC上返回error 44（`AEE_EFAILED`）。
+不传arch时默认v79，`HTP_OPS_BUILD_ANDROID=0` 跳过旧外置 stub 只编译 DSP `skel`。产物输出到`htp-ops-lib/outputs/`（多架构编译完后可用 `python3 tools/pack_skel_bundle.py` 打包为 `outputs/libMNN_htpops_skel.bundle`）。脚本结束时会调用`check_so_symbols.sh`检查skel的未定义符号，检查不通过会直接以非0退出——这类符号会让DSP侧`dlopen`失败，并在FastRPC上返回error 44（`AEE_EFAILED`）。
 
-脚本从`android_ReleaseG_aarch64/`和`hexagon_ReleaseG_toolv19_${DSP_ARCH}/`取产物，也就是假定工具链为Hexagon Tools 19.x（对应SDK 6.x）；换用其他大版本的SDK时需要同步修改脚本里的目录名。
+脚本从`hexagon_ReleaseG_toolv19_${DSP_ARCH}/`取 DSP 产物，也就是假定工具链为Hexagon Tools 19.x（对应SDK 6.x）；换用其他大版本的SDK时需要同步修改脚本里的目录名。
 
 `build.sh`支持下列环境变量，都有默认值，正常情况不需要设置：
 
@@ -237,7 +234,7 @@ bash build.sh v75 # modify this variable according to your device
 cd source/backend/hexagon/htp-ops-lib
 export REMOTE_SSH=yourname@hexagon-build-server # modify this variable according to your environment
 export HTP_OPS_SDK_ENV=/home/yourname/third/hexagon/Hexagon_SDK/6.0.0.2/setup_sdk_env.source # 该路径在远程机器上生效
-bash sync_remote_build.sh v73 v75 v79
+bash sync_remote_build.sh v75 v79 v81
 ```
 
 - 支持一次传多个arch，不传则用`DSP_ARCH`（默认v79）。
@@ -251,40 +248,74 @@ bash sync_remote_build.sh v73 v75 v79
 
 ### Host，交叉编译Device侧的MNN库及AI应用程序
 
-- 参考[“主库编译”](../compile/engine.md#主库编译)，配置Android系统的编译环境及CMake变量。
-- 添加额外的CMake变量并编译：`-DMNN_HEXAGON=ON`。可选项的含义见[“CMake选项”](../compile/cmake.md)：
-  - `-DMNN_HEXAGON_ASAN=ON`：打开后端内部的内存一致性检查，排查越界问题时使用。
-  - `-DMNN_HEXAGON_APP_POWER_HOLD=ON`：在命令flush之间保持DSP电源投票、空闲后释放，面向App进程；命令行工具和服务端不需要。
-- 如果要跑在16 KB page size的Android设备上，另外加上`-DCMAKE_SHARED_LINKER_FLAGS='-Wl,-z,max-page-size=16384'`。这是Android的通用要求，与Hexagon后端无关，NDK r28及以上默认已按16 KB对齐；`apps/Android/MnnLlmChat/build.sh`里已经带上了。
-- LLM场景下还需要LLM相关的编译开关（`-DMNN_BUILD_LLM=ON`、`-DMNN_LOW_MEMORY=ON`、`-DMNN_CPU_WEIGHT_DEQUANT_GEMM=ON`、`-DMNN_SUPPORT_TRANSFORMER_FUSE=ON`等），完整的命令行可以参考`apps/Android/MnnLlmChat/build.sh`。
+Hexagon 后端不再区分外置 `libMNN_htpops.so` / 独立 `skel` 文件，**所有构建形态均统一内嵌 FastRPC host stub 与多架构 `.bundle`**，仅通过与 QNN / NeuroPilot / HiAI 一致的 **`MNN_NPU_BACKENDS_SHARED`** 开关选择 Host 侧打包形态：
 
-主库编译不需要Hexagon SDK：stub是运行时`dlopen`的，没有链接期依赖。如果设备上找不到`libMNN_htpops.so`，`registerHexagon`不会注册该后端，推理自动回退到CPU，不会崩溃。
+- **形态一：按需加载独立插件模式（线上 App / 远程下发推荐，`-DMNN_NPU_BACKENDS_SHARED=ON`）**
+  - 产出单个自包含插件 `libMNN_Backend_Hexagon.so`（strip 后约 941 KB / `0.92 MiB`），且**不加入 `MNN_DEPS`**，`libMNN.so` / `libllm.so` / `libmnnpybridge.so` 对其**零强依赖（无 `DT_NEEDED`）**。
+  - 非目标机型完全无需下载该插件，目标机型由调用方按需加载并调用显式导出符号 `MNNRegisterHexagonRuntime()`（在 Android Java 侧可调用 `VendorMnnRemoteLoader.loadSync(VendorMnnRemoteLoader.Backend.HEXAGON)`，在 Android PyMNN Python 侧可直接调用 `MNN.load_vendor_backend("hexagon")`）注册 `MNN_FORWARD_HEXAGON`。
+- **形态二：合库模式（离线命令行压测 / 默认，`-DMNN_NPU_BACKENDS_SHARED=OFF`）**
+  - 直接作为 `OBJECT` 编进 `libMNN.so`，启动自动注册 `MNN_FORWARD_HEXAGON`，同样内嵌 FastRPC stub 与 `.bundle`，无需单独部署 `libMNN_htpops.so` 或 `libMNN_htpops_skelV*.so`。
+
+两种形态均与 QNN 后端一致：**MNN 内部不调用 `setenv()`**，直接读取上层配置好的 `ADSP_LIBRARY_PATH`（或 `DSP_LIBRARY_PATH`）：
+- 若 `ADSP_LIBRARY_PATH` 包含 `/proc/self/fd`：优先通过 `memfd_create` 将匹配当前芯片架构的 `skel` 解压到纯内存并加载到 cDSP（零磁盘写入，打开后即释放临时 `memfd`）；
+- 若包含可写目录（如 App 私有 `cache` 目录或命令行 `.`）：将匹配架构的 `skel` 原子解压到该目录并按 CRC32 校验复用（也可用作 `/proc/self/fd` 被拦截时的自动回退）。
+
+1. **打包多架构 `skel` 中间文件（`.bundle`）**
+
+   `.bundle`（`libMNN_htpops_skel.bundle`）是**编译期中间归档文件**：`sync_remote_build.sh` 默认会自动调用 `pack_skel_bundle.py`，将多个架构的 `libMNN_htpops_skelV*.so` 经 Hexagon BCJ 指令预处理并按新架构优先顺序拼接后，用 LZMA1 跨架构流式压缩打包而成（MHSK v2 格式，内置轻量 C99 提前终止解码器与整包 + 单架构双重 CRC32 校验，无 `libz` 依赖；例如 `V75`/`V79`/`V81` 三个架构合计约 649 KB），在编译时通过 `.incbin` 直接嵌入 `.rodata` 段，**线上部署无需单独分发 `.bundle` 文件**。
+
+   如需手动重新打包：
+
+   ```bash
+   python3 source/backend/hexagon/htp-ops-lib/tools/pack_skel_bundle.py \
+     -o source/backend/hexagon/htp-ops-lib/outputs/libMNN_htpops_skel.bundle \
+     source/backend/hexagon/htp-ops-lib/outputs/libMNN_htpops_skelV75.so \
+     source/backend/hexagon/htp-ops-lib/outputs/libMNN_htpops_skelV79.so \
+     source/backend/hexagon/htp-ops-lib/outputs/libMNN_htpops_skelV81.so
+   ```
+
+2. **Android NDK 交叉编译 `libMNN.so` 与 Hexagon 后端**
+
+   主库和 Hexagon 插件的编译都不需要 Hexagon SDK，普通 Android NDK 即可。CMake 默认读取 `source/backend/hexagon/htp-ops-lib/outputs/libMNN_htpops_skel.bundle`（也可用 `-DMNN_HEXAGON_SKEL_BUNDLE=<path>` 指定路径；缺失时会报错提示）。
+
+   ```bash
+   mkdir -p build_android_hexagon && cd build_android_hexagon
+   cmake .. \
+     -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK/build/cmake/android.toolchain.cmake \
+     -DCMAKE_BUILD_TYPE=Release \
+     -DANDROID_ABI=arm64-v8a \
+     -DANDROID_STL=c++_static \
+     -DANDROID_NATIVE_API_LEVEL=android-21 \
+     -DMNN_NPU_BACKENDS_SHARED=ON \
+     -DMNN_HEXAGON=ON \
+     -DMNN_LOW_MEMORY=ON \
+     -DMNN_SUPPORT_TRANSFORMER_FUSE=ON \
+     -DMNN_BUILD_LLM=ON
+   cmake --build . -j8
+   ```
+
+   - 开启 `-DMNN_NPU_BACKENDS_SHARED=ON` 时产出独立插件 `libMNN_Backend_Hexagon.so`（不进入 `MNN_DEPS`）；关闭 `-DMNN_NPU_BACKENDS_SHARED=OFF` 时直接编入 `libMNN.so`。
+   - 可选编译宏含义见[“CMake选项”](../compile/cmake.md)：
+     - `-DMNN_HEXAGON_ASAN=ON`：打开后端内部的内存一致性检查，排查越界问题时使用。
+     - `-DMNN_HEXAGON_APP_POWER_HOLD=ON`：在命令flush之间保持DSP电源投票、空闲后释放，面向App进程；命令行工具和服务端不需要。
+   - 如果要跑在16 KB page size的Android设备上，NDK r28及以上默认已按16 KB对齐，旧NDK可加上`-DCMAKE_SHARED_LINKER_FLAGS='-Wl,-z,max-page-size=16384'`。
 
 ### 推送资源至Device
 
-参考下面的指令，将以下资源推送到Device侧
-
-- AI应用程序（或`llm_demo` / `llm_bench`）。
-- 交叉编译得到的Device侧的MNN库。
-- Hexagon库（`libMNN_htpops.so`、`libMNN_htpops_skelV${HEXAGON_ARCH}.so`）。
-- MNN模型。
+两种形态均**不需要单独推送 `libMNN_htpops.so` 或 `libMNN_htpops_skelV*.so`**：
+- **形态一（`-DMNN_NPU_BACKENDS_SHARED=ON`）**：推送/远程下发 `libMNN.so` 与 `libMNN_Backend_Hexagon.so`（以及应用程序与模型）。
+- **形态二（`-DMNN_NPU_BACKENDS_SHARED=OFF`）**：只需推送 `libMNN.so`、应用程序及模型。
 
 ```
-HEXAGON_ARCH="75" # modify this variable according to your environment
 BUILD_ANDROID_PATH="/your/build/android/path" # modify this variable according to your environment
-HTP_OPS_OUTPUT_PATH="/your/MNN/root/path/source/backend/hexagon/htp-ops-lib/outputs" # modify this variable according to your environment
 ANDROID_WORKING_DIR="/data/local/tmp/MNN" # modify this variable according to your environment
 
-# push mnn libs
+# push mnn libs（形态一包含 libMNN.so 与 libMNN_Backend_Hexagon.so；形态二仅需 libMNN.so）
 cd ${BUILD_ANDROID_PATH}
 find . -name "*.so" | while read solib; do
     adb push $solib ${ANDROID_WORKING_DIR}
 done
 cd -
-
-# push hexagon libs
-adb push ${HTP_OPS_OUTPUT_PATH}/libMNN_htpops.so ${ANDROID_WORKING_DIR}
-adb push ${HTP_OPS_OUTPUT_PATH}/libMNN_htpops_skelV${HEXAGON_ARCH}.so ${ANDROID_WORKING_DIR}
 
 # push your AI exe
 adb push /your/AI/exe ${ANDROID_WORKING_DIR}
@@ -296,12 +327,16 @@ adb push model ${ANDROID_WORKING_DIR}
 ### Device，链接并运行
 
 - 链接Hexagon库
-  - `LD_LIBRARY_PATH`需要包含`libMNN_htpops.so`所在目录，供动态链接器加载stub。
-  - `ADSP_LIBRARY_PATH`需要包含`libMNN_htpops_skelV${HEXAGON_ARCH}.so`所在目录，供FastRPC加载skel。两个都必须设置，这也是目前无法省掉的环境配置。
-  - 后端以unsigned PD打开cDSP会话（domain 3），skel不需要签名。
+  - **形态一（`-DMNN_NPU_BACKENDS_SHARED=ON`）**：`LD_LIBRARY_PATH` 包含 `libMNN.so` 与 `libMNN_Backend_Hexagon.so` 所在目录，由上层按需 `dlopen` 并调用 `MNNRegisterHexagonRuntime()`（或 Java `VendorMnnRemoteLoader.loadSync(Backend.HEXAGON)` / Python `MNN.load_vendor_backend("hexagon")`）。
+  - **形态二（`-DMNN_NPU_BACKENDS_SHARED=OFF`）**：`LD_LIBRARY_PATH` 包含 `libMNN.so` 所在目录，启动自动注册。
+  - 两种形态均需由上层设置 `ADSP_LIBRARY_PATH` 包含 `/proc/self/fd`（零磁盘内存加载）和/或可写缓存目录；后端以unsigned PD打开cDSP会话（domain 3），skel不需要签名。
 
 ```
-adb shell "cd ${ANDROID_WORKING_DIR} && export LD_LIBRARY_PATH=.:\$LD_LIBRARY_PATH && export ADSP_LIBRARY_PATH=${ANDROID_WORKING_DIR} && ./your/mnn/hexagon/ai/exe"
+# 纯内存 memfd（推荐，无需磁盘缓存与外置 skel）：
+adb shell "cd ${ANDROID_WORKING_DIR} && export LD_LIBRARY_PATH=.:\$LD_LIBRARY_PATH && export ADSP_LIBRARY_PATH='/proc/self/fd;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp' && ./your/mnn/hexagon/ai/exe"
+
+# 纯内存 + 可写缓存目录双兜底（App 推荐）：
+# export ADSP_LIBRARY_PATH="/proc/self/fd;<writable_cache_dir>;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp"
 ```
 
 - 配置MNN
@@ -310,21 +345,18 @@ adb shell "cd ${ANDROID_WORKING_DIR} && export LD_LIBRARY_PATH=.:\$LD_LIBRARY_PA
 
 ### App（MnnLlmChat）集成
 
-`apps/Android/MnnLlmChat/build.sh`已经把上面的流程串好了：
+在 Android App 中使用 Hexagon 后端（当前统一内嵌 `.bundle`，不再需要单独拷贝 `libMNN_htpops*.so` 到 `jniLibs`）：
 
-1. 以`-DMNN_HEXAGON=ON -DMNN_HEXAGON_APP_POWER_HOLD=ON`交叉编译主库；
-2. 把`htp-ops-lib/outputs/libMNN_htpops*.so`拷进`app/src/main/jniLibs/arm64-v8a`，随APK一起打包，来源目录可用`HEXAGON_OPS_DIR`覆盖；产物不存在时跳过打包，App照常构建，运行时回退CPU；
-3. 运行期由`HexagonModule.kt`按`Build.SOC_MODEL`判断设备是否在支持列表内、确认stub已打包，并把`ADSP_LIBRARY_PATH` / `LD_LIBRARY_PATH`指向App的native lib目录。
-
-所以App场景下只需要先跑一次`htp-ops-lib`的编译（本机或远程），其余是自动的。
+1. 开启 `-DMNN_HEXAGON=ON -DMNN_HEXAGON_APP_POWER_HOLD=ON`（若按需远程下发则再加 `-DMNN_NPU_BACKENDS_SHARED=ON` 产出 `libMNN_Backend_Hexagon.so`，否则合入 `libMNN.so`）；
+2. 运行期由上层（如 `HexagonModule.kt` / `VendorMnnRemoteLoader`）在初始化 Hexagon 会话前配置 `ADSP_LIBRARY_PATH`（包含 `/proc/self/fd` 与可写缓存目录双兜底）；若采用独立插件模式，按需加载 `libMNN_Backend_Hexagon.so` 并调用 `MNNRegisterHexagonRuntime()` 即可。
 
 ### 常见问题
 
-- 速度和纯CPU一样：说明没有走上DSP。依次检查`libMNN_htpops.so`是否在`LD_LIBRARY_PATH`中、skel的arch后缀是否与设备匹配、`ADSP_LIBRARY_PATH`是否设置。
+- 速度和纯CPU一样：说明没有走上DSP。形态一请检查 `libMNN_Backend_Hexagon.so` 是否已加载并调用 `MNNRegisterHexagonRuntime()`；两种形态均需确认 `ADSP_LIBRARY_PATH` 包含 `/proc/self/fd` 或可写目录，以及设备对应的 DSP 架构已打包进 `libMNN_htpops_skel.bundle`。
 - FastRPC返回error 44（`AEE_EFAILED`）：skel里有未定义的符号，重跑`check_so_symbols.sh outputs/libMNN_htpops_skelV${HEXAGON_ARCH}.so`看具体是哪些。
-- 改了DSP侧实现但设备行为没变：修改`htp-ops-lib/src/dsp/`下的代码后必须重新编译并重新推送skel，否则设备仍在跑旧的DSP实现。
+- 改了DSP侧实现但设备行为没变：修改`htp-ops-lib/src/dsp/`下的代码后必须重新编译 skel、重新打包 `.bundle` 并重编 Host 库（`libMNN_Backend_Hexagon.so` 或 `libMNN.so`），否则设备仍在跑旧的DSP实现。
 - 想知道哪些算子回退到了CPU：看日志里的`[MNN::Hexagon] create unsupported: type=..., name=...`，由`HexagonExecutionFactory`打印，每一条对应一个回退算子。按模型提issue时请附上这份清单。
-- 在16 KB page size的设备上后端不可用：`libMNN_htpops.so`同样需要16 KB对齐，用`readelf -l libMNN_htpops.so`确认LOAD段的Align是`0x4000`。`htp-ops-lib`的android目标没有显式设置该链接参数，实际结果取决于编译用的NDK版本（r28及以上默认已对齐）。stub加载失败时后端不会注册，表现为整体回退CPU。
+- 在16 KB page size的设备上后端不可用：确认 `libMNN.so`（以及独立插件模式下的 `libMNN_Backend_Hexagon.so`）的 ELF LOAD 段按 16 KB（`0x4000`）对齐（NDK r28 及以上默认满足，旧 NDK 可在主库编译时加 `-DCMAKE_SHARED_LINKER_FLAGS='-Wl,-z,max-page-size=16384'`）。
 
 ### 延伸阅读
 

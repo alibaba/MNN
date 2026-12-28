@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <thread>
 #include <vector>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -16,10 +18,11 @@
 #include "HexagonSharedGather.hpp"
 #include "HexagonBackend.hpp"
 #include "HexagonRuntime.hpp"
+#include "core/Macro.h"
 #include "core/TensorUtils.hpp"
 #include "backend/hexagon/htp-ops-lib/include/dsp/ops.h"
 #include "htp_command.h"
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#ifdef MNN_USE_NEON
 #include <arm_neon.h>
 #endif
 namespace MNN {
@@ -320,9 +323,40 @@ static int limitQ4BlockDecodeNp(int currentNp, int totalNp, int KAlign, int scal
     return std::min(currentNp, std::min(totalNp, std::max(1, safeNp)));
 }
 
-static bool reorderInt4WeightForHmx(uint8_t* dst, size_t dstBytes, const uint8_t* rawInt4Data, const float* rawAlphaData,
-                                    int rawAlphaSize, int ic, int oc, int scaleBlockNum, bool scaleAsymmetric,
-                                    void(*fp32tofp16)(const float*, int16_t*, size_t)) {
+#if defined(MNN_USE_NEON) && defined(__aarch64__) && !defined(__AARCH64EB__)
+static inline void packHmxInt4TwoRows(const uint8_t* s0, const uint8_t* s1, uint32x4_t* out0, uint32x4_t* out1) {
+    const uint16x8_t r0 = vreinterpretq_u16_u8(vld1q_u8(s0));
+    const uint16x8_t r1 = vreinterpretq_u16_u8(vld1q_u8(s1));
+    const uint8x16_t v01 = vreinterpretq_u8_u16(vuzp1q_u16(r0, r1));
+    const uint8x16_t v23 = vreinterpretq_u8_u16(vuzp2q_u16(r0, r1));
+    // Matches scalar: high nibbles of (b0,b1) paired with (b2,b3), then low nibbles of (b0,b1) with (b2,b3).
+    const uint16x8_t hiComb = vreinterpretq_u16_u8(vsriq_n_u8(v23, v01, 4));
+    const uint16x8_t loComb = vreinterpretq_u16_u8(vsliq_n_u8(v01, v23, 4));
+    *out0 = vreinterpretq_u32_u16(vzip1q_u16(hiComb, loComb));
+    *out1 = vreinterpretq_u32_u16(vzip2q_u16(hiComb, loComb));
+}
+
+static inline void storeHmxInt4Quad(uint8_t* dstChunk, int base, uint32x4_t r0, uint32x4_t r1, uint32x4_t r2,
+                                    uint32x4_t r3) {
+    const uint32x4_t t0 = vtrn1q_u32(r0, r1);
+    const uint32x4_t t1 = vtrn2q_u32(r0, r1);
+    const uint32x4_t t2 = vtrn1q_u32(r2, r3);
+    const uint32x4_t t3 = vtrn2q_u32(r2, r3);
+    const uint8x16_t q0 = vreinterpretq_u8_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+    const uint8x16_t q1 = vreinterpretq_u8_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+    const uint8x16_t q2 = vreinterpretq_u8_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+    const uint8x16_t q3 = vreinterpretq_u8_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+    vst1q_u8(dstChunk + 0 * 128 + base * 4, q0);
+    vst1q_u8(dstChunk + 1 * 128 + base * 4, q1);
+    vst1q_u8(dstChunk + 2 * 128 + base * 4, q2);
+    vst1q_u8(dstChunk + 3 * 128 + base * 4, q3);
+}
+#endif
+
+static bool reorderInt4WeightForHmx(uint8_t* dst, size_t dstBytes, const uint8_t* rawInt4Data,
+                                    const float* rawAlphaData, int rawAlphaSize, int ic, int oc, int scaleBlockNum,
+                                    bool scaleAsymmetric, void (*fp32tofp16)(const float*, int16_t*, size_t),
+                                    const int16_t* rawAlphaHalf = nullptr, const HexagonRuntime* runtime = nullptr) {
     const int icP = UP_DIV(ic, 32);
     const int ocP = UP_DIV(oc, 32);
     const int icBytes = UP_DIV(ic, 2);
@@ -342,8 +376,9 @@ static bool reorderInt4WeightForHmx(uint8_t* dst, size_t dstBytes, const uint8_t
     const size_t scaleBytes = (size_t)ocP * scaleBlocks * scaleUnit * sizeof(int16_t);
     const size_t packedScaleBytes = (size_t)ocP * packedScaleBlocks * scaleUnit * sizeof(int16_t);
     const size_t neededBytes = weightBytes + scaleBytes + packedScaleBytes;
+    const bool hasAlpha = (rawAlphaHalf != nullptr || rawAlphaData != nullptr);
 
-    if (neededBytes > dstBytes || (rawAlphaData != nullptr && rawAlphaSize < oc * scaleBlocks * alphaUnit)) {
+    if (neededBytes > dstBytes || (hasAlpha && rawAlphaSize < oc * scaleBlocks * alphaUnit)) {
         MNN_PRINT("[MNN::Hexagon][int4] invalid q4block reorder bounds: ic=%d oc=%d icP=%d ocP=%d scaleBlocks=%d alpha=%d need=%zu dst=%zu weight=%zu scale=%zu packed=%zu\n",
                   ic, oc, icP, ocP, scaleBlocks, rawAlphaSize, neededBytes, dstBytes, weightBytes, scaleBytes, packedScaleBytes);
         return false;
@@ -352,108 +387,164 @@ static bool reorderInt4WeightForHmx(uint8_t* dst, size_t dstBytes, const uint8_t
         ::memset(dst, 0, neededBytes);
     }
 
-    alignas(128) uint8_t local[32 * 32];
-#if !(defined(__ARM_NEON) || defined(__ARM_NEON__))
-    alignas(128) uint8_t shuffled[32 * 32];
+    auto packRowRange = [&](int yBegin, int yEnd) {
+        alignas(128) uint8_t local[32 * 32];
+#if !(defined(MNN_USE_NEON) && (defined(__ARM_NEON) || defined(__ARM_NEON__)))
+        alignas(128) uint8_t shuffled[32 * 32];
 #endif
-    for (int y = 0; y < ocP; ++y) {
-        for (int x = 0; x < icP; ++x) {
-            if (!aligned) {
-                ::memset(local, 8, sizeof(local));
-            }
+        for (int y = yBegin; y < yEnd; ++y) {
             const int yCount = std::min(32, oc - y * 32);
-            const int xCount = std::min(16, icBytes - x * 16);
-            for (int yi = 0; yi < yCount; ++yi) {
-                const uint8_t* src = rawInt4Data + (size_t)(y * 32 + yi) * icBytes + x * 16;
-                for (int xi = 0; xi < xCount; ++xi) {
-                    const uint8_t val = src[xi];
-                    local[2 * xi * 32 + 2 * yi] = val >> 4;
-                    local[2 * xi * 32 + 2 * yi + 1] = val & 0x0f;
+            for (int x = 0; x < icP; ++x) {
+                const int xCount = std::min(16, icBytes - x * 16);
+                uint8_t* dstChunk = dstWeight + (size_t)(y * icP + x) * 32 * 16;
+#if defined(MNN_USE_NEON) && defined(__aarch64__) && !defined(__AARCH64EB__)
+                if (yCount == 32 && xCount == 16) {
+                    const uint8_t* srcTile = rawInt4Data + (size_t)(y * 32) * icBytes + (size_t)x * 16;
+                    for (int base = 0; base < 32; base += 4) {
+                        const uint8_t* s = srcTile + (size_t)base * icBytes;
+                        uint32x4_t o0, o1, o2, o3;
+                        packHmxInt4TwoRows(s + (size_t)0 * icBytes, s + (size_t)1 * icBytes, &o0, &o1);
+                        packHmxInt4TwoRows(s + (size_t)2 * icBytes, s + (size_t)3 * icBytes, &o2, &o3);
+                        storeHmxInt4Quad(dstChunk, base, o0, o1, o2, o3);
+                    }
+                    continue;
                 }
-            }
-
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-            uint8_t* dstChunk = dstWeight + (size_t)(y * icP + x) * 32 * 16;
-            for (int q = 0; q < 4; ++q) {
-                const uint8_t* lowSrc = local + q * 256;
-                const uint8_t* highSrc = lowSrc + 128;
-                uint8_t* dstQ = dstChunk + q * 128;
-                for (int i = 0; i < 64; i += 16) {
-                    const uint8x16_t low0 = vld1q_u8(lowSrc + i);
-                    const uint8x16_t low1 = vld1q_u8(lowSrc + 64 + i);
-                    const uint8x16_t high0 = vld1q_u8(highSrc + i);
-                    const uint8x16_t high1 = vld1q_u8(highSrc + 64 + i);
-                    const uint8x16x2_t lowZip = vzipq_u8(low0, low1);
-                    const uint8x16x2_t highZip = vzipq_u8(high0, high1);
-                    vst1q_u8(dstQ + 2 * i, vorrq_u8(lowZip.val[0], vshlq_n_u8(highZip.val[0], 4)));
-                    vst1q_u8(dstQ + 2 * i + 16, vorrq_u8(lowZip.val[1], vshlq_n_u8(highZip.val[1], 4)));
-                }
-            }
-#else
-            for (int q = 0; q < 8; ++q) {
-                const uint8_t* src = local + q * 128;
-                uint8_t* dstChunk = shuffled + q * 128;
-                for (int i = 0; i < 64; ++i) {
-                    dstChunk[2 * i] = src[i];
-                    dstChunk[2 * i + 1] = src[64 + i];
-                }
-            }
-
-            uint8_t* dstChunk = dstWeight + (size_t)(y * icP + x) * 32 * 16;
-            for (int q = 0; q < 4; ++q) {
-                const uint8_t* low = shuffled + q * 256;
-                const uint8_t* high = low + 128;
-                for (int i = 0; i < 128; ++i) {
-                    dstChunk[q * 128 + i] = (low[i] & 0x0f) | ((high[i] & 0x0f) << 4);
-                }
-            }
 #endif
+                if (!aligned) {
+                    ::memset(local, 8, sizeof(local));
+                }
+                for (int yi = 0; yi < yCount; ++yi) {
+                    const uint8_t* src = rawInt4Data + (size_t)(y * 32 + yi) * icBytes + x * 16;
+                    for (int xi = 0; xi < xCount; ++xi) {
+                        const uint8_t val = src[xi];
+                        local[2 * xi * 32 + 2 * yi] = val >> 4;
+                        local[2 * xi * 32 + 2 * yi + 1] = val & 0x0f;
+                    }
+                }
+
+#if defined(MNN_USE_NEON) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+                for (int q = 0; q < 4; ++q) {
+                    const uint8_t* lowSrc = local + q * 256;
+                    const uint8_t* highSrc = lowSrc + 128;
+                    uint8_t* dstQ = dstChunk + q * 128;
+                    for (int i = 0; i < 64; i += 16) {
+                        const uint8x16_t low0 = vld1q_u8(lowSrc + i);
+                        const uint8x16_t low1 = vld1q_u8(lowSrc + 64 + i);
+                        const uint8x16_t high0 = vld1q_u8(highSrc + i);
+                        const uint8x16_t high1 = vld1q_u8(highSrc + 64 + i);
+                        const uint8x16x2_t lowZip = vzipq_u8(low0, low1);
+                        const uint8x16x2_t highZip = vzipq_u8(high0, high1);
+                        vst1q_u8(dstQ + 2 * i, vorrq_u8(lowZip.val[0], vshlq_n_u8(highZip.val[0], 4)));
+                        vst1q_u8(dstQ + 2 * i + 16, vorrq_u8(lowZip.val[1], vshlq_n_u8(highZip.val[1], 4)));
+                    }
+                }
+#else
+                for (int q = 0; q < 8; ++q) {
+                    const uint8_t* src = local + q * 128;
+                    uint8_t* dstShuf = shuffled + q * 128;
+                    for (int i = 0; i < 64; ++i) {
+                        dstShuf[2 * i] = src[i];
+                        dstShuf[2 * i + 1] = src[64 + i];
+                    }
+                }
+
+                for (int q = 0; q < 4; ++q) {
+                    const uint8_t* low = shuffled + q * 256;
+                    const uint8_t* high = low + 128;
+                    for (int i = 0; i < 128; ++i) {
+                        dstChunk[q * 128 + i] = (low[i] & 0x0f) | ((high[i] & 0x0f) << 4);
+                    }
+                }
+#endif
+            }
         }
+    };
+
+    if (runtime != nullptr && weightBytes >= 4 * 1024 * 1024 && ocP >= 32) {
+        const int chunk = std::max(4, ocP / 16);
+        runtime->parallelFor(ocP, chunk, packRowRange, 4);
+    } else {
+        packRowRange(0, ocP);
     }
 
-    if (rawAlphaData != nullptr && oc > 0 && !dequantInWeight) {
-        fp32tofp16(rawAlphaData, dstScale, oc);
+    if (hasAlpha && oc > 0 && !dequantInWeight) {
+        if (rawAlphaHalf != nullptr) {
+            ::memcpy(dstScale, rawAlphaHalf, (size_t)oc * sizeof(int16_t));
+        } else {
+            fp32tofp16(rawAlphaData, dstScale, oc);
+        }
         if ((ocP * 32) > oc) {
             ::memset(dstScale + oc, 0, (size_t)(ocP * 32 - oc) * sizeof(int16_t));
         }
-    } else if (rawAlphaData != nullptr && oc > 0) {
+    } else if (hasAlpha && oc > 0) {
         const int blockUnit = 64;
-        std::vector<float> scaleTile((size_t)scaleBlocks * scaleUnit);
+        const size_t tileElems = (size_t)scaleBlocks * scaleUnit;
+        const size_t packedTileElems = (size_t)packedScaleBlocks * scaleUnit;
+        // Build both plain and packed fp16 scale tiles in cached RAM before sequential memcpy to
+        // uncached rpcmem (avoids reading back from RPCMEM_FLAG_UNCACHED when packing pairs).
+        std::vector<int16_t> fp16Tile(tileElems);
+        std::vector<int16_t> packedTile(packedTileElems);
+        std::vector<float> scaleTile(rawAlphaHalf != nullptr ? 0 : tileElems);
         for (int y = 0; y < ocP; ++y) {
-            for (int k = 0; k < scaleBlocks; ++k) {
-                float* dstFloat = scaleTile.data() + (size_t)k * scaleUnit;
-                for (int yi = 0; yi < 32; ++yi) {
-                    const int o = y * 32 + yi;
-                    float scale = 0.0f;
-                    float offset = 0.0f;
-                    if (o < oc) {
-                        const size_t scaleIndex = (size_t)o * scaleBlocks + k;
+            if (rawAlphaHalf != nullptr) {
+                for (int k = 0; k < scaleBlocks; ++k) {
+                    int16_t* dstHalf = fp16Tile.data() + (size_t)k * scaleUnit;
+                    for (int yi = 0; yi < 32; ++yi) {
+                        const int o = y * 32 + yi;
+                        int16_t scale = 0;
+                        int16_t offset = 0;
+                        if (o < oc) {
+                            const size_t scaleIndex = (size_t)o * scaleBlocks + k;
+                            if (scaleAsymmetric) {
+                                offset = rawAlphaHalf[2 * scaleIndex];
+                                scale = rawAlphaHalf[2 * scaleIndex + 1];
+                            } else {
+                                scale = rawAlphaHalf[scaleIndex];
+                            }
+                        }
+                        dstHalf[2 * yi] = scale;
+                        dstHalf[2 * yi + 1] = scale;
                         if (scaleAsymmetric) {
-                            offset = rawAlphaData[2 * scaleIndex];
-                            scale = rawAlphaData[2 * scaleIndex + 1];
-                        } else {
-                            scale = rawAlphaData[scaleIndex];
+                            dstHalf[blockUnit + 2 * yi] = offset;
+                            dstHalf[blockUnit + 2 * yi + 1] = offset;
                         }
                     }
-                    dstFloat[2 * yi] = scale;
-                    dstFloat[2 * yi + 1] = scale;
-                    if (scaleAsymmetric) {
-                        dstFloat[blockUnit + 2 * yi] = offset;
-                        dstFloat[blockUnit + 2 * yi + 1] = offset;
+                }
+            } else {
+                for (int k = 0; k < scaleBlocks; ++k) {
+                    float* dstFloat = scaleTile.data() + (size_t)k * scaleUnit;
+                    for (int yi = 0; yi < 32; ++yi) {
+                        const int o = y * 32 + yi;
+                        float scale = 0.0f;
+                        float offset = 0.0f;
+                        if (o < oc) {
+                            const size_t scaleIndex = (size_t)o * scaleBlocks + k;
+                            if (scaleAsymmetric) {
+                                offset = rawAlphaData[2 * scaleIndex];
+                                scale = rawAlphaData[2 * scaleIndex + 1];
+                            } else {
+                                scale = rawAlphaData[scaleIndex];
+                            }
+                        }
+                        dstFloat[2 * yi] = scale;
+                        dstFloat[2 * yi + 1] = scale;
+                        if (scaleAsymmetric) {
+                            dstFloat[blockUnit + 2 * yi] = offset;
+                            dstFloat[blockUnit + 2 * yi + 1] = offset;
+                        }
                     }
                 }
+                fp32tofp16(scaleTile.data(), fp16Tile.data(), tileElems);
             }
-            int16_t* dstScaleTile = dstScale + (size_t)y * scaleBlocks * scaleUnit;
-            fp32tofp16(scaleTile.data(), dstScaleTile, (size_t)scaleBlocks * scaleUnit);
+            ::memcpy(dstScale + (size_t)y * tileElems, fp16Tile.data(), tileElems * sizeof(int16_t));
             // Packed plane (M=1 HMX kernel): block k lands in even lanes, block k+1 in odd lanes,
             // matching how prepare_q4block_m1_scale_rows_cached splits a block pair across the
             // halves of a 32-bit lane. qbias repeats that pairing in the second half of the entry.
             // An odd tail leaves its partner at 0, which the activation-sum builder mirrors.
-            int16_t* dstPackedScaleTile = dstPackedScale + (size_t)y * packedScaleBlocks * scaleUnit;
             for (int k = 0; k < scaleBlocks; k += 2) {
-                int16_t* dstInt = dstPackedScaleTile + (size_t)(k / 2) * scaleUnit;
-                const int16_t* entry0 = dstScaleTile + (size_t)k * scaleUnit;
-                const int16_t* entry1 = k + 1 < scaleBlocks ? dstScaleTile + (size_t)(k + 1) * scaleUnit : nullptr;
+                int16_t* dstInt = packedTile.data() + (size_t)(k / 2) * scaleUnit;
+                const int16_t* entry0 = fp16Tile.data() + (size_t)k * scaleUnit;
+                const int16_t* entry1 = k + 1 < scaleBlocks ? fp16Tile.data() + (size_t)(k + 1) * scaleUnit : nullptr;
                 for (int yi = 0; yi < 32; ++yi) {
                     dstInt[2 * yi] = entry0[2 * yi];
                     dstInt[2 * yi + 1] = entry1 ? entry1[2 * yi] : 0;
@@ -463,6 +554,8 @@ static bool reorderInt4WeightForHmx(uint8_t* dst, size_t dstBytes, const uint8_t
                     }
                 }
             }
+            ::memcpy(dstPackedScale + (size_t)y * packedTileElems, packedTile.data(),
+                     packedTileElems * sizeof(int16_t));
         }
     } else if ((ocP * 32) > oc) {
         ::memset(dstScale + oc, 0, (size_t)(ocP * 32 - oc) * sizeof(int16_t));
@@ -471,10 +564,10 @@ static bool reorderInt4WeightForHmx(uint8_t* dst, size_t dstBytes, const uint8_t
 }
 
 static bool reorderInt8SymWeightForHmx(uint8_t* dst, size_t dstBytes, const int8_t* rawInt8Data,
-                                       const float* rawAlphaData, int rawAlphaSize,
-                                       int ic, int oc, int kernelX, int kernelY, int scaleBlockNum,
-                                       bool scaleAsymmetric,
-                                       void(*fp32tofp16)(const float*, int16_t*, size_t)) {
+                                       const float* rawAlphaData, int rawAlphaSize, int ic, int oc, int kernelX,
+                                       int kernelY, int scaleBlockNum, bool scaleAsymmetric,
+                                       void (*fp32tofp16)(const float*, int16_t*, size_t),
+                                       const HexagonRuntime* runtime = nullptr) {
     constexpr int icPack = 32;
     constexpr int ocPack = 32;
     const int icP = UP_DIV(ic, icPack);
@@ -493,11 +586,14 @@ static bool reorderInt8SymWeightForHmx(uint8_t* dst, size_t dstBytes, const int8
                   ic, oc, rawAlphaSize, neededBytes, dstBytes);
         return false;
     }
-    ::memset(dst, 0, neededBytes);
+    const bool aligned = (ic % icPack == 0) && (oc % ocPack == 0);
     int8_t* dstWeight = reinterpret_cast<int8_t*>(dst);
     int16_t* dstScale = reinterpret_cast<int16_t*>(dst + weightBytes);
     if (scaleBlocks == 1 && !scaleAsymmetric) {
         fp32tofp16(rawAlphaData, dstScale, oc);
+        if (ocP * ocPack > oc) {
+            ::memset(dstScale + oc, 0, (size_t)(ocP * ocPack - oc) * sizeof(int16_t));
+        }
     } else {
         std::vector<float> scaleTile((size_t)scaleBlocks * scaleUnit);
         for (int oz = 0; oz < ocP; ++oz) {
@@ -529,39 +625,111 @@ static bool reorderInt8SymWeightForHmx(uint8_t* dst, size_t dstBytes, const int8
         }
     }
 
-    for (int oz = 0; oz < ocP; ++oz) {
-        for (int kk = 0; kk < kp; ++kk) {
-            const int kernelIndex = kk / icP;
-            const int iz = kk % icP;
-            const int ky = kernelIndex / kernelX;
-            const int kx = kernelIndex % kernelX;
-            const size_t blockBase = ((size_t)oz * kp + kk) * packs;
-            for (int oy = 0; oy < ocPack; ++oy) {
-                const int o = oz * ocPack + oy;
-                if (o >= oc) {
-                    continue;
+    auto packRowRange = [&](int ozBegin, int ozEnd) {
+        alignas(64) int8_t tile[packs];
+        for (int oz = ozBegin; oz < ozEnd; ++oz) {
+            const int oBase = oz * ocPack;
+            const int oCount = std::min(ocPack, oc - oBase);
+            for (int kk = 0; kk < kp; ++kk) {
+                const int kernelIndex = kk / icP;
+                const int iz = kk % icP;
+                const int ky = kernelIndex / kernelX;
+                const int kx = kernelIndex % kernelX;
+                const int iBase = iz * icPack;
+                const int iCount = std::min(icPack, ic - iBase);
+                const size_t blockBase = ((size_t)oz * kp + kk) * packs;
+                if (!aligned && (oCount < ocPack || iCount < icPack)) {
+                    ::memset(tile, 0, sizeof(tile));
                 }
-                for (int ix = 0; ix < icPack; ++ix) {
-                    const int i = iz * icPack + ix;
-                    if (i >= ic) {
-                        continue;
+                if (kernelX == 1 && kernelY == 1) {
+                    for (int oy = 0; oy < oCount; ++oy) {
+                        const int8_t* srcRow = rawInt8Data + (size_t)(oBase + oy) * ic + iBase;
+                        int ix = 0;
+                        for (; ix + 3 < iCount; ix += 4) {
+                            int8_t* dst4 = tile + (size_t)(ix >> 2) * 128 + oy * 4;
+                            dst4[0] = srcRow[ix + 0];
+                            dst4[1] = srcRow[ix + 2];
+                            dst4[2] = srcRow[ix + 1];
+                            dst4[3] = srcRow[ix + 3];
+                        }
+                        for (; ix < iCount; ++ix) {
+                            const int ixPair = ix / 2;
+                            const int ixRem = ix & 1;
+                            const int lane = oy * 2 + ixRem;
+                            tile[(size_t)(ixPair / 2) * 128 + lane * 2 + (ixPair & 1)] = srcRow[ix];
+                        }
                     }
-                    const size_t srcIndex = (((size_t)o * ic + i) * kernelY + ky) * kernelX + kx;
-                    const int ixPair = ix / 2;
-                    const int ixRem = ix & 1;
-                    const int lane = oy * 2 + ixRem;
-                    const size_t dstIndex = blockBase + (size_t)(ixPair / 2) * 128 + lane * 2 + (ixPair & 1);
-                    dstWeight[dstIndex] = rawInt8Data[srcIndex];
+                } else {
+                    for (int oy = 0; oy < oCount; ++oy) {
+                        const int o = oBase + oy;
+                        for (int ix = 0; ix < iCount; ++ix) {
+                            const int i = iBase + ix;
+                            const size_t srcIndex = (((size_t)o * ic + i) * kernelY + ky) * kernelX + kx;
+                            const int ixPair = ix / 2;
+                            const int ixRem = ix & 1;
+                            const int lane = oy * 2 + ixRem;
+                            tile[(size_t)(ixPair / 2) * 128 + lane * 2 + (ixPair & 1)] = rawInt8Data[srcIndex];
+                        }
+                    }
                 }
+                ::memcpy(dstWeight + blockBase, tile, sizeof(tile));
             }
         }
+    };
+
+    if (runtime != nullptr && weightBytes >= 4 * 1024 * 1024 && ocP >= 32) {
+        const int chunk = std::max(4, ocP / 16);
+        runtime->parallelFor(ocP, chunk, packRowRange, 4);
+    } else {
+        packRowRange(0, ocP);
     }
     return true;
 }
 
+#if defined(MNN_USE_NEON) && defined(__aarch64__) && !defined(__AARCH64EB__)
+static inline uint16x8_t loadNibbleSwapped16(const uint8_t* ptr) {
+    const uint8x16_t raw = vld1q_u8(ptr);
+    const uint8x16_t swapped = vsriq_n_u8(vshlq_n_u8(raw, 4), raw, 4);
+    return vreinterpretq_u16_u8(swapped);
+}
+
+static inline void transpose8x8U16(uint16x8_t r0, uint16x8_t r1, uint16x8_t r2, uint16x8_t r3, uint16x8_t r4,
+                                   uint16x8_t r5, uint16x8_t r6, uint16x8_t r7, uint16x8_t* c0, uint16x8_t* c1,
+                                   uint16x8_t* c2, uint16x8_t* c3, uint16x8_t* c4, uint16x8_t* c5, uint16x8_t* c6,
+                                   uint16x8_t* c7) {
+    const uint16x8x2_t t0 = vtrnq_u16(r0, r1);
+    const uint16x8x2_t t1 = vtrnq_u16(r2, r3);
+    const uint16x8x2_t t2 = vtrnq_u16(r4, r5);
+    const uint16x8x2_t t3 = vtrnq_u16(r6, r7);
+    const uint32x4x2_t u0 = vtrnq_u32(vreinterpretq_u32_u16(t0.val[0]), vreinterpretq_u32_u16(t1.val[0]));
+    const uint32x4x2_t u1 = vtrnq_u32(vreinterpretq_u32_u16(t0.val[1]), vreinterpretq_u32_u16(t1.val[1]));
+    const uint32x4x2_t u2 = vtrnq_u32(vreinterpretq_u32_u16(t2.val[0]), vreinterpretq_u32_u16(t3.val[0]));
+    const uint32x4x2_t u3 = vtrnq_u32(vreinterpretq_u32_u16(t2.val[1]), vreinterpretq_u32_u16(t3.val[1]));
+    const uint64x2_t a0 = vreinterpretq_u64_u32(u0.val[0]);
+    const uint64x2_t a1 = vreinterpretq_u64_u32(u1.val[0]);
+    const uint64x2_t a2 = vreinterpretq_u64_u32(u0.val[1]);
+    const uint64x2_t a3 = vreinterpretq_u64_u32(u1.val[1]);
+    const uint64x2_t b0 = vreinterpretq_u64_u32(u2.val[0]);
+    const uint64x2_t b1 = vreinterpretq_u64_u32(u3.val[0]);
+    const uint64x2_t b2 = vreinterpretq_u64_u32(u2.val[1]);
+    const uint64x2_t b3 = vreinterpretq_u64_u32(u3.val[1]);
+    *c0 = vreinterpretq_u16_u64(vcombine_u64(vget_low_u64(a0), vget_low_u64(b0)));
+    *c1 = vreinterpretq_u16_u64(vcombine_u64(vget_low_u64(a1), vget_low_u64(b1)));
+    *c2 = vreinterpretq_u16_u64(vcombine_u64(vget_low_u64(a2), vget_low_u64(b2)));
+    *c3 = vreinterpretq_u16_u64(vcombine_u64(vget_low_u64(a3), vget_low_u64(b3)));
+    *c4 = vreinterpretq_u16_u64(vcombine_u64(vget_high_u64(a0), vget_high_u64(b0)));
+    *c5 = vreinterpretq_u16_u64(vcombine_u64(vget_high_u64(a1), vget_high_u64(b1)));
+    *c6 = vreinterpretq_u16_u64(vcombine_u64(vget_high_u64(a2), vget_high_u64(b2)));
+    *c7 = vreinterpretq_u16_u64(vcombine_u64(vget_high_u64(a3), vget_high_u64(b3)));
+}
+#endif
+
 static bool reorderInt4WeightForVrmpyGemv(uint8_t* dst, size_t dstBytes, const uint8_t* rawInt4Data,
-                                          const float* rawAlphaData, int ic, int oc, int nblk, bool asymmetric) {
-    if ((ic % 32) != 0 || nblk <= 0) {
+                                          const float* rawAlphaData, int ic, int oc, int nblk, bool asymmetric,
+                                          const HexagonRuntime* runtime = nullptr,
+                                          const int16_t* rawAlphaHalf = nullptr) {
+    if (dst == nullptr || rawInt4Data == nullptr || ic <= 0 || oc <= 0 || (ic % 32) != 0 || nblk <= 0 ||
+        (rawAlphaData == nullptr && (!asymmetric || rawAlphaHalf == nullptr))) {
         return false;
     }
     // oc is padded to whole 32-channel tiles: the pad channels get zero-point weights and zero scale / qbias,
@@ -579,47 +747,127 @@ static bool reorderInt4WeightForVrmpyGemv(uint8_t* dst, size_t dstBytes, const u
     }
     uint8_t* dstWeight = dst;
     float* dstScale = reinterpret_cast<float*>(dst + weightBytes);
+#if !(defined(MNN_USE_NEON) && defined(__aarch64__) && !defined(__AARCH64EB__))
     auto rawNibble = [&](int o, int k) -> uint8_t {
         const uint8_t byte = rawInt4Data[(size_t)o * icBytes + (k >> 1)];
         return (k & 1) ? (byte & 0x0f) : (uint8_t)(byte >> 4);
     };
-    for (int y = 0; y < ocP; ++y) {
-        for (int x = 0; x < icP; ++x) {
-            uint8_t* tile = dstWeight + (size_t)(y * icP + x) * 512;
-            for (int ocIn = 0; ocIn < 32; ++ocIn) {
-                const int o = y * 32 + ocIn;
-                for (int g = 0; g < 8; ++g) {
-                    for (int p = 0; p < 2; ++p) {
-                        const int kLo = x * 32 + 4 * g + 2 * p;
-                        const int kHi = kLo + 1;
-                        tile[g * 64 + ocIn * 2 + p] =
-                            o < oc ? (uint8_t)(rawNibble(o, kLo) | (rawNibble(o, kHi) << 4)) : (uint8_t)0x88;
+#endif
+    auto packRowRange = [&](int yBegin, int yEnd) {
+        for (int y = yBegin; y < yEnd; ++y) {
+            const int oTileBase = y * 32;
+#if defined(MNN_USE_NEON) && defined(__aarch64__) && !defined(__AARCH64EB__)
+            const bool fullTile = (oTileBase + 32 <= oc);
+            for (int x = 0; x < icP; ++x) {
+                uint16_t* tile16 = reinterpret_cast<uint16_t*>(dstWeight + (size_t)(y * icP + x) * 512);
+                if (fullTile) {
+                    const uint8_t* srcTile = rawInt4Data + (size_t)oTileBase * icBytes + (size_t)x * 16;
+                    for (int base = 0; base < 32; base += 8) {
+                        const uint8_t* s = srcTile + (size_t)base * icBytes;
+                        const uint16x8_t r0 = loadNibbleSwapped16(s + (size_t)0 * icBytes);
+                        const uint16x8_t r1 = loadNibbleSwapped16(s + (size_t)1 * icBytes);
+                        const uint16x8_t r2 = loadNibbleSwapped16(s + (size_t)2 * icBytes);
+                        const uint16x8_t r3 = loadNibbleSwapped16(s + (size_t)3 * icBytes);
+                        const uint16x8_t r4 = loadNibbleSwapped16(s + (size_t)4 * icBytes);
+                        const uint16x8_t r5 = loadNibbleSwapped16(s + (size_t)5 * icBytes);
+                        const uint16x8_t r6 = loadNibbleSwapped16(s + (size_t)6 * icBytes);
+                        const uint16x8_t r7 = loadNibbleSwapped16(s + (size_t)7 * icBytes);
+                        uint16x8_t c0, c1, c2, c3, c4, c5, c6, c7;
+                        transpose8x8U16(r0, r1, r2, r3, r4, r5, r6, r7, &c0, &c1, &c2, &c3, &c4, &c5, &c6, &c7);
+                        vst1q_u16(tile16 + 0 * 32 + base, c0);
+                        vst1q_u16(tile16 + 1 * 32 + base, c1);
+                        vst1q_u16(tile16 + 2 * 32 + base, c2);
+                        vst1q_u16(tile16 + 3 * 32 + base, c3);
+                        vst1q_u16(tile16 + 4 * 32 + base, c4);
+                        vst1q_u16(tile16 + 5 * 32 + base, c5);
+                        vst1q_u16(tile16 + 6 * 32 + base, c6);
+                        vst1q_u16(tile16 + 7 * 32 + base, c7);
+                    }
+                } else {
+                    const uint16x8_t pad = vdupq_n_u16(0x8888);
+                    for (int base = 0; base < 32; base += 8) {
+                        uint16x8_t r[8];
+                        for (int i = 0; i < 8; ++i) {
+                            const int o = oTileBase + base + i;
+                            r[i] =
+                                o < oc ? loadNibbleSwapped16(rawInt4Data + (size_t)o * icBytes + (size_t)x * 16) : pad;
+                        }
+                        uint16x8_t c0, c1, c2, c3, c4, c5, c6, c7;
+                        transpose8x8U16(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], &c0, &c1, &c2, &c3, &c4, &c5,
+                                        &c6, &c7);
+                        vst1q_u16(tile16 + 0 * 32 + base, c0);
+                        vst1q_u16(tile16 + 1 * 32 + base, c1);
+                        vst1q_u16(tile16 + 2 * 32 + base, c2);
+                        vst1q_u16(tile16 + 3 * 32 + base, c3);
+                        vst1q_u16(tile16 + 4 * 32 + base, c4);
+                        vst1q_u16(tile16 + 5 * 32 + base, c5);
+                        vst1q_u16(tile16 + 6 * 32 + base, c6);
+                        vst1q_u16(tile16 + 7 * 32 + base, c7);
+                    }
+                }
+            }
+#else
+            for (int x = 0; x < icP; ++x) {
+                uint8_t* tile = dstWeight + (size_t)(y * icP + x) * 512;
+                for (int ocIn = 0; ocIn < 32; ++ocIn) {
+                    const int o = oTileBase + ocIn;
+                    for (int g = 0; g < 8; ++g) {
+                        for (int p = 0; p < 2; ++p) {
+                            const int kLo = x * 32 + 4 * g + 2 * p;
+                            const int kHi = kLo + 1;
+                            tile[g * 64 + ocIn * 2 + p] =
+                                o < oc ? (uint8_t)(rawNibble(o, kLo) | (rawNibble(o, kHi) << 4)) : (uint8_t)0x88;
+                        }
+                    }
+                }
+            }
+#endif
+            for (int b = 0; b < nblk; ++b) {
+                float* entry = dstScale + ((size_t)y * nblk + b) * 32;
+                if (asymmetric && rawAlphaHalf != nullptr) {
+                    int16_t pairs16[64];
+                    for (int ocIn = 0; ocIn < 32; ++ocIn) {
+                        const int o = oTileBase + ocIn;
+                        const size_t src = ((size_t)o * nblk + b) * alphaUnit;
+                        pairs16[2 * ocIn] = o < oc ? rawAlphaHalf[src + 1] : 0;
+                        pairs16[2 * ocIn + 1] = o < oc ? rawAlphaHalf[src] : 0;
+                    }
+                    ::memcpy(entry, pairs16, sizeof(pairs16));
+                } else {
+                    float pairs[64];
+                    for (int ocIn = 0; ocIn < 32; ++ocIn) {
+                        const int o = oTileBase + ocIn;
+                        const size_t src = ((size_t)o * nblk + b) * alphaUnit;
+                        const float scale = o >= oc ? 0.0f : (asymmetric ? rawAlphaData[src + 1] : rawAlphaData[src]);
+                        if (asymmetric) {
+                            pairs[2 * ocIn] = scale;
+                            pairs[2 * ocIn + 1] = o < oc ? rawAlphaData[src] : 0.0f;
+                        } else {
+                            entry[ocIn] = scale;
+                        }
+                    }
+                    if (asymmetric) {
+                        HexagonBackend::fp32ToFp16(pairs, reinterpret_cast<int16_t*>(entry), 64);
                     }
                 }
             }
         }
-    }
-    for (int y = 0; y < ocP; ++y) {
-        for (int b = 0; b < nblk; ++b) {
-            float* entry = dstScale + ((size_t)y * nblk + b) * 32;
-            float pairs[64];
-            for (int ocIn = 0; ocIn < 32; ++ocIn) {
-                const int o = y * 32 + ocIn;
-                const size_t src = ((size_t)o * nblk + b) * alphaUnit;
-                const float scale = o >= oc ? 0.0f : (asymmetric ? rawAlphaData[src + 1] : rawAlphaData[src]);
-                if (asymmetric) {
-                    pairs[2 * ocIn] = scale;
-                    pairs[2 * ocIn + 1] = o < oc ? rawAlphaData[src] : 0.0f;
-                } else {
-                    entry[ocIn] = scale;
-                }
-            }
-            if (asymmetric) {
-                HexagonBackend::fp32ToFp16(pairs, reinterpret_cast<int16_t*>(entry), 64);
-            }
-        }
+    };
+    // NEON single-thread saturates ~15 GB/s, so only very large matrices (>= 16 MB, e.g. lm_head
+    // or large 4B+ MLP layers) amortize worker wake-up latency.
+    if (runtime != nullptr && weightBytes >= 16 * 1024 * 1024 && ocP >= 64) {
+        const int chunk = std::max(4, ocP / 16);
+        runtime->parallelFor(ocP, chunk, packRowRange, 4);
+    } else {
+        packRowRange(0, ocP);
     }
     return true;
+}
+
+bool HexagonReorderInt4WeightForVrmpyGemv(uint8_t* dst, size_t dstBytes, const uint8_t* rawInt4Data,
+                                          const float* rawAlphaData, int ic, int oc, int nblk, bool asymmetric,
+                                          const HexagonRuntime* runtime) {
+    return reorderInt4WeightForVrmpyGemv(dst, dstBytes, rawInt4Data, rawAlphaData, ic, oc, nblk, asymmetric, runtime);
 }
 
 // fp32 per-oc-tile block scales for the M=1 W8A16 GEMV: layout contract of
@@ -671,7 +919,7 @@ static void reorderFp16WeightForHmx(int16_t* dst, const int16_t* src, int ic, in
             const int ky = kernelIndex / kernelX;
             const int kx = kernelIndex % kernelX;
             const size_t blockBase = ((size_t)oz * kp + kk) * packs;
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#if defined(MNN_USE_NEON) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
             if (kernelX == 1 && kernelY == 1 && oz * ocPack + ocPack <= oc && iz * icPack + icPack <= ic) {
                 auto transpose8x8 = [](int16x8_t r0, int16x8_t r1, int16x8_t r2, int16x8_t r3,
                                         int16x8_t r4, int16x8_t r5, int16x8_t r6, int16x8_t r7,
@@ -1122,6 +1370,9 @@ bool HexagonConvolution::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (nullptr == dst) {
         return true;
     }
+    if (!canCloneTo(bn, true)) {
+        return false;
+    }
     if (op != nullptr && op->type() == OpType_GatherV2) {
         if (mResource == nullptr) {
             return false;
@@ -1159,7 +1410,7 @@ struct HexagonWeightCacheHeader {
     uint64_t bytes;
 };
 static constexpr uint32_t kHexagonWeightCacheMagic = 0x32575848; // "HXW2"
-static constexpr uint32_t kHexagonWeightCacheVersion = 1;
+static constexpr uint32_t kHexagonWeightCacheVersion = 2;
 
 static std::string hexagonWeightCachePath(const std::string& dir, const Op* op, const Convolution2D* conv2d) {
     std::string key = op->name() != nullptr ? op->name()->str() : std::string();
@@ -1183,7 +1434,26 @@ static bool hexagonWeightCacheRead(const std::string& path, HexagonWeightCacheHe
     bool ok = ::pread(fd, &header, sizeof(header), 0) == (ssize_t)sizeof(header) &&
               header.magic == kHexagonWeightCacheMagic && header.version == kHexagonWeightCacheVersion &&
               header.hvxArch == hvxArch && header.oc == expectOc && (expectIc == 0 || header.ic == expectIc) &&
-              header.ic > 0 && (header.kind == 1 || header.kind == 2) && header.bytes > 0;
+              header.ic > 0 && header.oc > 0 && header.blocks > 0 && (header.kind == 1 || header.kind == 2) &&
+              header.bytes > 0;
+    if (ok) {
+        const int icP = UP_DIV(header.ic, 32);
+        const int ocP = UP_DIV(header.oc, 32);
+        uint64_t expectedBytes = 0;
+        if (header.kind == 1) {
+            ok = (header.ic % 64) == 0 && (icP % header.blocks) == 0;
+            expectedBytes = (uint64_t)icP * ocP * 512 + (uint64_t)ocP * header.blocks * 128;
+        } else {
+            ok = (icP % header.blocks) == 0;
+            const bool dequantInWeight = header.blocks > 1;
+            const int scaleUnit = dequantInWeight ? (header.asymmetric != 0 ? 128 : 64) : 32;
+            const uint64_t packedScaleSize =
+                dequantInWeight ? (uint64_t)ocP * UP_DIV(header.blocks, 2) * scaleUnit * sizeof(int16_t) : 0;
+            expectedBytes = (uint64_t)icP * ocP * 32 * 16 +
+                            (uint64_t)ocP * header.blocks * scaleUnit * sizeof(int16_t) + packedScaleSize;
+        }
+        ok = ok && header.bytes == expectedBytes;
+    }
     if (ok) {
         struct stat st;
         ok = ::fstat(fd, &st) == 0 && (uint64_t)st.st_size == sizeof(header) + header.bytes;
@@ -1210,7 +1480,10 @@ static bool hexagonWeightCacheRead(const std::string& path, HexagonWeightCacheHe
 }
 
 static void hexagonWeightCacheWrite(const std::string& path, const HexagonWeightCacheHeader& header, const void* data) {
-    const std::string tmp = path + ".tmp";
+    char suffix[64];
+    std::snprintf(suffix, sizeof(suffix), ".tmp.%ld.%llu", (long)::getpid(),
+                  (unsigned long long)std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    const std::string tmp = path + suffix;
     int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         return;
@@ -1286,6 +1559,10 @@ std::shared_ptr<HexagonConvolution::Resource> HexagonConvolution::makeResource(B
             if (res->hasBias) {
                 const int biasSize = UP_DIV(oc, ocPack) * ocPack * (int)sizeof(int16_t) + 64;
                 res->bias = cacheAlloc->alloc((size_t)biasSize);
+                if (res->bias.first == nullptr) {
+                    cacheAlloc->free(chunk);
+                    return nullptr;
+                }
                 auto biasPtr = HexagonBackend::getPtr(res->bias);
                 ::memset(biasPtr, 0, (size_t)biasSize);
                 HexagonBackend::fp32ToFp16(originBias, (int16_t*)biasPtr, std::min(oc, originBiasSize));
@@ -1311,7 +1588,10 @@ std::shared_ptr<HexagonConvolution::Resource> HexagonConvolution::makeResource(B
     bool useIm2Col = !useInt4W4A16;
     if (nullptr != conv2d->quanParameter()) {
         if (useInt4W4A16) {
-            quanCommon = ConvolutionCommon::load(op, backend, false, true, nullptr);
+            quanCommon = ConvolutionCommon::load(op, backend, false, true, nullptr, true);
+            if (quanCommon == nullptr) {
+                return nullptr;
+            }
             originWeight = nullptr;
             originWeightSize = quanCommon->weight.size();
         } else {
@@ -1331,6 +1611,9 @@ std::shared_ptr<HexagonConvolution::Resource> HexagonConvolution::makeResource(B
             }
         }
     } else {
+        if (conv2d->weight() == nullptr || conv2d->weight()->size() == 0) {
+            return nullptr;
+        }
         originWeight = conv2d->weight()->data();
         originWeightSize = conv2d->weight()->size();
     }
@@ -1353,8 +1636,8 @@ std::shared_ptr<HexagonConvolution::Resource> HexagonConvolution::makeResource(B
     auto packs = icPack * ocPack;
     int int4ScaleBlockNum = 1;
     int int8ScaleBlockNum = 1;
-    if (useInt4W4A16 && quanCommon && quanCommon->alpha.get() != nullptr) {
-        const int alphaSize = quanCommon->alpha.size();
+    if (useInt4W4A16 && quanCommon && (quanCommon->alphaHalf.get() != nullptr || quanCommon->alpha.get() != nullptr)) {
+        const int alphaSize = quanCommon->alphaSize > 0 ? quanCommon->alphaSize : quanCommon->alpha.size();
         const int alphaUnit = quanCommon->asymmetric ? 2 : 1;
         if (alphaSize >= oc * alphaUnit && alphaSize % (oc * alphaUnit) == 0) {
             int4ScaleBlockNum = alphaSize / (oc * alphaUnit);
@@ -1411,6 +1694,9 @@ std::shared_ptr<HexagonConvolution::Resource> HexagonConvolution::makeResource(B
     if (res->hasBias) {
         const int biasSize = ocP * ocPack * (int)sizeof(int16_t) + 64;
         res->bias = bufferAlloc->alloc((size_t)biasSize);
+        if (res->bias.first == nullptr) {
+            return nullptr;
+        }
         auto biasPtr = HexagonBackend::getPtr(res->bias);
         ::memset(biasPtr, 0, (size_t)biasSize);
         HexagonBackend::fp32ToFp16(originBias, (int16_t*)biasPtr, std::min(oc, originBiasSize));
@@ -1432,43 +1718,54 @@ std::shared_ptr<HexagonConvolution::Resource> HexagonConvolution::makeResource(B
                                       (size_t)ocP * int4ScaleBlockNum * scaleUnit * sizeof(int16_t) +
                                       packedScaleSize;
         const uint8_t* rawInt4Data = reinterpret_cast<const uint8_t*>(quanCommon->weight.get());
+        // ConvolutionCommon::load folds asymmetric clampMin / extraFactor into alpha (fp32) in
+        // place while leaving alphaHalf untouched. Use alphaHalf directly only when alpha is null.
         const float* rawAlphaData = quanCommon->alpha.get();
+        const int16_t* rawAlphaHalf = rawAlphaData == nullptr ? quanCommon->alphaHalf.get() : nullptr;
+        const int rawAlphaSize = quanCommon->alphaSize > 0 ? quanCommon->alphaSize : quanCommon->alpha.size();
         const size_t rawInt4Size = quanCommon->weight.size();
         const size_t gatherInt4Size = ((size_t)(ic + 1) / 2) * oc;
-        if (rawInt4Size < gatherInt4Size || rawAlphaData == nullptr) {
+        if (rawInt4Size < gatherInt4Size || (rawAlphaHalf == nullptr && rawAlphaData == nullptr)) {
             return nullptr;
         }
         res->int4WeightType = int4WeightType;
         res->int4LayoutType = int4LayoutType;
         res->int4ScaleBlockNum = int4ScaleBlockNum;
         res->int4ScaleAsymmetric = scaleAsymmetric;
-        // The vrmpy layout wins decode on both v79 and v81 (v79: +16..33% tok/s, prefill -2..6% through
-        // path A), so from v79 up only the shape decides. Older architectures were never measured and the
-        // kernel has no capability bit to fall back on, so they keep the plain layout.
-        const bool gemvShapeOk = dequantInWeight && convHvxArch >= 79 && (ic % 32 == 0) && (ic % 64 == 0) &&
+        // The vrmpy layout wins decode and prefill on v75, v79, and v81 (v75: tg16 +40%,
+        // pp256 +5%, -36 MB weight RAM on 0.3B; v79: +16..33% decode tok/s), so from v75 up
+        // only the shape decides.
+        const bool gemvShapeOk = dequantInWeight && convHvxArch >= 75 && (ic % 32 == 0) && (ic % 64 == 0) &&
                                  ((ic / 32) % int4ScaleBlockNum == 0);
         if (gemvShapeOk) {
-            const size_t gemvWeightBytes = (size_t)icP * ocP * 512;
-            // 128 B per (oc-tile, block) entry; see reorderInt4WeightForVrmpyGemv.
-            const size_t gemvScaleBytes = (size_t)ocP * int4ScaleBlockNum * 128;
-            const size_t gemvBytes = gemvWeightBytes + gemvScaleBytes;
-            res->gemvI8Weight = bufferAlloc->alloc(gemvBytes);
-            if (res->gemvI8Weight.first != nullptr &&
-                reorderInt4WeightForVrmpyGemv(HexagonBackend::getPtr(res->gemvI8Weight), gemvBytes, rawInt4Data,
-                                              rawAlphaData, ic, oc, int4ScaleBlockNum, scaleAsymmetric)) {
-                res->useGemvI8 = true;
-                static_cast<HexagonBackend*>(backend)->markHostInput(res->gemvI8Weight, (int)gemvBytes);
-            } else if (res->gemvI8Weight.first != nullptr) {
-                bufferAlloc->free(res->gemvI8Weight);
-                res->gemvI8Weight = MemChunk();
+            const float* gemvAlphaFloat = rawAlphaData;
+            if (!scaleAsymmetric && gemvAlphaFloat == nullptr) {
+                gemvAlphaFloat = quanCommon->getAlphaFloat();
+            }
+            if (scaleAsymmetric || gemvAlphaFloat != nullptr) {
+                const size_t gemvWeightBytes = (size_t)icP * ocP * 512;
+                // 128 B per (oc-tile, block) entry; see reorderInt4WeightForVrmpyGemv.
+                const size_t gemvScaleBytes = (size_t)ocP * int4ScaleBlockNum * 128;
+                const size_t gemvBytes = gemvWeightBytes + gemvScaleBytes;
+                res->gemvI8Weight = bufferAlloc->alloc(gemvBytes);
+                if (res->gemvI8Weight.first != nullptr &&
+                    reorderInt4WeightForVrmpyGemv(HexagonBackend::getPtr(res->gemvI8Weight), gemvBytes, rawInt4Data,
+                                                  gemvAlphaFloat, ic, oc, int4ScaleBlockNum, scaleAsymmetric,
+                                                  convRuntime, rawAlphaHalf)) {
+                    res->useGemvI8 = true;
+                    static_cast<HexagonBackend*>(backend)->markHostInput(res->gemvI8Weight, (int)gemvBytes);
+                } else if (res->gemvI8Weight.first != nullptr) {
+                    bufferAlloc->free(res->gemvI8Weight);
+                    res->gemvI8Weight = MemChunk();
+                }
             }
         }
         if (!res->useGemvI8) {
             res->int4Weight = bufferAlloc->alloc(int4WeightSize);
             if (res->int4Weight.first != nullptr &&
                 reorderInt4WeightForHmx(HexagonBackend::getPtr(res->int4Weight), int4WeightSize, rawInt4Data,
-                                        rawAlphaData, quanCommon->alpha.size(), ic, oc, int4ScaleBlockNum,
-                                        scaleAsymmetric, HexagonBackend::fp32ToFp16)) {
+                                        rawAlphaData, rawAlphaSize, ic, oc, int4ScaleBlockNum, scaleAsymmetric,
+                                        HexagonBackend::fp32ToFp16, rawAlphaHalf, convRuntime)) {
                 static_cast<HexagonBackend*>(backend)->markHostInput(res->int4Weight, (int)int4WeightSize);
             } else if (res->int4Weight.first != nullptr) {
                 bufferAlloc->free(res->int4Weight);
@@ -1518,12 +1815,10 @@ std::shared_ptr<HexagonConvolution::Resource> HexagonConvolution::makeResource(B
         if (res->int8Weight.first == nullptr) {
             return nullptr;
         }
-        if (!reorderInt8SymWeightForHmx(reinterpret_cast<uint8_t*>(HexagonBackend::getPtr(res->int8Weight)),
-                                        int8BufferSize, quanCommon->weight.get(), quanCommon->alpha.get(),
-                                        quanCommon->alpha.size(), ic, oc,
-                                        common->kernelX(), common->kernelY(), int8ScaleBlockNum,
-                                        int8ScaleAsymmetric,
-                                        HexagonBackend::fp32ToFp16)) {
+        if (!reorderInt8SymWeightForHmx(
+                reinterpret_cast<uint8_t*>(HexagonBackend::getPtr(res->int8Weight)), int8BufferSize,
+                quanCommon->weight.get(), quanCommon->alpha.get(), quanCommon->alpha.size(), ic, oc, common->kernelX(),
+                common->kernelY(), int8ScaleBlockNum, int8ScaleAsymmetric, HexagonBackend::fp32ToFp16, convRuntime)) {
             return nullptr;
         }
         res->useInt8W8A16 = true;

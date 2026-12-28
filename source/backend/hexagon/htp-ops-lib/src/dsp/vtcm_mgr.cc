@@ -1,12 +1,15 @@
 #include "dsp/vtcm_mgr.h"
-#include "flatbuffers/flatbuffers.h"
+
 #include <HAP_compute_res.h>
 #include <HAP_farf.h>
+#include <qurt_mutex.h>
 #include <qurt_thread.h>
 
 #include <cstring>
 #include <string>
 #include <unordered_map>
+
+#include "flatbuffers/flatbuffers.h"
 
 namespace vtcm_manager {
 
@@ -19,6 +22,23 @@ bool vtcm_valid = false;
 bool vtcm_needs_release = false;
 
 std::unordered_map<std::string, uint8_t *> reserved_areas;
+qurt_mutex_t                               reserve_mutex;
+int                                        reserve_mutex_init = 0;
+
+static void ensure_reserve_mutex() {
+  int state = __atomic_load_n(&reserve_mutex_init, __ATOMIC_ACQUIRE);
+  if (state == 2) {
+    return;
+  }
+  if (__sync_bool_compare_and_swap(&reserve_mutex_init, 0, 1)) {
+    qurt_mutex_init(&reserve_mutex);
+    __atomic_store_n(&reserve_mutex_init, 2, __ATOMIC_RELEASE);
+    return;
+  }
+  while (__atomic_load_n(&reserve_mutex_init, __ATOMIC_ACQUIRE) != 2) {
+    asm volatile("pause(#8)" ::: "memory");
+  }
+}
 
 }  // namespace vtcm_manager
 
@@ -105,7 +125,11 @@ int vtcm_manager_acquire() {
     }
   }
 
+  ensure_reserve_mutex();
+  qurt_mutex_lock(&reserve_mutex);
   vtcm_reserved_start = vtcm_base + vtcm_total_size;
+  reserved_areas.clear();
+  qurt_mutex_unlock(&reserve_mutex);
   return 0;
 }
 
@@ -117,10 +141,13 @@ void vtcm_manager_reset() {
     HAP_compute_res_release(vtcm_mgr_ctx_id);
     vtcm_mgr_ctx_id = 0;
   }
+  ensure_reserve_mutex();
+  qurt_mutex_lock(&reserve_mutex);
   vtcm_base = nullptr;
   vtcm_reserved_start = nullptr;
   vtcm_total_size = 0;
   reserved_areas.clear();
+  qurt_mutex_unlock(&reserve_mutex);
 }
 
 void vtcm_manager_release() {
@@ -141,12 +168,35 @@ int vtcm_manager_needs_release() {
   return vtcm_manager::vtcm_needs_release ? 1 : 0;
 }
 
+static unsigned long g_vtcm_gen = 0;
+
 void *vtcm_manager_get_vtcm_base() {
+  ++g_vtcm_gen;
   return vtcm_manager::vtcm_base;
+}
+
+void *vtcm_manager_peek_vtcm_base() {
+  return vtcm_manager::vtcm_base;
+}
+
+unsigned long vtcm_manager_get_gen(void) {
+  return g_vtcm_gen;
 }
 
 unsigned int vtcm_manager_get_vtcm_size() {
   return vtcm_manager::vtcm_total_size;
+}
+
+unsigned int vtcm_manager_get_available_size() {
+  using namespace vtcm_manager;
+  ensure_reserve_mutex();
+  qurt_mutex_lock(&reserve_mutex);
+  unsigned int avail = 0;
+  if (vtcm_base != nullptr && vtcm_reserved_start > vtcm_base) {
+    avail = (unsigned int) (vtcm_reserved_start - vtcm_base);
+  }
+  qurt_mutex_unlock(&reserve_mutex);
+  return avail;
 }
 
 int vtcm_manager_get_ctx_id() {
@@ -174,24 +224,35 @@ unsigned int htp_vtcm_overflow_worst_bytes(void) {
 void *vtcm_manager_reserve_area(const char *name, size_t size, size_t alignment) {
   using namespace vtcm_manager;
 
-  if (!name || (alignment & (alignment - 1)) != 0) {
+  if (!name || alignment == 0 || (alignment & (alignment - 1)) != 0) {
+    return nullptr;
+  }
+
+  ensure_reserve_mutex();
+  qurt_mutex_lock(&reserve_mutex);
+  if (vtcm_base == nullptr || vtcm_reserved_start <= vtcm_base || size >= (size_t) (vtcm_reserved_start - vtcm_base)) {
+    qurt_mutex_unlock(&reserve_mutex);
     return nullptr;
   }
 
   std::string ident = name;
   auto        it    = reserved_areas.find(ident);
   if (it != reserved_areas.end()) {
-    return it->second;
+    void *existing = it->second;
+    qurt_mutex_unlock(&reserve_mutex);
+    return existing;
   }
 
   uintptr_t start_val = reinterpret_cast<uintptr_t>(vtcm_reserved_start - size) & ~(alignment - 1);
   uint8_t  *new_start = reinterpret_cast<uint8_t *>(start_val);
   if (new_start <= vtcm_base) {
+    qurt_mutex_unlock(&reserve_mutex);
     return nullptr;  // no enough space left
   }
 
   vtcm_reserved_start   = new_start;
   reserved_areas[ident] = new_start;
+  qurt_mutex_unlock(&reserve_mutex);
   return new_start;
 }
 
@@ -202,11 +263,12 @@ void *vtcm_manager_query_area(const char *name) {
     return nullptr;
   }
 
+  ensure_reserve_mutex();
+  qurt_mutex_lock(&reserve_mutex);
   std::string ident = name;
   auto        it    = reserved_areas.find(ident);
-  if (it == reserved_areas.end()) {
-    return nullptr;
-  }
-  return it->second;
+  void       *res   = (it == reserved_areas.end()) ? nullptr : it->second;
+  qurt_mutex_unlock(&reserve_mutex);
+  return res;
 }
 }

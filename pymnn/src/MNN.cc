@@ -6,6 +6,7 @@
 #include "MNNPyBridge.h"
 #include "common.h"
 #include "util.h"
+#include "vendor_backend_loader.h"
 
 static int tls_key = 0;
 static int tls_key_2 = 0;
@@ -51,6 +52,7 @@ using namespace MNN::Express;
 using namespace MNN::Train;
 #endif // PYMNN_TRAIN_API
 
+#include <cctype>
 #include <mutex>
 #include <unordered_map>
 using namespace MNN;
@@ -2525,14 +2527,123 @@ static PyObject* PyMNN_get_model_uuid(PyObject *self, PyObject *args) {
 static PyObject* PyMNN_version(PyObject *self, PyObject *args) {
     return toPyObj(MNN::getVersion());
 }
+
+static bool parseVendorBackendArg(PyObject* arg, int* backendIdOut, std::string* canonicalNameOut) {
+    if (arg == nullptr) {
+        return false;
+    }
+    if (checkString(arg)) {
+        std::string name = object2String(arg);
+        std::string lower;
+        lower.reserve(name.size());
+        for (char ch : name) {
+            lower.push_back(static_cast<char>(::tolower(static_cast<unsigned char>(ch))));
+        }
+        if (lower == "qnn" || lower == "mnn_forward_qnn") {
+            *backendIdOut = MNN::pymnn::VENDOR_BACKEND_QNN;
+            *canonicalNameOut = "qnn";
+            return true;
+        }
+        if (lower == "neuropilot" || lower == "nn" || lower == "mnn_forward_nn") {
+            *backendIdOut = MNN::pymnn::VENDOR_BACKEND_NEUROPILOT;
+            *canonicalNameOut = "neuropilot";
+            return true;
+        }
+        if (lower == "hiai" || lower == "mnn_forward_user_0") {
+            *backendIdOut = MNN::pymnn::VENDOR_BACKEND_HIAI;
+            *canonicalNameOut = "hiai";
+            return true;
+        }
+        if (lower == "hexagon" || lower == "mnn_forward_hexagon") {
+            *backendIdOut = MNN::pymnn::VENDOR_BACKEND_HEXAGON;
+            *canonicalNameOut = "hexagon";
+            return true;
+        }
+        return false;
+    }
+    if (arg != Py_True && arg != Py_False && isInt(arg)) {
+        int ft = toInt(arg);
+        switch (ft) {
+            case MNN_FORWARD_QNN:
+                *backendIdOut = MNN::pymnn::VENDOR_BACKEND_QNN;
+                *canonicalNameOut = "qnn";
+                return true;
+            case MNN_FORWARD_NN:
+                *backendIdOut = MNN::pymnn::VENDOR_BACKEND_NEUROPILOT;
+                *canonicalNameOut = "neuropilot";
+                return true;
+            case MNN_FORWARD_USER_0:
+                *backendIdOut = MNN::pymnn::VENDOR_BACKEND_HIAI;
+                *canonicalNameOut = "hiai";
+                return true;
+            case MNN_FORWARD_HEXAGON:
+                *backendIdOut = MNN::pymnn::VENDOR_BACKEND_HEXAGON;
+                *canonicalNameOut = "hexagon";
+                return true;
+            default:
+                return false;
+        }
+    }
+    return false;
+}
+
+static PyObject* PyMNN_load_vendor_backend(PyObject* self, PyObject* args) {
+    PyObject* backendObj = nullptr;
+    if (!PyArg_ParseTuple(args, "O", &backendObj)) {
+        return NULL;
+    }
+    int backendId = -1;
+    std::string backendName;
+    if (!parseVendorBackendArg(backendObj, &backendId, &backendName)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "load_vendor_backend expects 'hexagon'/'qnn'/'neuropilot'/'hiai' or forward type (10/16/5/8)");
+        return NULL;
+    }
+
+    MNN::pymnn::VendorBackendLoadResult res;
+    Py_BEGIN_ALLOW_THREADS res = MNN::pymnn::loadVendorBackend(backendId);
+    Py_END_ALLOW_THREADS
+
+        PyObject* dict = PyDict_New();
+    if (dict == nullptr) {
+        return NULL;
+    }
+    PyObject* pySuccess = toPyObj(res.success);
+    PyObject* pyBackend = string2Object(backendName);
+    PyObject* pyFt = PyLong_FromLong(res.forwardType);
+    PyObject* pyFailedLib = string2Object(res.failedLibrary);
+    PyObject* pyMsg = string2Object(res.message);
+    if (!pySuccess || !pyBackend || !pyFt || !pyFailedLib || !pyMsg) {
+        Py_XDECREF(pySuccess);
+        Py_XDECREF(pyBackend);
+        Py_XDECREF(pyFt);
+        Py_XDECREF(pyFailedLib);
+        Py_XDECREF(pyMsg);
+        Py_DECREF(dict);
+        return NULL;
+    }
+    PyDict_SetItemString(dict, "success", pySuccess);
+    PyDict_SetItemString(dict, "backend", pyBackend);
+    PyDict_SetItemString(dict, "forward_type", pyFt);
+    PyDict_SetItemString(dict, "failed_library", pyFailedLib);
+    PyDict_SetItemString(dict, "message", pyMsg);
+    Py_DECREF(pySuccess);
+    Py_DECREF(pyBackend);
+    Py_DECREF(pyFt);
+    Py_DECREF(pyFailedLib);
+    Py_DECREF(pyMsg);
+    return dict;
+}
+
 /// module init
 static PyMethodDef module_methods[] = {
 #ifdef PYMNN_TRAIN_API
     {"get_model_uuid", (PyCFunction)PyMNN_get_model_uuid, METH_VARARGS, "get model's uuid"},
 #endif
     {"version", (PyCFunction)PyMNN_version, METH_VARARGS, "get MNN version number"},
-    {NULL, NULL, 0, NULL}
-};
+    {"load_vendor_backend", (PyCFunction)PyMNN_load_vendor_backend, METH_VARARGS,
+     "load and register an Android vendor NPU plugin on demand via VendorMnnRemoteLoader"},
+    {NULL, NULL, 0, NULL}};
 
 // _MOD_NAME [_mnncengine or MNN]
 // MOD_NAME ["_mnncengine" or "MNN"]

@@ -15,7 +15,10 @@ int vtcm_manager_is_acquired();
 int vtcm_manager_needs_release();
 
 void *vtcm_manager_get_vtcm_base();
+void         *vtcm_manager_peek_vtcm_base();
+unsigned long vtcm_manager_get_gen(void);
 unsigned int vtcm_manager_get_vtcm_size();
+unsigned int  vtcm_manager_get_available_size();
 int vtcm_manager_get_ctx_id();
 
 void *vtcm_manager_reserve_area(const char *name, size_t size, size_t alignment);
@@ -38,7 +41,7 @@ static inline uint8_t *vtcm_seq_alloc(uint8_t **vtcm_ptr, size_t size) {
   // Clamp back into the region instead: the op then computes garbage (its buffers alias each other)
   // but stays inside VTCM, and the command group turns the recorded overflow into an error code.
   // Returning NULL is not an option precisely because callers do not check.
-  uint8_t *const base         = (uint8_t *) vtcm_manager_get_vtcm_base();
+  uint8_t *const base         = (uint8_t *) vtcm_manager_peek_vtcm_base();
   const size_t   total        = (size_t) vtcm_manager_get_vtcm_size();
   if (base != NULL && total != 0) {
     const size_t used = (size_t) (p - base);

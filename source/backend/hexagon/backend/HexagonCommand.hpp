@@ -37,6 +37,7 @@ public:
     void setInputTensor(Tensor* tensor, int index);
 
     void* getParam();
+    void markDirty() { mDirty = true; }
 
     std::vector<std::pair<Tensor*, int>> mInputTensorIndexes;
     std::vector<std::pair<Tensor*, int>> mOutputTensorIndexes;
@@ -53,10 +54,13 @@ private:
     std::vector<uint8_t> mParamData;
     std::vector<std::pair<int, int>> mInputFdOffsets;
     std::vector<std::pair<int, int>> mOutputFdOffsets;
-    int mLastQueuedSerial = 0;
+    std::vector<int> mInputFdSizes;
+    std::vector<int> mOutputFdSizes;
+    int mLastQueuedSerial = -1;
     bool mDirty = true;
     std::vector<std::pair<int, int>> mInputDevicePtrs;
     std::vector<std::pair<int, int>> mOutputDevicePtrs;
+    std::vector<int> mOutputSizes;
 };
 
 }

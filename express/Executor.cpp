@@ -180,6 +180,10 @@ std::shared_ptr<Executor> Executor::newExecutor(MNNForwardType type,
     info.numThread = numberThread;
     info.user = const_cast<BackendConfig*>(&config);
     std::shared_ptr<Runtime> runtime(creator->onCreate(info));
+    if (nullptr == runtime) {
+        MNN_ERROR("Create Runtime Failed for %d\n", type);
+        return nullptr;
+    }
     auto executor = new Executor(runtime, type, numberThread);
     // The runtime was created from `config`; the attr must agree, otherwise
     // backends built later from this executor use the default precision.
@@ -291,7 +295,7 @@ bool Executor::RuntimeManager::getInfo(Interpreter::SessionInfoCode code, void* 
             auto dst     = (float*)ptr;
             float summer = mInside->mRuntime.second->onGetMemoryInMB();
             for (auto& r : mInside->mRuntime.first) {
-                if (r.second.get() != mInside->mRuntime.second.get()) {
+                if (nullptr != r.second && r.second.get() != mInside->mRuntime.second.get()) {
                     summer += r.second->onGetMemoryInMB();
                 }
             }
@@ -354,8 +358,16 @@ Executor::RuntimeManager* Executor::RuntimeManager::createRuntimeManager(const S
         }
     }
     auto rt = glo->_getOrCreateRuntime(type, config.backendConfig, numThread, false);
+    if (nullptr == rt && type != config.backupType) {
+        MNN_PRINT("Can't create Runtime for type=%d, use %d instead\n", type, config.backupType);
+        type = config.backupType;
+        numThread = config.numThread;
+        rt = glo->_getOrCreateRuntime(type, config.backendConfig, numThread, false);
+    }
     res->mInside->mRuntime.second = originRt.second;
-    res->mInside->mRuntime.first.insert(std::make_pair(type, rt));
+    if (nullptr != rt) {
+        res->mInside->mRuntime.first.insert(std::make_pair(type, rt));
+    }
     res->mInside->mInfo = rt;
     res->mInside->mContent->mNumberThread = numThread;
     if (nullptr != config.backendConfig) {
@@ -439,7 +451,7 @@ bool Executor::RuntimeManager::setExternalFile(std::string fileName, int64_t off
 }
 
 void Executor::RuntimeManager::updateCache() {
-    if (nullptr == mInside->mCache) {
+    if (nullptr == mInside->mCache || nullptr == mInside->mInfo) {
         return;
     }
     std::lock_guard<std::mutex> _l(mLock);

@@ -51,7 +51,7 @@ public:
     }
 };
 
-struct MemChunk {
+struct MNN_PUBLIC MemChunk {
 public:
     MemChunk() = default;
     MemChunk(void* base, size_t offset = 0) : first(base), second(offset) {}

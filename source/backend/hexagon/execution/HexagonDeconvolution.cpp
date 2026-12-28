@@ -550,6 +550,9 @@ bool HexagonDeconvolution::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (dst == nullptr) {
         return true;
     }
+    if (!canCloneTo(bn, true)) {
+        return false;
+    }
     *dst = new HexagonDeconvolution(bn, mResource, op);
     return true;
 }
