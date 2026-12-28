@@ -7,6 +7,9 @@
 //
 
 #include "CPURaster.hpp"
+#include <algorithm>
+#include <climits>
+#include <cstdint>
 #include "compute/CommonOptFunction.h"
 #include "CPUTensorConvert.hpp"
 #include "math/Vec.hpp"
@@ -740,11 +743,49 @@ ErrorCode CPURaster::onExecute(const std::vector<Tensor *> &____inputs, const st
     }
     return NO_ERROR;
 }
+static bool _computeRegionSpan(const int32_t size[3], const int32_t stride[3], int64_t& minDelta, int64_t& maxDelta) {
+    if (size[0] < 0 || size[1] < 0 || size[2] < 0) {
+        return false;
+    }
+    minDelta = 0;
+    maxDelta = 0;
+    if (size[0] == 0 || size[1] == 0 || size[2] == 0) {
+        return true;
+    }
+    const int64_t kMaxSpan = INT64_MAX / 4;
+    for (int d = 0; d < 3; ++d) {
+        const int64_t span = static_cast<int64_t>(size[d] - 1) * static_cast<int64_t>(stride[d]);
+        if (span > kMaxSpan || span < -kMaxSpan) {
+            return false;
+        }
+        if (span < 0) {
+            minDelta += span;
+        } else {
+            maxDelta += span;
+        }
+    }
+    return true;
+}
+
+static bool _safeViewOffset(int32_t rawOffset, int32_t step, int32_t baseOffset, int64_t& outOffset) {
+    const int64_t kMaxOffset = INT64_MAX / 4;
+    const int64_t scaled = static_cast<int64_t>(rawOffset) * static_cast<int64_t>(step);
+    if (scaled > kMaxOffset || scaled < -kMaxOffset) {
+        return false;
+    }
+    outOffset = scaled + static_cast<int64_t>(baseOffset);
+    return outOffset <= kMaxOffset && outOffset >= -kMaxOffset;
+}
+
 class CPULoop : public Execution {
 public:
     struct ThreadContainer {
         std::vector<std::shared_ptr<Execution>> exe;
         std::vector<uint8_t*> stackPtr;
+    };
+    struct CmdViewSpan {
+        int64_t minDelta = 0;
+        int64_t maxDelta = 0;
     };
     CPULoop(Backend* bn, const LoopParam* loop) : Execution(bn) {
         // The LoopParam is created by geometry, won't be released
@@ -762,57 +803,193 @@ public:
     }
     virtual ErrorCode onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override {
         auto commands = mLoop->commands();
-        if (nullptr == commands) {
+        if (nullptr == commands || nullptr == mLoop->inputIndexes() || nullptr == mLoop->outputIndexes()) {
             return INVALID_VALUE;
         }
+        auto cpubackend = static_cast<CPUBackend*>(backend());
+        std::fill(mStack.begin(), mStack.end(), nullptr);
         int inputIndexSize = mLoop->inputIndexes()->size();
-        MNN_ASSERT(inputIndexSize == inputs.size());
+        if (static_cast<size_t>(inputIndexSize) != inputs.size()) {
+            return INVALID_VALUE;
+        }
         for (int i=0; i<inputIndexSize; ++i) {
-            mStack[mLoop->inputIndexes()->data()[i]] = inputs[i];
+            const int idx = mLoop->inputIndexes()->data()[i];
+            if (idx < 0 || static_cast<size_t>(idx) >= mStack.size()) {
+                return INVALID_VALUE;
+            }
+            mStack[idx] = inputs[i];
         }
         int outputIndexSize = mLoop->outputIndexes()->size();
-        MNN_ASSERT(outputIndexSize == outputs.size());
-        for (int i=0; i<outputIndexSize; ++i) {
-            mStack[mLoop->outputIndexes()->data()[i]] = outputs[i];
+        if (static_cast<size_t>(outputIndexSize) != outputs.size()) {
+            return INVALID_VALUE;
         }
-        int numberThread = mLoop->parallel() ? static_cast<CPUBackend*>(backend())->threadNumber() : 1;
+        for (int i=0; i<outputIndexSize; ++i) {
+            const int idx = mLoop->outputIndexes()->data()[i];
+            if (idx < 0 || static_cast<size_t>(idx) >= mStack.size()) {
+                return INVALID_VALUE;
+            }
+            mStack[idx] = outputs[i];
+        }
+        mStackCap.assign(mStack.size(), 0);
+        for (size_t i = 0; i < mStack.size(); ++i) {
+            if (nullptr != mStack[i]) {
+                mStackCap[i] = cpubackend->getTensorSize(mStack[i], false);
+            }
+        }
+        if (mLoop->initCommand() != nullptr) {
+            for (uint32_t i = 0; i < mLoop->initCommand()->size(); ++i) {
+                auto cmd = mLoop->initCommand()->GetAs<RegionCommand>(i);
+                if (nullptr == cmd || nullptr == cmd->indexes() || cmd->indexes()->size() < 1) {
+                    return INVALID_VALUE;
+                }
+                const int dstIdx = cmd->indexes()->data()[0];
+                if (dstIdx < 0 || static_cast<size_t>(dstIdx) >= mStack.size() || nullptr == mStack[dstIdx]) {
+                    return INVALID_VALUE;
+                }
+                if (cmd->op() != nullptr) {
+                    if (cmd->indexes()->size() < 2 || nullptr == cmd->size() || cmd->size()->size() < 3 ||
+                        nullptr == cmd->view() || cmd->view()->size() < 2) {
+                        return INVALID_VALUE;
+                    }
+                    const int srcIdx = cmd->indexes()->data()[1];
+                    if (srcIdx < 0 || static_cast<size_t>(srcIdx) >= mStack.size() || nullptr == mStack[srcIdx]) {
+                        return INVALID_VALUE;
+                    }
+                    auto dstView = cmd->view()->GetAs<View>(0);
+                    auto srcView = cmd->view()->GetAs<View>(1);
+                    if (nullptr == dstView || nullptr == srcView || nullptr == dstView->stride() ||
+                        dstView->stride()->size() < 3 || nullptr == srcView->stride() ||
+                        srcView->stride()->size() < 3) {
+                        return INVALID_VALUE;
+                    }
+                    const int32_t* sz = cmd->size()->data();
+                    int64_t srcMin = 0, srcMax = 0, dstMin = 0, dstMax = 0;
+                    if (!_computeRegionSpan(sz, srcView->stride()->data(), srcMin, srcMax) ||
+                        !_computeRegionSpan(sz, dstView->stride()->data(), dstMin, dstMax)) {
+                        return INVALID_VALUE;
+                    }
+                    if (sz[0] > 0 && sz[1] > 0 && sz[2] > 0) {
+                        const size_t srcCap = mStackCap[srcIdx];
+                        const size_t dstCap = mStackCap[dstIdx];
+                        if (srcMin < 0 || static_cast<uint64_t>(srcMax) >= srcCap || dstMin < 0 ||
+                            static_cast<uint64_t>(dstMax) >= dstCap) {
+                            MNN_ERROR("CPULoop initCommand region exceeds tensor bounds\n");
+                            return INVALID_VALUE;
+                        }
+                    }
+                }
+            }
+        }
+        int numberThread = mLoop->parallel() ? cpubackend->threadNumber() : 1;
         mMaxCacheSize = 0;
-        auto bytes = static_cast<CPUBackend*>(backend())->functions()->bytes;
+        auto bytes = cpubackend->functions()->bytes;
         mMaxFuseBufferSize = 0;
+        mCmdSpans.assign(commands->size(), {});
         for (int i=0; i<commands->size(); ++i) {
             auto cmd = commands->GetAs<RegionCommand>(i);
+            if (nullptr == cmd || nullptr == cmd->op() || nullptr == cmd->indexes() || nullptr == cmd->size() ||
+                cmd->size()->size() < 3 || nullptr == cmd->view() || nullptr == cmd->steps() ||
+                nullptr == cmd->iterIndexes()) {
+                return INVALID_VALUE;
+            }
+            const uint32_t idxCount = cmd->indexes()->size();
+            if (idxCount < 2 || cmd->view()->size() < idxCount || cmd->steps()->size() < idxCount ||
+                cmd->iterIndexes()->size() < idxCount) {
+                return INVALID_VALUE;
+            }
+            for (uint32_t v = 0; v < idxCount; ++v) {
+                const int tIdx = cmd->indexes()->data()[v];
+                if (tIdx < 0 || static_cast<size_t>(tIdx) >= mStack.size() || nullptr == mStack[tIdx]) {
+                    return INVALID_VALUE;
+                }
+                const int iterIdx = cmd->iterIndexes()->data()[v];
+                if (iterIdx >= 0 && (static_cast<size_t>(iterIdx) >= mStack.size() || nullptr == mStack[iterIdx] ||
+                                     mStack[iterIdx]->elementSize() < mLoop->loopNumber())) {
+                    return INVALID_VALUE;
+                }
+                auto view = cmd->view()->GetAs<View>(v);
+                if (nullptr == view || nullptr == view->stride() || view->stride()->size() < 3) {
+                    return INVALID_VALUE;
+                }
+            }
+            const int32_t* cmdSz = cmd->size()->data();
+            if (cmdSz[0] < 0 || cmdSz[1] < 0 || cmdSz[2] < 0) {
+                return INVALID_VALUE;
+            }
             auto op = cmd->op();
             if (cmd->fuse() >= 0) {
+                if (bytes != 4) {
+                    return NOT_SUPPORT;
+                }
                 // Make Temp output buffer
-                auto size = cmd->size()->data();
-                if (cmd->op()->type() == OpType_MatMul) {
-                    mMaxFuseBufferSize = std::max(mMaxFuseBufferSize, bytes * size[0] * size[2]);
-                } else {
-                    mMaxFuseBufferSize = std::max(mMaxFuseBufferSize, bytes * size[0] * size[1] * size[2]);
+                int64_t fuseElems = static_cast<int64_t>(cmdSz[0]) * static_cast<int64_t>(cmdSz[2]);
+                if (op->type() != OpType_MatMul) {
+                    if (cmdSz[1] > 0 && fuseElems > INT_MAX / cmdSz[1]) {
+                        return INVALID_VALUE;
+                    }
+                    fuseElems *= static_cast<int64_t>(cmdSz[1]);
+                }
+                if (fuseElems > INT_MAX / bytes) {
+                    return INVALID_VALUE;
+                }
+                mMaxFuseBufferSize = std::max(mMaxFuseBufferSize, static_cast<int>(fuseElems * bytes));
+            }
+            mCmdSpans[i].resize(idxCount);
+            if (OpType_MatMul == op->type()) {
+                const int64_t e = cmdSz[0], l = cmdSz[1], h = cmdSz[2];
+                const int64_t counts[4] = {e * h, e * l, l * h, h};
+                for (uint32_t v = 0; v < idxCount && v < 4; ++v) {
+                    if (counts[v] > INT64_MAX / 4) {
+                        return INVALID_VALUE;
+                    }
+                    mCmdSpans[i][v].minDelta = 0;
+                    mCmdSpans[i][v].maxDelta = counts[v] > 0 ? counts[v] - 1 : 0;
+                }
+            } else {
+                for (uint32_t v = 0; v < idxCount; ++v) {
+                    if (!_computeRegionSpan(cmdSz, cmd->view()->GetAs<View>(v)->stride()->data(),
+                                            mCmdSpans[i][v].minDelta, mCmdSpans[i][v].maxDelta)) {
+                        return INVALID_VALUE;
+                    }
                 }
             }
             if (OpType_UnaryOp == op->type()) {
+                if (nullptr != op->main() && nullptr == op->main_as_UnaryOp()) {
+                    return INVALID_VALUE;
+                }
                 if (nullptr != op->main_as_UnaryOp()) {
                     auto view0 = cmd->view()->GetAs<View>(0);
                     auto view1 = cmd->view()->GetAs<View>(1);
                     MNN_ASSERT(view0->stride()->data()[2] == 1 || cmd->fuse() >= 0);
                     if (view1->stride()->data()[2] != 1) {
-                        mMaxCacheSize = std::max(mMaxCacheSize, cmd->size()->data()[2] * bytes);
+                        if (static_cast<int64_t>(cmdSz[2]) * bytes > INT_MAX) {
+                            return INVALID_VALUE;
+                        }
+                        mMaxCacheSize = std::max(mMaxCacheSize, cmdSz[2] * bytes);
                     }
                 }
                 continue;
             }
             if (OpType_BinaryOp == op->type()) {
+                if (idxCount < 3 || nullptr == op->main_as_BinaryOp()) {
+                    return INVALID_VALUE;
+                }
                 auto view0 = cmd->view()->GetAs<View>(0);
                 auto view1 = cmd->view()->GetAs<View>(1);
                 auto view2 = cmd->view()->GetAs<View>(2);
                 MNN_ASSERT(view0->stride()->data()[2] == 1 || cmd->fuse() >= 0);
                 if (view1->stride()->data()[2] != 1 || view2->stride()->data()[2] != 1) {
-                    mMaxCacheSize = std::max(mMaxCacheSize, 2 * cmd->size()->data()[2] * bytes);
+                    if (static_cast<int64_t>(cmdSz[2]) * 2 * bytes > INT_MAX) {
+                        return INVALID_VALUE;
+                    }
+                    mMaxCacheSize = std::max(mMaxCacheSize, 2 * cmdSz[2] * bytes);
                 }
                 continue;
             }
             if (OpType_MatMul == op->type()) {
+                if (idxCount < 3 || nullptr == op->main_as_MatMul()) {
+                    return INVALID_VALUE;
+                }
                 bool transposeC = true;
                 int e = cmd->size()->data()[0];
                 int l = cmd->size()->data()[1];
@@ -878,11 +1055,16 @@ public:
         }
         auto threadNumber = static_cast<CPUBackend*>(backend())->threadNumber();
         if (mMaxCacheSize > 0 || mMaxFuseBufferSize > 0) {
-            mCacheBuffer = static_cast<CPUBackend*>(backend())->getBufferAllocator()->alloc(threadNumber * (mMaxCacheSize + mMaxFuseBufferSize));
+            const size_t perThreadBytes = static_cast<size_t>(mMaxCacheSize) + static_cast<size_t>(mMaxFuseBufferSize);
+            if (threadNumber <= 0 || perThreadBytes > SIZE_MAX / static_cast<size_t>(threadNumber)) {
+                return OUT_OF_MEMORY;
+            }
+            mCacheBuffer = static_cast<CPUBackend*>(backend())->getBufferAllocator()->alloc(
+                static_cast<size_t>(threadNumber) * perThreadBytes);
             if (mCacheBuffer.invalid()) {
                 return OUT_OF_MEMORY;
             }
-            mFuseBuffer = mCacheBuffer + threadNumber * mMaxCacheSize;
+            mFuseBuffer = mCacheBuffer + static_cast<size_t>(threadNumber) * static_cast<size_t>(mMaxCacheSize);
             static_cast<CPUBackend*>(backend())->getBufferAllocator()->free(mCacheBuffer);
         }
         return NO_ERROR;
@@ -901,7 +1083,7 @@ public:
                 auto cmd = mLoop->initCommand()->GetAs<RegionCommand>(i);
                 if (cmd->op() == nullptr) {
                     auto output = mStack[cmd->indexes()->data()[0]];
-                    ::memset(output->host<void>(), 0, cpubackend->getTensorSize(output) * cpubackend->functions()->bytes);
+                    ::memset(output->host<void>(), 0, cpubackend->getTensorSize(output, true));
                 } else {
                     Tensor::InsideDescribe::Region reg;
                     auto srcView = cmd->view()->GetAs<View>(1);
@@ -933,13 +1115,35 @@ public:
                 int32_t* iter1 = &iter;
                 int32_t iter0Stride = 0;
                 int32_t iter1Stride = 0;
+                auto loopNumber = mLoop->loopNumber();
                 if (index0 >= 0) {
-                    iter0 = originInputs[index0]->host<int32_t>();
-                    iter0Stride = 1;
+                    if (static_cast<size_t>(index0) >= originInputs.size()) {
+                        return INVALID_VALUE;
+                    }
+                    if (loopNumber > 0) {
+                        if (originInputs[index0]->elementSize() < loopNumber ||
+                            nullptr == originInputs[index0]->host<int32_t>()) {
+                            return INVALID_VALUE;
+                        }
+                        iter0 = originInputs[index0]->host<int32_t>();
+                        iter0Stride = 1;
+                    }
                 }
                 if (index1 >= 0) {
-                    iter1 = originInputs[index1]->host<int32_t>();
-                    iter1Stride = 1;
+                    if (static_cast<size_t>(index1) >= originInputs.size()) {
+                        return INVALID_VALUE;
+                    }
+                    if (loopNumber > 0) {
+                        if (originInputs[index1]->elementSize() < loopNumber ||
+                            nullptr == originInputs[index1]->host<int32_t>()) {
+                            return INVALID_VALUE;
+                        }
+                        iter1 = originInputs[index1]->host<int32_t>();
+                        iter1Stride = 1;
+                    }
+                }
+                if (loopNumber <= 0) {
+                    return NO_ERROR;
                 }
                 Tensor::InsideDescribe::Region reg;
                 auto srcView = cmd->view()->GetAs<View>(1);
@@ -947,24 +1151,42 @@ public:
                 ::memcpy(reg.size, cmd->size()->data(), 3 * sizeof(int32_t));
                 ::memcpy(reg.src.stride, srcView->stride()->data(), 3 * sizeof(int32_t));
                 ::memcpy(reg.dst.stride, dstView->stride()->data(), 3 * sizeof(int32_t));
-                auto input = mStack[cmd->indexes()->data()[1]];
-                auto inputSize = input->usize() / input->buffer().type.bytes();
-                auto output = mStack[cmd->indexes()->data()[0]];
-                auto outputSize = output->usize() / output->buffer().type.bytes();
+                if (reg.size[0] <= 0 || reg.size[1] <= 0 || reg.size[2] <= 0) {
+                    return NO_ERROR;
+                }
+                const int srcIdx = cmd->indexes()->data()[1];
+                const int dstIdx = cmd->indexes()->data()[0];
+                auto input = mStack[srcIdx];
+                auto output = mStack[dstIdx];
                 auto bytes = input->getType().bytes();
                 if (halide_type_float == input->getType().code) {
                     bytes = static_cast<CPUBackend*>(backend())->functions()->bytes;
                 }
+                if (bytes == 0) {
+                    return INVALID_VALUE;
+                }
+                const size_t inputCap = mStackCap[srcIdx];
+                const size_t outputCap = mStackCap[dstIdx];
+                int64_t srcMin = 0, srcMax = 0, dstMin = 0, dstMax = 0;
+                if (!_computeRegionSpan(reg.size, reg.src.stride, srcMin, srcMax) ||
+                    !_computeRegionSpan(reg.size, reg.dst.stride, dstMin, dstMax)) {
+                    return INVALID_VALUE;
+                }
                 auto step0 = cmd->steps()->data()[0];
                 auto step1 = cmd->steps()->data()[1];
-                auto loopNumber = mLoop->loopNumber();
                 for (; iter<loopNumber; ++iter) {
                     auto srcIter = *(iter1 + iter1Stride * iter);
                     auto dstIter = *(iter0 + iter0Stride * iter);
-                    auto srcOffset = srcIter * step1 + srcView->offset();
-                    auto dstOffset = dstIter * step0 + dstView->offset();
-                    if (dstOffset >= 0 && dstOffset < outputSize) {
-                        if (srcOffset >= 0 && srcOffset < inputSize) {
+                    int64_t srcOffset = 0;
+                    int64_t dstOffset = 0;
+                    const bool dstValid = _safeViewOffset(dstIter, step0, dstView->offset(), dstOffset) &&
+                                          dstOffset + dstMin >= 0 &&
+                                          static_cast<uint64_t>(dstOffset + dstMax) < outputCap;
+                    if (dstValid) {
+                        const bool srcValid = _safeViewOffset(srcIter, step1, srcView->offset(), srcOffset) &&
+                                              srcOffset + srcMin >= 0 &&
+                                              static_cast<uint64_t>(srcOffset + srcMax) < inputCap;
+                        if (srcValid) {
                             _blit(reg, bytes, input->host<uint8_t>() + bytes * srcOffset, output->host<uint8_t>() + bytes * dstOffset, false);
                         } else {
                             _zero(reg, bytes, output->host<uint8_t>() + bytes * dstOffset);
@@ -981,36 +1203,55 @@ public:
             auto fuseBuffer = mFuseBuffer + mMaxFuseBufferSize * tId;
             for (int index=0; index<commands->size(); ++index) {
                 auto cmd = commands->GetAs<RegionCommand>(index);
+                const int32_t* cmdSz = cmd->size()->data();
+                if (cmdSz[0] <= 0 || cmdSz[1] <= 0 || cmdSz[2] <= 0) {
+                    continue;
+                }
                 auto blit = _selectUnitProc(bytes, cmd->view()->GetAs<View>(1)->stride()->data()[2], 1);
                 auto op = cmd->op();
                 int iterIndexsize = cmd->iterIndexes()->size();
                 
                 if (cmd->fuse() >= 0) {
                     outputStride = fuseOutputStride;
-                    auto cmdSize = cmd->size()->data();
-                    fuseOutputStride[0] = cmdSize[1] * cmdSize[2];
-                    fuseOutputStride[1] = cmdSize[2];
+                    fuseOutputStride[0] = cmdSz[1] * cmdSz[2];
+                    fuseOutputStride[1] = cmdSz[2];
                     fuseOutputStride[2] = 1;
                 } else {
                     // Loop Op's command's first index must be output
                     outputStride = cmd->view()->GetAs<View>(0)->stride()->data();
                 }
                 halide_type_t inputType;
+                bool outOfBounds = false;
                 for (int v=0; v<iterIndexsize; ++v) {
                     auto tensorIndex = cmd->indexes()->data()[v];
                     auto tensor = mStack[tensorIndex];
                     auto iterIndex = cmd->iterIndexes()->data()[v];
-                    auto offset = iter;
+                    int32_t rawOffset = iter;
                     if (1 == v) {
                         inputType = tensor->getType();
                     }
                     if (iterIndex >= 0) {
-                        offset = mStack[iterIndex]->host<int32_t>()[iter];
+                        auto iterPtr = mStack[iterIndex]->host<int32_t>();
+                        if (nullptr == iterPtr) {
+                            outOfBounds = true;
+                            break;
+                        }
+                        rawOffset = iterPtr[iter];
                     }
                     auto view = cmd->view()->GetAs<View>(v);
-                    offset = offset * cmd->steps()->data()[v] + view->offset();
+                    int64_t offset = 0;
+                    const auto& span = mCmdSpans[index][v];
+                    if (nullptr == tensor->host<uint8_t>() ||
+                        !_safeViewOffset(rawOffset, cmd->steps()->data()[v], view->offset(), offset) ||
+                        offset + span.minDelta < 0 ||
+                        static_cast<uint64_t>(offset + span.maxDelta) >= mStackCap[tensorIndex]) {
+                        outOfBounds = true;
+                        break;
+                    }
                     mContainer[tId].stackPtr[tensorIndex] = tensor->host<uint8_t>() + offset * bytes;
-                    MNN_ASSERT(nullptr != tensor->host<uint8_t>());
+                }
+                if (outOfBounds) {
+                    continue;
                 }
                 auto dstOrigin = (uint8_t*)mContainer[tId].stackPtr[cmd->indexes()->data()[0]];
                 auto dst = dstOrigin;
@@ -1214,6 +1455,8 @@ public:
 private:
     const LoopParam* mLoop;
     std::vector<Tensor*> mStack;
+    std::vector<size_t> mStackCap;
+    std::vector<std::vector<CmdViewSpan>> mCmdSpans;
     std::vector<ThreadContainer> mContainer;
     MemChunk mCacheBuffer, mFuseBuffer;
     int mMaxCacheSize = 0;
@@ -1229,7 +1472,7 @@ public:
                 return nullptr;
             }
             auto loop = op->main_as_LoopParam();
-            if (nullptr == loop || nullptr == loop->commands()) {
+            if (nullptr == loop || nullptr == loop->commands() || loop->tensorNumber() <= 0 || loop->loopNumber() < 0) {
                 return nullptr;
             }
             return new CPULoop(backend, loop);

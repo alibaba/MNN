@@ -8,6 +8,8 @@
 
 #include <complex.h>
 #include <string.h>
+#include <climits>
+#include <cstdint>
 #include <MNN/Tensor.hpp>
 #include "core/Backend.hpp"
 #include "core/MNNMemoryUtils.h"
@@ -106,10 +108,10 @@ Tensor::Tensor(const Tensor* tensor, DimensionType type, bool allocMemory) {
     }
 
     if (allocMemory) {
-        auto memorySize = size();
+        const size_t memorySize = usize();
         if (memorySize > 0) {
             nativeDescribe->memoryType = Tensor::InsideDescribe::MEMORY_HOST;
-            mBuffer.host          = (uint8_t*)MNNMemoryAllocAlign(size(), MNN_MEMORY_ALIGN_DEFAULT);
+            mBuffer.host = (uint8_t*)MNNMemoryAllocAlign(memorySize, MNN_MEMORY_ALIGN_DEFAULT);
             MNN_ASSERT(mBuffer.host != nullptr);
         }
     }
@@ -411,18 +413,35 @@ size_t Tensor::usize() const {
     size_t dataSize = mBuffer.type.bytes();
     MNN_ASSERT(dataSize >= 1);
     auto nativeDescribe = mDescribe->mContent.get();
-    for (int i = 0; i < this->buffer().dimensions; i++) {
+    const int dims = this->buffer().dimensions;
+    if (dims < 0 || dims > MNN_MAX_TENSOR_DIM) {
+        return 0;
+    }
+    for (int i = 0; i < dims; i++) {
         int currentDimSize = mBuffer.dim[i].extent;
+        if (currentDimSize <= 0) {
+            return 0;
+        }
         if (nativeDescribe->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 && 1 == i) {
+            if (currentDimSize > INT_MAX - 3) {
+                return 0;
+            }
             currentDimSize = ALIGN_UP4(currentDimSize);
         }
-        dataSize *= currentDimSize;
+        if (dataSize > SIZE_MAX / static_cast<size_t>(currentDimSize)) {
+            return 0;
+        }
+        dataSize *= static_cast<size_t>(currentDimSize);
     }
     return dataSize;
 }
 
 int Tensor::size() const {
-    return static_cast<int>(usize());
+    const size_t total = usize();
+    if (total > static_cast<size_t>(INT_MAX)) {
+        return 0;
+    }
+    return static_cast<int>(total);
 }
 
 void* Tensor::map(MapType mtype, DimensionType dtype) {
@@ -447,8 +466,14 @@ void* Tensor::map(MapType mtype, DimensionType dtype) {
     }
 
     /* Common backend */
-    auto needSize = this->size();
+    const size_t needSize = this->usize();
+    if (needSize == 0) {
+        return nullptr;
+    }
     void* hostPtr = malloc(needSize);
+    if (nullptr == hostPtr) {
+        return nullptr;
+    }
 
     if(mtype == Tensor::MAP_TENSOR_READ) {
         //tmpTensor alloc

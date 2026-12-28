@@ -50,6 +50,9 @@ public:
             outputs[0]->setLength(0, originSize);
         }
         auto& ib         = inputs[0]->buffer();
+        if (ib.dimensions < 0 || ib.dimensions > MNN_MAX_TENSOR_DIM) {
+            return false;
+        }
         auto outputData = outputs[0]->host<int>();
         auto inputFormat = TensorUtils::getDescribe(inputs[0])->dimensionFormat;
         int shapeData[MNN_MAX_TENSOR_DIM];

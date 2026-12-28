@@ -7,6 +7,8 @@
 //
 #ifndef MNN_FileLoader_hpp
 #define MNN_FileLoader_hpp
+#include <cstdint>
+#include <cstring>
 #include <vector>
 #include <mutex>
 #include <string>
@@ -74,14 +76,21 @@ private:
 
 class MemoryLoader : public BaseLoader {
 public:
-    MemoryLoader(unsigned char* ptr) : buffer_(ptr) {}
+    MemoryLoader(unsigned char* ptr, size_t size = SIZE_MAX) : buffer_(ptr), remain_(size) {}
     virtual bool read(char *dst, int64_t size) override {
-        ::memcpy(dst, buffer_, size);
-        buffer_ += size;
+        if (nullptr == buffer_ || size < 0 || static_cast<uint64_t>(size) > remain_) {
+            return false;
+        }
+        if (size > 0) {
+            ::memcpy(dst, buffer_, static_cast<size_t>(size));
+            buffer_ += size;
+            remain_ -= static_cast<size_t>(size);
+        }
         return true;
     }
 private:
     unsigned char* buffer_ = nullptr;
+    size_t remain_ = 0;
 };
 } // namespace MNN
 #endif
