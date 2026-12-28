@@ -2052,33 +2052,39 @@ static __attribute__((noinline)) void sync_attention_hvx_decode_sv_generic(
     const HVX_Vector pv2     = h_count == 3 ? vmemu(probs[2] + gt * 32) : Q6_V_vzero();
     for (int dt = 0; dt < v_ocP; ++dt) {
       const __fp16 *vtile = pageV + attn_hmx_v_tile_index(dt, lt, kv_head, n_kv_heads, v_ocP) * 1024;
+      // Keep multi-accumulator loop phis and acc_buf entries in IEEE sf32: storing qf32 into an
+      // untyped memory buffer loses SSA format tracking when hexagon-clang's -enable-xqf-gen pass
+      // promotes o1/o2 to sf32 while leaving o0 in qf32 on v79+/v81.
       HVX_Vector    o0    = acc_buf[0 * v_ocP + dt];
       HVX_Vector    o1    = h_count >= 2 ? acc_buf[1 * v_ocP + dt] : Q6_V_vzero();
       HVX_Vector    o2    = h_count == 3 ? acc_buf[2 * v_ocP + dt] : Q6_V_vzero();
       for (int sp = 0; sp < full_sp; ++sp) {
         const HVX_Vector     vv  = vmemu(vtile + sp * 64);
         const HVX_VectorPair pr0 = Q6_Wqf32_vmpy_VhfVhf(vv, Q6_V_vsplat_R(Q6_R_vextract_VR(pv0, sp * 4)));
-        o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o0, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(pr0), Q6_V_hi_W(pr0)));
+        const HVX_Vector     s0  = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(pr0), Q6_V_hi_W(pr0));
+        o0                       = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(s0, o0));
         if (h_count >= 2) {
           const HVX_VectorPair pr1 = Q6_Wqf32_vmpy_VhfVhf(vv, Q6_V_vsplat_R(Q6_R_vextract_VR(pv1, sp * 4)));
-          o1 = Q6_Vqf32_vadd_Vqf32Vqf32(o1, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(pr1), Q6_V_hi_W(pr1)));
+          const HVX_Vector     s1  = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(pr1), Q6_V_hi_W(pr1));
+          o1                       = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(s1, o1));
         }
         if (h_count == 3) {
           const HVX_VectorPair pr2 = Q6_Wqf32_vmpy_VhfVhf(vv, Q6_V_vsplat_R(Q6_R_vextract_VR(pv2, sp * 4)));
-          o2 = Q6_Vqf32_vadd_Vqf32Vqf32(o2, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(pr2), Q6_V_hi_W(pr2)));
+          const HVX_Vector     s2  = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(pr2), Q6_V_hi_W(pr2));
+          o2                       = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(s2, o2));
         }
       }
       if (has_odd) {
         const HVX_Vector     vv  = vmemu(vtile + full_sp * 64);
         const HVX_VectorPair pr0 = Q6_Wqf32_vmpy_VhfVhf(vv, Q6_V_vsplat_R(Q6_R_vextract_VR(pv0, full_sp * 4)));
-        o0                       = Q6_Vqf32_vadd_Vqf32Vqf32(o0, Q6_V_lo_W(pr0));
+        o0                       = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(pr0), o0));
         if (h_count >= 2) {
           const HVX_VectorPair pr1 = Q6_Wqf32_vmpy_VhfVhf(vv, Q6_V_vsplat_R(Q6_R_vextract_VR(pv1, full_sp * 4)));
-          o1                       = Q6_Vqf32_vadd_Vqf32Vqf32(o1, Q6_V_lo_W(pr1));
+          o1                       = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(pr1), o1));
         }
         if (h_count == 3) {
           const HVX_VectorPair pr2 = Q6_Wqf32_vmpy_VhfVhf(vv, Q6_V_vsplat_R(Q6_R_vextract_VR(pv2, full_sp * 4)));
-          o2                       = Q6_Vqf32_vadd_Vqf32Vqf32(o2, Q6_V_lo_W(pr2));
+          o2                       = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(pr2), o2));
         }
       }
       acc_buf[0 * v_ocP + dt] = o0;
@@ -2103,8 +2109,8 @@ static __attribute__((noinline)) void sync_attention_hvx_decode_sv_generic(
     for (int hi = 0; hi < h_count; ++hi) {
       __fp16 *dst = s->O + (size_t) (h_start + hi) * head_dim;
       for (int dt = 0; dt < v_ocP; dt += 2) {
-        const HVX_Vector o0  = Q6_Vsf_equals_Vqf32(out_sf_buf[hi * v_ocP + dt + 0]);
-        const HVX_Vector o1  = Q6_Vsf_equals_Vqf32(out_sf_buf[hi * v_ocP + dt + 1]);
+        const HVX_Vector o0  = out_sf_buf[hi * v_ocP + dt + 0];
+        const HVX_Vector o1  = out_sf_buf[hi * v_ocP + dt + 1];
         vmemu(dst + dt * 32) = Q6_Vh_vdeal_Vh(hvx_my_wsf_to_vhf(o1, o0));
       }
     }
@@ -2113,8 +2119,7 @@ static __attribute__((noinline)) void sync_attention_hvx_decode_sv_generic(
       const HVX_Vector va = sync_attention_hvx_splat_f32(alpha[hi]);
       const HVX_Vector vb = sync_attention_hvx_splat_f32(beta[hi]);
       for (int dt = 0; dt < v_ocP; ++dt) {
-        sync_attention_hvx_decode_online_acc(out_sf_buf, v_ocP, hi, dt,
-                                             Q6_Vsf_equals_Vqf32(chunk_sf_buf[hi * v_ocP + dt]), va, vb);
+        sync_attention_hvx_decode_online_acc(out_sf_buf, v_ocP, hi, dt, chunk_sf_buf[hi * v_ocP + dt], va, vb);
       }
     }
   }
@@ -3262,10 +3267,11 @@ static __attribute__((noinline)) void sync_attention_hvx_decode_task_run(AttnHvx
   if (t->write_out && tok_begin == 0 && tok_end <= ATTN_HVX_DECODE_ONEPASS_MAX_KV && !has_mixed_pages) {
     const int n_tiles  = (tok_end + 31) >> 5;
     const int padded_n = n_tiles * 32;
+    const int do_prefetch = (n_tiles >= 2) ? 1 : 0;
     if (s->kv_quant_k) {
-      sync_attention_hvx_decode_qk_i8(s, scores, 0, n_tiles, kv_head, h_start, h_count, v_scale, 0);
+      sync_attention_hvx_decode_qk_i8(s, scores, 0, n_tiles, kv_head, h_start, h_count, v_scale, do_prefetch);
     } else {
-      sync_attention_hvx_decode_qk(s, scores, 0, n_tiles, kv_head, h_start, h_count, v_scale, 0);
+      sync_attention_hvx_decode_qk(s, scores, 0, n_tiles, kv_head, h_start, h_count, v_scale, do_prefetch);
     }
 
     float     out_scale[3] = { 0.0f, 0.0f, 0.0f };
@@ -3744,13 +3750,15 @@ static __attribute__((noinline)) int sync_attention_try_hvx_decode_dma_online(co
   int          n_slots    = 2;
   int          use_dual   = 0;
 #if __HVX_ARCH__ < 81
-  // On v79 (6 HW threads), a single User DMA engine cannot saturate DDR->VTCM read bandwidth on
-  // long-context decode. Splitting each block's K and V in half across two DMA engines (Thread-0 +
-  // 1 dedicated helper) feeding a 3-slot VTCM ring with 4 compute workers gives +3-6% decode speed.
-  // Gated strictly to < v81: on v81 a single DMA engine already saturates the coherent L2 port.
-  if (n_blocks >= 4 && max_w >= 4 && base_ntasks >= 2 && k_i8_bytes >= 256u && v_i8_bytes >= 256u &&
-      3u * slot_bytes + (size_t) base_ntasks * per_task_vtcm <= vtcm_total) {
-    n_slots  = 3;
+  // On v75/v79 (< v81), a single User DMA engine cannot saturate DDR->VTCM read bandwidth on
+  // multi-page decode. Splitting each block's K and V in half across two DMA engines (Thread-0 +
+  // 1 dedicated helper) feeding a 2- or 3-slot VTCM ring with compute workers speeds up decode
+  // starting at 2 pages (> 256 tokens). Gated strictly to < v81: on v81 a single DMA engine
+  // already saturates the coherent L2 port.
+  const int dual_slots = n_blocks >= 3 ? 3 : 2;
+  if (n_blocks >= 2 && max_w >= 4 && base_ntasks >= 2 && k_i8_bytes >= 256u && v_i8_bytes >= 256u &&
+      (size_t) dual_slots * slot_bytes + (size_t) base_ntasks * per_task_vtcm <= vtcm_total) {
+    n_slots  = dual_slots;
     use_dual = 1;
   }
 #endif
@@ -3862,6 +3870,15 @@ static __attribute__((noinline)) int sync_attention_try_hvx_decode_dma_online(co
     const int enq_ok = (n_jobs == 1) ? (worker_pool_submit(NULL, jobs[0]) == 0) :
                                        (worker_pool_enqueue_batch(NULL, jobs, (unsigned) n_jobs) == 0);
     if (enq_ok) {
+      // If the new KV token somehow landed in block 0, push it before starting block 0 DMA.
+      const int push_in_block0 = (ctx.newK != NULL && ctx.newV != NULL && ctx.seq_current < ATTN_HVX_DMA_BLOCK_KV);
+      if (push_in_block0) {
+        for (int kv = 0; kv < n_kv_heads; ++kv) {
+          sync_attention_hvx_decode_push_kv(&ctx, kv);
+        }
+        asm volatile("syncht" ::: "memory");
+      }
+
       // Kick off block 0 Dual-DMA immediately (Engine 1 upper half + Engine 0 lower half).
       __atomic_store_n(&ring.e1_cmd, 0, __ATOMIC_RELEASE);
       const size_t k0_b    = (ctx.kv_quant_k && (0 >= ctx.kv_quant_start_page)) ? k_i8_bytes : k_fp16_bytes;
@@ -3873,8 +3890,8 @@ static __attribute__((noinline)) int sync_attention_try_hvx_decode_dma_online(co
       attn_hvx_prep_1d(&g_attn_hvx_dma_desc[0][1], ctx.pastVPages[0], ring.vtcm_v[0], v0_half, NULL);
       attn_hvx_dmstart_pair(g_attn_hvx_dma_desc[0]);
 
-      // Push the new single KV token (located in block >= 3 since n_blocks >= 4) while block 0 DMA is in flight.
-      if (ctx.newK != NULL && ctx.newV != NULL) {
+      // Push the new single KV token (located in block >= 1 since seq_current >= 256) while block 0 DMA is in flight.
+      if (ctx.newK != NULL && ctx.newV != NULL && !push_in_block0) {
         for (int kv = 0; kv < n_kv_heads; ++kv) {
           sync_attention_hvx_decode_push_kv(&ctx, kv);
         }
@@ -3955,6 +3972,15 @@ static __attribute__((noinline)) int sync_attention_try_hvx_decode_dma_online(co
   (void) use_dual;
 #endif
 
+  // If the new KV token somehow landed in block 0, push it before starting block 0 DMA.
+  const int push_in_block0 = (ctx.newK != NULL && ctx.newV != NULL && ctx.seq_current < ATTN_HVX_DMA_BLOCK_KV);
+  if (push_in_block0) {
+    for (int kv = 0; kv < n_kv_heads; ++kv) {
+      sync_attention_hvx_decode_push_kv(&ctx, kv);
+    }
+    asm volatile("syncht" ::: "memory");
+  }
+
   // Kick off block 0 DMA immediately (K0 + V0 -> VTCM slot 0).
   const size_t k0_bytes = (ctx.kv_quant_k && (0 >= ctx.kv_quant_start_page)) ? k_i8_bytes : k_fp16_bytes;
   const size_t v0_bytes = (ctx.kv_quant_v && (0 >= ctx.kv_quant_start_page)) ? v_i8_bytes : v_fp16_bytes;
@@ -3962,8 +3988,8 @@ static __attribute__((noinline)) int sync_attention_try_hvx_decode_dma_online(co
   attn_hvx_prep_1d(&g_attn_hvx_dma_desc[0][1], ctx.pastVPages[0], ring.vtcm_v[0], v0_bytes, NULL);
   attn_hvx_dmstart_pair(g_attn_hvx_dma_desc[0]);
 
-  // While block 0 DMA is in flight, push the new single KV token (located in block >= 4) and wake workers.
-  if (ctx.newK != NULL && ctx.newV != NULL) {
+  // While block 0 DMA is in flight, push the new single KV token (located in block >= 1) and wake workers.
+  if (ctx.newK != NULL && ctx.newV != NULL && !push_in_block0) {
     for (int kv = 0; kv < n_kv_heads; ++kv) {
       sync_attention_hvx_decode_push_kv(&ctx, kv);
     }
@@ -4171,10 +4197,12 @@ int sync_attention_try_hvx_decode_direct(__fp16 *O, const __fp16 *Q, const __fp1
   ctx.v_scale_offset =
     (ctx.kv_quant_v && page_count > 0) ? htp_attn_v_page_scale_offset(n_kv_heads, head_dim, page_size) : 0;
 
-  // For long contexts (> 1024) or mixed FP16/INT8 pages, stream 256-token KV pages into double-buffered VTCM
-  // via User DMA while persistent HVX workers run online-softmax QK+SV from 1-cycle VTCM in parallel.
+  // For multi-page contexts (> 256 tokens) or mixed FP16/INT8 pages, stream 256-token KV pages
+  // into double-/triple-buffered VTCM via User DMA while persistent HVX workers run online-softmax
+  // QK+SV from 1-cycle VTCM in parallel. Direct DDR HVX loads suffer cold L2 misses once KV spans
+  // multiple pages (> 256 tokens), causing a throughput valley between 256 and 1024 tokens.
   const int has_mixed_pages = (ctx.kv_quant_k || ctx.kv_quant_v) && (ctx.kv_quant_start_page > 0) && (page_count > 0);
-  if ((valid_end > ATTN_HVX_DECODE_ONEPASS_MAX_KV || has_mixed_pages) &&
+  if ((valid_end > ATTN_HVX_DMA_BLOCK_KV || has_mixed_pages) &&
       sync_attention_try_hvx_decode_dma_online(&ctx, vtcm_base, vtcm_total, valid_end, gqa_factor, group_step,
                                                base_ntasks, max_w)) {
     return 1;
