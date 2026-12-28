@@ -6,7 +6,8 @@
 
 namespace mls {
 
-SanaSession::SanaSession(std::string resource_path, int memory_mode, int backend_type, int width, int height, int grid_size)
+SanaSession::SanaSession(std::string resource_path, int memory_mode, int backend_type, int width, int height,
+                         int grid_size)
     : resource_path_(std::move(resource_path)),
       memory_mode_(memory_mode),
       backend_type_(backend_type),
@@ -55,7 +56,9 @@ bool SanaSession::Run(const std::string& prompt,
     const auto* info = llm_out->getInfo();
     const void* src = info ? llm_out->readMap<void>() : nullptr;
     if (!info || !src || info->size <= 0 || info->type.bytes() == 0) {
-        if (src) llm_out->unMap();
+        if (src) {
+            llm_out->unMap();
+        }
         llm_out = nullptr;
         sana_llm_.reset();
         last_error_ = "Sana LLM returned an invalid feature tensor";
@@ -81,8 +84,8 @@ bool SanaSession::Run(const std::string& prompt,
     standalone = nullptr;
     sana_llm_.reset();
 
-    diffusion_.reset(Diffusion::createDiffusion(resource_path_, (DiffusionModelType)2,
-                                                (MNNForwardType)backend_type_, memory_mode_));
+    diffusion_.reset(
+        Diffusion::createDiffusion(resource_path_, (DiffusionModelType)2, (MNNForwardType)backend_type_, memory_mode_));
     if (!diffusion_ || !diffusion_->load()) {
         llm_out = nullptr;
         diffusion_.reset();
@@ -92,8 +95,8 @@ bool SanaSession::Run(const std::string& prompt,
     }
 
     const std::string mode = image_path.empty() ? "text2img" : "img2img";
-    const bool success = diffusion_->run(llm_out, mode, image_path, output_path, width_, height_,
-                                         steps, seed, use_cfg, cfg_scale, progressCallback);
+    const bool success = diffusion_->run(llm_out, mode, image_path, output_path, width_, height_, steps, seed, use_cfg,
+                                         cfg_scale, progressCallback);
     llm_out = nullptr;
     diffusion_.reset();
     if (!success) {
@@ -105,4 +108,4 @@ bool SanaSession::Run(const std::string& prompt,
     return true;
 }
 
-}  // namespace mls
+} // namespace mls

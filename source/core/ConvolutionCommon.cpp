@@ -653,7 +653,6 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
         }
     }
     *len = Size;
-    ownedBlob.release();
     return blob;
 }
 
@@ -1016,7 +1015,8 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
             buffer = IDSTDecoder::ReadQuanData_c(originBuffer.get(), &weightLength, result.get(), quan->shapeInt32(),
                                                  quan->has_scaleInt(), forceInt8, forceFloat, weightPtr, allocWeight);
         } else {
-            buffer = IDSTDecoder::ReadSparseQuanData_c(originBuffer.get(), &weightLength, alpha_ptr, alpha_size, result.get(), quan, forceInt8, forceFloat, weightPtr);
+            buffer = IDSTDecoder::ReadSparseQuanData_c(originBuffer.get(), &weightLength, alpha_ptr, alpha_size,
+                                                       result.get(), quan, forceInt8, forceFloat, weightPtr);
         }
     }
     // read fp16 data
@@ -1056,7 +1056,7 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
         weightLength = buffer_size;
         if (!useCachedMmap) {
             if (weightPtr != nullptr) {
-                result->weight.set((int8_t *)weightPtr, false);
+                result->weight.set((int8_t*)weightPtr, false);
             } else {
                 result->weight.reset((int)weightLength);
             }

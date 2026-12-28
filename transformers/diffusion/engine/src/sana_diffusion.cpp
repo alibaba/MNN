@@ -38,58 +38,63 @@ namespace MNN
 {
     namespace DIFFUSION
     {
-        namespace {
-        bool waitForTensor(const VARP& value) {
-            auto* tensor = value.get() ? const_cast<Tensor*>(value->getTensor()) : nullptr;
-            return tensor && tensor->wait(Tensor::MAP_TENSOR_READ, true) == 0;
-        }
+    namespace {
+    bool waitForTensor(const VARP& value) {
+        auto* tensor = value.get() ? const_cast<Tensor*>(value->getTensor()) : nullptr;
+        return tensor && tensor->wait(Tensor::MAP_TENSOR_READ, true) == 0;
+    }
 
-        const char* sanaModuleFile(int idx) {
-            switch (idx) {
-                case 0: return "/connector.mnn";
-                case 1: return "/projector.mnn";
-                case 2: return "/transformer.mnn";
-                case 3: return "/vae_decoder.mnn";
-                default: return nullptr;
-            }
-        }
-
-        bool isReadableFile(const std::string& path) {
-#if defined(_MSC_VER)
-            std::ifstream ifs(path);
-            return ifs.good();
-#else
-            return access(path.c_str(), R_OK) == 0;
-#endif
-        }
-
-        std::shared_ptr<Module> loadSanaModule(int idx, const std::string& modelDir,
-                                               const std::shared_ptr<Executor::RuntimeManager>& runtime) {
-            const char* file = sanaModuleFile(idx);
-            if (!file || !runtime) {
+    const char* sanaModuleFile(int idx) {
+        switch (idx) {
+            case 0:
+                return "/connector.mnn";
+            case 1:
+                return "/projector.mnn";
+            case 2:
+                return "/transformer.mnn";
+            case 3:
+                return "/vae_decoder.mnn";
+            default:
                 return nullptr;
-            }
-            const std::string path = modelDir + file;
-            Module::Config module_config;
-            module_config.shapeMutable = false;
-            std::shared_ptr<Module> mod;
-            if (idx == 0) {
-                mod.reset(Module::load({"llm_out"}, {"connector_out"}, path.c_str(), runtime, &module_config));
-            } else if (idx == 1) {
-                mod.reset(Module::load({"connector_out"}, {"prompt_embeds"}, path.c_str(), runtime, &module_config));
-            } else if (idx == 2) {
-                mod.reset(Module::load(
-                    {"sample", "encoder_hidden_states", "timestep", "encoder_attention_mask", "ref_latents"},
-                    {"noise_pred"}, path.c_str(), runtime, &module_config));
-            } else if (idx == 3) {
-                mod.reset(Module::load({"latent_sample"}, {"sample"}, path.c_str(), runtime, &module_config));
-            }
-            if (!mod) {
-                MNN_ERROR("Sana: failed to load %s\n", path.c_str());
-            }
-            return mod;
         }
+    }
+
+    bool isReadableFile(const std::string& path) {
+#if defined(_MSC_VER)
+        std::ifstream ifs(path);
+        return ifs.good();
+#else
+        return access(path.c_str(), R_OK) == 0;
+#endif
+    }
+
+    std::shared_ptr<Module> loadSanaModule(int idx, const std::string& modelDir,
+                                           const std::shared_ptr<Executor::RuntimeManager>& runtime) {
+        const char* file = sanaModuleFile(idx);
+        if (!file || !runtime) {
+            return nullptr;
         }
+        const std::string path = modelDir + file;
+        Module::Config module_config;
+        module_config.shapeMutable = false;
+        std::shared_ptr<Module> mod;
+        if (idx == 0) {
+            mod.reset(Module::load({"llm_out"}, {"connector_out"}, path.c_str(), runtime, &module_config));
+        } else if (idx == 1) {
+            mod.reset(Module::load({"connector_out"}, {"prompt_embeds"}, path.c_str(), runtime, &module_config));
+        } else if (idx == 2) {
+            mod.reset(
+                Module::load({"sample", "encoder_hidden_states", "timestep", "encoder_attention_mask", "ref_latents"},
+                             {"noise_pred"}, path.c_str(), runtime, &module_config));
+        } else if (idx == 3) {
+            mod.reset(Module::load({"latent_sample"}, {"sample"}, path.c_str(), runtime, &module_config));
+        }
+        if (!mod) {
+            MNN_ERROR("Sana: failed to load %s\n", path.c_str());
+        }
+        return mod;
+    }
+    } // namespace
 
         SanaDiffusion::SanaDiffusion(std::string modelPath, DiffusionModelType modelType, MNNForwardType backendType, int memoryMode)
             : Diffusion(modelPath, modelType, backendType, memoryMode)
@@ -233,8 +238,7 @@ namespace MNN
                 return nullptr;
             }
             const auto* image_info = image->getInfo();
-            if (!image_info || image_info->size != 1 * 3 * 512 * 512 ||
-                image_info->type != halide_type_of<float>()) {
+            if (!image_info || image_info->size != 1 * 3 * 512 * 512 || image_info->type != halide_type_of<float>()) {
                 MNN_ERROR("Sana: invalid VAE encoder input\n");
                 return nullptr;
             }
@@ -271,7 +275,9 @@ namespace MNN
             }
 
             auto input_var = _Input({1, 3, 512, 512}, NCHW, halide_type_of<float>());
-            if (!input_var.get()) return nullptr;
+            if (!input_var.get()) {
+                return nullptr;
+            }
             auto image_ptr = image->readMap<void>();
             auto input_ptr = input_var->writeMap<void>();
 
@@ -434,7 +440,9 @@ namespace MNN
 
                 if (mMemoryMode != 1)
                 {
-                    if (!waitForTensor(ref_latents)) return false;
+                    if (!waitForTensor(ref_latents)) {
+                        return false;
+                    }
                     // 只有当mModules[4]不为空时才reset
                     if (mModules[4] != nullptr)
                     {
@@ -499,8 +507,8 @@ namespace MNN
 
             // ========== 步骤3: 处理CFG（Classifier-Free Guidance） ==========
             auto prompt_info = prompt_embeds->getInfo();
-            if (!prompt_info || prompt_info->dim.size() < 2 ||
-                (prompt_info->dim[0] != 1 && prompt_info->dim[0] != 2) || prompt_info->dim[1] <= 0) {
+            if (!prompt_info || prompt_info->dim.size() < 2 || (prompt_info->dim[0] != 1 && prompt_info->dim[0] != 2) ||
+                prompt_info->dim[1] <= 0) {
                 MNN_ERROR("Sana: invalid projector output shape\n");
                 return false;
             }
@@ -756,9 +764,7 @@ namespace MNN
             if (success)
             {
                 MNN_PRINT("SUCCESS! Generated image saved to %s\n", outputImagePath.c_str());
-            }
-            else
-            {
+            } else {
                 MNN_ERROR("Sana: failed to write output image %s\n", outputImagePath.c_str());
             }
 

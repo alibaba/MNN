@@ -80,6 +80,7 @@ MNN使用CMake构建项目，CMake中的宏定义列表如下：
 | MNN_BUILD_BENCHMARK  | 是否构建MNN的性能测试，默认为`OFF` |
 | MNN_BUILD_TEST       | 是否构建MNN的单元测试，默认为`OFF` |
 | MNN_BUILD_FOR_ANDROID_COMMAND | 是否使用命令行构建`Android`，默认为`OFF` |
+| MNN_STRIP_ANDROID_SHARED | 使用命令行构建`Android`（`MNN_BUILD_FOR_ANDROID_COMMAND=ON`）时是否在链接阶段移除动态库符号，默认为`ON` |
 | MNN_USE_LOGCAT       | 是否使用`logcat`代替`printf`输出日志，默认为`ON` |
 | MNN_USE_CPP11        | 是否使用`C++11`编译MNN，默认为`ON` |
 | MNN_SUPPORT_BF16     | 是否支持`BF16`，默认为`OFF` |

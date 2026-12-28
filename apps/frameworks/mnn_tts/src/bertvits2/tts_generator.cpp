@@ -50,8 +50,8 @@ std::vector<int16_t> TTSGenerator::Process(const phone_data &g2p_data_, const st
     auto tones = std::get<1>(g2p_data_);
     auto lang_ids = std::get<2>(g2p_data_);
     int token_num = phones.size();
-    if (token_num <= 0 || static_cast<int>(tones.size()) < token_num ||
-        static_cast<int>(lang_ids.size()) < token_num || static_cast<int>(cn_bert.size()) < token_num) {
+    if (token_num <= 0 || static_cast<int>(tones.size()) < token_num || static_cast<int>(lang_ids.size()) < token_num ||
+        static_cast<int>(cn_bert.size()) < token_num) {
         return {};
     }
     for (int j = 0; j < token_num; ++j) {

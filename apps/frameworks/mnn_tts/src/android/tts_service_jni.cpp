@@ -6,13 +6,13 @@
 #include <jni.h>
 
 namespace {
-std::mutex &ttsMutex() {
+std::mutex& ttsMutex() {
     static std::mutex mutex;
     return mutex;
 }
 
-std::unordered_set<TaoAvatar::TTSService *> &liveServices() {
-    static std::unordered_set<TaoAvatar::TTSService *> services;
+std::unordered_set<TaoAvatar::TTSService*>& liveServices() {
+    static std::unordered_set<TaoAvatar::TTSService*> services;
     return services;
 }
 } // namespace
@@ -23,7 +23,7 @@ JNIEXPORT jlong JNICALL
 Java_com_taobao_meta_avatar_tts_TtsService_nativeCreateTTS(JNIEnv *env, jobject thiz, jstring language) {
     std::unique_lock<std::mutex> lock(ttsMutex());
     auto languageCStr = env->GetStringUTFChars(language, nullptr);
-    auto *service = new TaoAvatar::TTSService(languageCStr ? languageCStr : "");
+    auto* service = new TaoAvatar::TTSService(languageCStr ? languageCStr : "");
     if (languageCStr != nullptr) {
         env->ReleaseStringUTFChars(language, languageCStr);
     }
@@ -34,7 +34,7 @@ Java_com_taobao_meta_avatar_tts_TtsService_nativeCreateTTS(JNIEnv *env, jobject 
 JNIEXPORT void JNICALL
 Java_com_taobao_meta_avatar_tts_TtsService_nativeDestroy(JNIEnv *env, jobject thiz, jlong nativePtr) {
     std::unique_lock<std::mutex> lock(ttsMutex());
-    auto *ttsService = reinterpret_cast<TaoAvatar::TTSService *>(nativePtr);
+    auto* ttsService = reinterpret_cast<TaoAvatar::TTSService*>(nativePtr);
     if (ttsService != nullptr && liveServices().erase(ttsService) > 0) {
         delete ttsService;
     }
@@ -48,7 +48,7 @@ Java_com_taobao_meta_avatar_tts_TtsService_nativeLoadResourcesFromFile(JNIEnv *e
                                                                        jstring modelName,
                                                                        jstring cacheDir) {
     std::unique_lock<std::mutex> lock(ttsMutex());
-    auto *ttsService = reinterpret_cast<TaoAvatar::TTSService *>(nativePtr);
+    auto* ttsService = reinterpret_cast<TaoAvatar::TTSService*>(nativePtr);
     if (ttsService == nullptr || liveServices().count(ttsService) == 0) {
         return JNI_FALSE;
     }
@@ -75,7 +75,7 @@ JNIEXPORT jshortArray JNICALL
 Java_com_taobao_meta_avatar_tts_TtsService_nativeProcess(JNIEnv *env, jobject thiz, jlong nativePtr,
                                                          jstring text, jint id) {
     std::unique_lock<std::mutex> lock(ttsMutex());
-    auto *ttsService = reinterpret_cast<TaoAvatar::TTSService *>(nativePtr);
+    auto* ttsService = reinterpret_cast<TaoAvatar::TTSService*>(nativePtr);
     if (ttsService == nullptr || liveServices().count(ttsService) == 0) {
         return env->NewShortArray(0);
     }
@@ -97,7 +97,7 @@ Java_com_taobao_meta_avatar_tts_TtsService_nativeSetCurrentIndex(JNIEnv *env, jo
                                                                  jlong tts_service_native,
                                                                  jint index) {
     std::unique_lock<std::mutex> lock(ttsMutex());
-    auto *tts_service = reinterpret_cast<TaoAvatar::TTSService *>(tts_service_native);
+    auto* tts_service = reinterpret_cast<TaoAvatar::TTSService*>(tts_service_native);
     if (tts_service != nullptr && liveServices().count(tts_service) > 0) {
         tts_service->SetIndex(index);
     }
@@ -108,7 +108,7 @@ Java_com_taobao_meta_avatar_tts_TtsService_nativeSetSpeakerId(JNIEnv *env, jobje
                                                                  jlong nativePtr,
                                                                  jstring speakerId) {
     std::unique_lock<std::mutex> lock(ttsMutex());
-    auto *ttsService = reinterpret_cast<TaoAvatar::TTSService *>(nativePtr);
+    auto* ttsService = reinterpret_cast<TaoAvatar::TTSService*>(nativePtr);
     if (ttsService == nullptr || liveServices().count(ttsService) == 0) {
         return;
     }

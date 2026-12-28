@@ -62,7 +62,7 @@ ErrorCode SelfAttentionBufImpl::onResize(Backend *backend, const std::vector<Ten
         tile_mn *= 2;
         splitPiecesSize = ROUND_UP(seq_len, tile_mn) / mQseqSplitNum;
     }
-    
+
     // The QK temporary is quadratic in seq_len while every temporary is addressed by a single
     // 32-bit element count, so a long prefill wraps the count negative long before the device
     // runs out of memory. createDevice then gets a garbage size and the kernels below write out
@@ -73,8 +73,8 @@ ErrorCode SelfAttentionBufImpl::onResize(Backend *backend, const std::vector<Ten
     const int64_t head_seq = (int64_t)batch * mNumHead * seq_len_pack;
     const int64_t max_count = head_seq * ALIMAX(seq_len_pack, head_dim_pack_mn);
     if (max_count > std::numeric_limits<int>::max()) {
-        MNN_ERROR("SelfAttention temporaries are not addressable: seq_len=%d head=%d head_dim=%d\n",
-                  seq_len, mNumHead, mHeadDim);
+        MNN_ERROR("SelfAttention temporaries are not addressable: seq_len=%d head=%d head_dim=%d\n", seq_len, mNumHead,
+                  mHeadDim);
         return NOT_SUPPORT;
     }
     int buffer_size = (int)(head_seq * head_dim_pack_k);
@@ -87,8 +87,9 @@ ErrorCode SelfAttentionBufImpl::onResize(Backend *backend, const std::vector<Ten
     mTempTrans.reset(Tensor::createDevice<float>(std::vector<int>{buffer_qk_size}));
     mTempSoftMax.reset(Tensor::createDevice<float>(std::vector<int>{buffer_qk_size}));
     mTempQKV.reset(Tensor::createDevice<float>(std::vector<int>{buffer_v_size / mQseqSplitNum}));
-    
-//    printf("buffer size x2:%f MB, buffer qk size x3:%f MB, buffer v size x2 :%f MB\n", buffer_size * 2.0 / 1024.0 / 1024.0, buffer_qk_size * 2.0 / 1024.0 / 1024.0, buffer_v_size * 2.0 / 1024.0 / 1024.0);
+
+    //    printf("buffer size x2:%f MB, buffer qk size x3:%f MB, buffer v size x2 :%f MB\n", buffer_size * 2.0 / 1024.0
+    //    / 1024.0, buffer_qk_size * 2.0 / 1024.0 / 1024.0, buffer_v_size * 2.0 / 1024.0 / 1024.0);
     // A refused allocation leaves the tensor without a device handle, which the kernels below
     // still pass to setArg, turning an out-of-memory into a GPU fault.
     OPENCL_CHECK_ALLOC(mOpenCLBackend->onAcquireBuffer(mTempQ.get(), Backend::DYNAMIC));
@@ -106,7 +107,6 @@ ErrorCode SelfAttentionBufImpl::onResize(Backend *backend, const std::vector<Ten
 
     mOpenCLBackend->onReleaseBuffer(mTempSoftMax.get(), Backend::DYNAMIC);
     OPENCL_CHECK_ALLOC(mOpenCLBackend->onAcquireBuffer(mTempQKV.get(), Backend::DYNAMIC));
-
 
     mOpenCLBackend->onReleaseBuffer(mTempV.get(), Backend::DYNAMIC);
     mOpenCLBackend->onReleaseBuffer(mTempTrans.get(), Backend::DYNAMIC);

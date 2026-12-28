@@ -15,7 +15,7 @@ bool TTSService::LoadTtsResources(const char *resPath, const char* modelName, co
         if (!tts_) {
             tts_ = std::make_shared<MNNTTSSDK>(std::string(resPath));
         }
-    } catch (const std::exception &e) {
+    } catch (const std::exception& e) {
         MH_ERROR("Failed to load TTS resources: %s", e.what());
         tts_.reset();
         return false;
@@ -57,10 +57,10 @@ std::vector<int16_t> TTSService::Process(const std::string &text, int id) {
             auto audio = tts_->Process(text);
 #if DEBUG_SAVE_TTS_DATA
             WriteToFileForDebug(std::get<1>(audio),
-                    "/data/data/com.taobao.meta.avatar/tts_" + std::to_string(id) + ".pcm");
+                                "/data/data/com.taobao.meta.avatar/tts_" + std::to_string(id) + ".pcm");
 #endif
             return std::get<1>(audio);
-        } catch (const std::exception &e) {
+        } catch (const std::exception& e) {
             MH_ERROR("Exception while processing text to speech: %s", e.what());
             return {};
         }

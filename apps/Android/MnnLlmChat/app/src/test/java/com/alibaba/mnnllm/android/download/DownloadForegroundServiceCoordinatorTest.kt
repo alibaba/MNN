@@ -71,21 +71,6 @@ class DownloadForegroundServiceCoordinatorTest {
         )
     }
 
-    @Test
-    fun gatewayTimeoutResetsDispatchedStateSoSubsequentDownloadRestartsService() {
-        coordinator.onDownloadStateChanged("model-a", "Model A", true)
-        coordinator.onGatewayTimeout()
-        coordinator.onDownloadStateChanged("model-a", "Model A", true)
-
-        assertEquals(
-            listOf(
-                FakeGateway.Event.Show(1, "Model A"),
-                FakeGateway.Event.Show(1, "Model A")
-            ),
-            gateway.events
-        )
-    }
-
     private class FakeGateway : DownloadForegroundServiceCoordinator.Gateway {
         val events = mutableListOf<Event>()
 

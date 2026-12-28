@@ -63,8 +63,8 @@ public:
     ~LlmSession();
     std::string getDebugInfo();
     void SetWavformCallback(std::function<bool(const float*, size_t, bool)> callback);
-    const MNN::Transformer::LlmContext *
-    Response(const std::string &prompt, const std::function<bool(const std::string &, bool is_eop)> &on_progress,
+    const MNN::Transformer::LlmContext*
+    Response(const std::string& prompt, const std::function<bool(const std::string&, bool is_eop)>& on_progress,
              const std::function<bool()>& should_abort = {});
     void SetMaxNewTokens(int i);
 
@@ -84,9 +84,9 @@ public:
     void enableAudioOutput(bool b);
 
     // 新增：API服务历史消息推理方法
-    const MNN::Transformer::LlmContext *
+    const MNN::Transformer::LlmContext*
     ResponseWithHistory(const std::vector<PromptItem>& full_history,
-                        const std::function<bool(const std::string &, bool is_eop)> &on_progress,
+                        const std::function<bool(const std::string&, bool is_eop)>& on_progress,
                         const std::function<bool()>& should_abort = {});
 
     std::string getSystemPrompt() const;
@@ -162,17 +162,16 @@ public:
 
 private:
     bool checkEngineStatusLocked();
-    bool checkStreamFailedLocked(const std::stringstream& buf, const std::ostream* out, const std::function<bool()>& should_abort);
-    void prefillMessagesLocked(const std::vector<PromptItem>& messages, const std::string& full_text, std::ostream& out, const char* tag);
-    bool runSteppingDecodeLocked(const std::vector<PromptItem>& messages,
-                                 const std::string& full_text,
+    bool checkStreamFailedLocked(const std::stringstream& buf, const std::ostream* out,
+                                 const std::function<bool()>& should_abort);
+    void prefillMessagesLocked(const std::vector<PromptItem>& messages, const std::string& full_text, std::ostream& out,
+                               const char* tag);
+    bool runSteppingDecodeLocked(const std::vector<PromptItem>& messages, const std::string& full_text,
                                  const std::function<bool(const std::string&, bool)>& on_progress,
                                  const std::function<bool()>& should_abort,
                                  const std::function<int(size_t kv_before_decode)>& after_prefill,
-                                 const std::function<void(const std::string&)>& on_complete,
-                                 const char* tag,
-                                 int* decoded_tokens,
-                                 std::string* raw_response);
+                                 const std::function<void(const std::string&)>& on_complete, const char* tag,
+                                 int* decoded_tokens, std::string* raw_response);
     void applyPendingConfigLocked();
     void applyPendingWaveformCallbackLocked();
     void applyContextKeys(const json& cfg);

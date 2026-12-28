@@ -26,10 +26,7 @@ mls::DiffusionSession::DiffusionSession(std::string resource_path, int memory_mo
     }
 }
 
-bool mls::DiffusionSession::Run(const std::string &prompt,
-                                const std::string &image_path,
-                                int iter_num,
-                                int random_seed,
+bool mls::DiffusionSession::Run(const std::string& prompt, const std::string& image_path, int iter_num, int random_seed,
                                 const std::function<void(int)>& progressCallback) {
     if (!loaded_) {
         loaded_ = this->diffusion_ && this->diffusion_->load();
