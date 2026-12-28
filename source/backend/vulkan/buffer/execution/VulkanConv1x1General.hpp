@@ -18,6 +18,7 @@ public:
     ErrorCode onEncodeSlice(const Tensor* input, const Tensor* output,
                             const VulkanCommandPool::Buffer* cmdBuffer, int channelOffset);
     virtual bool onClone(Backend* bn, const Op* op, VulkanBasicExecution** dst) override;
+    bool initialized() const { return mInitialized; }
 
 private:
     VulkanConv1x1General(VulkanBackend* backend, const Convolution2DCommon* convOption, int ci, int co,
@@ -37,6 +38,7 @@ private:
     uint32_t mDecodeWeightStrideWords = 0;
     uint32_t mDecodeSubgroupSize = 1;
     bool mUseSubgroup = true;
+    bool mInitialized = false;
 
     std::shared_ptr<ConvolutionCommon::Int8Common> mQuantCommon;
 
