@@ -14,6 +14,10 @@ while getopts "o:c:h" opt; do
   esac
 done
 
+if [[ "$GITHUB_ACTIONS" == "true" ]]; then
+    python3 package_scripts/ios/check_xcode_sources.py
+fi
+
 rm -rf $path && mkdir -p $path
 PACKAGE_PATH=$(realpath $path)
 
