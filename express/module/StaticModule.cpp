@@ -526,6 +526,14 @@ void StaticModule::onClearCache() {
     }
 }
 ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
+    if (nullptr == mSession) {
+        MNN_ERROR("StaticModule::_resize: session is null\n");
+        return INVALID_VALUE;
+    }
+    if (inputs.size() > mInputTensors.size()) {
+        MNN_ERROR("StaticModule::_resize: input size (%zu) exceeds expected (%zu)\n", inputs.size(), mInputTensors.size());
+        return INVALID_VALUE;
+    }
     ErrorCode code = NO_ERROR;
     auto& pipelineInfo = mSession->getPipelineInfo(0);
     auto rtmInside = mRuntimeManager->getInside();
@@ -557,6 +565,10 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
                         continue;
                     }
                     auto inputTensor = Utils::getTensor(inputs[i]);
+                    if (nullptr == inputTensor) {
+                        MNN_ERROR("StaticModule::_resize: null input tensor at index %d\n", i);
+                        return INVALID_VALUE;
+                    }
                     if (inputTensor->getType().code == halide_type_float && !mResource->mInputNeedCPU[i]) {
                         // Only float inputs consumed by shape inference need content comparison.
                         continue;
@@ -589,6 +601,10 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
                 continue;
             }
             auto inputTensor = Utils::getTensor(inputs[i]);
+            if (nullptr == inputTensor) {
+                MNN_ERROR("StaticModule::_resize: null input tensor at index %d\n", i);
+                return INVALID_VALUE;
+            }
             Schedule::TENSORCACHE* cacheTensor = nullptr;
             // Loop submodules may receive updated contents at the same Tensor address.
             // Refresh backend copies on each forward, even when the address is unchanged.
@@ -715,6 +731,10 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
                 continue;
             }
             auto inputTensor = Utils::getTensor(inputs[i]);
+            if (nullptr == inputTensor) {
+                MNN_ERROR("StaticModule::_resize: null input tensor at index %d\n", i);
+                return INVALID_VALUE;
+            }
             auto srcDes = TensorUtils::getDescribe(inputTensor);
             auto des = TensorUtils::getDescribe(mInputTensors[i]);
             des->dimensionFormat = srcDes->dimensionFormat;
@@ -734,8 +754,11 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
             if (nullptr == mInputTensors[i]) {
                 continue;
             }
-            auto exprInfo = inputs[i]->expr();
             auto inputTensor = Utils::getTensor(inputs[i]);
+            if (nullptr == inputTensor) {
+                MNN_ERROR("StaticModule::_resize: null input tensor at index %d\n", i);
+                return INVALID_VALUE;
+            }
             mInputTensors[i]->copyFromHostTensor(inputTensor);
         }
     }
@@ -768,11 +791,17 @@ std::vector<Express::VARP> StaticModule::onForward(const std::vector<Express::VA
         mOutputVars.clear();
         outputs.resize(mResource->mOutputNumbers);
         for (auto& iter : mResource->mOutputFromInput) {
+            if (iter.second < 0 || iter.second >= (int)inputs.size()) {
+                return {};
+            }
             outputs[iter.first] = inputs[iter.second];
         }
     }
     if (mResource->mOutputFromTensor.empty()) {
         return outputs;
+    }
+    if (nullptr == mSession) {
+        return {};
     }
     Variable::compute(inputs);
 #ifdef MNN_DUMP_MEMORY

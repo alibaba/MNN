@@ -59,8 +59,14 @@ extern std::pair<CV::ImageFormat, CV::ImageFormat> getSrcDstFormat(int code);
 extern int format2Channel(CV::ImageFormat format);
 
 VARP remap(VARP src, VARP map1, VARP map2, int interpolation, int borderMode, int borderValue) {
-    int oh, ow, oc;
+    if (nullptr == src.get() || nullptr == src->getInfo() || nullptr == map1.get() || nullptr == map1->getInfo() || nullptr == map2.get() || nullptr == map2->getInfo()) {
+        return nullptr;
+    }
+    int oh = 0, ow = 0, oc = 0;
     getVARPSize(map1, &oh, &ow, &oc);
+    if (oh <= 0 || ow <= 0) {
+        return nullptr;
+    }
     // src need float, NC4HW4, dims = 4
     auto original_type = src->getInfo()->type;
     src = _Convert(_Unsqueeze(src, {0}), NC4HW4);
@@ -85,13 +91,23 @@ VARP remap(VARP src, VARP map1, VARP map2, int interpolation, int borderMode, in
 }
 
 VARP resize(VARP src, Size dsize, double fx, double fy, int interpolation, int code, std::vector<float> mean, std::vector<float> norm) {
-    int ih, iw, ic;
+    if (nullptr == src.get() || nullptr == src->getInfo()) {
+        return nullptr;
+    }
+    int ih = 0, iw = 0, ic = 0;
     auto type = src->getInfo()->type;
     getVARPSize(src, &ih, &iw, &ic);
     int oh = dsize.height, ow = dsize.width;
     if (!oh && !ow) {
         oh = ih * fy;
         ow = iw * fx;
+    }
+    if (ih <= 0 || iw <= 0 || ic <= 0 || oh <= 0 || ow <= 0) {
+        return nullptr;
+    }
+    const uint8_t* srcPtr = src->readMap<uint8_t>();
+    if (nullptr == srcPtr) {
+        return nullptr;
     }
     fx = static_cast<float>(iw) / ow;
     fy = static_cast<float>(ih) / oh;
@@ -131,16 +147,26 @@ VARP resize(VARP src, Size dsize, double fx, double fy, int interpolation, int c
     tr.postScale(fx, fy);
     tr.postTranslate(0.5 * (fx - 1), 0.5 * (fy - 1));
     process->setMatrix(tr);
-    process->convert(src->readMap<uint8_t>(), iw, ih, 0, dest->host<uint8_t>(), ow, oh, oc, 0, dstType);
+    process->convert(srcPtr, iw, ih, 0, dest->host<uint8_t>(), ow, oh, oc, 0, dstType);
     auto res = Express::Variable::create(Express::Expr::create(dest, true), 0);
     return _Squeeze(res, {0});
 }
 
 VARP warpAffine(VARP src, Matrix M, Size dsize, int flags, int borderMode, int borderValue, int code, std::vector<float> mean, std::vector<float> norm) {
-    int ih, iw, ic;
+    if (nullptr == src.get() || nullptr == src->getInfo()) {
+        return nullptr;
+    }
+    int ih = 0, iw = 0, ic = 0;
     auto type = src->getInfo()->type;
     getVARPSize(src, &ih, &iw, &ic);
     int oh = dsize.height, ow = dsize.width;
+    if (ih <= 0 || iw <= 0 || ic <= 0 || oh <= 0 || ow <= 0) {
+        return nullptr;
+    }
+    const uint8_t* srcPtr = src->readMap<uint8_t>();
+    if (nullptr == srcPtr) {
+        return nullptr;
+    }
     // auto dest = Tensor::create({1, oh, ow, ic}, type);
     ImageProcess::Config config;
     config.filterType = flags < 3 ? static_cast<Filter>(flags) : BILINEAR;
@@ -194,7 +220,7 @@ VARP warpAffine(VARP src, Matrix M, Size dsize, int flags, int borderMode, int b
     }
     process->setMatrix(M);
     process->setPadding(borderValue);
-    process->convert(src->readMap<uint8_t>(), iw, ih, 0, dest->host<uint8_t>(), ow, oh, oc, 0, dstType);
+    process->convert(srcPtr, iw, ih, 0, dest->host<uint8_t>(), ow, oh, oc, 0, dstType);
     auto res = Express::Variable::create(Express::Expr::create(dest, true), 0);
     return _Squeeze(res, {0});
 }
@@ -205,12 +231,23 @@ VARP warpPerspective(VARP src, Matrix M, Size dsize, int flags, int borderMode, 
 
 VARP undistortPoints(VARP src, VARP cameraMatrix, VARP distCoeffs) {
     // Don't support distCoeffs
-    auto dims = src->getInfo()->dim;
+    if (nullptr == src.get() || nullptr == src->getInfo() || nullptr == cameraMatrix.get() || nullptr == cameraMatrix->getInfo()) {
+        return nullptr;
+    }
+    auto srcInfo = src->getInfo();
+    auto camInfo = cameraMatrix->getInfo();
+    auto dims = srcInfo->dim;
+    if (dims.empty() || dims[0] < 0 || camInfo->size < 6 || srcInfo->size < static_cast<size_t>(dims[0]) * 2) {
+        return nullptr;
+    }
     int n = dims[0];
     auto dst  = _Input(dims, NCHW);
     auto iptr = src->readMap<float>();
     auto optr = dst->writeMap<float>();
     auto cptr = cameraMatrix->readMap<float>();
+    if (nullptr == iptr || nullptr == optr || nullptr == cptr) {
+        return nullptr;
+    }
     double fx = cptr[0];
     double fy = cptr[4];
     double ifx = 1./fx;
