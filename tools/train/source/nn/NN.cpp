@@ -772,7 +772,7 @@ public:
         // [alphaH * alphaW, ic, N * h_unit_num * w_unit_num]
         xx = _Reshape(_Transpose(xx, {2, 3, 1, 0}), {alphaH * alphaW, inChannel, -1});
 
-        auto inputPair = fakeQuantFeatureWithMinMax(xx, nullptr, nullptr, mInputClampValue, {1, 2, 3});
+        auto inputPair = fakeQuantFeatureWithMinMax(xx, nullptr, nullptr, mInputClampValue, {1, 2});
         mWinogradTransInputMin = updateParameter(mWinogradTransInputMin, inputPair[1]);
         mWinogradTransInputMax = updateParameter(mWinogradTransInputMax, inputPair[2]);
         setParameter(mWinogradTransInputMin, mWinogradTransInputMinPos);
