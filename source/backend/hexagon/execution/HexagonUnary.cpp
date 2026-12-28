@@ -155,6 +155,9 @@ bool HexagonUnary::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (dst == nullptr) {
         return true;
     }
+    if (!canCloneTo(bn)) {
+        return false;
+    }
     *dst = new HexagonUnary(bn, mDspOpType);
     return true;
 }

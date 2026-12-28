@@ -1,5 +1,7 @@
 // Copyright © Alibaba Group Holding Limited. All rights reserved.
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 #include "CoreMLAttention.hpp"
+#include "core/StatePolicies.hpp"
 #include "backend/arm82/Arm82OptFunc.hpp"
 #include "core/AttentionCommon.hpp"
 #include <cstdlib>
@@ -114,8 +116,7 @@ ErrorCode CoreMLAttention::onResize(const std::vector<Tensor*>& inputs, const st
     auto key = castFloat(data[1], {1, q[2], capacity, k[3]}, "key_float");
     auto value = castFloat(data[2], {1, q[2], capacity, v[3]}, "value_float");
     auto mask = castFloat(maskName, {1, 1, mSeqLen, capacity}, "mask_float");
-    auto meta = static_cast<KVMeta*>(backend()->getMetaPtr());
-    float scale = meta && meta->attn_scale > 0 ? meta->attn_scale : 1.0f / std::sqrt(static_cast<float>(q[3]));
+    float scale = 1.0f / std::sqrt(static_cast<float>(q[3]));
     query = operation("mul")
                 .input("x", query)
                 .scalarFloat32("y", scale, "scale")
@@ -150,20 +151,25 @@ ErrorCode CoreMLAttention::onResize(const std::vector<Tensor*>& inputs, const st
 }
 ErrorCode CoreMLAttention::onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
     int past = 0;
-    auto meta = static_cast<KVMeta*>(backend()->getMetaPtr());
+    auto meta = SequenceStatePolicy::fromBackend(backend());
     if (mKVCache && meta) {
-        if (meta->remove > meta->previous || meta->n_reserve || meta->file_flag != KVMeta::NoChange ||
-            (meta->add != 0 && meta->add != static_cast<size_t>(mKeyLen))) {
+        SequenceStatePolicy::Step standalone;
+        const auto* step = meta->resolveStep(standalone);
+        if (!step) {
+            return INPUT_DATA_ERROR;
+        }
+        if (step->hasCompaction() || meta->prefixAction != SequenceStatePolicy::PrefixAction::None ||
+            (step->appendLen != 0 && step->appendLen != mKeyLen)) {
             return NOT_SUPPORT;
         }
-        past = static_cast<int>(meta->previous - meta->remove);
+        past = int(step->keptLen);
     }
-    int length = past + mKeyLen;
     int capacity = mKVCache ? mMaxSeqLen : mKeyLen;
-    if (length > capacity) {
-        MNN_ERROR("[CoreML] KV cache capacity exceeded: %d > %d\n", length, capacity);
+    if (past > capacity || mKeyLen > capacity - past) {
+        MNN_ERROR("[CoreML] KV cache capacity exceeded: %d + %d > %d\n", past, mKeyLen, capacity);
         return INPUT_DATA_ERROR;
     }
+    int length = past + mKeyLen;
     if (mKVCache) {
         std::fill_n(mKeep->host<int16_t>(), capacity, static_cast<int16_t>(0x3c00));
         std::fill_n(mUpdate->host<int16_t>(), mUpdate->elementSize(), static_cast<int16_t>(0));
@@ -227,3 +233,4 @@ ErrorCode CoreMLAttention::onExecute(const std::vector<Tensor*>& inputs, const s
 }
 REGISTER_COREML_OP_CREATOR(CoreMLAttention, OpType_Attention);
 } // namespace MNN
+#endif // MNN_SUPPORT_TRANSFORMER_FUSE

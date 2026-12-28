@@ -3,7 +3,9 @@
 #ifndef VulkanAttention_hpp
 #define VulkanAttention_hpp
 
+#include "core/AttentionState.hpp"
 #include "VulkanBasicExecution.hpp"
+#include "core/KVCache.hpp"
 #include "core/OpCommonUtils.hpp"
 
 namespace MNN {
@@ -13,12 +15,19 @@ public:
     VulkanAttention(const Op* op, Backend* bn);
     ~VulkanAttention() override;
 
+    bool needsSeparateSegment(const std::vector<Tensor*>& inputs) const override {
+        return mNeedKvCache && inputs[0]->length(1) > 1;
+    }
     ErrorCode onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                        const VulkanCommandPool::Buffer* cmdBuffer) override;
     ErrorCode onBeforeExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     bool onClone(Backend* bn, const Op* op, VulkanBasicExecution** dst) override;
+    bool onBindState(StateEntry& entry) override { return entry.acquireStorage(mKVCache); }
 
 private:
+    ErrorCode encode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                     const VulkanCommandPool::Buffer* cmdBuffer, bool reuseWorkspace);
+
     struct GpuParam {
         ivec4 s0; // qLen, kLen, headNum, kvHeadNum
         ivec4 s1; // headDim, group, pastLen, totalLen
@@ -26,17 +35,28 @@ private:
         vec4 f0;  // scale, 0, valueC4, outputC4
     };
 
-    struct KVCache {
+    struct VulkanKVCache : private KVCache {
+        static constexpr const char* storageType = "MNN.Vulkan.KV";
         int maxLen = 0;
         int kvHeadNum = 0;
         int headDim = 0;
-        int expandChunk = 64;
+        static constexpr int expandChunk = 64;
         bool fp16 = false;
         std::shared_ptr<VulkanBuffer> key;
         std::shared_ptr<VulkanBuffer> value;
 
-        void reset();
-        void ensureCapacity(VulkanBackend* vkBn, int requiredLen, int kvH, int d, bool useFP16);
+        using KVCache::lastWriteOffset;
+        using KVCache::peekLengths;
+        ErrorCode update(VulkanBackend* vkBn, SequenceStatePolicy* meta, int keyLen, int kvH, int d, bool useFP16);
+
+    private:
+        KVBackendTraits traits() const override;
+        bool isAllocated() const override;
+        size_t physicalCapacity() const override;
+        ErrorCode allocate(size_t targetCapacity, void* ctx) override;
+        ErrorCode growAndCompact(size_t targetCapacity, size_t baseLength, const std::vector<ReserveSpan>& spans,
+                                 void* ctx) override;
+        void clear(void* ctx) override;
     };
 
     const Op* mOp = nullptr;
@@ -45,7 +65,6 @@ private:
     bool mUseFP16 = false;
     bool mValueC4 = false;
     bool mOutputC4 = false;
-    KVMeta* mMeta = nullptr;
 
     int mQueryLen = 0;
     int mKeyLen = 0;
@@ -53,7 +72,7 @@ private:
     int mKvHeadNum = 0;
     int mHeadDim = 0;
 
-    std::shared_ptr<KVCache> mKVCache;
+    std::shared_ptr<VulkanKVCache> mKVCache;
 
     std::shared_ptr<VulkanBuffer> mParam;
     const VulkanPipeline* mAttentionPipeline = nullptr;
@@ -67,7 +86,8 @@ private:
     std::shared_ptr<VulkanLayout::DescriptorSet> mDecodeQ1SubgroupHD128Set;
     std::shared_ptr<VulkanLayout::DescriptorSet> mUpdateSet;
 
-    bool mUsePrefill = false;
+    // Owned by the execution or its isolated batch segment until the next resize.
+    const VulkanCommandPool::Buffer* mPrefillCmd = nullptr;
     int mPrefillTotalLen = 0; // encoded totalLen for prefill multi-pass
     int mQueryLen4 = 0; // padded qLen for rearranged Qtmp (multiple of 4)
     std::shared_ptr<Tensor> mTempQuery;

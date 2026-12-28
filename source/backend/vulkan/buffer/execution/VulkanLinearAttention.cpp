@@ -8,6 +8,7 @@
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
+#include "core/StatePolicies.hpp"
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -102,14 +103,12 @@ VulkanLinearAttention::VulkanLinearAttention(const MNN::Op* op, Backend* backend
             mGateBias[h] = param->gate_bias()->Get(h);
         }
     }
-    mStateCache.reset(new VulkanLinearAttentionState);
 
     auto vkBn = static_cast<VulkanBackend*>(backend);
     mUseFP16 = vkBn->useFP16();
     mSubgroupSize = vkBn->getDevice().getSubgroupSize();
     mUseSubgroup = _supportLinearAttentionSubgroup(vkBn->getDevice());
     mLaneCount = mSubgroupSize > 0 ? mSubgroupSize : 32;
-    mMeta = reinterpret_cast<KVMeta*>(vkBn->getMetaPtr());
 
     auto shaderKey = [this](const char* base) {
         std::string key = base;
@@ -236,6 +235,9 @@ VulkanLinearAttention::~VulkanLinearAttention() {
 }
 
 ErrorCode VulkanLinearAttention::ensurePersistentState(VulkanBackend* vkBn, int batch, int convDim, int convStateSize) {
+    if (!mStateCache) {
+        return NOT_SUPPORT;
+    }
     const int recurrentSize = batch * mNumVHeads * mHeadVDim * mHeadKDim;
     const int convSize = batch * convDim * convStateSize;
     const bool needRecurrentState = mAttentionType != "short_conv";
@@ -289,26 +291,22 @@ ErrorCode VulkanLinearAttention::resetPersistentState(VulkanBackend* vkBn) {
 
 ErrorCode VulkanLinearAttention::onBeforeExecute(const std::vector<Tensor*>& inputs,
                                                  const std::vector<Tensor*>& outputs) {
-    const bool loadingFromDisk =
-        mMeta != nullptr && mMeta->file_flag == KVMeta::PendingRead && !mMeta->file_name.empty();
-    // The recurrent state folds every past token, so it can only continue, reset, or be restored from disk.
-    if (mMeta != nullptr && mMeta->remove > 0 && (mMeta->previous != mMeta->remove || mMeta->n_reserve > 0) &&
-        !loadingFromDisk) {
-        MNN_ERROR("Vulkan LinearAttention: cannot erase part of the %zu-token history; reset all of it instead\n",
-                  mMeta->previous);
-        return NOT_SUPPORT;
+    auto* sequence = SequenceStatePolicy::fromBackend(backend());
+    const bool loadingFromDisk = sequence != nullptr && sequence->loadsPrefix();
+    RecurrentStatePolicy::Step history;
+    const auto historyCode = RecurrentStatePolicy::resolveStep(backend(), loadingFromDisk, history);
+    if (historyCode != NO_ERROR) {
+        return historyCode;
     }
-    if (mMeta != nullptr && mMeta->previous == mMeta->remove && !loadingFromDisk) {
+    if (sequence != nullptr && history.reset && !loadingFromDisk) {
         auto code = resetPersistentState(static_cast<VulkanBackend*>(backend()));
         if (code != NO_ERROR) {
             return code;
         }
     }
-    if (mMeta != nullptr && !mMeta->file_name.empty() && mMeta->layer_nums > 0 &&
-        (mMeta->file_flag == KVMeta::PendingWrite || mMeta->file_flag == KVMeta::PendingRead) &&
-        mMeta->previous == mMeta->remove) {
+    if (history.reset && (loadingFromDisk || (sequence && sequence->savesPrefix()))) {
         // Keep the shared prefix index aligned with full-attention layers in hybrid models.
-        mMeta->layer_index = (mMeta->layer_index + 1) % mMeta->layer_nums;
+        sequence->takePrefixLayer();
     }
     return NO_ERROR;
 }
@@ -351,12 +349,18 @@ ErrorCode VulkanLinearAttention::onEncode(const std::vector<Tensor*>& inputs, co
         return INVALID_VALUE;
     }
 
-    auto code = ensurePersistentState(vkBn, batch, convChannels, convStateSize);
-    if (NO_ERROR != code) {
+    auto* sequence = SequenceStatePolicy::fromBackend(backend());
+    const bool loadingFromDisk = sequence != nullptr && sequence->loadsPrefix();
+    RecurrentStatePolicy::Step history;
+    auto code = RecurrentStatePolicy::resolveStep(backend(), loadingFromDisk, history);
+    if (code != NO_ERROR) {
         return code;
     }
-    const bool reusingKV = (nullptr != mMeta && mMeta->previous != mMeta->remove);
-    const bool loadingFromDisk = (mMeta != nullptr && mMeta->file_flag == KVMeta::PendingRead && mMeta->file_name.size() > 0);
+    code = ensurePersistentState(vkBn, batch, convChannels, convStateSize);
+    if (code != NO_ERROR) {
+        return code;
+    }
+    const bool reusingKV = sequence != nullptr && !history.reset;
     if (seqLen > 1 && !reusingKV && !loadingFromDisk) {
         code = resetPersistentState(vkBn);
         if (NO_ERROR != code) {
@@ -580,7 +584,6 @@ bool VulkanLinearAttention::onClone(Backend* bn, const Op* op, VulkanBasicExecut
         return true;
     }
     auto res = new VulkanLinearAttention(op, bn);
-    res->mStateCache = mStateCache;
     *dst = res;
     return true;
 }

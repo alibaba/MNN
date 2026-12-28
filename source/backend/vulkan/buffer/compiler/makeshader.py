@@ -212,8 +212,13 @@ class ShaderCache:
         ck_size = '%d' %ck_size
         ck_mtime = os.path.getmtime(f)
         ck_lastmodify = datetime.datetime.fromtimestamp(ck_mtime).strftime('%Y-%m-%d %H:%M:%S %f')
-        ck_md5 = hashlib.md5(f)
-        ck_sha1 = hashlib.sha1(f)
+        key = f
+        if os.path.basename(f).startswith(b"hyper_connection") and f.endswith(b".comp"):
+            include = os.path.join(os.path.dirname(f), b"../../../component/HyperConnection.glsl")
+            with open(include, "rb") as shader_include:
+                key += shader_include.read()
+        ck_md5 = hashlib.md5(key)
+        ck_sha1 = hashlib.sha1(key)
         return ck_size,ck_lastmodify,ck_md5.hexdigest(),ck_sha1.hexdigest()
 
     def __readShaderFileConfigInformation__(self,shader):
@@ -414,14 +419,18 @@ def genShaderFileObjs(shaders, macros):
         cfg = macros.get(simplename, {})
         if isinstance(cfg, dict):
             macro_list = cfg.get("macro", []) or []
+            support_fp32 = cfg.get("useFP32", True)
             support_fp16 = cfg.get("useFP16", False)
         else:
             macro_list = cfg if isinstance(cfg, list) else []
+            support_fp32 = True
             support_fp16 = False
 
-        variants = [(None, 'fp32')]
-        for macro in macro_list:
-            variants.append((macro, 'fp32'))
+        variants = []
+        if support_fp32:
+            variants.append((None, 'fp32'))
+            for macro in macro_list:
+                variants.append((macro, 'fp32'))
 
         if support_fp16:
             variants.append((None, 'fp16'))
@@ -489,7 +498,9 @@ def removeRefCompFiles(objs):
         os.rmdir(gGeneratedShaderDir)
 
 def shader_guard(name):
-    if name.startswith("glsl_indexed_linear_"):
+    if name.startswith("glsl_nx_conv1x1_"):
+        return "#ifdef MNN_VULKAN_NX\n"
+    if name.startswith(("glsl_indexed_linear_", "glsl_hyper_connection_")):
         return "#ifdef MNN_SUPPORT_TRANSFORMER_FUSE\n"
     if name.startswith(("glsl_conv1x1_int2_", "glsl_conv1x1_int3_", "glsl_gemv_dequant_int2_",
                         "glsl_gemv_dequant_int3_", "glsl_int2_weight_to_pack_", "glsl_int3_weight_to_pack_")):
@@ -516,12 +527,31 @@ def genMapFile(objs):
     with open(mapFile, 'w') as f:
         f.write(cpp)
 
-def genCppFile(objs, inc, dst):
+def _arrayDeclName(line):
+    stripped = line.strip()
+    if stripped.startswith("alignas("):
+        close = stripped.find(")")
+        if close != -1:
+            stripped = stripped[close + 1:].lstrip()
+    for prefix in ("extern const unsigned char ", "const unsigned char "):
+        if stripped.startswith(prefix) and "[" in stripped:
+            return stripped[len(prefix):].split("[", 1)[0]
+    if 'mMaps.insert(std::make_pair("' in stripped:
+        return stripped.split('mMaps.insert(std::make_pair("', 1)[1].split('"', 1)[0]
+    return None
+
+
+def genCppFile(objs, inc, dst, only=None):
+    existing_lines, existing_spans = readExistingBlocks(dst) if only else ([], {})
+    compiled_blocks = {}
     cpp = "#include \"" + inc + "\"\n"
-    genRefCompFiles(objs)
+    target_objs = [obj for obj in objs if (not only or obj.getFileName() in only or obj.getFileName() not in existing_spans)]
+    genRefCompFiles(target_objs)
     for obj in objs:
         s = obj.getShaderFile()
         name = obj.getFileName()
+        if only and name in existing_spans and name not in only:
+            continue
         #print name
         out = 'tempspv'
         rm = True
@@ -573,19 +603,44 @@ def genCppFile(objs, inc, dst):
             rep = rep.replace('.','_')
             allContent = f.read().replace(rep, name)
             guard = shader_guard(name)
-            cpp += guard
-            cpp += 'const ' + allContent + '\n'
+            block = guard
+            if name.startswith("glsl_hyper_connection_"):
+                block += "alignas(4) "
+            block += 'const ' + allContent + '\n'
             if guard:
-                cpp += '#endif\n'
+                block += '#endif\n'
+            if only and existing_lines:
+                compiled_blocks[name] = block
+            else:
+                cpp += block
         if os.path.exists(cpp_tmp_file) and os.path.isfile(cpp_tmp_file) :
             os.remove(cpp_tmp_file)
         if rm and os.path.exists(out) and os.path.isfile(out) :
             os.remove(out)
 
+    if only and existing_lines:
+        out_chunks = []
+        cursor = 0
+        for name, (start, end) in sorted(existing_spans.items(), key=lambda item: item[1][0]):
+            out_chunks.append(''.join(existing_lines[cursor:start]))
+            if name in compiled_blocks:
+                out_chunks.append(compiled_blocks.pop(name))
+            else:
+                out_chunks.append(''.join(existing_lines[start:end]))
+            cursor = end
+        out_chunks.append(''.join(existing_lines[cursor:]))
+        for obj in objs:
+            name = obj.getFileName()
+            if name in compiled_blocks:
+                if out_chunks and not out_chunks[-1].endswith('\n'):
+                    out_chunks.append('\n')
+                out_chunks.append(compiled_blocks.pop(name))
+        cpp = ''.join(out_chunks)
+
     with open(dst, "w") as f:
         f.write(cpp)
 
-    removeRefCompFiles(objs)
+    removeRefCompFiles(target_objs)
 
 
 def genHppFile(objs, fileName):
@@ -604,35 +659,158 @@ def genHppFile(objs, fileName):
         f.write(h)
 
 
-def generateFile(headfile, sourcefile, shaders, macros, cache):
+def readExistingBlocks(path):
+    """Locate each shader array block [start, end) in `path` so --only can splice newly compiled
+    arrays in place while keeping every untouched byte (including alignas prefixes, #ifdef guards,
+    and surrounding blank lines) verbatim."""
+    try:
+        with open(path, 'r') as f:
+            lines = f.read().splitlines(True)
+    except IOError:
+        return [], {}
+    spans = {}
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if '[] = {' not in line:
+            index += 1
+            continue
+        name = _arrayDeclName(line)
+        if not name:
+            index += 1
+            continue
+        start = index
+        if start > 0 and lines[start - 1].startswith('#ifdef'):
+            start -= 1
+        end = index + 1
+        while end < len(lines) and not lines[end].startswith('unsigned int ' + name + '_len'):
+            end += 1
+        if end >= len(lines):
+            index += 1
+            continue
+        end += 1
+        if end < len(lines) and lines[end].strip() == '':
+            end += 1
+        if end < len(lines) and lines[end].startswith('#endif'):
+            end += 1
+        spans[name] = (start, end)
+        index = end
+    return lines, spans
+
+
+def sortByDeclaredOrder(objs, generatedFile):
+    """Preserve the existing declaration order of each generated file (os.walk order is
+    filesystem-dependent and AllShader.h / AllShader.cpp / VulkanShaderMap.cpp differ historically).
+    Newly added shaders go to the front in alphabetical order."""
+    try:
+        with open(generatedFile, 'r') as f:
+            lines = f.read().splitlines()
+    except IOError:
+        return objs
+    position = {}
+    for line in lines:
+        name = _arrayDeclName(line)
+        if name:
+            position.setdefault(name, len(position))
+    if not position:
+        return objs
+    return sorted(objs, key=lambda obj: (position.get(obj.getFileName(), -1), obj.getFileName()))
+
+
+def spliceMissingDeclarations(objs, headfile, mapFile, only):
+    """When --only adds shaders not yet declared in AllShader.h or VulkanShaderMap.cpp, insert only
+    the missing declarations at the top while keeping every existing line verbatim."""
+    try:
+        with open(headfile, 'r') as f:
+            head_text = f.read()
+    except IOError:
+        head_text = ""
+    head_declared = set(filter(None, (_arrayDeclName(line) for line in head_text.splitlines())))
+    missing_head = [obj for obj in objs if obj.getFileName() in only and obj.getFileName() not in head_declared]
+    if missing_head and "#define VK_GLSL_SHADER_AUTO_GENERATE_H\n" in head_text:
+        addition = ""
+        for obj in missing_head:
+            name = obj.getFileName()
+            guard = shader_guard(name)
+            addition += guard
+            addition += "extern const unsigned char " + name + "[];\n"
+            addition += "extern unsigned int " + name + "_len;\n"
+            if guard:
+                addition += "#endif\n"
+        head_text = head_text.replace(
+            "#define VK_GLSL_SHADER_AUTO_GENERATE_H\n",
+            "#define VK_GLSL_SHADER_AUTO_GENERATE_H\n" + addition,
+            1,
+        )
+        with open(headfile, 'w') as f:
+            f.write(head_text)
+
+    try:
+        with open(mapFile, 'r') as f:
+            map_text = f.read()
+    except IOError:
+        map_text = ""
+    map_declared = set(filter(None, (_arrayDeclName(line) for line in map_text.splitlines())))
+    missing_map = [obj for obj in objs if obj.getFileName() in only and obj.getFileName() not in map_declared]
+    if missing_map and "void VulkanShaderMap::init() {\n" in map_text:
+        addition = ""
+        for obj in missing_map:
+            name = obj.getFileName()
+            guard = shader_guard(name)
+            addition += guard
+            addition += 'mMaps.insert(std::make_pair("' + name + '", std::make_pair(' + name + ', ' + name + '_len)));\n'
+            if guard:
+                addition += "#endif\n"
+        map_text = map_text.replace(
+            "void VulkanShaderMap::init() {\n",
+            "void VulkanShaderMap::init() {\n" + addition,
+            1,
+        )
+        with open(mapFile, 'w') as f:
+            f.write(map_text)
+
+
+def generateFile(headfile, sourcefile, shaders, macros, cache, only=None):
     #genJsonHeadFile()
     print(macros)
     fileObjs = genShaderFileObjs(shaders, macros)
     cache.setupShaderCache(fileObjs)
-    genHppFile(fileObjs, headfile)
-    genCppFile(fileObjs, headfile, sourcefile)
+    headerObjs = sortByDeclaredOrder(fileObjs, headfile)
+    sourceObjs = sortByDeclaredOrder(fileObjs, sourcefile)
+    mapObjs = sortByDeclaredOrder(fileObjs, "VulkanShaderMap.cpp")
+    if only is None:
+        genHppFile(headerObjs, headfile)
+    else:
+        spliceMissingDeclarations(headerObjs, headfile, "VulkanShaderMap.cpp", only)
+    genCppFile(sourceObjs, headfile, sourcefile, only)
     cache.updateShaderCache(fileObjs)
-    genMapFile(fileObjs)
+    if only is None:
+        genMapFile(mapObjs)
 
 
 
 def parseArgs(argv):
     try:
-        opts, args = getopt.getopt(argv, "hf", ["force="])
+        opts, args = getopt.getopt(argv, "hf", ["force=", "only="])
     except getopt.GetoptError:
-        print('makeshader.py [-h,-f]')
+        print('makeshader.py [-h,-f,--only a,b]')
         sys.exit(2)
+    only = None
+    use_cache = True
     for opt, arg in opts:
         if opt == '-h':
-            print('makeshader.py [-h,-f,--force] <-h> help <-f,--force> disable cache')
+            print('makeshader.py [-h,-f,--force,--only] <-h> help <-f,--force> disable cache '
+                  '<--only name1,name2> recompile only these shaders, keep every other array verbatim')
             sys.exit()
         elif opt in ("-f", "--force"):
-            return False
-    return True
+            use_cache = False
+        elif opt == "--only":
+            only = set(n.strip() for n in arg.split(',') if n.strip())
+    return use_cache, only
 
 
 if __name__ == '__main__':
-    use_cache = parseArgs(sys.argv[1:])
+    use_cache, onlyShaders = parseArgs(sys.argv[1:])
 
     spirv_opt_tag = _spirv_opt_tag()
     if gEnableSpirvOpt and os.environ.get("MNN_VULKAN_DISABLE_SPIRV_OPT", "") != "1" and not _spirv_opt_available():
@@ -647,5 +825,5 @@ if __name__ == '__main__':
     print(gDefaultPath)
     macros = json.loads(jsonFile.read())
     jsonFile.close()
-    generateFile(gOutputHeadFile, gOutputSourceFile, shaders, macros, shaderCache)
+    generateFile(gOutputHeadFile, gOutputSourceFile, shaders, macros, shaderCache, onlyShaders)
     # generateFileAsm("AllShader_asm.h", "AllShader_asm.cpp", "spirv");

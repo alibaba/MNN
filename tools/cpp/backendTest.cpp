@@ -29,7 +29,7 @@
 typedef std::vector<std::pair<std::string, std::vector<std::string>>> OUTPUTCONFIG;
 
 static OUTPUTCONFIG _getAllOutputs(const MNN::Net* net, const MNN::Session* session) {
-    auto info = session->getPipelineInfo(0);
+    const auto& info = session->getPipelineInfo(0);
     std::vector<std::pair<std::string, std::vector<std::string>>> res;
     auto tensorName = net->tensorName();
     auto oplist = net->oplists();
@@ -37,8 +37,8 @@ static OUTPUTCONFIG _getAllOutputs(const MNN::Net* net, const MNN::Session* sess
         FUNC_PRINT(1);
         return res;
     }
-    for (int i=0; i<info.second.size(); ++i) {
-        auto& unit = info.second[i];
+    for (int i=0; i<info.ops.size(); ++i) {
+        auto& unit = info.ops[i];
         if (unit.type != MNN::Schedule::SEPARATE) {
             continue;
         }

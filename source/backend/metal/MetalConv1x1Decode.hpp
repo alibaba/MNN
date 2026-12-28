@@ -237,7 +237,8 @@ inline DecodeGemvPlan selectDecodeGemv(const DecodeCaps& caps, const DecodeShape
     const int oc16GridLimit = caps.tier.highBandwidth ? 2 * caps.tgBudget : caps.tgBudget;
     const bool oc16ExceedsLimit = tgBudgetRoute && oc16Threadgroups > oc16GridLimit;
     const bool canUseOc16 = oc % 16 == 0;
-    bool useOc8Sg4K2 = oc % 8 == 0 && blockCount % 2 == 0 &&
+    // The split-K shader masks stores for the unused quad in an odd tail group.
+    bool useOc8Sg4K2 = oc % 4 == 0 && blockCount % 2 == 0 &&
         (!canUseOc16 || splitKFitsBudget || oc16ExceedsLimit ||
          (!oc16PreferredOverSplitK(quadsPerBlock) && !highBwTgBudgetRoute));
     if (caps.tier.belowGen16 && oc % 16 == 0 && quadsPerBlock <= 96) {

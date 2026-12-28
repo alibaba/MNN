@@ -115,6 +115,7 @@ kernel void linear_attn_gated_norm(...) { ... }
 
   `gBasicConvPrefix`（`ConvSimdGroupShader.hpp`）提供 `#include <metal_stdlib>`、`conv_activation_type`、`activate()`、`conv1x1_constants` 结构体，以及 `namespace MNN { uchar4x2 / char4x4 }` 等打包类型。写新 conv 类 kernel 就拼这个前缀，不要重复声明。
 - `ftype` / `ftype2` / `ftype4` / `ftype4x4` 由编译宏注入（fp16 或 float），shader 里直接用。
+- 无填充的密集行可以按元素对齐，用 `packed_half4` 或 `packed_float4` 访问完整四元组，末尾的 1–3 个元素单独读写。跨 batch 和 stream 的奇数行宽测试可覆盖行起点错位与尾部越界。
 
 ### kernel 命名
 
@@ -198,7 +199,10 @@ std::vector<std::string> keys = {"linear_attn_gated_norm", ftype, "sgs" + std::t
 
 ## 1.5 Execution 骨架与注册
 
-继承 `MetalExecution`（`MetalExecution.hpp`），只需实现 `onResize` + `onEncode`。**最小范本：`MetalGatedRMSNorm.mm`**。
+继承 `MetalExecution`（`MetalExecution.hpp`）。`MetalExecution::onExecute` 已声明为 `final`，**子类禁止覆写 `onExecute` 或复调 `MetalExecution::onExecute`**：
+- 普通无状态算子只需实现 `onResize` + `onEncode`（**最小范本：`MetalGatedRMSNorm.mm`**）。
+- 带跨步动态状态的算子（如 KV Cache / LinearAttention / SparseAttentionIndexer）按需覆写 `onBeforeExecute`（每步前置校验与显存扩容，返回 `ErrorCode`）和 `onAfterExecute`（清理临时 buffer 引用、更新 cache 状态），由基类 `MetalExecution::onExecute` 统一按 `onBeforeExecute → onEncode / replay → commit → onAfterExecute` 编排。
+- `MetalBackend*` 局部变量统一命名为 `mtbn`（不命名为 `metal`）。
 
 `onResize` 标准流程：
 
@@ -541,7 +545,7 @@ decode GEMV 的带宽兑现率**随单 dispatch 体量单调上升**：几 MB �
 **核心思路：不要正向猜哪里慢，要反向逐类删，读差值。**
 
 1. **逐类删工作，每类一个临时 env 宏。** 一个探针整体去掉一类工作（标量 softmax / 每条 MMA 前的 fragment load / device 端 K·V 搬运 / mask …）。**探针的输出故意是错的**，它不承担正确性，只回答"少做这一类时快多少"。从完整 kernel 一路删到只剩核心计算（MMA/FMA），相邻两级之差就是该类工作的成本，最后一级是**地板值**（这个算法形态在本设备上的下限）。
-2. **每个探针都要防死代码消除。** 删掉一类工作时编译器可能顺带删掉下游一大片，于是该类成本被高估。**做法**：删工作但保留一个编译期不可推导的非零值喂给下游；**自查**：一个占几十条指令的小段删掉后省掉半个 kernel，一定是 DCE 而不是发现。
+2. **每个探针都要防死代码消除。** 删掉一类工作时编译器可能顺带删掉下游一大片，于是该类成本被高估。**做法**：删工作但保留一个编译期不可推导的非零值喂给下游；**自查**：一个占几十条指令的小段删掉后省掉半个 kernel，一定是 DCE 而不是发现。**另一种同型陷阱是元数据驱动的早退**：跳过的那个 kernel 若负责写下游用来判「有没有活干」的计数/标志缓冲（visible count、长度、mask 标志），下游会读到垃圾并整段 early-exit ⇒ 差值量到的是「该 kernel + 整个下游」，不是该 kernel。这类探针要么连下游一起跳过（得到「其余全部」的上界），要么给缓冲喂一个合法值。
 3. **拿地板值和对手比，不要拿总时间和对手比——这是整套方法杠杆最大的一步。** 前提是先核对四项可比性：**MMA/FLOP 条数、tile 形状、grid 规模、稀疏/提前退出策略**。
 
    | 观察 | 结论 | 该做什么 |
@@ -557,7 +561,7 @@ decode GEMV 的带宽兑现率**随单 dispatch 体量单调上升**：几 MB �
 
 - **组合扫，不要单旋钮扫。** 知识点之间有顺序依赖：A 的停顿盖住了 B 的收益时，单独扫 B 会把一个正向项判负。已判负的旋钮，在同一 kernel 有新的正向项落地后**要复测**。
 - **先证明变体真的被编译进去了。** "改了没效果"和"改的代码根本没进 shader"在数字上完全一样。做法：在 `#ifdef` 里塞一个 `#error`，确认只有开开关时才 pipeline 编译失败，再撤掉。同理**测试全绿 ≠ 该路径被跑过**——加 variant 就要同时加一个真能点亮它的用例。
-- **度量卫生**：交替轮转配对（A/B、B/A）、丢弃每臂第一轮 warmup、轮内取 min、多次同向且不重叠才算信号；手工替换 `libMNN.dylib` 后必须 `codesign -f -s -`，否则进程被 SIGKILL 而脚本只记下一个 0；多变量 env 用 `${=var}`（SKILL.md 原则 7b）；测 e2e 前后要降温，无风扇机型连续跑会大幅漂移。
+- 交替配对（A/B、B/A），两组各丢弃第一轮预热，轮内取最小值，多次同向且不重叠才算信号。手工替换 `libMNN.dylib` 后用 `codesign -f -s -` 重签，防止进程被 SIGKILL 而脚本只记下一个 0。测整模前后注意降温，尤其是无风扇机型。
 - **停在哪里要诚实。** 收工时要能说出**剩余差距的机制**和**它被什么挡住**（例：想提高 MMA:load 比需要更大的 q tile，但寄存器足迹会溢出）。说不出机制就不是"已到极限"，只是还没查到；归因于"编译器已经优化得很好了"一律视为未完成。
 
 ## 2.1 GEMV（decode 主战场）
@@ -604,6 +608,8 @@ decode GEMV 的带宽兑现率**随单 dispatch 体量单调上升**：几 MB �
 - **机制**：把每行的 quant block 对半拆给 2 个 simdgroup，各算半段部分和，经 threadgroup memory 合并。保留原有 pre-scaling 内循环不动。
 - **为什么赚**：**行内在途读加倍**——直接对着 §2.1.4 的"小 GEMV latency-bound"下药。收益本质是提高访存并发，不是省 barrier（免 barrier 的 shuffle 变体反而更差，已删除）。
 - **门控**：只在 `area==1` 的**普通** decode GEMV 分支；要求 `oc%8==0` 且每行 block 数可整除切分数（不整除会让 barrier 前出现不对齐的早退，见陷阱 G）。融合 leader 走自己的管线（§2.1.6）。
+- **奇数 output quad 会整段丢掉 split-K**：`oc%8==0` 使 `oc/4` 为奇数的形状（极窄投影如 oc=4、合并出来的 oc=324 之类）落回无 split-K 的 plain 核，行内在途读减半 ⇒ 同样字节数下明显更慢，且**与 oc 大小无关**。判别方法：固定实例数、只扫 oc 奇偶的阶梯——偶数档耗时几乎不随 oc 变，奇数档恒定高一截，就把「oc 太小摊不平派发」与「奇数 quad 掉档」分开了。
+- **放宽该门控前必须先修 barrier 不变量**：split-K epilogue 经 threadgroup memory 合并半段部分和，而 `uz >= outputDepthQuad` 的早退在 barrier **之前** ⇒ 奇数 quad 让尾部 simdgroup 缺席 barrier（陷阱 G），是未定义行为，**小用例通过不代表安全**。修法：尾部 simdgroup 把 uz 别名到最后一个合法 quad 做安全读、照常穿过 barrier，只门控最终写回；被别名 quad 的 partial 槽只会被同样无效的同伴读到，不污染有效输出。修好后门控可放宽到 `oc%4==0`，奇偶档齐平，**不必在导出侧把 oc 补零对齐**。
 - **块数窗口**：M4 世代起 split-K 只在 blockCount < 32 或 ≥ 96 时启用，[32, 96) 默认走 oc16Sg4K1（4 SG × 4 quads/TG）。Pro 档与 base M4 起（gen>=16）档在 Q4 block64 fp16 上改按下面的"网格对 TG 预算"规则选路；只有无预算的档位（A 系、pre-M4 base）仍按窗口。
 - **设备分档（pre-gen16 世代，`Conv1x1GpuTier::belowGen16` = archName gen < 16 且窄于 Pro die（M1–M3 base 与同代 A 系），含 gen 0 的元数据地板以下机型）**：`oc%16==0` 且 blockCount ≤ 96 时否决 split-K、走 oc16Sg4K1——该世代 split-K 的 threadgroup 归约开销盖不过翻倍的在途读。**> 96 块保留 split-K**：那里孤立 op 读数仍支持 oc16Sg4K1，e2e 却反号——更多 TG 与前一 kernel 尾部的交叠更好，而孤立 op 循环里同一 kernel 背靠背、测不到这条。**大 block 数的路径开关以 e2e 相邻配对为判据，op 级只用于 kernel 内部旋钮。**
 - **网格对 TG 预算（`tgBudget`：Pro 档 160、base M4 起（gen>=16）档 80，其余档 0 即不启用；`highBandwidth` = `tier >= TierPro`：所有代的 Pro / Max / Ultra，与 `MetalAttention` 的 `highBandwidthGpu` 同一谓词）**：Q4 block64 fp16、blockCount ≥ 32、`oc%16==0` 时，两条路都发 128 线程 TG——oc16Sg4K1 发 `oc16Sg4K1Threadgroups = oc/16` 个，split-K 发两倍、每个扫半段 K。按 `oc16Sg4K1Threadgroups` 对 `tgBudget` 分三段：① `2*oc16Sg4K1Threadgroups ≤ tgBudget`（split-K 加倍后的网格仍装得下）→ split-K；[32, 96) 内 split-K 网格达到 TG 预算一半（`4*oc16Sg4K1Threadgroups ≥ tgBudget`）用 lanes 4，不到一半用 `gemvLanesPerBlock` 的默认 lanes（网格小时 pass 少的默认 lanes 赢，网格大时 lanes 4 赢），≥ 96 沿用 `gemvLanesPerBlock`；② `oc16Sg4K1Threadgroups > oc16Sg4K1GridLimit`（oc16Sg4K1 自己的网格已远超预算）→ split-K；`oc16Sg4K1GridLimit` 在 base 档是 `tgBudget`、Pro 档是 `2*tgBudget`，**这个倍数是按档标定的参数**。lanes：Pro 在这段用 `gemvSplitKFillLanes`（按 `blocksOwned = blockCount/2` 在 {2,4} 里选空槽最少的那个），base 档用 `gemvLanesPerBlock` 的默认 lanes。词表级 lm_head 是这段的极端情况（网格几千个 TG），预算规则覆盖全部块数，不按形状特判；③ 其余走 oc16Sg4K1。**`tgBudget` 是按档标定的参数，不是读出的硬件常驻 TG 数**。中段 oc16Sg4K1 的优势一部分来自层间依赖——串联（chain）测法与同形状独立 kernel 测法会给出相反符号，**所以这一段的标定要用 chain 测法**。Pro 侧的原理：split-K 把每行串行的 quant block 链减半，只有在这条链（而不是全部 oc 行的 DRAM 排空）限速时才赚；两者都正比于 blockCount，所以分界只随 oc 移动、不随 blockCount 移动。每 TG 几个 ocQuad（q1/q2/q4/q8，即 TG 数）不是杠杆。pre-M4 的 Pro / Max / Ultra 不受上一条否决，按此条走。**这类路径开关以 e2e 相邻配对为判据**：op 级赢、e2e 不兑现的形状真实存在（lanes 选择与大词表 lm_head 段都出现过），别只据 op 读数改默认。
@@ -964,6 +970,48 @@ auto t_k = tensor<device ftype, dextents<int32_t, 2>, tensor_inline>(
 
 **本例特有的坑**：**动态下标的 simdgroup-matrix 数组会溢出寄存器，代价数倍**，每个下标都要靠外层 `#pragma clang loop unroll(full)` 折成编译期常量。另外这个 kernel 曾**零覆盖**——`op/attention` 的 seq 太短、head_dim 不匹配，进不了它的门；后补了 `op/attention_prefill`（head_dim 64/128 × 长 seq）。**加了带门槛的新 kernel 就要同时加一个能真正点亮它的用例。**
 
+### 2.3.10 索引稀疏 attention（打分 → top-k → 只 attend 选中 token）
+
+形态：一个 op 内串起 append / visible / score / select / attention_partial / reduce；attention 仍是
+split-KV + GQA 组内共享 K/V 的逐 token online softmax，每 TG 一个 (kv_head, split, query)。
+
+- **分项成本要直接探针，别用「改算法开关」的消融反推比例。** 把 token 预算调大到 blocks ≤ topK 能跳过
+  打分+选择，但 attention 同时退化成 dense，两边工作量都变了。若按「token 数之比」折算就会算错比例：
+  causal 下每 query 的可见长度从 0 ramp 上去，真实比值是 **token-visit 数之比**（梯形面积比），
+  不是 seq/budget；split 数与 partial 流量也随预算变。这类 op 里 attention 与 top-k 选择常常各占一半
+  量级，**先分别量出来再决定改哪个**，不要凭一个混淆的消融就把某段判成「不是瓶颈」。
+- **串行 heap 是 top-k 的默认陷阱。** heap 与 scores 都在 device memory 时，每次 sift 都是依赖全局加载，
+  单 lane 串行 ⇒ 延迟完全暴露。换成每 query 一个满线程 TG 的 bitonic 排序（key 打包单调 score 与取反
+  index，保持并列时小 index 优先）在 prefill 与 decode 同样成立：**门槛只应是 sortN 能否放进 threadgroup
+  memory，不该再额外要求 `length == 1`**。
+- **寄存器精度。** GQA 组内共享 K/V 的形态里 `q[group][dim/32]` 与 `acc[group][dim/32]` 同为 float 会
+  让足迹翻倍并溢出。**q 与 K/V 行用存储精度（ftype），只有 online-softmax 的 acc/max/sum 留 float**，
+  点积里显式转 float 累加；fp16 后端下与原精度等价（输入本来就是 half）。
+- **split 的 TG 数就是延迟隐藏机制。** token 循环是「gather K/V → 点积 → simd_sum → online softmax」
+  的串行依赖链，靠**同时在跑的 TG 数**遮延迟，不靠 TG 内 ILP。⇒ **不要为了省 partial 往返把 split 砍到 1**
+  （即使 prefill 的 query 数看起来已经够多）：TG 数掉一个量级，attention 成倍变慢，省下的 reduce 补不回来。
+  **正确手段是 TG 数守恒的 tile↔split 互换**：加宽 query tile、同比缩小 splitCount，并行度不变而
+  partial 流量按比例下降。同理，把 gather 索引预取进 smem 这类「消一条依赖加载」的手段在这里是中性的。
+- **query 无关的派生量要缓存。** 压缩 block key（pool + RMSNorm + gamma + block rope）与 query 无关，
+  放在 (query, block) 循环里就是 O(seq × blocks) 冗余。派生一次并缓存、增量追加；reset / compaction /
+  shape 变化会移动 token 位置，必须按 prefix 截断或清空（与 CPU 侧同一套规则）。
+  **但冗余计算不等于瓶颈**：数据 L2 驻留时这项可能几乎免费，先归因再动手。
+- **identity visible 快路径。** causal 哨兵 / 双向 mask 下可见列表就是恒等映射，compaction pass 与
+  O(query × total) 的 visible 缓冲都能省掉，count 与 token 在消费端直接推导。dense mask 下块成员随
+  query 变化，pooled 缓存与 identity 快路径都必须关掉。
+- **prefill 上「dense 流式 + 块 mask」可以打赢「sparse gather」。** 稀疏 gather 省的是 FLOP，代价是
+  KV 无跨 query 复用 + 散射读；一旦 attention 上了 MMA、FLOP 变便宜，**访存形态就成了主项**。
+  改成扫整条 causal 前缀、把 top-k 选择展开成 per-(query, block) bitmap 当 mask，一个 TG 覆盖若干 q row ×
+  一个 kv_head、组内每个 simdgroup 各拥有一个 q head 并共享同一份 staged K/V，KV 流量按 q tile 行数下降
+  且变成连续读。选择集展开用 device atomic OR 即可；mask 判定是一次位测试。
+  **适用边界**：decode（单 query）没有跨 query 复用可拿，仍该走 gather + split-KV。
+- **正确性用例要覆盖真实形状。** 小形状点不亮「sortN 超过每线程一个元素」的分支，也点不亮大
+  QH_PER_TG / HEAD_ROUNDS。构造「零 query ⇒ 所有 score 并列、所有 attention 权重相等」的输入，
+  期望输出就是保留 token 上 V 的均值（前缀和 O(1) 算），可在长上下文下廉价校验选择+attention 全链路。
+  **并列 score 只选中固定的一端，对 bitmap 行/位索引错误不够敏感**：再加一个 score 严格单调的图案让选中集
+  随 query 移动。注意 RMSNorm 会抹掉幅度、使点积饱和，单调图案要用一个主导常量通道把变化通道压小，
+  才能让相邻 score 的间隔远大于存储精度噪声。
+
 ## 2.4 其他 Kernel
 
 ### 2.4.1 RMSNorm 小 Batch 单 TG 路径（`MetalLayerNorm.mm`）
@@ -1092,7 +1140,7 @@ Raster1 是纯位拷贝；**Raster2/3 是真实 C4 重排且互为逆**——融
 - **原理**：decode attention（seq_q=1）最优形态：Q 进寄存器不再碰显存；逐 token 交错流式（`i = sgitg; i < kv; i += NSG`），每 token K 行点积 → simd_sum → 在线 softmax → 立即用同 token V 行更新 O；score 不落任何内存，无第二段 AV dispatch；跨 SG 归并用转置写法让归并读合并。
 - **适用**：decode 单 query 的融合 attention。
 - **陷阱**：**lane↔输出维度映射**。流式循环 lane 持 `d = lane*DPT + dd`，归并写回若沿用旧映射（`d = dd*32 + lane`）会短 KV 正常、长 KV 后乱码。对拍必须覆盖长 KV + prefill 后首个 decode token。
-- **验证**：与禁用路径（env 开关）对拍，长 prompt 必测；改了归约序就不能用 byte-compare。
+- 与基线构建对拍，长 prompt 必测。改变归约顺序时用带容差的数值比较。
 
 ### 2.5.6 量化解包向量化与公共加载去重 → 陷阱 H、§2.1.2
 

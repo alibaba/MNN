@@ -8,6 +8,7 @@
 
 #include <iostream>
 #include <queue>
+#include <set>
 
 #include "MNN_generated.h"
 #include "OnnxUtils.hpp"
@@ -20,6 +21,71 @@
 #include "onnx.pb.h"
 #include "onnxConverter.hpp"
 #include "onnxOpConverter.hpp"
+
+// Recurrent outputs are positional: an omitted Y must not become an alias
+// of Y_h. Give explicitly empty output slots private, unique tensor names
+// before the graph is imported (including recurrent nodes inside subgraphs).
+static void nameOmittedRecurrentOutputs(onnx::GraphProto* graph) {
+    const std::string prefix = "__mnn_omitted_recurrent_output_";
+    std::set<std::string> usedNames;
+    std::vector<std::string*> omitted;
+    std::vector<onnx::GraphProto*> graphs{graph};
+    auto reserve = [&](const std::string& name) {
+        if (name.compare(0, prefix.size(), prefix) == 0) {
+            usedNames.insert(name);
+        }
+    };
+    while (!graphs.empty()) {
+        auto current = graphs.back();
+        graphs.pop_back();
+        for (const auto& input : current->input()) {
+            reserve(input.name());
+        }
+        for (const auto& output : current->output()) {
+            reserve(output.name());
+        }
+        for (const auto& value : current->value_info()) {
+            reserve(value.name());
+        }
+        for (const auto& initializer : current->initializer()) {
+            reserve(initializer.name());
+        }
+        for (const auto& initializer : current->sparse_initializer()) {
+            reserve(initializer.values().name());
+        }
+        for (auto& node : *current->mutable_node()) {
+            reserve(node.name());
+            const bool recurrent = (node.domain().empty() || node.domain() == "ai.onnx") &&
+                                   (node.op_type() == "GRU" || node.op_type() == "RNN");
+            for (const auto& input : node.input()) {
+                reserve(input);
+            }
+            for (auto& output : *node.mutable_output()) {
+                if (recurrent && output.empty()) {
+                    omitted.push_back(&output);
+                } else {
+                    reserve(output);
+                }
+            }
+            for (auto& attr : *node.mutable_attribute()) {
+                if (attr.has_g()) {
+                    graphs.push_back(attr.mutable_g());
+                }
+                for (auto& subgraph : *attr.mutable_graphs()) {
+                    graphs.push_back(&subgraph);
+                }
+            }
+        }
+    }
+    size_t ordinal = 0;
+    for (auto output : omitted) {
+        std::string name;
+        do {
+            name = prefix + std::to_string(ordinal++);
+        } while (!usedNames.insert(name).second);
+        *output = name;
+    }
+}
 
 int onnx2MNNNet(const std::string inputModel, const std::string bizCode,
                 std::unique_ptr<MNN::NetT>& netT, MNN::OpT* meta, std::vector<std::string>& inputNames) {
@@ -60,6 +126,7 @@ int onnx2MNNNet(const std::string inputModel, const std::string bizCode,
     LOG(INFO) << "ONNX Model ir version: " << onnxModel.ir_version();
     LOG(INFO) << "ONNX Model opset version: " << opsetVersion;
 
+    nameOmittedRecurrentOutputs(onnxModel.mutable_graph());
     const auto& onnxGraph = onnxModel.graph();
     const int nodeCount   = onnxGraph.node_size();
     if (0 == nodeCount) {

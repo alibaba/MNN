@@ -351,6 +351,12 @@
     "attention_fused.comp": {
         "useFP16": true
     },
+    "sparse_attention_indexer.comp": {
+        "useFP16": true
+    },
+    "sparse_attention.comp": {
+        "useFP16": true
+    },
     "attention_fused_packed.comp": {
         "useFP16": true
     },
@@ -502,6 +508,18 @@
         "useFP16": false
     },
     "conv1x1_quant_meta_prepare.comp": {
+        "useFP16": true
+    },
+    "nx_conv1x1_quant.comp": {
+        "useFP32": false,
+        "useFP16": true
+    },
+    "nx_conv1x1_epilogue.comp": {
+        "useFP32": false,
+        "useFP16": true
+    },
+    "nx_conv1x1_gemv.comp": {
+        "useFP32": false,
         "useFP16": true
     },
     "gemm_m8n4.comp": {

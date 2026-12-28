@@ -56,8 +56,9 @@
 
 #include "CommonOpCreator.hpp"
 #include "MNNTestSuite.h"
+#include "RuntimeAttr.hpp"
 #include "MNN_generated.h"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
 
 using namespace MNN;
 using namespace MNN::Express;
@@ -138,6 +139,9 @@ constexpr ModelShape kModels[] = {
     {"Qwen3.5-4B", "3.5-4b", 2560, 32, 8, 9216, 248320, {4, {4096, 1024, 1024, 4096}}, {4, {8192, 4096, 32, 32}}, false},
     {"Qwen3.6-35B-A3B", "3.6-35b", 2048, 40, 10, 512, 248320, {4, {4096, 512, 512, 4096}}, {4, {8192, 4096, 32, 32}}, false},
     {"MobileMoE-S", "mmoe", 768, 20, 20, 1536, 128256, {3, {768, 256, 256}}, {0, {0}}, true},
+    // Qwen4-Exp: 8 of 32 layers attend (head_dim 256, q_proj also carries the output
+    // gate), the other 24 are gated deltanet with 16 k heads / 32 v heads of dim 128.
+    {"Qwen4-Exp-4B", "4exp", 2560, 32, 8, 7680, 248320, {4, {4096, 512, 512, 4096}}, {4, {8192, 4096, 32, 32}}, false},
 };
 
 const ModelShape& model() {
@@ -334,6 +338,13 @@ std::vector<LinearShape> prefillShapes() {
     shapes.push_back({"gate_up", S, m.hidden, 2 * m.inter});
     shapes.push_back({"down", S, m.inter, m.hidden});
     shapes.push_back({"lm_head", 1, m.hidden, m.vocab}); // production: last token only
+    if (nullptr != getenv("MNN_DECODE_GEMV_QWEN4")) {
+        // Hyper-connection mixers: 65 down + 65 up + 64 inject per token. Narrow oc
+        // makes these dispatch-bound at decode and skinny-GEMM bound at prefill.
+        shapes.push_back({"hc_down", S, 4 * m.hidden, 320});
+        shapes.push_back({"hc_up", S, 320, 4 * m.hidden});
+        shapes.push_back({"hc_gate", S, 4 * m.hidden, 4});
+    }
     if (nullptr != getenv("MNN_PREFILL_LMHEADS")) {
         // [S, vocab] fp32 is 2.5 GB at S=4096 and will exhaust memory.
         shapes.push_back({"lm_headS", S, m.hidden, m.vocab});
@@ -634,12 +645,12 @@ public:
         const std::vector<int> qkvOcs      = toVec(m.qkv);
         const std::vector<int> linearInOcs = toVec(m.linearIn);
         const std::vector<int> gateUpOcs   = {m.inter, m.inter};
-        // Attribution shapes. Shape inference only accepts 3..4 convs without
-        // act_silu_mul, so the epilogue is isolated by matching gateup's total
-        // width with three members instead of two: nosilu6144 has the same
+        // Match gateup's total width with three members to isolate the
+        // epilogue cost. The nosilu6144 group has the same
         // flops as gateup but no silu-mul. wide9216 probes whether per-output
         // cost keeps scaling once the N grid grows past gateup's.
         const bool diag                   = nullptr != getenv("MNN_FL_DIAG");
+        const std::vector<int> qkvIndexer = {4096, 512, 512, 4096, 640};
         const std::vector<int> nosilu6144 = {2048, 2048, 2048};
         const std::vector<int> wide9216   = {3072, 3072, 3072};
         const std::vector<int> linbig     = {8192, 4096};
@@ -680,6 +691,7 @@ public:
         }
         shapes.push_back({"gateup", &gateUpOcs, true, m.layers});
         if (diag) {
+            shapes.push_back({"qkv_indexer", &qkvIndexer, false, m.attnLayers});
             shapes.push_back({"nosilu6144", &nosilu6144, false, m.layers});
             shapes.push_back({"wide9216", &wide9216, false, m.layers});
             shapes.push_back({"linbig", &linbig, false, m.layers});
@@ -933,6 +945,24 @@ std::vector<DecodeGroup> decodeGroups() {
                       m.layers});
     groups.push_back({"down_proj", kConv, m.inter, {m.hidden}, m.layers});
     groups.push_back({"lm_head", kConv, m.hidden, {m.vocab}, 1});
+    if (getenv("MNN_DECODE_GEMV_QWEN4") != nullptr) {
+        // Qwen4-Exp's real dispatch inventory, read off the exported graph: q/k/v and
+        // the index projection are separate convs (not one fused qkv), and the
+        // hyper-connections add 194 narrow convs per token. Sum these instead of
+        // qkv(FL) to reproduce the model's 355 linear dispatches / 2389.6 MB.
+        groups.push_back({"q_split", kConv, m.hidden, {4096}, 2 * m.attnLayers});
+        groups.push_back({"kv_split", kConv, m.hidden, {512}, 2 * m.attnLayers});
+        groups.push_back({"index_qk", kConv, m.hidden, {640}, m.attnLayers});
+        groups.push_back({"hc_down", kConv, 4 * m.hidden, {320}, 65});
+        groups.push_back({"hc_up", kConv, 320, {4 * m.hidden}, 65});
+        groups.push_back({"hc_gate", kConv, 4 * m.hidden, {4}, 64});
+        // Quad-parity ladder at fixed instance count: odd oc/4 used to lose the
+        // split-K route and run ~2.4x slower than even oc/4 at the same bytes.
+        groups.push_back({"ocpar_8", kConv, 4 * m.hidden, {8}, 64});
+        groups.push_back({"ocpar_12", kConv, 4 * m.hidden, {12}, 64});
+        groups.push_back({"ocpar_16", kConv, 4 * m.hidden, {16}, 64});
+        groups.push_back({"ocpar_24", kConv, 4 * m.hidden, {24}, 64});
+    }
     if (getenv("MNN_DECODE_GEMV_DIAG") != nullptr) {
         const int hidden = m.hidden;
         const int layers = m.layers;
@@ -1251,21 +1281,21 @@ int chainHeadDim() {
     return 128;
 }
 
-// KVMeta holds a string and a vector, so it must not be a namespace-scope object (AGENTS.md).
-KVMeta& chainMeta() {
-    static KVMeta sMeta;
+// SequenceStatePolicy holds a string and a vector, so it must not be a namespace-scope object (AGENTS.md).
+const std::shared_ptr<MNN::ModuleContext>& chainContext() {
+    static auto sMeta = MNN::makeSequenceContext();
     return sMeta;
 }
 
 // The meta outlives each module: leftover capacity or previous length changes the cache alloc and kernel.
 void resetChainMeta() {
-    auto& meta      = chainMeta();
-    meta.previous   = 0;
-    meta.remove     = 0;
-    meta.add        = 0;
+    auto& meta      = *chainContext()->get<MNN::SequenceStatePolicy>();
+    meta.currentLength   = 0;
+    meta.clearErases();
+    meta.setAppend(0);
     meta.capacity   = 0;
-    meta.n_reserve  = 0;
-    meta.reserve    = nullptr;
+
+
 }
 
 // CPURoPE reads the first half as the even partners and the second half as the odd ones at the same angle,
@@ -1445,9 +1475,9 @@ std::shared_ptr<Module> makeChainModule(int layers) {
     bnConfig.memory      = BackendConfig::Memory_Low;
     config.backendConfig = &bnConfig;
     std::shared_ptr<Executor::RuntimeManager> rtmgr(Executor::RuntimeManager::createRuntimeManager(config));
-    rtmgr->setHintPtr(Interpreter::KVCACHE_INFO, &chainMeta());
+    auto context = chainContext();
     rtmgr->setHint(Interpreter::ATTENTION_OPTION, 8); // float qkv, no kv quant
-    return std::shared_ptr<Module>(Module::load({}, {}, (uint8_t*)buffer.data(), buffer.size(), rtmgr));
+    return std::shared_ptr<Module>(rtmgr->getInside()->loadModule({}, {}, {(uint8_t*)buffer.data(), buffer.size()}, rtmgr, nullptr, context));
 }
 
 double chainChecksum(const VARP& var) {
@@ -1501,7 +1531,7 @@ ChainTiming benchChain(int seq, int ctx, int loop, int layers, bool report) {
     auto hCtx                 = decode ? makeActivation(ctx, hidden, 0.11f, deviceResident) : hDecode;
     auto mask                 = _Input({}, NCHW, halide_type_of<float>());
     mask->writeMap<float>()[0] = 0.0f;
-    auto& meta                = chainMeta();
+    auto& meta                = *chainContext()->get<MNN::SequenceStatePolicy>();
     ChainTiming t;
     auto checkTokens = [&](const VARP& v, int want, const char* site) {
         const int got = (nullptr == v->getInfo()) ? -1 : v->getInfo()->dim[0];
@@ -1523,9 +1553,9 @@ ChainTiming benchChain(int seq, int ctx, int loop, int layers, bool report) {
 
     auto fill = [&](int n) {
         checkTokens(hCtx, n, "fill");
-        meta.previous = 0;
-        meta.remove   = 0;
-        meta.add      = n;
+        meta.currentLength = 0;
+        meta.clearErases();
+        meta.setAppend(n);
         auto out      = mod->onForward({hCtx, mask, rope[0].first, rope[0].second});
         out[0]->readMap<float>();
         out[0]->unMap();
@@ -1533,15 +1563,15 @@ ChainTiming benchChain(int seq, int ctx, int loop, int layers, bool report) {
     };
     auto prefillOnce = [&]() {
         checkTokens(hPrefill, seq, "prefill");
-        meta.previous = 0;
-        meta.remove   = 0;
-        meta.add      = seq;
+        meta.currentLength = 0;
+        meta.clearErases();
+        meta.setAppend(seq);
         return mod->onForward({hPrefill, mask, rope[0].first, rope[0].second});
     };
     auto decodeOnce = [&](int i) {
         checkTokens(hDecode, 1, "decode");
-        meta.remove = 0;
-        meta.add    = 1;
+        meta.clearErases();
+        meta.setAppend(1);
         auto out    = mod->onForward({hDecode, mask, rope[i + 1].first, rope[i + 1].second});
         meta.sync();
         return out;
@@ -1710,11 +1740,11 @@ public:
             }
             auto mask      = _Input({}, NCHW, halide_type_of<float>());
             mask->writeMap<float>()[0] = 0.0f;
-            auto& meta     = chainMeta();
+            auto& meta     = *chainContext()->get<MNN::SequenceStatePolicy>();
             auto runAt     = [&](int seq, int pos) {
-                meta.previous = 0;
-                meta.remove   = 0;
-                meta.add      = seq;
+                meta.currentLength = 0;
+                meta.clearErases();
+                meta.setAppend(seq);
                 auto cos      = ropeTable(seq, pos, headDim, false);
                 auto sin      = ropeTable(seq, pos, headDim, true);
                 auto out      = mod->onForward({hS, mask, cos, sin});
@@ -1730,10 +1760,10 @@ public:
                     first = pre;
                 }
                 // Decode against the cache the prefill just wrote.
-                meta.previous = S;
+                meta.currentLength = S;
                 for (int i = 0; i < 8; ++i) {
-                    meta.remove = 0;
-                    meta.add    = 1;
+                    meta.clearErases();
+                    meta.setAppend(1);
                     auto cos    = ropeTable(1, S + i, headDim, false);
                     auto sin    = ropeTable(1, S + i, headDim, true);
                     auto out    = mod->onForward({h1, mask, cos, sin});

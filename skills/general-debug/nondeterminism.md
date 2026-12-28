@@ -8,7 +8,7 @@
 > CPU 侧见 [`cpu/optimize/bugfix.md`](../cpu/optimize/bugfix.md)，跨后端别名见 [`memory-aliasing.md`](memory-aliasing.md)
 > （其 §1.6 收 GPU 单 dispatch 内 threadgroup 竞争导致的逐次不同）。
 >
-> **边界**：不读不改 `schema/private/`、`source/internal/`。
+> 遵守[仓库访问限制](../../AGENTS.md#restricted-access)，不得读取、修改或引用受限文件。
 
 ## §9 未初始化内存 / 堆垃圾依赖
 

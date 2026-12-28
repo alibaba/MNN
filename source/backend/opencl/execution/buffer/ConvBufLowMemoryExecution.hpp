@@ -29,7 +29,7 @@ public:
 
 private:
     int getExecuteTime();
-    void getInfoFromOpLowMemory(void *weight_ptr);
+    std::shared_ptr<ConvolutionCommon::Int8Common> getInfoFromOpLowMemory(void* weight_ptr);
     void set1x1WeightLowMemory();
     void setGeneralWeightLowMemory();
     void submitPrebuildPrograms(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);

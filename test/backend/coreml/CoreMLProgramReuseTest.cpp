@@ -5,7 +5,8 @@
 #include <MNN/expr/Module.hpp>
 #include <MNN/expr/Executor.hpp>
 #include "MNN_generated.h"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
+#include "RuntimeAttr.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -55,12 +56,13 @@ static VARP input(const std::vector<int>& shape, const std::vector<float>& value
 }
 static std::shared_ptr<Module> load(const std::vector<int8_t>& bytes, const std::vector<std::string>& names,
                                     const std::vector<std::string>& outputs,
-                                    std::shared_ptr<Executor::RuntimeManager> rt) {
+                                    std::shared_ptr<Executor::RuntimeManager> rt,
+                                    std::shared_ptr<const MNN::ModuleContext> context = nullptr) {
     Module::Config config;
     config.shapeMutable = true;
     config.rearrange = false;
     return std::shared_ptr<Module>(
-        Module::load(names, outputs, (const uint8_t*)bytes.data(), bytes.size(), rt, &config), Module::destroy);
+        rt->getInside()->loadModule(names, outputs, {(const uint8_t*)bytes.data(), bytes.size()}, rt, &config, context), Module::destroy);
 }
 static std::vector<float> mm(const std::vector<float>& a, const std::vector<float>& b, int m, int k, int n) {
     std::vector<float> out(m * n, 0);
@@ -184,8 +186,8 @@ public:
         }
         for (bool packedValue : {false, true}) {
             int prefill = packedValue ? 18 : 4, heads = packedValue ? 14 : 4, dim = packedValue ? 64 : 16;
-            KVMeta meta;
-            rt->setHintPtr(Interpreter::KVCACHE_INFO, &meta);
+            auto context = MNN::makeSequenceContext();
+            auto& meta = *context->get<MNN::SequenceStatePolicy>();
             std::vector<VARP> ins, outs;
             std::vector<std::string> names, outNames;
             for (int layer = 0; layer < 2; ++layer) {
@@ -216,20 +218,20 @@ public:
                 outs.push_back(y);
                 outNames.push_back(n);
             }
-            auto model = load(Variable::save(outs), names, outNames, rt);
+            auto model = load(Variable::save(outs), names, outNames, rt, context);
             std::shared_ptr<Module> decode;
             std::vector<float> keys[2], vals[2];
             for (int step = 0; step < 8; ++step) {
                 int t = step == 0 || step == 5 ? prefill : 1;
                 if (step == 5) {
-                    meta.remove = meta.previous;
+                    meta.erase(0, meta.currentLength);
                     for (int l = 0; l < 2; ++l) {
                         keys[l].clear();
                         vals[l].clear();
                     }
                 }
-                meta.add = t;
-                int past = meta.previous - meta.remove;
+                meta.setAppend(t);
+                int past = meta.currentLength - meta.totalErased();
                 std::vector<VARP> inputs;
                 std::vector<std::vector<float>> refs;
                 for (int l = 0; l < 2; ++l) {

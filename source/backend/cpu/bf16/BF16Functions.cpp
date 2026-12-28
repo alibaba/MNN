@@ -335,6 +335,14 @@ bool BF16Functions::init() {
 #else
     gInstance = new CoreFunctions;
     *gInstance = *MNNGetCoreFunctions();
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+    gInstance->MNNRMSNormWithGamma = nullptr;
+    gInstance->MNNSparseAttnDot = nullptr;
+    gInstance->MNNSparseAttnDot4 = nullptr;
+    gInstance->MNNSparseAttnAxpy = nullptr;
+    gInstance->MNNSparseAttnAxpy4 = nullptr;
+    gInstance->MNNQSAIndexerScoreTile = nullptr;
+#endif
     gInstance->MNNFp32ToLowp = _MNNFp32ToLowp;
     gInstance->MNNLowpToFp32 = _MNNLowpToFp32;
     gInstance->matmulBytes = 2;

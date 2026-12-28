@@ -151,19 +151,15 @@ public:
             return nullptr;
         }
         auto param = op->main_as_LayerNorm();
-        const bool inlineGammaBeta = (param->gamma() != nullptr && param->beta() != nullptr);
-        int gammaSize = 0;
-        if (inlineGammaBeta) {
-            gammaSize = (int)param->gamma()->size();
-        } else if (param->external() != nullptr && param->external()->size() >= 2) {
-            gammaSize = (int)(param->external()->data()[1] / sizeof(float));
-        }
-        // External gamma/beta are inlined by createExecutionWithExternal before
-        // this creator runs; under cached mmap the STATIC buffers are restored
-        // from the cache instead, so only allocation happens here (same pattern
-        // as MetalLayerNorm::makeResource).
         const bool useCachedMmap = mtbn->getRuntime()->hint().useCachedMmap > 1;
-        if (gammaSize <= 0 || (!inlineGammaBeta && !useCachedMmap)) {
+        const int gammaSize = OpCommonUtils::layerNormWeightCount(param, useCachedMmap);
+        if (gammaSize <= 0) {
+            return nullptr;
+        }
+        const bool inlineGammaBeta = (param->gamma() != nullptr && param->beta() != nullptr &&
+                                      (int)param->gamma()->size() == gammaSize &&
+                                      (int)param->beta()->size() == gammaSize);
+        if (!inlineGammaBeta && !useCachedMmap) {
             return nullptr;
         }
 
@@ -177,11 +173,20 @@ public:
             MNN_ERROR("MetalGatedRMSNorm: failed to allocate gamma/beta\n");
             return nullptr;
         }
-        if (inlineGammaBeta && !useCachedMmap) {
+        const bool useCache = mtbn->isCachedStaticBuffer(res->mGamma.get()) &&
+                              mtbn->isCachedStaticBuffer(res->mBeta.get());
+        if (!useCache) {
+            if (!inlineGammaBeta) {
+                return nullptr;
+            }
             auto gammaPtr = MetalBackend::getBuffer(res->mGamma.get());
+            auto betaPtr = MetalBackend::getBuffer(res->mBeta.get());
+            if (!gammaPtr.first || !gammaPtr.first.contents || !betaPtr.first || !betaPtr.first.contents) {
+                MNN_ERROR("MetalGatedRMSNorm: invalid gamma/beta buffer\n");
+                return nullptr;
+            }
             ::memcpy((uint8_t *)gammaPtr.first.contents + gammaPtr.second, param->gamma()->data(),
                      gammaSize * sizeof(float));
-            auto betaPtr = MetalBackend::getBuffer(res->mBeta.get());
             ::memcpy((uint8_t *)betaPtr.first.contents + betaPtr.second, param->beta()->data(),
                      gammaSize * sizeof(float));
         }

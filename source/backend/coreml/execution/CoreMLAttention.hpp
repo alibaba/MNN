@@ -2,7 +2,7 @@
 #ifndef MNN_COREMLATTENTION_HPP
 #define MNN_COREMLATTENTION_HPP
 #include "CoreMLCommonExecution.hpp"
-#include "core/KVMeta.hpp"
+#include "core/StatePolicies.hpp"
 namespace MNN {
 class CoreMLAttention : public CoreMLCommonExecution {
 public:

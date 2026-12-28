@@ -469,6 +469,10 @@ public:
                 if (attention->type != OpType_Attention || attention->inputIndexes.size() < 2) {
                     continue;
                 }
+                auto attentionParam = attention->main.AsAttentionParam();
+                if (attentionParam && attentionParam->has_token_indices) {
+                    continue;
+                }
                 int qAnchor = g.producerOf(attention->inputIndexes[0]);
                 int kAnchor = g.producerOf(attention->inputIndexes[1]);
                 if (qAnchor < 0 || kAnchor < 0 || qAnchor == kAnchor) {

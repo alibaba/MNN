@@ -14,6 +14,7 @@
 #include "MNNTestSuite.h"
 #include "MNN_generated.h"
 #include "TestUtils.h"
+#include "backend/cpu/compute/CommonOptFunction.h"
 #include "core/Session.hpp"
 #include "core/TensorUtils.hpp"
 
@@ -184,6 +185,35 @@ public:
                 }
             }
         }
+#if defined(MNN_BUILD_STATIC_LIBS) && defined(__aarch64__)
+        // For widths divisible by 16, cover two eight-row tiles and a 4 + 2 + 1 tail.
+        auto core = MNN::MNNGetCoreFunctions();
+        constexpr int rows = 23;
+        const float bias = 0.5f;
+        for (int width : {7, 8, 15, 16, 24, 128, 256}) {
+            vector<float> a(rows * width, 1.0f), k(rows), b(width), c(rows);
+            for (int i = 0; i < rows; ++i) {
+                k[i] = i - 5;
+            }
+            for (int j = 0; j < width; ++j) {
+                b[j] = j % 5 - 2;
+            }
+            core->MNNRankOneUpdate(a.data(), k.data(), b.data(), rows, width);
+            const MatMulParam param{rows, width, 1, 2, false, false};
+            for (int tid = 0; tid < param.numberThread; ++tid) {
+                core->MNNComputeMatMulForH_1(a.data(), b.data(), c.data(), &bias, &param, tid);
+            }
+            for (int i = 0; i < rows; ++i) {
+                float expected = bias;
+                for (int j = 0; j < width; ++j) {
+                    float value = 1.0f + k[i] * b[j];
+                    MNNTEST_ASSERT(a[i * width + j] == value);
+                    expected += value * b[j];
+                }
+                MNNTEST_ASSERT(c[i] == expected);
+            }
+        }
+#endif
         // The graph above initializes the CPU function table before checking registration.
         return MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_CPU || MNNTestRVVMatMulFunctions();
     }

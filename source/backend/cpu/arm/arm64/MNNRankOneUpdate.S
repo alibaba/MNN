@@ -23,6 +23,160 @@ cbz x3, .LRou_End
 cbz x4, .LRou_End
 lsl x5, x4, #2             // byte stride per row
 
+// Reuse 16 delta values across eight rows, updating four rows at a time.
+cmp x3, #8
+b.lo .LRou_SmallRows
+tst x4, #15
+b.ne .LRou_SmallRows
+.LRou_EightRows:
+    ld1 {v30.4s, v31.4s}, [x1], #32
+    add x9, x0, x5
+    add x10, x9, x5
+    add x11, x10, x5
+    add x12, x11, x5
+    add x13, x12, x5
+    add x14, x13, x5
+    add x15, x14, x5
+    mov x7, x2
+    mov x8, x4
+
+.LRou_EightRows16:
+    ld1 {v0.4s, v1.4s, v2.4s, v3.4s}, [x7], #64
+    ld1 {v4.4s, v5.4s, v6.4s, v7.4s}, [x0]
+    ld1 {v16.4s, v17.4s, v18.4s, v19.4s}, [x9]
+    ld1 {v20.4s, v21.4s, v22.4s, v23.4s}, [x10]
+    ld1 {v24.4s, v25.4s, v26.4s, v27.4s}, [x11]
+
+    fmla v4.4s, v0.4s, v30.s[0]
+    fmla v5.4s, v1.4s, v30.s[0]
+    fmla v6.4s, v2.4s, v30.s[0]
+    fmla v7.4s, v3.4s, v30.s[0]
+    fmla v16.4s, v0.4s, v30.s[1]
+    fmla v17.4s, v1.4s, v30.s[1]
+    fmla v18.4s, v2.4s, v30.s[1]
+    fmla v19.4s, v3.4s, v30.s[1]
+    fmla v20.4s, v0.4s, v30.s[2]
+    fmla v21.4s, v1.4s, v30.s[2]
+    fmla v22.4s, v2.4s, v30.s[2]
+    fmla v23.4s, v3.4s, v30.s[2]
+    fmla v24.4s, v0.4s, v30.s[3]
+    fmla v25.4s, v1.4s, v30.s[3]
+    fmla v26.4s, v2.4s, v30.s[3]
+    fmla v27.4s, v3.4s, v30.s[3]
+
+    st1 {v4.4s, v5.4s, v6.4s, v7.4s}, [x0], #64
+    st1 {v16.4s, v17.4s, v18.4s, v19.4s}, [x9], #64
+    st1 {v20.4s, v21.4s, v22.4s, v23.4s}, [x10], #64
+    st1 {v24.4s, v25.4s, v26.4s, v27.4s}, [x11], #64
+
+    ld1 {v4.4s, v5.4s, v6.4s, v7.4s}, [x12]
+    ld1 {v16.4s, v17.4s, v18.4s, v19.4s}, [x13]
+    ld1 {v20.4s, v21.4s, v22.4s, v23.4s}, [x14]
+    ld1 {v24.4s, v25.4s, v26.4s, v27.4s}, [x15]
+
+    fmla v4.4s, v0.4s, v31.s[0]
+    fmla v5.4s, v1.4s, v31.s[0]
+    fmla v6.4s, v2.4s, v31.s[0]
+    fmla v7.4s, v3.4s, v31.s[0]
+    fmla v16.4s, v0.4s, v31.s[1]
+    fmla v17.4s, v1.4s, v31.s[1]
+    fmla v18.4s, v2.4s, v31.s[1]
+    fmla v19.4s, v3.4s, v31.s[1]
+    fmla v20.4s, v0.4s, v31.s[2]
+    fmla v21.4s, v1.4s, v31.s[2]
+    fmla v22.4s, v2.4s, v31.s[2]
+    fmla v23.4s, v3.4s, v31.s[2]
+    fmla v24.4s, v0.4s, v31.s[3]
+    fmla v25.4s, v1.4s, v31.s[3]
+    fmla v26.4s, v2.4s, v31.s[3]
+    fmla v27.4s, v3.4s, v31.s[3]
+
+    st1 {v4.4s, v5.4s, v6.4s, v7.4s}, [x12], #64
+    st1 {v16.4s, v17.4s, v18.4s, v19.4s}, [x13], #64
+    st1 {v20.4s, v21.4s, v22.4s, v23.4s}, [x14], #64
+    st1 {v24.4s, v25.4s, v26.4s, v27.4s}, [x15], #64
+
+    subs x8, x8, #16
+    b.ne .LRou_EightRows16
+    mov x0, x15
+    sub x3, x3, #8
+    cmp x3, #8
+    b.hs .LRou_EightRows
+    cbz x3, .LRou_End
+
+.LRou_SmallRows:
+cmp x3, #2
+b.lo .LRou_LoopRow
+tst x4, #7
+b.ne .LRou_LoopRow
+
+// Broadcast four weights once per tile and reuse each delta load across four rows.
+cmp x3, #4
+b.lo .LRou_TwoRows
+.LRou_FourRows:
+    ld4r {v28.4s, v29.4s, v30.4s, v31.4s}, [x1], #16
+    add x9, x0, x5
+    add x10, x9, x5
+    add x11, x10, x5
+    mov x7, x2
+    mov x8, x4
+
+.LRou_FourRows8:
+    ld1 {v0.4s, v1.4s}, [x7], #32
+    ld1 {v4.4s, v5.4s}, [x0]
+    ld1 {v6.4s, v7.4s}, [x9]
+    ld1 {v16.4s, v17.4s}, [x10]
+    ld1 {v18.4s, v19.4s}, [x11]
+
+    fmla v4.4s, v0.4s, v28.4s
+    fmla v5.4s, v1.4s, v28.4s
+    fmla v6.4s, v0.4s, v29.4s
+    fmla v7.4s, v1.4s, v29.4s
+    fmla v16.4s, v0.4s, v30.4s
+    fmla v17.4s, v1.4s, v30.4s
+    fmla v18.4s, v0.4s, v31.4s
+    fmla v19.4s, v1.4s, v31.4s
+
+    subs x8, x8, #8
+    st1 {v4.4s, v5.4s}, [x0], #32
+    st1 {v6.4s, v7.4s}, [x9], #32
+    st1 {v16.4s, v17.4s}, [x10], #32
+    st1 {v18.4s, v19.4s}, [x11], #32
+    b.ne .LRou_FourRows8
+    mov x0, x11
+    sub x3, x3, #4
+    cmp x3, #4
+    b.hs .LRou_FourRows
+    cbz x3, .LRou_End
+    cmp x3, #2
+    b.lo .LRou_LoopRow
+
+.LRou_TwoRows:
+    ld1 {v31.2s}, [x1], #8
+    add x9, x0, x5
+    mov x7, x2
+    mov x8, x4
+
+.LRou_TwoRows8:
+    ld1 {v0.4s, v1.4s}, [x7], #32
+    ld1 {v4.4s, v5.4s}, [x0]
+    ld1 {v16.4s, v17.4s}, [x9]
+
+    fmla v4.4s, v0.4s, v31.s[0]
+    fmla v5.4s, v1.4s, v31.s[0]
+    fmla v16.4s, v0.4s, v31.s[1]
+    fmla v17.4s, v1.4s, v31.s[1]
+
+    subs x8, x8, #8
+    st1 {v4.4s, v5.4s}, [x0], #32
+    st1 {v16.4s, v17.4s}, [x9], #32
+    b.ne .LRou_TwoRows8
+    mov x0, x9
+    sub x3, x3, #2
+    cmp x3, #2
+    b.hs .LRou_TwoRows
+    cbz x3, .LRou_End
+
 .LRou_LoopRow:
     ld1r {v31.4s}, [x1], #4
     mov x6, x0

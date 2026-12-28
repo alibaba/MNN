@@ -1,0 +1,12 @@
+//
+//  hyper_connection.comp
+//  MNN
+//
+//  Created by MNN on 2026/12/15.
+//  Copyright © 2018, Alibaba Group Holding Limited
+//
+
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define HC_IMAGE
+#include "../../../component/HyperConnection.glsl"

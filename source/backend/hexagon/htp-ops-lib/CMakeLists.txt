@@ -81,6 +81,7 @@ else()
         ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/eltwise_ops.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/lstm_ops.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/topk_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/indexed_linear_ops.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/softmax_ops.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/loop_ops.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/rope_ops.cc
@@ -138,18 +139,61 @@ else()
         target_compile_definitions(htp_ops_skel PRIVATE $<$<COMPILE_LANGUAGE:CXX>:_Alignas=alignas>)
     endif()
 
-    # Enable HMX inline assembly
-    set(HTP_OPS_DSP_FLAGS "-mhmx")
+    # Enable HMX inline assembly and size-conscious codegen (no C++ exceptions/unwind on DSP;
+    # hide internal DSP symbols so only QAIC's htp_ops_skel.c entrypoints are exported).
+    # Note: do NOT enable -flto on DSP skels, as Hexagon LTO drops -fno-zero-initialized-in-bss.
+    set(HTP_OPS_DSP_FLAGS "-mhmx -fno-exceptions -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -fvisibility=hidden -fmerge-all-constants")
     set(HTP_OPS_DSP_ARCH "${DSP_ARCH}")
     if(NOT HTP_OPS_DSP_ARCH)
         set(HTP_OPS_DSP_ARCH "${HEXAGON_ARCH}")
     endif()
-    string(REGEX REPLACE "^v" "" HTP_OPS_DSP_ARCH_NUMBER "${HTP_OPS_DSP_ARCH}")
+    string(REGEX REPLACE "^[vV]" "" HTP_OPS_DSP_ARCH_NUMBER "${HTP_OPS_DSP_ARCH}")
     if(HTP_OPS_DSP_ARCH_NUMBER LESS 79)
-        set(HTP_OPS_DSP_FLAGS "${HTP_OPS_DSP_FLAGS} -mhvx-ieee-fp")
+        # HVX < v79 (e.g. v75 / Snapdragon 8 Gen 3) implements QFloat (qf16/qf32) in hardware
+        # rather than native HVX IEEE-FP (-mhvx-ieee-fp). Lower IEEE-FP intrinsics to QFloat.
+        set(HTP_OPS_DSP_FLAGS "${HTP_OPS_DSP_FLAGS} -include \"${CMAKE_CURRENT_SOURCE_DIR}/include/dsp/hvx_ieee_compat.h\"")
     endif()
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${HTP_OPS_DSP_FLAGS}")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${HTP_OPS_DSP_FLAGS}")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${HTP_OPS_DSP_FLAGS} -fvisibility-inlines-hidden")
+    set_source_files_properties(
+        ${CMAKE_CURRENT_BINARY_DIR}/htp_ops_skel.c
+        PROPERTIES COMPILE_OPTIONS "-fvisibility=default"
+    )
+    target_link_options(htp_ops_skel PRIVATE -Wl,--gc-sections)
+    # Compile hand-written HVX memory-bound ops with -Os to prevent compiler unrolling of
+    # scalar tail loops / switch tables while keeping vector inner loops intact.
+    set_source_files_properties(
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/eltwise_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/rope_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/layer_norm_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/blit_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/topk_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/tensor_convert.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/unary_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/softmax_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/cast_ops.cc
+        PROPERTIES COMPILE_OPTIONS "-Os"
+    )
+    # Compile cold setup and legacy non-LLM ops with -Oz; keep all hot GEMM/GEMV/Attention/MoE
+    # kernels and per-token dispatch/setup paths (execute_command, attention_sync_setup, commu, mmap_mgr) at -O2/-O3.
+    set_source_files_properties(
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/power.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/loop_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/lstm_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/pool_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/ops/pool_fp16.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/interp_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/concat_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/conv_depthwise_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/ops/depthwise_conv_fp16.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/im2col_convolution_fp16.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/conv1x1_w8a16_sym_per_channel.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/tmac_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/ops/tmac_a16w1_fp16.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/scale_ops.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/shared_gather_ops.cc
+        PROPERTIES COMPILE_OPTIONS "-Oz"
+    )
     target_compile_definitions(htp_ops_skel PRIVATE HTP_OPS_SKEL_ARCH=0x${HTP_OPS_DSP_ARCH_NUMBER})
 
     # Link C++ libraries

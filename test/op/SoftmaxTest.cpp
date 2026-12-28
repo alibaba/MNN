@@ -208,13 +208,14 @@ public:
         // testcase
         if(1)
         {
-            const std::vector<int> axis_vec    = {1, 4, 32, 128, 256, 576, 1024};
+            const std::vector<int> axis_vec    = {1, 4, 32, 15, 16, 512, 513};
             const std::vector<int> outside_vec = {1, 32, 1024, 65536};
             const std::vector<int> inside_vec = {1, 4, 7};
             const int limitSize = 3;
 
             for(int k = 0; k < outside_vec.size() && k < limitSize; k++) {
-                for(int j = 0; j < axis_vec.size() && j < limitSize; j++) {
+                const int axisCount = k == 0 ? static_cast<int>(axis_vec.size()) : limitSize;
+                for(int j = 0; j < axisCount; j++) {
                     for(int i = 0; i < inside_vec.size(); i++) {
                         int outside = outside_vec[k];
                         int axis = axis_vec[j];

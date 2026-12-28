@@ -182,6 +182,7 @@ operator output before you attribute the difference to a later kernel.
    结论只用同热态或冷却后的数据。`llm_bench` 每组之间只 `sleep 5ms`（`llm_bench.cpp`），不足以散热。
 3. **回归判定用同二进制交错 A/B**。给可疑路径加**临时** env 开关（实验后移除），在同一个二进制里交替跑开/关。
    跨会话、跨二进制的绝对值对比会被构建差异与热态污染。
+   若微基准变快但整层变慢，在出现回退的线程数和输入形状下，交错测量原版、各项单独开启和全部开启，区分单项回退与组合效应。
 4. **就地替换 `build/libMNN.dylib` 并每轮打印 md5**。`llm_bench` 的 `LC_RPATH` 是**绝对构建目录**：
    把 `llm_bench` + `libMNN.dylib` 拷到 `/tmp/xxx` 运行，dyld 仍从 `build/` 加载 libMNN
    → 两边其实都在跑 baseline，会得到"优化后反而更慢"的假结论。md5 是唯一的自证。

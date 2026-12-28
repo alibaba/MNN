@@ -18,6 +18,7 @@
 
 namespace MNN {
 class Backend;
+class StateEntry;
 struct Op;
 
 /** abstract execution */
@@ -68,6 +69,7 @@ public:
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) {
         return false;
     }
+    virtual bool onBindState(StateEntry& entry) { return false; }
 public:
     /**
      * @brief designed for plugin system. not ready yet.

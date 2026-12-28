@@ -191,15 +191,20 @@ flatbuffers::Offset<void> Json2Flatbuffer::writeJsonToFlatbuffer(const flatbuffe
             const flatbuffers::TypeTable *ref = table->type_refs[code.sequence_ref]();
             int value = -1;
             if (ref->st == flatbuffers::ST_UNION || ref->st == flatbuffers::ST_ENUM) {
-                auto type = iter->value.GetString();
-                for (int i=0; i<ref->num_elems; ++i) {
-                    if (0 == ::strcmp(type, ref->names[i])) {
-                        if (nullptr == ref->values) {
-                            value = i;
-                        } else {
-                            value = ref->values[i];
+                if (iter->value.IsString()) {
+                    auto type = iter->value.GetString();
+                    for (int i=0; i<ref->num_elems; ++i) {
+                        if (0 == ::strcmp(type, ref->names[i])) {
+                            if (nullptr == ref->values) {
+                                value = i;
+                            } else {
+                                value = ref->values[i];
+                            }
                         }
                     }
+                } else if (iter->value.IsInt()) {
+                    // Unnamed enum values (e.g. BinaryOp opType -1) round-trip as raw integers.
+                    value = iter->value.GetInt();
                 }
                 switch (code.base_type) {
                     case flatbuffers::ET_UTYPE:

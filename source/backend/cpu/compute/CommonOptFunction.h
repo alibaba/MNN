@@ -57,6 +57,9 @@ void MNNRoPEInterleavedCompute(void* dst, const void* src, const void* cosRow, c
 void MNNRoPECompute(void* dst, const void* src, const void* cosEven, const void* cosOdd, const void* sinEven,
                     const void* sinOdd, int numHead, int headDim, int ropeCutHeadDim);
 void MNNRouteSigmoid(const float* src, const float* bias, float* probs, float* scores, int rowSize, int numRows);
+#if defined(MNN_USE_NEON) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+void MNNRMSNormWithGammaFP32(void* dst, const void* src, const void* gamma, int size, float epsilon);
+#endif
 
 #ifdef MNN_SME2
 void MNNPackedMatMulRemainFP32_SME2(float* C, const float* A, const float* B, size_t eSize, const size_t* parameter,
@@ -200,6 +203,7 @@ void MNNAxByClampBroadcastUnit(float* C, const float* A, const float* B, size_t 
 // dim: 4-element, sizeDW, sizeDH, strideSW, strideDH
 void MNNTranspose32Bit(int32_t* dstO, const int32_t* srcO, int32_t* dim); // not C4
 void MNNTranspose16Bit(int16_t* dstO, const int16_t* srcO, int32_t* dim); // not C4
+void MNNFp16ToFp32(const int16_t* src, float* dst, size_t size);
 
 void MNNVectorTop1Float(float* input, float* maxValue, int32_t* maxIndex, size_t inputCountUnit);
 void MNNVectorTop1Int32(int32_t* input, int32_t* maxValue, int32_t* maxIndex, size_t inputCountUnit);
@@ -567,9 +571,10 @@ struct CoreFunctions {
     void (*MNN1BitcopyFast)(uint8_t* dstO, const uint8_t* srcO, int size, int stride, int ds);
     void (*MNNAccumulateSequenceNumber)(float* dst, const float* src, int size);
 
-    // Attention
+    // Attention & Transformer Fuse
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
     // Attention-only matmul. B uses the [H/64, L/2, 64, 2] layout produced by the SME2 KV cache packer.
-#if defined(MNN_SME2) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+#ifdef MNN_SME2
     void (*MNNPackedMatMulWithSme2PackedB)(float* C, const float* A, const float* B, const size_t* parameter,
                                             const float* postParameters, const float* bias, const float* k,
                                             const float* b);
@@ -578,6 +583,16 @@ struct CoreFunctions {
                                                   const float* bias, const float* k, const float* b);
     decltype(MNNPackedMatMulRemainWithSme2PackedB) MNNPackedMatMulRemainWithSme2PackedBWide = nullptr;
 #endif
+    // Contiguous row and gamma in the backend's storage precision, with FP32 reduction.
+    void (*MNNRMSNormWithGamma)(void* dst, const void* src, const void* gamma, int size, float epsilon) = nullptr;
+    float (*MNNSparseAttnDot)(const float* q, const void* k, int dim) = nullptr;
+    // Four-head variants take four contiguous FP32 rows of length dim for q or dst.
+    void (*MNNSparseAttnDot4)(const float* q, const void* k, int dim, float out[4]) = nullptr;
+    void (*MNNSparseAttnAxpy)(float* dst, const void* v, float alpha, int dim) = nullptr;
+    void (*MNNSparseAttnAxpy4)(float* dst, const void* v, float w0, float w1, float w2, float w3, int dim) = nullptr;
+    void (*MNNQSAIndexerScoreTile)(const float* packedQuery, const void* block,
+                                          int heads, int dim, float* scores) = nullptr;
+#endif // MNN_SUPPORT_TRANSFORMER_FUSE
     void (*MNNAttenPackAndScaleSingleHead)(float* dst, const float* srcHeadBase, size_t srcRowStride,
                                            const float* scale, const int32_t* units, size_t seqLen, size_t headDim);
     void (*MNNFlashAttentionUpdateBlockOutput)(float* dst, float* src, float* scale, float* normalizeScale,
@@ -598,7 +613,10 @@ struct CoreFunctions {
 
     MatmulRelatedFunctions int8MatmulRelatedFunctions;
     MatmulRelatedFunctions arm82MatmulRelatedFunctions;
+    void (*MNNAes128CtrXor)(uint8_t* data, size_t size, const uint8_t* roundKeys, uint64_t offset,
+                            uint64_t domain) = nullptr;
     bool kvUpdateConcurrent = false;
+    uint32_t isaMask = 0; // ARM dispatch features enabled by this build and runtime.
     const CPUExtension* extension = nullptr;
 };
 void MNNCoreFunctionInit();

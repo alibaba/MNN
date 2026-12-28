@@ -636,6 +636,7 @@ inline bool getScheduleConfig(PyObject* dict, MNN::ScheduleConfig &config) {
             auto backend_name = object2String(backend);
             // Avoid misusing backend not supported by the bridge and corresponding MNN library on python level,
             // then user will ask for right version bridge library to us, same like MNN.expr.Backend.* python enum
+            // clang-format off
             std::unordered_map<std::string, MNNForwardType> backend_map = {
                 // Don't care whether MNN library support corresponding backend, all backend type are usable by user,
                 // which make MNN.whl setup.py easy
@@ -649,8 +650,10 @@ inline bool getScheduleConfig(PyObject* dict, MNN::ScheduleConfig &config) {
                 {"HIAI", MNN_FORWARD_USER_0},
                 {"NN", MNN_FORWARD_NN},
                 {"QNN", MNN_FORWARD_QNN},
+                {"CANN", MNN_FORWARD_CANN},
                 {"AUTO", MNN_FORWARD_AUTO}
             };
+            // clang-format on
             auto iter = backend_map.find(backend_name);
             if (iter == backend_map.end()) {
                 // backend not support, issue on python level when development
@@ -1287,20 +1290,54 @@ static PyObject* PyMNN##NAME##_call(PyObject *self, PyObject *args, PyObject *kw
 // ------------------------ capsule start ------------------------
 
 
+#if defined(PYMNN_EXPR_API) && defined(PYMNN_USE_ALINNPYTHON)
+#define def_class_smart_start(NAME, TYPE) \
+typedef struct { \
+    PyObject_HEAD \
+    std::shared_ptr<TYPE>* ptr; \
+    std::shared_ptr<PyMNNExecutor>* executor; \
+} PyMNN##NAME;
+#define def_class_smart_dealloc(NAME) \
+static void PyMNN##NAME##_dealloc(PyMNN##NAME *self) { \
+    if (self->executor && *(self->executor)) { \
+        auto state = *(self->executor); \
+        std::unique_lock<std::recursive_mutex> sourceLock; \
+        if (state->sourceExecutor) { \
+            sourceLock = std::unique_lock<std::recursive_mutex>(state->sourceExecutor->mutex); \
+        } \
+        ScopedPyMNNExecutor _scope(state); \
+        if (self->ptr) { \
+            delete self->ptr; \
+            self->ptr = nullptr; \
+        } \
+    } else if (self->ptr) { \
+        delete self->ptr; \
+        self->ptr = nullptr; \
+    } \
+    if (self->executor) { \
+        delete self->executor; \
+        self->executor = nullptr; \
+    } \
+    Py_TYPE(self)->tp_free((PyObject *) self); \
+}
+#else
 #define def_class_smart_start(NAME, TYPE) \
 typedef struct { \
     PyObject_HEAD \
     std::shared_ptr<TYPE>* ptr; \
 } PyMNN##NAME;
-#define def_class_smart_end(NAME, TYPE) \
-static PyObject* PyMNN##NAME##_new(PyTypeObject *type, PyObject *args, PyObject *kwds); \
-static PyObject* PyMNN##NAME##_call(PyObject *self, PyObject *args, PyObject *kwds); \
+#define def_class_smart_dealloc(NAME) \
 static void PyMNN##NAME##_dealloc(PyMNN##NAME *self) { \
     if (self->ptr) { \
         delete self->ptr; \
     } \
     Py_TYPE(self)->tp_free((PyObject *) self); \
-} \
+}
+#endif
+#define def_class_smart_end(NAME, TYPE) \
+static PyObject* PyMNN##NAME##_new(PyTypeObject *type, PyObject *args, PyObject *kwds); \
+static PyObject* PyMNN##NAME##_call(PyObject *self, PyObject *args, PyObject *kwds); \
+def_class_smart_dealloc(NAME) \
 static PyTypeObject PyMNN##NAME##Type = { \
     PyVarObject_HEAD_INIT(NULL, 0) \
     #NAME,                                    /*tp_name*/\

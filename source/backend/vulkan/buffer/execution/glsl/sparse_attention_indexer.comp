@@ -1,0 +1,334 @@
+//
+//  sparse_attention_indexer.comp
+//  MNN
+//
+//  Created by MNN on 2026/12/15.
+//  Copyright © 2018, Alibaba Group Holding Limited
+//
+
+// Shared GLSL for Vulkan buffer SparseAttentionIndexer (FP32 / FP16 via FLOAT).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer IndexQueryBuf { FLOAT data[]; } uIndexQuery;
+layout(set = 0, binding = 1) readonly buffer IndexKeyBuf   { FLOAT data[]; } uIndexKey;
+layout(set = 0, binding = 2) readonly buffer GammaBuf      { FLOAT data[]; } uGamma;
+layout(set = 0, binding = 3) readonly buffer CosBuf        { FLOAT data[]; } uCos;
+layout(set = 0, binding = 4) readonly buffer SinBuf        { FLOAT data[]; } uSin;
+layout(set = 0, binding = 5) readonly buffer MaskFloatBuf  { FLOAT data[]; } uMaskF;
+layout(set = 0, binding = 6) readonly buffer MaskIntBuf    { int data[]; }         uMaskI;
+layout(set = 0, binding = 7) buffer CacheBuf               { FLOAT data[]; } uCache;
+layout(set = 0, binding = 8) buffer BlocksBuf              { FLOAT data[]; } uBlocks;
+layout(set = 0, binding = 9) buffer VisibleBuf             { int data[]; }         uVisible;
+layout(set = 0, binding = 10) buffer CountsBuf             { int data[]; }         uCounts;
+layout(set = 0, binding = 11) buffer ScoresBuf             { float data[]; }       uScores;
+layout(set = 0, binding = 12) buffer SelectedBuf           { int data[]; }         uSelected;
+layout(set = 0, binding = 13) writeonly buffer OutputBuf   { int data[]; }         uOutput;
+
+layout(set = 0, binding = 14) uniform Params {
+    ivec4 p0; // stage, length, indexHeads, indexDim
+    ivec4 p1; // ropeDim, ratio, topK, retained
+    ivec4 p2; // total, stride, blockCount, selectedStride
+    ivec4 p3; // maskMode, maskStride, maskGap, intMask
+    ivec4 p4; // poolBegin, poolEnd, rowStride, 0
+    vec4  p5; // epsilon, 0, 0, 0
+} uParams;
+
+int visibleCount(int maskMode, int retained, int total, int query) {
+    return maskMode == 1 ? retained + query + 1 : total;
+}
+
+bool worseBlock(int left, int right, int scoreBase) {
+    float sl = uScores.data[scoreBase + left];
+    float sr = uScores.data[scoreBase + right];
+    return sl != sr ? (sl < sr) : (left > right);
+}
+
+void main() {
+    const int stage = uParams.p0.x;
+    const int length = uParams.p0.y;
+    const int indexHeads = uParams.p0.z;
+    const int indexDim = uParams.p0.w;
+    const int ropeDim = uParams.p1.x;
+    const int ratio = uParams.p1.y;
+    const int topK = uParams.p1.z;
+    const int retained = uParams.p1.w;
+    const int total = uParams.p2.x;
+    const int stride = uParams.p2.y;
+    const int blockCount = uParams.p2.z;
+    const int selectedStride = uParams.p2.w;
+    const int maskMode = uParams.p3.x;
+    const int maskStride = uParams.p3.y;
+    const int maskGap = uParams.p3.z;
+    const int intMask = uParams.p3.w;
+    const int poolBegin = uParams.p4.x;
+    const int poolEnd = uParams.p4.y;
+    const int rowStride = uParams.p4.z;
+    const float epsilon = uParams.p5.x;
+
+    const int gx = int(gl_GlobalInvocationID.x);
+    const int gy = int(gl_GlobalInvocationID.y);
+
+    if (stage == 0) {
+        // Append [indexKey, cos, sin] into uCache
+        if (gx >= length * stride) {
+            return;
+        }
+        const int token = gx / stride;
+        const int ch = gx % stride;
+        FLOAT val;
+        if (ch < indexDim) {
+            val = uIndexKey.data[token * indexDim + ch];
+        } else if (ch < indexDim + ropeDim) {
+            val = uCos.data[token * ropeDim + (ch - indexDim)];
+        } else {
+            val = uSin.data[token * ropeDim + (ch - indexDim - ropeDim)];
+        }
+        uCache.data[retained * stride + gx] = val;
+        return;
+    }
+
+    if (stage == 6) {
+        if (gx >= length) {
+            return;
+        }
+        const int end = retained + gx + 1;
+        const int count = min(end, rowStride - 1);
+        const int base = gx * rowStride;
+        uOutput.data[base] = count;
+        for (int i = 0; i < count; ++i) uOutput.data[base + 1 + i] = end - count + i;
+        return;
+    }
+
+    if (stage == 1) {
+        // Dense mask compaction
+        if (maskMode != 0 || gx >= length) {
+            return;
+        }
+        const int query = gx;
+        int count = 0;
+        bool invalid = false;
+        const int visBase = query * total;
+        for (int token = 0; token < total; ++token) {
+            bool keep = false;
+            if (maskMode == 1) {
+                keep = token <= retained + query;
+            } else if (maskMode == 2 || token < maskGap) {
+                keep = true;
+            } else {
+                const int off = query * maskStride + (token - maskGap);
+                keep = intMask != 0 ? (uMaskI.data[off] != 0) : (float(uMaskF.data[off]) == 0.0);
+            }
+            if (keep && token > retained + query) {
+                invalid = true;
+            }
+            if (keep) {
+                uVisible.data[visBase + count++] = token;
+            }
+        }
+        uCounts.data[query] = invalid ? 0 : count;
+        return;
+    }
+
+    if (stage == 2) {
+        // Pool complete blocks into uBlocks (grid-stride loop for fixed dispatch)
+        const int gridX = int(gl_NumWorkGroups.x) * 64;
+        const float invRatio = 1.0 / float(ratio);
+        const int halfRope = ropeDim / 2;
+        for (int block = poolBegin + gx; block < poolEnd; block += gridX) {
+            const int base = (block * ratio) * stride;
+            float sqSum = 0.0;
+            for (int c = 0; c < indexDim; ++c) {
+                float m = 0.0;
+                for (int r = 0; r < ratio; ++r) {
+                    m += float(uCache.data[base + r * stride + c]);
+                }
+                m *= invRatio;
+                sqSum += m * m;
+            }
+            const float scale = inversesqrt(sqSum / float(indexDim) + epsilon);
+            const int cosBase = base + indexDim;
+            const int sinBase = cosBase + ropeDim;
+            const int outBase = block * indexDim;
+            for (int c = 0; c < halfRope; ++c) {
+                const int other = c + halfRope;
+                float m0 = 0.0, m1 = 0.0;
+                for (int r = 0; r < ratio; ++r) {
+                    m0 += float(uCache.data[base + r * stride + c]);
+                    m1 += float(uCache.data[base + r * stride + other]);
+                }
+                m0 = m0 * invRatio * scale * float(uGamma.data[c]);
+                m1 = m1 * invRatio * scale * float(uGamma.data[other]);
+                uBlocks.data[outBase + c] = FLOAT(m0 * float(uCache.data[cosBase + c]) - m1 * float(uCache.data[sinBase + c]));
+                uBlocks.data[outBase + other] = FLOAT(m1 * float(uCache.data[cosBase + other]) + m0 * float(uCache.data[sinBase + other]));
+            }
+            for (int c = ropeDim; c < indexDim; ++c) {
+                float m = 0.0;
+                for (int r = 0; r < ratio; ++r) {
+                    m += float(uCache.data[base + r * stride + c]);
+                }
+                uBlocks.data[outBase + c] = FLOAT(m * invRatio * scale * float(uGamma.data[c]));
+            }
+        }
+        return;
+    }
+
+    if (stage == 3) {
+        // Score pooled blocks (grid-stride loop)
+        const int query = gy;
+        if (query >= length) {
+            return;
+        }
+        const int complete = visibleCount(maskMode, retained, total, query) / ratio;
+        if (complete <= topK) {
+            return;
+        }
+        const int gridX = int(gl_NumWorkGroups.x) * 64;
+        for (int block = gx; block < complete; block += gridX) {
+            const int bBase = block * indexDim;
+            float score = 0.0;
+            for (int h = 0; h < indexHeads; ++h) {
+                const int qBase = (query * indexHeads + h) * indexDim;
+                float d = 0.0;
+                for (int c = 0; c < indexDim; ++c) {
+                    d += float(uIndexQuery.data[qBase + c]) * float(uBlocks.data[bBase + c]);
+                }
+                score += max(d, 0.0);
+            }
+            uScores.data[query * blockCount + block] = score;
+        }
+        return;
+    }
+
+    if (stage == 4) {
+        // Score dense-mask blocks (grid-stride loop)
+        const int query = gy;
+        if (query >= length) {
+            return;
+        }
+        const int complete = max(uCounts.data[query], 0) / ratio;
+        if (complete <= topK) {
+            return;
+        }
+        const int gridX = int(gl_NumWorkGroups.x) * 64;
+        const float invRatio = 1.0 / float(ratio);
+        const int halfRope = ropeDim / 2;
+        for (int block = gx; block < complete; block += gridX) {
+            const int visOff = query * total + block * ratio;
+            float sqSum = 0.0;
+            for (int c = 0; c < indexDim; ++c) {
+                float m = 0.0;
+                for (int r = 0; r < ratio; ++r) {
+                    m += float(uCache.data[uVisible.data[visOff + r] * stride + c]);
+                }
+                m *= invRatio;
+                sqSum += m * m;
+            }
+            const float scale = inversesqrt(sqSum / float(indexDim) + epsilon);
+            const int firstTok = uVisible.data[visOff];
+            const int cosBase = firstTok * stride + indexDim;
+            const int sinBase = cosBase + ropeDim;
+            float score = 0.0;
+            for (int h = 0; h < indexHeads; ++h) {
+                const int qBase = (query * indexHeads + h) * indexDim;
+                float d = 0.0;
+                for (int c = 0; c < halfRope; ++c) {
+                    const int other = c + halfRope;
+                    float m0 = 0.0, m1 = 0.0;
+                    for (int r = 0; r < ratio; ++r) {
+                        m0 += float(uCache.data[uVisible.data[visOff + r] * stride + c]);
+                        m1 += float(uCache.data[uVisible.data[visOff + r] * stride + other]);
+                    }
+                    m0 = m0 * invRatio * scale * float(uGamma.data[c]);
+                    m1 = m1 * invRatio * scale * float(uGamma.data[other]);
+                    const float k0 = m0 * float(uCache.data[cosBase + c]) - m1 * float(uCache.data[sinBase + c]);
+                    const float k1 = m1 * float(uCache.data[cosBase + other]) + m0 * float(uCache.data[sinBase + other]);
+                    d += float(uIndexQuery.data[qBase + c]) * k0 + float(uIndexQuery.data[qBase + other]) * k1;
+                }
+                for (int c = ropeDim; c < indexDim; ++c) {
+                    float m = 0.0;
+                    for (int r = 0; r < ratio; ++r) {
+                        m += float(uCache.data[uVisible.data[visOff + r] * stride + c]);
+                    }
+                    d += float(uIndexQuery.data[qBase + c]) * (m * invRatio * scale * float(uGamma.data[c]));
+                }
+                score += max(d, 0.0);
+            }
+            uScores.data[query * blockCount + block] = score;
+        }
+        return;
+    }
+
+    if (stage == 5) {
+        // Select top-K blocks via min-heap and emit token indices
+        const int query = gx;
+        if (query >= length) {
+            return;
+        }
+        const int outBase = query * rowStride;
+        const int count = maskMode != 0 ? visibleCount(maskMode, retained, total, query) : uCounts.data[query];
+        if (count <= 0) {
+            uOutput.data[outBase] = 0;
+            return;
+        }
+        const int complete = count / ratio;
+        if (complete <= topK) {
+            uOutput.data[outBase] = -1;
+            return;
+        }
+        const int scoreBase = query * blockCount;
+        const int heapBase = query * selectedStride;
+        for (int block = 0; block < complete; ++block) {
+            if (block < topK) {
+                int pos = block;
+                while (pos > 0) {
+                    const int parent = (pos - 1) / 2;
+                    if (!worseBlock(block, uSelected.data[heapBase + parent], scoreBase)) {
+                        break;
+                    }
+                    uSelected.data[heapBase + pos] = uSelected.data[heapBase + parent];
+                    pos = parent;
+                }
+                uSelected.data[heapBase + pos] = block;
+            } else if (worseBlock(uSelected.data[heapBase], block, scoreBase)) {
+                int pos = 0;
+                while (2 * pos + 1 < topK) {
+                    int child = 2 * pos + 1;
+                    if (child + 1 < topK && worseBlock(uSelected.data[heapBase + child + 1],
+                                                       uSelected.data[heapBase + child], scoreBase)) {
+                        ++child;
+                    }
+                    if (!worseBlock(uSelected.data[heapBase + child], block, scoreBase)) {
+                        break;
+                    }
+                    uSelected.data[heapBase + pos] = uSelected.data[heapBase + child];
+                    pos = child;
+                }
+                uSelected.data[heapBase + pos] = block;
+            }
+        }
+        int outCount = 0;
+        if (maskMode != 0) {
+            for (int b = 0; b < topK; ++b) {
+                const int baseTok = uSelected.data[heapBase + b] * ratio;
+                for (int r = 0; r < ratio; ++r) {
+                    uOutput.data[outBase + 1 + outCount++] = baseTok + r;
+                }
+            }
+            for (int tok = complete * ratio; tok < count; ++tok) {
+                uOutput.data[outBase + 1 + outCount++] = tok;
+            }
+        } else {
+            const int visBase = query * total;
+            for (int b = 0; b < topK; ++b) {
+                const int baseSlot = uSelected.data[heapBase + b] * ratio;
+                for (int r = 0; r < ratio; ++r) {
+                    uOutput.data[outBase + 1 + outCount++] = uVisible.data[visBase + baseSlot + r];
+                }
+            }
+            for (int slot = complete * ratio; slot < count; ++slot) {
+                uOutput.data[outBase + 1 + outCount++] = uVisible.data[visBase + slot];
+            }
+        }
+        uOutput.data[outBase] = outCount;
+    }
+}

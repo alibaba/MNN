@@ -28,7 +28,8 @@ bool canOmitMaskPlane(AttentionMaskType type, const std::string& backendType) {
     // index a rank-1 mask as a dense plane, so they always need the plane.
     if (type == AttentionMaskType::Causal) {
         // hexagon: not re-verified, kept because Llm has always sent it a one-element mask.
-        return backendType == "cpu" || backendType == "hexagon" || backendType == "metal" || backendType == "opencl";
+        return backendType == "cpu" || backendType == "hexagon" || backendType == "cann" || backendType == "metal" ||
+               backendType == "opencl";
     }
     if (type == AttentionMaskType::Bidirectional) {
         return backendType == "cpu" || backendType == "metal" || backendType == "opencl";

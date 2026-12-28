@@ -46,8 +46,11 @@ def opencl_codegen():
                     "//  Copyright © 2018, Alibaba Group Holding Limited\n"
                     "//\n\n"
                 )
-                if file_name == "indexed_linear_buf":
-                    opencl_source_map += "#if defined(MNN_SUPPORT_TRANSFORMER_FUSE) && !defined(MNN_OPENCL_BUFFER_CLOSED)\n"
+                if file_name in ("indexed_linear_buf", "hyper_connection", "sparse_attention_indexer_buf", "sparse_attention_buf"):
+                    fuse_guard = "#if defined(MNN_SUPPORT_TRANSFORMER_FUSE)"
+                    if file_name.endswith("_buf"):
+                        fuse_guard += " && !defined(MNN_OPENCL_BUFFER_CLOSED)"
+                    opencl_source_map += fuse_guard + "\n"
                     opencl_source_hpp += "#ifdef MNN_SUPPORT_TRANSFORMER_FUSE\n"
                     opencl_source_map_hpp += "#ifdef MNN_SUPPORT_TRANSFORMER_FUSE\n"
                 opencl_source_map += "#include \"opencl_source_map.hpp\" \n"
@@ -103,15 +106,18 @@ def opencl_codegen():
                     opencl_source_hpp += "#endif\n"
                     opencl_source_map_hpp += "#endif\n"
                 opencl_source_map += "}\n"
-                if file_name == "indexed_linear_buf":
+                if file_name in ("indexed_linear_buf", "hyper_connection", "sparse_attention_indexer_buf", "sparse_attention_buf"):
                     opencl_source_map += "#endif // MNN_SUPPORT_TRANSFORMER_FUSE\n"
                     opencl_source_hpp += "#endif\n"
                     opencl_source_map_hpp += "#endif\n"
                     opencl_md5_map_hpp += "#ifdef MNN_SUPPORT_TRANSFORMER_FUSE\n"
-                    opencl_md5_map_hpp += "#ifndef MNN_OPENCL_BUFFER_CLOSED\n"
+                    if file_name.endswith("_buf"):
+                        opencl_md5_map_hpp += "#ifndef MNN_OPENCL_BUFFER_CLOSED\n"
                 opencl_md5_map_hpp += "  { \"" + file_name + "\", \"" + generate_md5(md5_orig_str) + "\" },\n"
-                if file_name == "indexed_linear_buf":
-                    opencl_md5_map_hpp += "#endif\n#endif\n"
+                if file_name in ("indexed_linear_buf", "hyper_connection", "sparse_attention_indexer_buf", "sparse_attention_buf"):
+                    if file_name.endswith("_buf"):
+                        opencl_md5_map_hpp += "#endif\n"
+                    opencl_md5_map_hpp += "#endif\n"
             #write into cpp
             output_path = file_path[:-3] + "_mnn_cl.cpp"
             with open(output_path, "w", encoding="utf-8") as cpp_file:

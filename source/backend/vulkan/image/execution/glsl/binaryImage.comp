@@ -1,4 +1,60 @@
 #version 440 core
+#ifdef FUSED_PROJ
+layout(local_size_x = 64) in;
+layout(binding=0) uniform sampler2D x;
+layout(binding=1) uniform sampler2D y;
+layout(binding=2) writeonly uniform image2D result;
+layout(binding=3) writeonly uniform image2D normalized;
+layout(binding=4) readonly buffer Affine { float values[]; };
+layout(binding=5) uniform Params { int mode; int channels; float epsilon; int affine; };
+shared float squares[64];
+
+void main() {
+    int row = int(gl_WorkGroupID.y);
+    int lane = int(gl_LocalInvocationID.x);
+    int width = (channels + 3) / 4;
+    if (mode != 0) {
+        int column = int(gl_GlobalInvocationID.x);
+        if (column < width) {
+            ivec2 pos = ivec2(column, row);
+            vec4 gate = texelFetch(y, ivec2(mode == 1 ? 0 : column, row), 0);
+            vec4 factor = mode == 1 ? vec4(gate.x) : gate / (1.0 + exp(-gate));
+            vec4 value = texelFetch(x, pos, 0) * factor;
+            value = mix(vec4(0), value, lessThan(ivec4(0,1,2,3) + 4*column, ivec4(channels)));
+            imageStore(result, pos, value);
+        }
+        return;
+    }
+    float acc = 0.0;
+    for (int i = lane; i < width; i += 64) {
+        ivec2 pos = ivec2(i, row);
+        vec4 sum = texelFetch(x, pos, 0) + texelFetch(y, pos, 0);
+        sum = mix(vec4(0), sum, lessThan(ivec4(0,1,2,3) + 4*i, ivec4(channels)));
+        imageStore(result, pos, sum);
+        acc += dot(sum, sum);
+    }
+    squares[lane] = acc;
+    for (int step = 32; step > 0; step >>= 1) {
+        barrier();
+        if (lane < step) {
+            squares[lane] += squares[lane + step];
+        }
+    }
+    barrier();
+    float inv = inversesqrt(squares[0] / float(channels) + epsilon);
+    for (int i = lane; i < width; i += 64) {
+        ivec2 pos = ivec2(i, row);
+        vec4 value = (texelFetch(x, pos, 0) + texelFetch(y, pos, 0)) * inv;
+        if (affine != 0) {
+            for (int j = 0; j < 4 && 4*i+j < channels; ++j) {
+                int k = 4*i+j;
+                value[j] = value[j] * values[k] + values[channels+k];
+            }
+        }
+        imageStore(normalized, pos, value);
+    }
+}
+#else
 layout(set=0, binding=0) writeonly uniform image2D uOutput;
 layout(set=0, binding=1) uniform sampler2D uInput0;
 layout(set=0, binding=2) uniform sampler2D uInput1;
@@ -61,3 +117,4 @@ void main()
     }
 
 }
+#endif

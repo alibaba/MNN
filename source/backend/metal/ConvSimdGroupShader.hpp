@@ -2077,6 +2077,20 @@ kernel void conv1x1_fused_q4_gemm_stage_m64(
                         #endif
                             const device ftype4 *b3            [[buffer(17)]],
                             const device ftype *s3             [[buffer(18)]],
+                        #ifdef FQ_PROJ_5
+                            device ftype4 *out4                [[buffer(20)]],
+                        #ifdef W_QUANT_2
+                            const device uchar4 *w4            [[buffer(21)]],
+                        #elif defined(W_QUANT_3)
+                            const device uchar *w4             [[buffer(21)]],
+                        #elif defined(W_QUANT_4)
+                            const device MNN::uchar4x2 *w4     [[buffer(21)]],
+                        #else
+                            const device MNN::char4x4 *w4      [[buffer(21)]],
+                        #endif
+                            const device ftype4 *b4            [[buffer(22)]],
+                            const device ftype *s4             [[buffer(23)]],
+                        #endif
                             constant FqMultiProjSegment *segments [[buffer(19)]],
 #endif
                             uint3 gid                          [[threadgroup_position_in_grid]],
@@ -2129,8 +2143,17 @@ kernel void conv1x1_fused_q4_gemm_stage_m64(
     const int outStride = cst.outputSize * cst.batch;
     int outputQuads = cst.outputDepthQuad;
 #ifdef FQ_MULTI_PROJ_OUTPUT
-    const int p = uz >= segments[3].firstTile ? 3 : uz >= segments[2].firstTile ? 2 :
-                  uz >= segments[1].firstTile ? 1 : 0;
+    int p = uz >= segments[3].firstTile ? 3 : uz >= segments[2].firstTile ? 2 :
+            uz >= segments[1].firstTile ? 1 : 0;
+#ifdef FQ_PROJ_5
+    if (uz >= segments[4].firstTile) {
+        p = 4;
+        out3 = out4;
+        w3 = w4;
+        b3 = b4;
+        s3 = s4;
+    }
+#endif
     uz -= segments[p].firstTile;
     outputQuads = segments[p].outputQuads;
     out = p == 0 ? out : p == 1 ? out1 : p == 2 ? out2 : out3;
@@ -3035,7 +3058,9 @@ kernel void conv1x1_z4_sg(const device ftype4 *in            [[buffer(0)]],
 )metal");
 
 static inline MNN_METAL_SHADER(gConv1x1WqSgReduce, R"metal(
-
+#if defined(QKV_FUSED_5PROJ) && defined(CONV_ROW_MUL)
+#error QKV_FUSED_5PROJ and CONV_ROW_MUL use incompatible buffer bindings
+#endif
 
 template <int AREA_THREAD>
 kernel void conv1x1_gemv_g4mx_wquant_sg(const device ftype4 *in            [[buffer(0)]],
@@ -3107,6 +3132,20 @@ kernel void conv1x1_gemv_g4mx_wquant_sg(const device ftype4 *in            [[buf
                             const device ftype4 *biasTerms_w    [[buffer(17)]],
                             const device ftype4 *dequantScale_w [[buffer(18)]],
                         #endif
+                        #ifdef QKV_FUSED_5PROJ
+                            device ftype4 *out_index            [[buffer(24)]],
+                        #ifdef W_QUANT_2
+                            const device uchar4 *wt_index       [[buffer(25)]],
+                        #elif defined(W_QUANT_3)
+                            const device uchar *wt_index        [[buffer(25)]],
+                        #elif defined(W_QUANT_4)
+                            const device ushort4 *wt_index      [[buffer(25)]],
+                        #elif defined(W_QUANT_8)
+                            const device MNN::char4x4 *wt_index [[buffer(25)]],
+                        #endif
+                            const device ftype4 *biasTerms_index [[buffer(26)]],
+                            const device ftype4 *dequantScale_index [[buffer(27)]],
+                        #endif
                         #endif
                         #ifdef CONV_ROW_MUL
                             const device ftype4 *rowScale       [[buffer(24)]],
@@ -3133,7 +3172,13 @@ kernel void conv1x1_gemv_g4mx_wquant_sg(const device ftype4 *in            [[buf
 #ifdef QKV_FUSED_4PROJ
     if (int(gid.x) >= int(qkv_seg[8])) qkv_proj = 3;
 #endif
-    const int tg_x = int(gid.x) - (qkv_proj == 0 ? 0 : int(qkv_seg[5 + qkv_proj]));
+#ifdef QKV_FUSED_5PROJ
+    if (int(gid.x) >= int(qkv_seg[11])) {
+        qkv_proj = 4;
+    }
+#endif
+    const int tg_x = int(gid.x) - (qkv_proj == 0 ? 0 :
+        int(qkv_seg[qkv_proj == 4 ? 11 : 5 + qkv_proj]));
 #else
     const int qkv_proj = int(gid.z);
     const int tg_x = int(gid.x);
@@ -3161,6 +3206,16 @@ kernel void conv1x1_gemv_g4mx_wquant_sg(const device ftype4 *in            [[buf
         dequantScale = dequantScale_w;
         cur_scale_coef = qkv_seg[4];
         outputDepthQuad = int(qkv_seg[5]);
+    }
+#endif
+#ifdef QKV_FUSED_5PROJ
+    else if (qkv_proj == 4) {
+        out = out_index;
+        biasTerms = biasTerms_index;
+        wt = wt_index;
+        dequantScale = dequantScale_index;
+        cur_scale_coef = qkv_seg[9];
+        outputDepthQuad = int(qkv_seg[10]);
     }
 #endif
 #else
@@ -3573,7 +3628,8 @@ kernel void conv1x1_gemv_g4m1_2sg_wquant_sg(const device ftype4 *in       [[buff
                             // qkv_seg: [0..1]=k/v scaleCoef, [2..3]=k/v
                             //          outputDepthQuad, [4..5]=4th projection's
                             //          scaleCoef + outputDepthQuad,
-                            //          [6..8]=packed-grid base of projections 1..3
+                            //          [6..8]=packed-grid base of projections 1..3;
+                            //          [9..11]=5th scaleCoef, quads, packed-grid base
                             constant float *qkv_seg                         [[buffer(14)]],
                         #ifdef QKV_FUSED_4PROJ
                             device ftype4 *out_w                            [[buffer(15)]],
@@ -3588,6 +3644,20 @@ kernel void conv1x1_gemv_g4m1_2sg_wquant_sg(const device ftype4 *in       [[buff
                         #endif
                             const device ftype4 *biasTerms_w                [[buffer(17)]],
                             const device ftype4 *dequantScale_w             [[buffer(18)]],
+                        #endif
+                        #ifdef QKV_FUSED_5PROJ
+                            device ftype4 *out_index                         [[buffer(24)]],
+                        #ifdef W_QUANT_2
+                            const device uchar4 *wt_index                    [[buffer(25)]],
+                        #elif defined(W_QUANT_3)
+                            const device uchar *wt_index                     [[buffer(25)]],
+                        #elif defined(W_QUANT_4)
+                            const device ushort4 *wt_index                   [[buffer(25)]],
+                        #elif defined(W_QUANT_8)
+                            const device MNN::char4x4 *wt_index               [[buffer(25)]],
+                        #endif
+                            const device ftype4 *biasTerms_index             [[buffer(26)]],
+                            const device ftype4 *dequantScale_index          [[buffer(27)]],
                         #endif
                         #endif
                         #ifdef LN_FUSED
@@ -3626,7 +3696,13 @@ kernel void conv1x1_gemv_g4m1_2sg_wquant_sg(const device ftype4 *in       [[buff
 #ifdef QKV_FUSED_4PROJ
     if (int(gid.x) >= int(qkv_seg[8])) qkv_proj = 3;
 #endif
-    const int qkv_gx = int(gid.x) - (qkv_proj == 0 ? 0 : int(qkv_seg[5 + qkv_proj]));
+#ifdef QKV_FUSED_5PROJ
+    if (int(gid.x) >= int(qkv_seg[11])) {
+        qkv_proj = 4;
+    }
+#endif
+    const int qkv_gx = int(gid.x) - (qkv_proj == 0 ? 0 :
+        int(qkv_seg[qkv_proj == 4 ? 11 : 5 + qkv_proj]));
 #else
     // Rectangular grid: z selects the projection, x is sized for the largest.
     const int qkv_proj = int(gid.z);
@@ -3660,6 +3736,16 @@ kernel void conv1x1_gemv_g4m1_2sg_wquant_sg(const device ftype4 *in       [[buff
         dequantScale = dequantScale_w;
         qkv_scale_coef = qkv_seg[4];
         qkvOutputDepthQuad = int(qkv_seg[5]);
+    }
+#endif
+#ifdef QKV_FUSED_5PROJ
+    else if (qkv_proj == 4) {
+        out = out_index;
+        biasTerms = biasTerms_index;
+        wt = wt_index;
+        dequantScale = dequantScale_index;
+        qkv_scale_coef = qkv_seg[9];
+        qkvOutputDepthQuad = int(qkv_seg[10]);
     }
 #endif
     const int tg_x = qkv_gx;
@@ -4074,22 +4160,33 @@ kernel void conv1x1_gemv_g4m1_2sg_wquant_sg(const device ftype4 *in       [[buff
     // Single stream: each simdgroup owns one output quad and one K range.
 #if GEMV_SPLIT_K > 1
     // Split-K: sgitg % tgQuads picks the output quad, sgitg / tgQuads the K
-    // range; partials combined via threadgroup memory. Host guarantees the grid is
-    // exact (oc % (4 * tgQuads) == 0) so no simdgroup early-returns before the
-    // barrier below.
-    const int uz = tg_x * tgQuads + ((int)sgitg % tgQuads);
+    // range; partials combined via threadgroup memory. An odd output-quad count
+    // leaves the tail simdgroups without a quad: they alias the last quad for
+    // safe reads and stay alive through that barrier, with only the store gated.
+    // Early-returning here would drop them from the barrier.
+    const int uz_raw = tg_x * tgQuads + ((int)sgitg % tgQuads);
     const int sk_half = (int)sgitg / tgQuads;
+#ifdef QKV_FUSED
+    const int uz = uz_raw;
+    const bool uz_valid = uz < qkvOutputDepthQuad;
+#else
+    const int uz = uz_raw < cst.outputDepthQuad ? uz_raw : cst.outputDepthQuad - 1;
+    const bool uz_valid = uz_raw < cst.outputDepthQuad;
+#endif
 #else
     // tgQuads = GEMV_QUADS_PER_TG (2, or 4 for the oc16Nsg4SplitK1 decode variant); each
     // simdgroup owns the quad matching its index. Hardcoding 2 here left the
     // upper half of every oc16Nsg4SplitK1 output unwritten (stale memory -> garbage decode).
     const int uz = tg_x * tgQuads + (int)sgitg;
+    const bool uz_valid = true;
 #endif
 #ifdef QKV_FUSED
     if (uz >= qkvOutputDepthQuad) return;
     float cur_scale_coef = qkv_scale_coef;
 #else
+#if GEMV_SPLIT_K <= 1
     if (uz >= cst.outputDepthQuad) return;
+#endif
     float cur_scale_coef = cst.scaleCoef;
 #endif
     #ifdef GATE_UP_FUSED
@@ -4240,7 +4337,7 @@ kernel void conv1x1_gemv_g4m1_2sg_wquant_sg(const device ftype4 *in       [[buff
         sk_partial[(int)sgitg % tgQuads] = result;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sk_half == 0 && tiisg == 0) {
+    if (sk_half == 0 && tiisg == 0 && uz_valid) {
         result += sk_partial[(int)sgitg % tgQuads];
         ftype4 value = activate(ftype4(result + biasValue), cst.activation);
         CONV_ROW_SCALE(value, 0);

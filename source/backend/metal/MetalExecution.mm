@@ -63,24 +63,28 @@ void MetalExecution::invalidateReplay() {
     mReplayFailCount = 0;
 }
 
-// FNV-1a over the current device buffer+offset of every input/output tensor:
-// a cheap fingerprint of "this encode would bind the same addresses as last
-// time". Two consecutive identical fingerprints arm the recording pass.
+// Resize can reuse the same buffer and offset for a different shape. Recorded
+// dispatch grids and inline arguments still belong to the original shape.
 static uint64_t _replayHashIO(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
     uint64_t h = 1469598103934665603ull;
     auto mix = [&h](uint64_t v) {
         h ^= v;
         h *= 1099511628211ull;
     };
-    for (auto t : inputs) {
+    auto mixTensor = [&](const Tensor* t) {
         auto b = MetalBackend::getBuffer(t);
         mix((uint64_t)(__bridge void*)b.first);
         mix((uint64_t)b.second);
+        mix(t->dimensions());
+        for (int i = 0; i < t->dimensions(); ++i) {
+            mix(t->length(i));
+        }
+    };
+    for (auto t : inputs) {
+        mixTensor(t);
     }
     for (auto t : outputs) {
-        auto b = MetalBackend::getBuffer(t);
-        mix((uint64_t)(__bridge void*)b.first);
-        mix((uint64_t)b.second);
+        mixTensor(t);
     }
     return h;
 }
@@ -99,6 +103,17 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
     if (!mValid) {
         return NOT_SUPPORT;
     }
+    auto preStatus = this->onBeforeExecute(inputs, outputs);
+    if (preStatus != NO_ERROR) {
+        return preStatus;
+    }
+    auto finish = [&](ErrorCode code) {
+        this->onAfterExecute(inputs, outputs, code);
+        return code;
+    };
+    if (backend->runtime()->runFailed()) {
+        return finish(NO_EXECUTION);
+    }
     mEncodeStatus = NO_ERROR;
 #ifdef MNN_SESSION_CPU_TRACE
     auto t0 = std::chrono::steady_clock::now();
@@ -115,13 +130,14 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
     const bool replayAllowed = false;
 #endif
     bool encoded = false;
-    if (replayAllowed) {
+    if (replayAllowed && mReplayState >= 0) {
+        const auto key = _replayHashIO(inputs, outputs);
         if (mReplayState == 1) {
-            // The recording was armed on a specific I/O address fingerprint.
+            // The recording was armed on specific I/O addresses and shapes.
             // Raw setBuffer bindings (no tensor annotation) escape
             // metalReplayValidate, so a drifted input/output must invalidate
             // the recording here.
-            if (_replayHashIO(inputs, outputs) == mReplayKey &&
+            if (key == mReplayKey &&
                 this->onReplayUpdate(inputs, outputs) && metalReplayEmit(mReplayEvents, encoder)) {
                 encoded = true;
                 mReplayFailCount = 0;
@@ -130,7 +146,7 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
                 }
             } else {
                 if (backend->runtime()->runFailed()) {
-                    return NO_EXECUTION;
+                    return finish(NO_EXECUTION);
                 }
                 // Stale recording (address moved or dynamic hook bailed):
                 // drop it and re-observe; the normal encode below re-arms.
@@ -152,7 +168,6 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
             }
         }
         if (!encoded && mReplayState == 0) {
-            uint64_t key = _replayHashIO(inputs, outputs);
             if (key == mReplayKey) {
                 mReplayStable++;
             } else {
@@ -168,7 +183,7 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
                     mReplayState  = 0;
                     mReplayStable = 0;
                     mReplayEvents.clear();
-                    return NO_EXECUTION;
+                    return finish(NO_EXECUTION);
                 }
                 if (proxy.failed) {
                     mReplayState = -1; // unrecordable encode: stay on normal path
@@ -190,13 +205,13 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
         this->onEncode(inputs, outputs, encoder);
     }
     if (backend->runtime()->runFailed()) {
-        return NO_EXECUTION;
+        return finish(NO_EXECUTION);
     }
     if (mEncodeStatus != NO_ERROR) {
         mReplayEvents.clear();
         mReplayState = 0;
         mReplayStable = 0;
-        return mEncodeStatus;
+        return finish(mEncodeStatus);
     }
 #if MNN_METAL_OP_PROFILE
     // counter mode: per-op encoder boundary (cheap, same command buffer)
@@ -220,7 +235,7 @@ ErrorCode MetalExecution::onExecute(const std::vector<Tensor *> &inputs, const s
 #endif
     }
 
-    return NO_ERROR;
+    return finish(NO_ERROR);
     }
 }
 

@@ -123,6 +123,8 @@ class Vision(torch.nn.Module):
             'qwen3_vl_moe': Qwen3Vision,
             'qwen3_5': Qwen3_5Vision,
             'qwen3_5_moe': Qwen3_5Vision,
+            'qwen4_exp': Qwen4ExpVision,
+            'qwen4_moe': Qwen4ExpVision,
             'gemma3': Gemma3Vision,
             'gemma4': Gemma4Vision,
             'idefics3': Idefics3Vision,
@@ -1641,6 +1643,12 @@ class Qwen3_5Vision(Qwen2Vision):
 
 
 # SmolVLM & SmolVLM2
+class Qwen4ExpVision(Qwen3_5Vision):
+    # Same tower as Qwen3.5 (axial RoPE, bilinear pos_embed resample, Conv3d patch
+    # embed, GELU merger) and the same Qwen3VL image processor.
+    processor_family = "qwen3_5"
+
+
 class Idefics3Vision(Vision):
     processor_family = "idefics3"
     output_axes = (1, 0, 2)
@@ -2899,7 +2907,8 @@ class Lfm3VisionLayer(nn.Module):
         normed = self.operator_norm(hidden_states)
         if self.is_attention:
             self.self_attn.past_key_value = None
-            output = self.self_attn(normed.unsqueeze(0), rotary_pos_emb=rotary, attention_mask=mask).squeeze(0)
+            # Index instead of squeeze(0): squeeze exports as an If here, and Module::load splits the graph at each If.
+            output = self.self_attn(normed.unsqueeze(0), rotary_pos_emb=rotary, attention_mask=mask)[0]
         else:
             b, c, x = self.in_proj(normed).chunk(3, dim=-1)
             merge = self.merge_size

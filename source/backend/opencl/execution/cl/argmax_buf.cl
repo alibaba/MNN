@@ -23,6 +23,15 @@ __private const int global_size_dim0, __private const int global_size_dim1, __pr
     if(A.w > B.w){ A.w = B.w; C.w = D; }    
 
 
+// Strided work-items visit indices out of order. Resolve ties by the original index.
+inline bool prefer_candidate(FLOAT current, FLOAT candidate, int index, int candidateIndex) {
+#ifdef ARGMAX
+    return candidate > current || (candidate == current && candidateIndex < index);
+#else
+    return candidate < current || (candidate == current && candidateIndex < index);
+#endif
+}
+
 __kernel void argmax_buf(GLOBAL_SIZE_3_DIMS
                         __global const FLOAT* input,
                         __global int* output,
@@ -59,11 +68,11 @@ FLOAT maxValue = (FLOAT)FLT_MAX;
     barrier(CLK_LOCAL_MEM_FENCE);
     for(int i = ARGMAX_LOCAL_SIZE/2; i > 0; i /= 2){
         if (lid < i){
-#ifdef ARGMAX
-            if(reduce[lid] < reduce[lid + i]){reduce[lid] = reduce[lid + i]; index_reduce[lid] = index_reduce[lid + i];}
-#else
-            if(reduce[lid] > reduce[lid + i]){reduce[lid] = reduce[lid + i]; index_reduce[lid] = index_reduce[lid + i];}
-#endif
+            int other = lid + i;
+            if (prefer_candidate(reduce[lid], reduce[other], index_reduce[lid], index_reduce[other])) {
+                reduce[lid] = reduce[other];
+                index_reduce[lid] = index_reduce[other];
+            }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
@@ -91,7 +100,7 @@ __kernel void argmax_v4_buf(GLOBAL_SIZE_3_DIMS
                         __private const int outside,
                         __private const int dim){
     const int x = get_global_id(0);
-    const int y = get_global_id(1) << 2; // inside
+    const int y = get_global_id(1);
     const int z = get_global_id(2); // outside
     
     DEAL_NON_UNIFORM_DIM3(x, y, z);
@@ -101,7 +110,7 @@ __kernel void argmax_v4_buf(GLOBAL_SIZE_3_DIMS
 #else
     FLOAT4 maxValue = (FLOAT4)FLT_MAX;
 #endif
-    const int offset = z * dim * inside + y;
+    const int offset = z * dim * inside + y * 4;
 #if ARGMAX_LOCAL_SIZE >= 4
     int lid = get_local_id(0);
     FLOAT4 local reduce[ARGMAX_LOCAL_SIZE];
@@ -120,22 +129,22 @@ __kernel void argmax_v4_buf(GLOBAL_SIZE_3_DIMS
     barrier(CLK_LOCAL_MEM_FENCE);
     for(int i = ARGMAX_LOCAL_SIZE/2; i > 0; i /= 2){
         if (lid < i){
-#ifdef ARGMAX
-            if(reduce[lid].x < reduce[lid + i].x){reduce[lid].x = reduce[lid + i].x; index_reduce[lid].x = index_reduce[lid + i].x;}
-            if(reduce[lid].y < reduce[lid + i].y){reduce[lid].y = reduce[lid + i].y; index_reduce[lid].y = index_reduce[lid + i].y;}
-            if(reduce[lid].z < reduce[lid + i].z){reduce[lid].z = reduce[lid + i].z; index_reduce[lid].z = index_reduce[lid + i].z;}
-            if(reduce[lid].w < reduce[lid + i].w){reduce[lid].w = reduce[lid + i].w; index_reduce[lid].w = index_reduce[lid + i].w;}
-#else
-            if(reduce[lid].x > reduce[lid + i].x){reduce[lid].x = reduce[lid + i].x; index_reduce[lid].x = index_reduce[lid + i].x;}
-            if(reduce[lid].y > reduce[lid + i].y){reduce[lid].y = reduce[lid + i].y; index_reduce[lid].y = index_reduce[lid + i].y;}
-            if(reduce[lid].z > reduce[lid + i].z){reduce[lid].z = reduce[lid + i].z; index_reduce[lid].z = index_reduce[lid + i].z;}
-            if(reduce[lid].w > reduce[lid + i].w){reduce[lid].w = reduce[lid + i].w; index_reduce[lid].w = index_reduce[lid + i].w;}
-#endif
+            int other = lid + i;
+#define MERGE_LANE(c) \
+    if (prefer_candidate(reduce[lid].c, reduce[other].c, index_reduce[lid].c, index_reduce[other].c)) { \
+        reduce[lid].c = reduce[other].c; \
+        index_reduce[lid].c = index_reduce[other].c; \
+    }
+            MERGE_LANE(x)
+            MERGE_LANE(y)
+            MERGE_LANE(z)
+            MERGE_LANE(w)
+#undef MERGE_LANE
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     if(lid == 0){
-        vstore4(index_reduce[0], 0, output + z * inside + y);
+        vstore4(index_reduce[0], 0, output + z * inside + y * 4);
     }
 #else
     for(int i = 0; i < dim; ++i){
@@ -146,6 +155,6 @@ __kernel void argmax_v4_buf(GLOBAL_SIZE_3_DIMS
         ARGMIN_SELECT(maxValue, value, index, i);
 #endif
     }
-    vstore4(index, 0, output + z * inside + y);
+    vstore4(index, 0, output + z * inside + y * 4);
 #endif
 }

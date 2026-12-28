@@ -3107,5 +3107,491 @@ kernel void decode_splitkv_reduce(device ftype* out_final [[buffer(1)]],
 }
 )metal");
 
+
+static inline MNN_METAL_SHADER(gSparseAttention, R"metal(
+#include <metal_stdlib>
+using namespace metal;
+
+struct SparseParams {
+    int length, heads, headDim, kvHeads;
+    int retained, total, stride;
+    int queryOffset, queryCount;
+    int maskStride, maskGap, maskMode;
+    int splitCount;
+    int keepStride;
+    int rowStride;
+    int inlineKeep;
+};
+
+inline int sparseVisibleCount(constant SparseParams& params, int query) {
+    return params.maskMode == 1 ? params.retained + params.queryOffset + query + 1 : params.total;
+}
+
+kernel void sparse_append(const device ftype* key [[buffer(0)]], const device ftype* value [[buffer(1)]],
+                       device ftype* cache [[buffer(2)]], constant SparseParams& params [[buffer(3)]],
+                       uint element [[thread_position_in_grid]]) {
+    const int kvDim = params.kvHeads * params.headDim;
+    if ((kvDim & 3) == 0) {
+        const int stride4 = params.stride / 4;
+        if (element >= uint(params.length * stride4)) {
+            return;
+        }
+        const int token = element / stride4;
+        const int channel = element % stride4;
+        const int dim4 = kvDim / 4;
+        const device ftype4* source = (const device ftype4*)(channel < dim4 ? key : value);
+        const int srcChannel = channel < dim4 ? channel : channel - dim4;
+        device ftype4* destination = (device ftype4*)cache;
+        destination[size_t(params.retained) * stride4 + element] = source[size_t(token) * dim4 + srcChannel];
+        return;
+    }
+    if (element >= uint(params.length * params.stride)) {
+        return;
+    }
+    const int token = element / params.stride;
+    const int channel = element % params.stride;
+    const ftype result = channel < kvDim ? key[token * kvDim + channel] : value[token * kvDim + channel - kvDim];
+    cache[size_t(params.retained) * params.stride + element] = result;
+}
+
+// Split-KV flash decode with GQA reuse and vectorized ftype4 loads when headDim % 4 == 0.
+kernel void sparse_attention_partial(const device ftype* cache [[buffer(0)]], const device ftype* queryData [[buffer(1)]],
+                                  const device int* visible [[buffer(2)]], const device int* counts [[buffer(3)]],
+                                  const device int* sparseIndices [[buffer(4)]], device float* partialMax [[buffer(5)]],
+                                  device float* partialDenom [[buffer(6)]], device float* partialAcc [[buffer(7)]],
+                                  constant SparseParams& params [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    const int kvHead = group.x / params.splitCount;
+    const int split = group.x % params.splitCount;
+    const int query = group.y;
+    const int qAbs = params.queryOffset + query;
+    const int qHeadBase = kvHead * QH_PER_TG;
+    const device int* selRow = sparseIndices + size_t(qAbs) * params.rowStride;
+    const int selCount = selRow[0];
+    const bool useDense = selCount < 0;
+    const int tokens = useDense
+        ? (params.maskMode != 0 ? sparseVisibleCount(params, query) : counts[query])
+        : min(selCount, params.rowStride - 1);
+    const int splitSize = max(1, (tokens + params.splitCount - 1) / params.splitCount);
+    const int begin = split * splitSize;
+    const int end = min(begin + splitSize, tokens);
+    const int partialBase = (query * params.heads + qHeadBase) * params.splitCount + split;
+    if (begin >= end) {
+        for (int g = 0; g < QH_PER_TG; ++g) {
+            if (lane == 0) {
+                partialMax[partialBase + g * params.splitCount] = -INFINITY;
+                partialDenom[partialBase + g * params.splitCount] = 0.0f;
+            }
+            for (int round = 0; round < HEAD_ROUNDS; ++round) {
+                const int channel = lane + round * 32;
+                if (channel < params.headDim) {
+                    partialAcc[size_t(partialBase + g * params.splitCount) * params.headDim + channel] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+    const int kvOffset = kvHead * params.headDim;
+    const float qScale = rsqrt(float(params.headDim)) * 1.4426950408889634f;
+#if HEAD_VEC4
+    const int dim4 = params.headDim >> 2;
+    ftype4 q4[QH_PER_TG][HEAD_ROUNDS4];
+    float4 acc4[QH_PER_TG][HEAD_ROUNDS4];
+    float maximum[QH_PER_TG];
+    float denominator[QH_PER_TG];
+    for (int g = 0; g < QH_PER_TG; ++g) {
+        const device ftype4* qp = (const device ftype4*)(queryData + (size_t(qAbs) * params.heads + qHeadBase + g) * params.headDim);
+        for (int r = 0; r < HEAD_ROUNDS4; ++r) {
+            const int c4 = int(lane) + r * 32;
+            q4[g][r] = c4 < dim4 ? ftype4(float4(qp[c4]) * qScale) : ftype4(0.0f);
+            acc4[g][r] = float4(0.0f);
+        }
+        maximum[g] = -INFINITY;
+        denominator[g] = 0.0f;
+    }
+    for (int slot = begin; slot < end; ++slot) {
+        const int token = useDense
+            ? (params.maskMode != 0 ? slot : visible[size_t(query) * params.total + slot])
+            : selRow[1 + slot];
+        if (token < 0 || token >= params.total) {
+            continue;
+        }
+        const device ftype* key = cache + size_t(token) * params.stride + kvOffset;
+        const device ftype* value = key + params.kvHeads * params.headDim;
+        const device ftype4* k4p = (const device ftype4*)key;
+        const device ftype4* v4p = (const device ftype4*)value;
+        ftype4 kRow[HEAD_ROUNDS4];
+        ftype4 vRow[HEAD_ROUNDS4];
+        for (int r = 0; r < HEAD_ROUNDS4; ++r) {
+            const int c4 = int(lane) + r * 32;
+            kRow[r] = c4 < dim4 ? k4p[c4] : ftype4(0.0f);
+            vRow[r] = c4 < dim4 ? v4p[c4] : ftype4(0.0f);
+        }
+        for (int g = 0; g < QH_PER_TG; ++g) {
+            float d = 0.0f;
+            for (int r = 0; r < HEAD_ROUNDS4; ++r) {
+                d += dot(float4(q4[g][r]), float4(kRow[r]));
+            }
+            d = simd_sum(d);
+            const float nextMaximum = max(maximum[g], d);
+            float correction = 0.0f, weight = 0.0f;
+            if (lane == 0) {
+                correction = exp2(maximum[g] - nextMaximum);
+                weight = exp2(d - nextMaximum);
+            }
+            correction = simd_broadcast(correction, 0);
+            weight = simd_broadcast(weight, 0);
+            denominator[g] = denominator[g] * correction + weight;
+            for (int r = 0; r < HEAD_ROUNDS4; ++r) {
+                acc4[g][r] = acc4[g][r] * correction + weight * float4(vRow[r]);
+            }
+            maximum[g] = nextMaximum;
+        }
+    }
+    for (int g = 0; g < QH_PER_TG; ++g) {
+        const int partialIdx = partialBase + g * params.splitCount;
+        if (lane == 0) {
+            partialMax[partialIdx] = maximum[g];
+            partialDenom[partialIdx] = denominator[g];
+        }
+        device float4* out4 = (device float4*)(partialAcc + size_t(partialIdx) * params.headDim);
+        for (int r = 0; r < HEAD_ROUNDS4; ++r) {
+            const int c4 = int(lane) + r * 32;
+            if (c4 < dim4) {
+                out4[c4] = acc4[g][r];
+            }
+        }
+    }
+#else
+    ftype q[QH_PER_TG][HEAD_ROUNDS];
+    float acc[QH_PER_TG][HEAD_ROUNDS];
+    float maximum[QH_PER_TG];
+    float denominator[QH_PER_TG];
+    for (int g = 0; g < QH_PER_TG; ++g) {
+        const size_t qOffset = (size_t(qAbs) * params.heads + qHeadBase + g) * params.headDim;
+        for (int round = 0; round < HEAD_ROUNDS; ++round) {
+            const int channel = lane + round * 32;
+            q[g][round] = channel < params.headDim ? ftype(float(queryData[qOffset + channel]) * qScale) : ftype(0.0f);
+            acc[g][round] = 0.0f;
+        }
+        maximum[g] = -INFINITY;
+        denominator[g] = 0.0f;
+    }
+    for (int slot = begin; slot < end; ++slot) {
+        const int token = useDense
+            ? (params.maskMode != 0 ? slot : visible[size_t(query) * params.total + slot])
+            : selRow[1 + slot];
+        if (token < 0 || token >= params.total) {
+            continue;
+        }
+        const device ftype* key = cache + size_t(token) * params.stride + kvOffset;
+        const device ftype* value = key + params.kvHeads * params.headDim;
+        ftype kRow[HEAD_ROUNDS];
+        ftype vRow[HEAD_ROUNDS];
+        for (int round = 0; round < HEAD_ROUNDS; ++round) {
+            const int channel = lane + round * 32;
+            kRow[round] = channel < params.headDim ? key[channel] : ftype(0.0f);
+            vRow[round] = channel < params.headDim ? value[channel] : ftype(0.0f);
+        }
+        for (int g = 0; g < QH_PER_TG; ++g) {
+            float dot = 0.0f;
+            for (int round = 0; round < HEAD_ROUNDS; ++round) {
+                dot += float(q[g][round]) * float(kRow[round]);
+            }
+            dot = simd_sum(dot);
+            const float nextMaximum = max(maximum[g], dot);
+            float correction = 0.0f, weight = 0.0f;
+            if (lane == 0) {
+                correction = exp2(maximum[g] - nextMaximum);
+                weight = exp2(dot - nextMaximum);
+            }
+            correction = simd_broadcast(correction, 0);
+            weight = simd_broadcast(weight, 0);
+            denominator[g] = denominator[g] * correction + weight;
+            for (int round = 0; round < HEAD_ROUNDS; ++round) {
+                acc[g][round] = acc[g][round] * correction + weight * float(vRow[round]);
+            }
+            maximum[g] = nextMaximum;
+        }
+    }
+    for (int g = 0; g < QH_PER_TG; ++g) {
+        const int partialIdx = partialBase + g * params.splitCount;
+        if (lane == 0) {
+            partialMax[partialIdx] = maximum[g];
+            partialDenom[partialIdx] = denominator[g];
+        }
+        for (int round = 0; round < HEAD_ROUNDS; ++round) {
+            const int channel = lane + round * 32;
+            if (channel < params.headDim) {
+                partialAcc[size_t(partialIdx) * params.headDim + channel] = acc[g][round];
+            }
+        }
+    }
+#endif
+}
+
+kernel void sparse_attention_reduce(const device float* partialMax [[buffer(0)]], const device float* partialDenom [[buffer(1)]],
+                                 const device float* partialAcc [[buffer(2)]], device ftype* output [[buffer(3)]],
+                                 constant SparseParams& params [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    const int head = group.x;
+    const int query = group.y;
+    const int base = (query * params.heads + head) * params.splitCount;
+    float globalMax = -INFINITY;
+    for (int split = 0; split < params.splitCount; ++split) {
+        globalMax = max(globalMax, partialMax[base + split]);
+    }
+    float denominator = 0.0f;
+    float accumulator[HEAD_ROUNDS];
+    for (int round = 0; round < HEAD_ROUNDS; ++round) accumulator[round] = 0.0f;
+    const bool emptyRow = globalMax == -INFINITY;
+    for (int split = 0; split < params.splitCount; ++split) {
+        const float weight = emptyRow ? 0.0f : exp2(partialMax[base + split] - globalMax);
+        denominator += partialDenom[base + split] * weight;
+        for (int round = 0; round < HEAD_ROUNDS; ++round) {
+            const int channel = lane + round * 32;
+            if (channel < params.headDim) {
+                accumulator[round] += partialAcc[size_t(base + split) * params.headDim + channel] * weight;
+            }
+        }
+    }
+    const size_t outputOffset = (size_t(params.queryOffset + query) * params.heads + head) * params.headDim;
+    const float invDenominator = denominator > 0.0f ? 1.0f / denominator : 0.0f;
+    for (int round = 0; round < HEAD_ROUNDS; ++round) {
+        const int channel = lane + round * 32;
+        if (channel < params.headDim) {
+            output[outputOffset + channel] = ftype(accumulator[round] * invDenominator);
+        }
+    }
+}
+
+#if SPARSE_FA
+#define QFA_BQ   8
+#define QFA_BK   16
+#define QFA_LD   (HEAD_DIM + 8)
+#define QFA_NK   (QFA_BK / 8)
+#define QFA_ND   (HEAD_DIM / 8)
+#define QFA_VB   4
+
+static inline short2 qfaFragCoord(ushort lane) {
+    const short qid = short(lane / 4);
+    const short fm = (qid & 4) + short((lane / 2) % 4);
+    const short fn = (qid & 2) * 2 + short(lane % 2) * 2;
+    return short2(fn, fm);
+}
+static inline thread float2& qfaElems(thread simdgroup_float8x8& m) {
+    return reinterpret_cast<thread float2&>(m.thread_elements());
+}
+static inline thread half2& qfaElemsH(thread simdgroup_half8x8& m) {
+    return reinterpret_cast<thread half2&>(m.thread_elements());
+}
+
+kernel void sparse_keep(const device int* sparseIndices [[buffer(0)]], device uint* keep [[buffer(1)]],
+                     constant SparseParams& params [[buffer(2)]],
+                     uint query [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const int qAbs = params.queryOffset + int(query);
+    const device int* selRow = sparseIndices + size_t(qAbs) * params.rowStride;
+    const int selCount = selRow[0];
+    if (selCount <= 0) {
+        return;
+    }
+    device uint* row = keep + size_t(query) * params.keepStride;
+    for (int i = int(lane); i < params.keepStride; i += 32) row[i] = 0u;
+    threadgroup_barrier(mem_flags::mem_device);
+    const int count = min(selCount, params.rowStride - 1);
+    for (int slot = int(lane); slot < count; slot += 32) {
+        const int token = selRow[1 + slot];
+        if (token >= 0 && token < params.total) {
+            device atomic_uint* word = (device atomic_uint*)(row + (token >> 5));
+            atomic_fetch_or_explicit(word, 1u << uint(token & 31), memory_order_relaxed);
+        }
+    }
+}
+
+kernel void sparse_prefill_fa(const device ftype* queryData [[buffer(0)]], const device ftype* cache [[buffer(1)]],
+                           const device uint* keep [[buffer(2)]], const device int* sparseIndices [[buffer(3)]],
+                           device ftype* output [[buffer(4)]], constant SparseParams& params [[buffer(5)]],
+                           uint2 tgpig [[threadgroup_position_in_grid]],
+                           ushort tiisg [[thread_index_in_simdgroup]],
+                           ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const int qTile = int(tgpig.x);
+    const int kvHead = int(tgpig.y);
+    const int head = kvHead * QH_PER_TG + int(sgitg);
+    const int localRow = qTile * QFA_BQ + int(qfaFragCoord(tiisg).y);
+    const int qAbs = params.queryOffset + localRow;
+    const int fn = int(qfaFragCoord(tiisg).x);
+    const int tid = int(sgitg) * 32 + int(tiisg);
+    const int validRow = min(localRow, params.queryCount - 1);
+    const int qAbsValid = params.queryOffset + validRow;
+    const int visibleCount = sparseVisibleCount(params, validRow);
+    const device int* selRow = sparseIndices + size_t(qAbsValid) * params.rowStride;
+    const int selCount = selRow[0];
+    const int kvOffset = kvHead * HEAD_DIM;
+    const int vOffset = kvOffset + params.kvHeads * HEAD_DIM;
+    const bool hasIndices = simd_any(qAbs < params.length && selCount > 0);
+    const int kvHi = params.maskMode == 1 && !hasIndices
+        ? min(params.total - 1, params.retained + params.queryOffset + qTile * QFA_BQ + QFA_BQ - 1)
+        : params.total - 1;
+
+    threadgroup half Ks[QFA_BK * QFA_LD];
+    threadgroup half Vs[QFA_BK * QFA_LD];
+
+    const float qScale = rsqrt(float(HEAD_DIM)) * 1.4426950408889634f;
+    simdgroup_half8x8 mQ[QFA_ND];
+#pragma clang loop unroll(full)
+    for (int dd = 0; dd < QFA_ND; ++dd) {
+        half2 v = half2(0.0h);
+        if (qAbs < params.length) {
+            const device ftype* qr = queryData + (size_t(qAbs) * params.heads + head) * HEAD_DIM + dd * 8 + fn;
+            v = half2(float2(float(qr[0]), float(qr[1])) * qScale);
+        }
+        qfaElemsH(mQ[dd]) = v;
+    }
+    simdgroup_float8x8 mO[QFA_ND];
+#pragma clang loop unroll(full)
+    for (int dd = 0; dd < QFA_ND; ++dd) {
+        mO[dd] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+    float M = -INFINITY;
+    float S = 0.0f;
+    const device uint* keepRow = params.inlineKeep ? nullptr : (keep + size_t(validRow) * params.keepStride);
+    const bool tileAllDense = simd_all(qAbs >= params.length || selCount < 0);
+
+    for (int kv0 = 0; kv0 <= kvHi; kv0 += QFA_BK) {
+        uint rowBits = 0u;
+        if (!tileAllDense) {
+            bool rowNeeds = false;
+            if (qAbs < params.length) {
+                if (selCount < 0) {
+                    rowNeeds = kv0 < visibleCount;
+                } else if (selCount > 0) {
+                    if (params.inlineKeep) {
+                        const int count = min(selCount, params.rowStride - 1);
+                        for (int slot = 0; slot < count; ++slot) {
+                            const int token = selRow[slot + 1];
+                            if (token >= kv0 && token - kv0 < QFA_BK) {
+                                rowBits |= 1u << uint(token - kv0);
+                            }
+                        }
+                    } else {
+                        rowBits = (keepRow[kv0 >> 5] >> uint(kv0 & 16)) & 0xFFFFu;
+                    }
+                    rowNeeds = rowBits != 0u;
+                }
+            }
+            if (!simd_any(rowNeeds)) {
+                continue;
+            }
+        }
+        for (int i = tid; i < QFA_BK * (HEAD_DIM / 4); i += QH_PER_TG * 32) {
+            const int kvLocal = i / (HEAD_DIM / 4);
+            const int d = (i % (HEAD_DIM / 4)) * 4;
+            const int token = kv0 + kvLocal;
+            half4 k4 = half4(0.0h), v4 = half4(0.0h);
+            if (token < params.total) {
+                const device ftype* row = cache + size_t(token) * params.stride;
+                k4 = half4(*(const device ftype4*)(row + kvOffset + d));
+                v4 = half4(*(const device ftype4*)(row + vOffset + d));
+            }
+            *((threadgroup half4*)&Ks[kvLocal * QFA_LD + d]) = k4;
+            *((threadgroup half4*)&Vs[kvLocal * QFA_LD + d]) = v4;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 mS[QFA_NK];
+#pragma clang loop unroll(full)
+        for (int kf = 0; kf < QFA_NK; ++kf) {
+            mS[kf] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+#pragma clang loop unroll(full)
+        for (int dd = 0; dd < QFA_ND; ++dd) {
+            simdgroup_half8x8 mK[QFA_NK];
+#pragma clang loop unroll(full)
+            for (int kf = 0; kf < QFA_NK; ++kf) {
+                simdgroup_load(mK[kf], Ks + kf * 8 * QFA_LD + dd * 8, QFA_LD, ulong2(0, 0), true);
+            }
+#pragma clang loop unroll(full)
+            for (int kf = 0; kf < QFA_NK; ++kf) {
+                simdgroup_multiply_accumulate(mS[kf], mQ[dd], mK[kf], mS[kf]);
+            }
+        }
+
+        simdgroup_half8x8 mP[QFA_NK];
+        float ev[QFA_NK][2];
+        float rmax = M;
+#pragma clang loop unroll(full)
+        for (int kf = 0; kf < QFA_NK; ++kf) {
+            const float2 sp = qfaElems(mS[kf]);
+            ev[kf][0] = sp.x;
+            ev[kf][1] = sp.y;
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 2; ++j) {
+                const int kvCol = kv0 + kf * 8 + fn + j;
+                bool ok = false;
+                if (qAbs < params.length) {
+                    if (selCount < 0) {
+                        ok = kvCol < visibleCount;
+                    } else if (selCount > 0 && kvCol < params.total) {
+                        ok = ((rowBits >> uint(kvCol - kv0)) & 1u) != 0u;
+                    }
+                }
+                if (!ok) {
+                    ev[kf][j] = -INFINITY;
+                }
+            }
+            rmax = fmax(rmax, fmax(ev[kf][0], ev[kf][1]));
+        }
+        rmax = fmax(rmax, simd_shuffle_xor(rmax, 1));
+        rmax = fmax(rmax, simd_shuffle_xor(rmax, 8));
+        const float factor = (M == -INFINITY) ? 0.0f : fast::exp2(M - rmax);
+        M = rmax;
+#pragma clang loop unroll(full)
+        for (int dd = 0; dd < QFA_ND; ++dd) {
+            qfaElems(mO[dd]) *= factor;
+        }
+        float rsum = 0.0f;
+#pragma clang loop unroll(full)
+        for (int kf = 0; kf < QFA_NK; ++kf) {
+            const float vx = (ev[kf][0] == -INFINITY) ? 0.0f : fast::exp2(ev[kf][0] - rmax);
+            const float vy = (ev[kf][1] == -INFINITY) ? 0.0f : fast::exp2(ev[kf][1] - rmax);
+            rsum += vx + vy;
+            qfaElemsH(mP[kf]) = half2(half(vx), half(vy));
+        }
+        rsum += simd_shuffle_xor(rsum, 1);
+        rsum += simd_shuffle_xor(rsum, 8);
+        S = S * factor + rsum;
+
+#pragma clang loop unroll(full)
+        for (int kf = 0; kf < QFA_NK; ++kf) {
+#pragma clang loop unroll(full)
+            for (int d0 = 0; d0 < QFA_ND; d0 += QFA_VB) {
+                simdgroup_half8x8 mV[QFA_VB];
+#pragma clang loop unroll(full)
+                for (int j = 0; j < QFA_VB; ++j) {
+                    simdgroup_load(mV[j], Vs + kf * 8 * QFA_LD + (d0 + j) * 8, QFA_LD);
+                }
+#pragma clang loop unroll(full)
+                for (int j = 0; j < QFA_VB; ++j) {
+                    simdgroup_multiply_accumulate(mO[d0 + j], mP[kf], mV[j], mO[d0 + j]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (qAbs >= params.length) {
+        return;
+    }
+    const float invS = (S > 0.0f) ? (1.0f / S) : 0.0f;
+#pragma clang loop unroll(full)
+    for (int dd = 0; dd < QFA_ND; ++dd) {
+        const float2 op = qfaElems(mO[dd]);
+        const size_t o = (size_t(qAbs) * params.heads + head) * HEAD_DIM + dd * 8 + fn;
+        output[o] = ftype(op.x * invS);
+        output[o + 1] = ftype(op.y * invS);
+    }
+}
+#endif
+)metal");
+
 #endif /* MNN_SUPPORT_TRANSFORMER_FUSE */
 #endif

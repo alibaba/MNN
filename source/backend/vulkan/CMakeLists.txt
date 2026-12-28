@@ -1,6 +1,8 @@
 option(MNN_VULKAN_IMAGE "Use Image as basic type" ON)
 if (MNN_VULKAN_IMAGE)
+    add_definitions(-DMNN_VULKAN_IMAGE)
     FILE(GLOB_RECURSE MNN_Vulkan_SRC ${CMAKE_CURRENT_LIST_DIR}/image/* ${CMAKE_CURRENT_LIST_DIR}/component/* ${CMAKE_CURRENT_LIST_DIR}/runtime/* ${CMAKE_CURRENT_LIST_DIR}/vulkan/*)
+    list(APPEND MNN_Vulkan_SRC ${CMAKE_CURRENT_LIST_DIR}/buffer/execution/VulkanFusedProj.cpp)
 else()
     FILE(GLOB_RECURSE MNN_Vulkan_SRC ${CMAKE_CURRENT_LIST_DIR}/buffer/* ${CMAKE_CURRENT_LIST_DIR}/component/* ${CMAKE_CURRENT_LIST_DIR}/runtime/* ${CMAKE_CURRENT_LIST_DIR}/vulkan/*)
 endif()
@@ -11,6 +13,18 @@ if(MNN_GPU_TIME_PROFILE)
         add_definitions(-DMNN_GPU_PROFILE_SILENT)
     ENDIF()
 ENDIF()
+
+if(NOT DEFINED MNN_VULKAN_NX)
+    set(MNN_VULKAN_NX OFF)
+endif()
+if(MNN_VULKAN_NX AND NOT MNN_VULKAN_IMAGE)
+    add_definitions(-DMNN_VULKAN_NX)
+else()
+    list(REMOVE_ITEM MNN_Vulkan_SRC
+        "${CMAKE_CURRENT_LIST_DIR}/buffer/execution/VulkanConv1x1NX.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/buffer/execution/VulkanNXMatMul.cpp"
+    )
+endif()
 
 
 include_directories("./")

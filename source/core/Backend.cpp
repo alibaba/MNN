@@ -21,6 +21,11 @@
 
 namespace MNN {
 
+static std::mutex& GetExtraCreatorMutex() {
+    static std::mutex* gMutex = new std::mutex;
+    return *gMutex;
+}
+
 static std::map<MNNForwardType, std::pair<const RuntimeCreator*, bool>>& GetExtraCreator() {
     static std::once_flag gInitFlag;
     static std::map<MNNForwardType, std::pair<const RuntimeCreator*, bool>>* gExtraCreator;
@@ -59,6 +64,11 @@ extern void registerNeuroPilot();
 #ifdef MNN_HEXAGON_ENABLED
 extern void registerHexagon();
 #endif
+#ifdef MNN_CANN_ENABLED
+namespace CANN {
+extern void registerCANNBackend();
+}
+#endif
 static std::once_flag s_flag;
 void registerBackend() {
     std::call_once(s_flag, [&]() {
@@ -85,6 +95,9 @@ void registerBackend() {
 #ifdef MNN_HEXAGON_ENABLED
         registerHexagon();
 #endif
+#ifdef MNN_CANN_ENABLED
+        CANN::registerCANNBackend();
+#endif
 #if MNN_OPENCL_ENABLED
         OpenCL::registerOpenCLRuntimeCreator();
 #endif
@@ -100,24 +113,32 @@ void registerBackend() {
 const RuntimeCreator* MNNGetExtraRuntimeCreator(MNNForwardType type) {
     registerBackend();
 
-    auto& gExtraCreator = GetExtraCreator();
-    auto iter           = gExtraCreator.find(type);
-    if (iter == gExtraCreator.end()) {
-        return nullptr;
+    const RuntimeCreator* creator = nullptr;
+    bool needCheck = false;
+    {
+        std::lock_guard<std::mutex> lock(GetExtraCreatorMutex());
+        auto& gExtraCreator = GetExtraCreator();
+        auto iter = gExtraCreator.find(type);
+        if (iter == gExtraCreator.end()) {
+            return nullptr;
+        }
+        creator = iter->second.first;
+        needCheck = iter->second.second;
     }
-    if (!iter->second.second) {
-        return iter->second.first;
+    if (!needCheck) {
+        return creator;
     }
     Backend::Info info;
     info.type = type;
-    std::shared_ptr<Runtime> bn(iter->second.first->onCreate(info));
+    std::shared_ptr<Runtime> bn(creator->onCreate(info));
     if (nullptr != bn.get()) {
-        return iter->second.first;
+        return creator;
     }
     return nullptr;
 }
 
 bool MNNInsertExtraRuntimeCreator(MNNForwardType type, const RuntimeCreator* creator, bool needCheck) {
+    std::lock_guard<std::mutex> lock(GetExtraCreatorMutex());
     auto& gExtraCreator = GetExtraCreator();
     if (gExtraCreator.find(type) != gExtraCreator.end()) {
         MNN_ASSERT(false && "duplicate type");

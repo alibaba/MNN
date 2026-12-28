@@ -761,6 +761,10 @@ public:
         // Do nothing
     }
     virtual ErrorCode onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override {
+        auto commands = mLoop->commands();
+        if (nullptr == commands) {
+            return INVALID_VALUE;
+        }
         int inputIndexSize = mLoop->inputIndexes()->size();
         MNN_ASSERT(inputIndexSize == inputs.size());
         for (int i=0; i<inputIndexSize; ++i) {
@@ -775,8 +779,8 @@ public:
         mMaxCacheSize = 0;
         auto bytes = static_cast<CPUBackend*>(backend())->functions()->bytes;
         mMaxFuseBufferSize = 0;
-        for (int i=0; i<mLoop->commands()->size(); ++i) {
-            auto cmd = mLoop->commands()->GetAs<RegionCommand>(i);
+        for (int i=0; i<commands->size(); ++i) {
+            auto cmd = commands->GetAs<RegionCommand>(i);
             auto op = cmd->op();
             if (cmd->fuse() >= 0) {
                 // Make Temp output buffer
@@ -888,6 +892,10 @@ public:
         auto cpubackend = static_cast<CPUBackend*>(backend());
         auto precision = cpubackend->precisionMode();
         auto threadNumber = cpubackend->threadNumber();
+        auto commands = mLoop->commands();
+        if (nullptr == commands) {
+            return INVALID_VALUE;
+        }
         if (mLoop->initCommand() != nullptr) {
             for (int i=0; i<mLoop->initCommand()->size(); ++i) {
                 auto cmd = mLoop->initCommand()->GetAs<RegionCommand>(i);
@@ -913,8 +921,8 @@ public:
 
             }
         }
-        if (1 == mLoop->commands()->size()) {
-            auto cmd = mLoop->commands()->GetAs<RegionCommand>(0);
+        if (1 == commands->size()) {
+            auto cmd = commands->GetAs<RegionCommand>(0);
             auto op = cmd->op();
             if (OpType_UnaryOp == op->type() && nullptr == op->main() && cmd->fuse() < 0) {
                 // For Gather / Single Unary
@@ -971,8 +979,8 @@ public:
             int fuseOutputStride[3];
             const int32_t* outputStride = nullptr;
             auto fuseBuffer = mFuseBuffer + mMaxFuseBufferSize * tId;
-            for (int index=0; index<mLoop->commands()->size(); ++index) {
-                auto cmd = mLoop->commands()->GetAs<RegionCommand>(index);
+            for (int index=0; index<commands->size(); ++index) {
+                auto cmd = commands->GetAs<RegionCommand>(index);
                 auto blit = _selectUnitProc(bytes, cmd->view()->GetAs<View>(1)->stride()->data()[2], 1);
                 auto op = cmd->op();
                 int iterIndexsize = cmd->iterIndexes()->size();
@@ -1220,7 +1228,11 @@ public:
             if (op->main_type() != OpParameter_LoopParam) {
                 return nullptr;
             }
-            return new CPULoop(backend, op->main_as_LoopParam());
+            auto loop = op->main_as_LoopParam();
+            if (nullptr == loop || nullptr == loop->commands()) {
+                return nullptr;
+            }
+            return new CPULoop(backend, loop);
         }
         return new CPURaster(backend);
     }

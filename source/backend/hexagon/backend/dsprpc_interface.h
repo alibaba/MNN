@@ -97,6 +97,16 @@ enum fastrpc_map_flags {
 int fastrpc_mmap(int domain, int fd, void * addr, int offset, size_t length, enum fastrpc_map_flags flags);
 int fastrpc_munmap(int domain, int fd, void * addr, size_t length);
 
+// FastRPC host session & invoke shims routed through dynamically-loaded libcdsprpc.so.
+int mnn_fastrpc_handle64_open(const char* name, uint64_t* ph);
+int mnn_fastrpc_handle64_close(uint64_t h);
+int mnn_fastrpc_handle64_invoke(uint64_t h, uint32_t scalars, void* pra);
+int mnn_fastrpc_handle64_control(uint64_t h, uint32_t req, void* data, uint32_t datalen);
+int mnn_fastrpc_handle_control(uint32_t req, void* data, uint32_t datalen);
+int mnn_fastrpc_session_control(uint32_t req, void* data, uint32_t datalen);
+int mnn_fastrpc_has_session_control(void);
+int mnn_fastrpc_has_handle_control(void);
+
 #ifdef __cplusplus
 }
 
@@ -115,6 +125,14 @@ public:
     int rpcmemCacheInvalidate(void* po, int size) const;
     int fastrpcMmap(int domain, int fd, void* addr, int offset, size_t length, enum fastrpc_map_flags flags) const;
     int fastrpcMunmap(int domain, int fd, void* addr, size_t length) const;
+    int remoteHandle64Open(const char* name, uint64_t* ph) const;
+    int remoteHandle64Close(uint64_t h) const;
+    int remoteHandle64Invoke(uint64_t h, uint32_t scalars, void* pra) const;
+    int remoteHandle64Control(uint64_t h, uint32_t req, void* data, uint32_t datalen) const;
+    int remoteHandleControl(uint32_t req, void* data, uint32_t datalen) const;
+    int remoteSessionControl(uint32_t req, void* data, uint32_t datalen) const;
+    bool hasRemoteSessionControl() const;
+    bool hasRemoteHandleControl() const;
 
 private:
     void* mLib = nullptr;
@@ -129,6 +147,12 @@ private:
     int (*mFastrpcMmap)(int domain, int fd, void* addr, int offset, size_t length,
                         enum fastrpc_map_flags flags) = nullptr;
     int (*mFastrpcMunmap)(int domain, int fd, void* addr, size_t length) = nullptr;
+    int (*mRemoteHandle64Open)(const char* name, uint64_t* ph) = nullptr;
+    int (*mRemoteHandle64Close)(uint64_t h) = nullptr;
+    int (*mRemoteHandle64Invoke)(uint64_t h, uint32_t scalars, void* pra) = nullptr;
+    int (*mRemoteHandle64Control)(uint64_t h, uint32_t req, void* data, uint32_t datalen) = nullptr;
+    int (*mRemoteHandleControl)(uint32_t req, void* data, uint32_t datalen) = nullptr;
+    int (*mRemoteSessionControl)(uint32_t req, void* data, uint32_t datalen) = nullptr;
 };
 
 void dsprpc_interface_set_active(const std::shared_ptr<DspRpcInterface>& interface);

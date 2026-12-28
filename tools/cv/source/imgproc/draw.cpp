@@ -789,8 +789,14 @@ void scalarToRawData_(const Scalar& s, T * const buf, const int cn) {
 }
 
 void scalarToRawData(const Scalar& s, void* buf, VARP img) {
+    if (nullptr == buf || nullptr == img.get() || nullptr == img->getInfo()) {
+        return;
+    }
     auto type = img->getInfo()->type;
     int cn = getVARPChannel(img);
+    if (cn <= 0 || cn > 4) {
+        return;
+    }
     if (type == halide_type_of<uint8_t>()) {
         scalarToRawData_<uchar>(s, (uchar*)buf, cn);
     } else if (type == halide_type_of<float>()) {
@@ -833,14 +839,24 @@ std::vector<Region> mergeRegions(std::vector<Region> regions) {
 }
 
 void doDraw(VARP& img, const std::vector<Region>& regions, const Scalar& color) {
-    double buf[4];
+    if (nullptr == img.get() || nullptr == img->getInfo()) {
+        return;
+    }
+    int h = 0, w = 0, c = 0;
+    getVARPSize(img, &h, &w, &c);
+    if (h <= 0 || w <= 0 || c <= 0 || c > 4) {
+        return;
+    }
+    auto ptr = const_cast<uint8_t*>(img->readMap<uint8_t>());
+    if (nullptr == ptr) {
+        return;
+    }
+    double buf[4] = {0};
     scalarToRawData(color, buf, img);
     auto mergeRegs = mergeRegions(regions);
     ImageProcess::Config config;
     std::unique_ptr<ImageProcess> process(ImageProcess::create(config));
     process->setDraw();
-    int h, w, c; getVARPSize(img, &h, &w, &c);
-    auto ptr = const_cast<uint8_t*>(img->readMap<uint8_t>());
     int num = (int)mergeRegs.size();
     process->draw(ptr, w, h, c, reinterpret_cast<const int*>(mergeRegs.data()), num, (uint8_t*)buf);
 }
@@ -864,8 +880,10 @@ void arrowedLine(VARP& img, Point pt1, Point pt2, const Scalar& color,
 }
 
 void circle(VARP& img, Point center, int radius, const Scalar& color, int thickness, int line_type, int shift) {
+    if (nullptr == img.get() || nullptr == img->getInfo()) return;
     Point2i center_(static_cast<int>(center.fX), static_cast<int>(center.fY));
-    int h, w, c; getVARPSize(img, &h, &w, &c);
+    int h = 0, w = 0, c = 0; getVARPSize(img, &h, &w, &c);
+    if (h <= 0 || w <= 0 || c <= 0) return;
     Size size(w, h);
     std::vector<Region> regions;
     if( thickness > 1 || line_type != LINE_8 || shift > 0 ) {
@@ -884,7 +902,9 @@ void circle(VARP& img, Point center, int radius, const Scalar& color, int thickn
 void ellipse(VARP& img, Point center, Size axes, double angle,
              double start_angle, double end_angle, const Scalar& color,
              int thickness, int line_type, int shift){
-    int h, w, c; getVARPSize(img, &h, &w, &c);
+    if (nullptr == img.get() || nullptr == img->getInfo()) return;
+    int h = 0, w = 0, c = 0; getVARPSize(img, &h, &w, &c);
+    if (h <= 0 || w <= 0 || c <= 0) return;
     Size size(w, h);
     std::vector<Region> regions;
     auto _angle = static_cast<int>(std::round(angle));
@@ -902,7 +922,9 @@ void ellipse(VARP& img, Point center, Size axes, double angle,
 
 void line(VARP& img, Point pt1, Point pt2, const Scalar& color,
           int thickness, int lineType, int shift) {
-    int h, w, c; getVARPSize(img, &h, &w, &c);
+    if (nullptr == img.get() || nullptr == img->getInfo()) return;
+    int h = 0, w = 0, c = 0; getVARPSize(img, &h, &w, &c);
+    if (h <= 0 || w <= 0 || c <= 0) return;
     Point2i p1(static_cast<int>(pt1.fX), static_cast<int>(pt1.fY));
     Point2i p2(static_cast<int>(pt2.fX), static_cast<int>(pt2.fY));
     std::vector<Region> regions;
@@ -912,7 +934,9 @@ void line(VARP& img, Point pt1, Point pt2, const Scalar& color,
 
 void rectangle(VARP& img, Point pt1, Point pt2, const Scalar& color,
                int thickness, int lineType, int shift) {
-    int h, w, c; getVARPSize(img, &h, &w, &c);
+    if (nullptr == img.get() || nullptr == img->getInfo()) return;
+    int h = 0, w = 0, c = 0; getVARPSize(img, &h, &w, &c);
+    if (h <= 0 || w <= 0 || c <= 0) return;
     Size size(w, h);
     std::vector<Point2l> pt(4);
     pt[0] = {static_cast<int64_t>(pt1.fX), static_cast<int64_t>(pt1.fY)};
@@ -929,9 +953,11 @@ void rectangle(VARP& img, Point pt1, Point pt2, const Scalar& color,
 }
 
 void drawContours(VARP& img, std::vector<std::vector<Point>> _contours, int contourIdx, const Scalar& color, int thickness, int lineType) {
+    if (nullptr == img.get() || nullptr == img->getInfo()) return;
     size_t ncontours = _contours.size();
-    if (!ncontours) return;
-    int h, w, c; getVARPSize(img, &h, &w, &c);
+    if (!ncontours || contourIdx >= (int)ncontours) return;
+    int h = 0, w = 0, c = 0; getVARPSize(img, &h, &w, &c);
+    if (h <= 0 || w <= 0 || c <= 0) return;
     Size size(w, h);
     std::vector<Region> regions;
     size_t i = 0, first = 0, last = ncontours;
@@ -965,10 +991,12 @@ void drawContours(VARP& img, std::vector<std::vector<Point>> _contours, int cont
 }
 
 void fillPoly(VARP& img,  std::vector<std::vector<Point>> _pts, const Scalar& color, int line_type, int shift, Point _offset) {
+    if (nullptr == img.get() || nullptr == img->getInfo()) return;
     int ncontours = _pts.size();
     if (!ncontours) return;
-    int h, w, c;
+    int h = 0, w = 0, c = 0;
     getVARPSize(img, &h, &w, &c);
+    if (h <= 0 || w <= 0 || c <= 0) return;
     Size size(w, h);
     std::vector<Region> regions;
     std::vector<std::vector<Point2i>> pts(ncontours);

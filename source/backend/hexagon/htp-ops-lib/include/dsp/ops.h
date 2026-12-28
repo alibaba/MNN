@@ -24,9 +24,99 @@ unsigned long htp_ops_command_seq(void);
 // weight_is_vrmpy (Path A): when nonzero, `b` holds the vrmpy-layout int4 weight and
 // `b_scale` the fp32 vrmpy block scales; the kernel reorders each tile to HMX and
 // repacks the scale on-DSP. 0 = classic HMX-layout weight + fp16 scales.
+typedef void (*htp_q4_store_ox_fn)(void *ctx, void *vtcm_output, const uint8_t *bias, int m, int ox, int oy_start,
+                                   int oy_begin, int oy_end);
+
+typedef struct HtpQ4MoeOps {
+  htp_q4_store_ox_fn store_ox;
+  void              *store_ctx;
+  int                align_oy_4;
+  const int32_t     *in_row_map;
+  int                in_row_major;
+  int                in_c_stride;
+  int                reuse_prev_act;
+  // Optional: `a` already holds contiguous HMX-tiled fp16 activation [mp, kp, 32, 32] (e.g. written
+  // by a fused MoE gate_up epilogue into L2 scratch), so the kernel DMAs it straight into VTCM.
+  int                pre_tiled_act;
+  // Optional fused second projection (up) for dense prefill gate/up + SwiGLU in VTCM.
+  const uint8_t     *b_up;
+  const uint8_t     *b_up_scale;
+} HtpQ4MoeOps;
+
+void hmx_matmulq4fp16_invalidate_act_stage(void);
+void hmx_matmulq4fp16_invalidate_act_if_overlap(const void *ptr, size_t bytes);
+void hmx_matmulq4fp16_set_act_stage(const void *base, size_t bytes, int m, int k, int ms, unsigned long vtcm_gen);
+
 int hmx_matmulq4fp16(uint8_t *c, const uint8_t *a, const uint8_t *b, const uint8_t *b_scale, const uint8_t *bias, int m,
                      int k, int n, int mp, int np, int kp, int scale_block_num, int scale_asymmetric,
                      int weight_is_vrmpy, int ms);
+int hmx_matmulq4fp16_moe(uint8_t *c, const uint8_t *a, const uint8_t *b, const uint8_t *b_scale, const uint8_t *bias,
+                         int m, int k, int n, int mp, int np, int kp, int scale_block_num, int scale_asymmetric,
+                         int weight_is_vrmpy, int ms, const HtpQ4MoeOps *moe);
+
+#define HTP_Q4_COALESCED_MAX_SEGS 5
+
+typedef struct HtpQ4CoalescedSeg {
+  uint8_t       *c;
+  const uint8_t *b;
+  const uint8_t *b_scale;
+  const uint8_t *bias;
+  int            n;
+} HtpQ4CoalescedSeg;
+
+int hmx_matmulq4fp16_coalesced(const HtpQ4CoalescedSeg *segs, int nseg, const uint8_t *a, int m, int k, int ms,
+                               int scale_block_num, int scale_asymmetric, int weight_is_vrmpy);
+
+typedef struct HtpQ4MoeSwigluHmxCtx {
+  void *dstTiles;
+  int   kpDown;
+} HtpQ4MoeSwigluHmxCtx;
+
+typedef struct HtpQ4MoeRouteCtx {
+  const void    *shape;
+  const int32_t *sorted;
+  int            overwrite;
+  void          *dst_override;
+  int            dst_in_vtcm;
+} HtpQ4MoeRouteCtx;
+
+typedef struct HtpQ4MoePersistentChunk {
+  const uint8_t *bank0;
+  const uint8_t *bias0;
+  const uint8_t *bank1;
+  const uint8_t *bias1;
+  const int32_t *sorted;
+  int            m;
+  int            row_map_off;
+  int            overwrite_dst;
+} HtpQ4MoePersistentChunk;
+
+typedef struct HtpQ4MoePersistentDesc {
+  const HtpQ4MoePersistentChunk *chunks;
+  int                            nchunks;
+  const uint8_t                 *src;
+  const int32_t                 *in_row_map;
+  int                            src_packed;
+  int                            tokens;
+  int                            inC;
+  int                            midC;
+  int                            outC;
+  int                            groups0;
+  int                            asym0;
+  int                            groups1;
+  int                            asym1;
+  htp_q4_store_ox_fn             swiglu_store_ox;
+  htp_q4_store_ox_fn             route_store_ox;
+  const void                    *down_shape;
+  uint8_t                       *dst;
+  int                            dst_is_uninitialized;
+} HtpQ4MoePersistentDesc;
+
+// Cross-expert persistent in-VTCM MoE HMX pipeline: holds HMX across all chunks, double-buffers
+// full gate_up/down_proj weights + activations in VTCM, keeps SwiGLU tiles in VTCM, and overlaps
+// down_proj route scatter-add with the next expert's gate_up. Returns -99 before touching dst
+// when VTCM cannot fit the persistent layout so the caller can fall back cleanly.
+int hmx_matmulq4fp16_moe_fused_persistent(const HtpQ4MoePersistentDesc *desc);
 int hmx_matmulq4fp16_mle32(uint8_t *c, const uint8_t *a, const uint8_t *b, const uint8_t *b_scale, const uint8_t *bias,
                            int m, int k, int n, int mp, int np, int kp, int scale_block_num, int scale_asymmetric,
                            int weight_is_vrmpy);
@@ -41,10 +131,42 @@ int hmx_matmulq4block_gemv_i8(uint8_t *c, const uint8_t *a, const uint8_t *b, co
                               const uint8_t *bias, int K, int N, int scale_block_num, int scale_asymmetric);
 // FusedLinear decode: one GEMV over the members' own weight blobs with split outputs or a gate/up
 // SiLU epilogue; see DSP_OP_MATMUL_Q4A16_GEMV_I8_FUSED in htp_command.h.
-#define GEMV_I8_MAX_SEGMENTS 4
+#define GEMV_I8_MAX_SEGMENTS 5
 int hmx_matmulq4block_gemv_i8_fused(uint8_t *const *outs, const uint8_t *const *weights, const uint8_t *const *biases,
                                     const int32_t *n, int nmem, int gate_up, const uint8_t *a, int K,
                                     int scale_block_num, int scale_asymmetric);
+void hmx_matmulq4block_gemv_i8_invalidate_act_cache(void);
+// Multi-expert MoE decode (M=1 per expert) over vrmpy int4 banks in a single launch:
+// - moe_swiglu: one shared activation a[K], nexp experts with interleaved gate/up N channels -> nexp outputs[N/2].
+// - moe_route:  nexp per-expert activations xs[e][K] and fp16 route weights -> single accumulated output dst[N].
+#define GEMV_I8_MOE_MAX_EXPERTS    16
+#define GEMV_I8_MOE_MAX_BATCH_ROWS 256
+int hmx_matmulq4block_gemv_i8_moe_swiglu(uint8_t *const *outs, const uint8_t *const *weights,
+                                         const uint8_t *const *biases, int nexp, const uint8_t *a, int K, int N,
+                                         int scale_block_num, int scale_asymmetric);
+int hmx_matmulq4block_gemv_i8_moe_route(uint8_t *dst, const uint8_t *const *xs, const uint8_t *const *weights,
+                                        const uint8_t *const *biases, const uint16_t *route_w_bits, int nexp, int K,
+                                        int N, int scale_block_num, int scale_asymmetric);
+int hmx_matmulq4block_gemv_i8_moe_swiglu_batch(uint8_t *const *outs, const uint8_t *const *weights,
+                                               const uint8_t *const *biases, const uint8_t *src_base,
+                                               const int32_t *src_rows, int src_packed, int src_stride, int nexp, int K,
+                                               int N, int scale_block_num, int scale_asymmetric);
+int hmx_matmulq4block_gemv_i8_moe_route_batch(uint8_t *dst, int dst_tokens, const int32_t *dst_toks,
+                                              const uint8_t *const *xs, const uint8_t *const *weights,
+                                              const uint8_t *const *biases, const uint16_t *route_w_bits, int nexp,
+                                              int K, int N, int scale_block_num, int scale_asymmetric);
+int hmx_matmulq4block_gemv_i8_moe_swiglu_m_batch(uint8_t *mid_base, const uint8_t *const *weights,
+                                                 const uint8_t *const *biases, const int32_t *row_off,
+                                                 const int32_t *row_cnt, const uint8_t *src_base,
+                                                 const int32_t *src_rows, int src_packed, int src_stride, int nexp,
+                                                 int total_rows, int K, int N, int scale_block_num,
+                                                 int scale_asymmetric);
+int hmx_matmulq4block_gemv_i8_moe_route_m_batch(uint8_t *dst, int dst_tokens, const int32_t *dst_toks,
+                                                const uint8_t *mid_base, const uint8_t *const *weights,
+                                                const uint8_t *const *biases, const int32_t *row_off,
+                                                const int32_t *row_cnt, const uint16_t *route_w_bits, int nexp,
+                                                int total_rows, int K, int N, int scale_block_num,
+                                                int scale_asymmetric);
 // Decode GEMV (M=1) W8A16 integer path: symmetric int8 activation x symmetric int8 block-64 weight (vrmpy).
 // b = int8 weight in the existing HMX tile layout (host reorderInt8SymWeightForHmx);
 // b_scale = separate per-oc-tile fp32 block scales; output fp16 linear.

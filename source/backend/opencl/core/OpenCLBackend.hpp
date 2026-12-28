@@ -150,6 +150,10 @@ public:
         return mPrecision;
     }
 
+    GpuMemObject getMemoryType() const {
+        return mMemType;
+    }
+
     BackendConfig::MemoryMode getMemory() const {
         return mMemory;
     }
@@ -160,16 +164,22 @@ public:
     cl_channel_type fpType();
     int fpBytes();
     
-    void clearRecord() const;
     void enqeueRecord() const;
     void releaseRecord();
     bool isUseRecordQueue(){
         return mUseRecordQueue;
     }
+    void onFallback() override {
+        // Cached and cloned CPU executions can bypass our onCreate fallback checks.
+        requirePerOpRecording();
+    }
+    void requirePerOpRecording() {
+        mDivideOpRecord = true;
+    }
     CLTuneLevel getCLTuneLevel() {
         return mTuneLevel;
     }
-    void addRecord(cl_recording_qcom &record, std::vector<RecordUpdateInfo *>updateInfo);
+    void addRecord(cl_recording_qcom record, const std::vector<RecordUpdateInfo*>& updateInfo);
     void recordKernel2d(const std::shared_ptr<KernelWrap> &kernel, const std::vector<uint32_t> &gws, const std::vector<uint32_t> &lws, RecordUpdateInfo *updateInfo = nullptr);
     void recordKernel3d(const std::shared_ptr<KernelWrap> &kernel, const std::vector<uint32_t> &gws, const std::vector<uint32_t> &lws, RecordUpdateInfo *updateInfo = nullptr);
     void startRecord(cl_recording_qcom &recording);
@@ -213,11 +223,10 @@ private:
     BackendConfig::PrecisionMode mPrecision;
     BackendConfig::MemoryMode mMemory;
     bool mIsCreateError{false};
-    mutable std::vector<RecordInfo> mRecordings;
+    std::vector<RecordInfo> mRecordings;
     bool mUseRecordQueue = false;
     bool mDivideOpRecord = false;
-    // Mutable like mRecordings: the two record-flush paths are const and must keep the count in step.
-    mutable uint32_t mRecordNums = 0;
+    uint32_t mRecordNums = 0;
     uint32_t mUseRecordableQueueSize;
     friend class setRecordClose;
 

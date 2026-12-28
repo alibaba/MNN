@@ -242,7 +242,7 @@ public:
         // Op encoder number for commit
         OP_ENCODER_NUMBER_FOR_COMMIT = 9,
 
-        // KVCache Info
+        /** @deprecated KV cache state is now managed by the module. */
         KVCACHE_INFO = 10,
         // mmap allocate file size, KB
         MMAP_FILE_SIZE = 11,

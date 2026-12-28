@@ -70,6 +70,7 @@ HexagonRoPE::HexagonRoPE(Backend* bn, const Op* op) : HexagonExecution(bn) {
         mQNorm = makeRopeNormResource(param->q_norm(), backend());
         mKNorm = makeRopeNormResource(param->k_norm(), backend());
         mFuseLayerNorm = (mQNorm != nullptr || mKNorm != nullptr);
+        mIlvPostNorm = param->interleaved() && param->norm_after();
         return;
     }
     if (nullptr != op && OpParameter_Extra == op->main_type()) {
@@ -119,11 +120,59 @@ HexagonRoPE* HexagonRoPE::create(Backend* backend, const Op* op) {
     if (op->type() != OpType_RoPE) {
         return nullptr;
     }
+    auto param = op->main_as_RoPEParam();
+    // The half-split kernels rotate before the Q/K norm. Interleaved pairs with a
+    // post-norm have their own kernel, restricted to the 128-wide head it covers.
+    if (param != nullptr && (param->norm_after() || param->interleaved())) {
+        const auto runtime = static_cast<const HexagonRuntime*>(backend->getRuntime());
+        const int cut = param->rope_cut_head_dim();
+        const bool qHasBeta =
+            param->q_norm() != nullptr && param->q_norm()->beta() != nullptr && param->q_norm()->beta()->size() > 0;
+        const bool kHasBeta =
+            param->k_norm() != nullptr && param->k_norm()->beta() != nullptr && param->k_norm()->beta()->size() > 0;
+        const bool qGammaOk = param->q_norm() != nullptr &&
+                              (param->q_norm()->gamma() == nullptr || param->q_norm()->gamma()->size() == 0 ||
+                               (int)param->q_norm()->gamma()->size() == param->head_dim());
+        const bool kGammaOk = param->k_norm() != nullptr &&
+                              (param->k_norm()->gamma() == nullptr || param->k_norm()->gamma()->size() == 0 ||
+                               (int)param->k_norm()->gamma()->size() == param->head_dim());
+        const bool ilvPost = param->interleaved() && param->norm_after() &&
+                             (param->head_dim() == 64 || param->head_dim() == 128) &&
+                             (cut <= 0 || cut == param->head_dim()) && param->q_norm() != nullptr &&
+                             param->k_norm() != nullptr && param->q_norm()->group() == 1 &&
+                             param->k_norm()->group() == 1 && !qHasBeta && !kHasBeta && qGammaOk && kGammaOk;
+        if (!ilvPost || runtime == nullptr || (runtime->info().capabilities & DSP_CAP_ROPE_ILV) == 0) {
+            return nullptr;
+        }
+    }
     auto functions = HexagonRuntime::getDstFunctions();
-    if (functions == nullptr ) {
+    if (functions == nullptr) {
         return nullptr;
     }
-    return new HexagonRoPE(backend, op);
+    auto rope = new HexagonRoPE(backend, op);
+    // Reject partial/OOM norm resource creation instead of running without Q/K norm.
+    if (param != nullptr && ((param->q_norm() != nullptr && rope->mQNorm == nullptr) ||
+                             (param->k_norm() != nullptr && rope->mKNorm == nullptr))) {
+        delete rope;
+        return nullptr;
+    }
+    if (nullptr != op && OpParameter_Extra == op->main_type()) {
+        auto extra = op->main_as_Extra();
+        if (nullptr != extra && nullptr != extra->attr()) {
+            for (int i = 0; i < extra->attr()->size(); ++i) {
+                auto attr = extra->attr()->GetAs<Attribute>(i);
+                if (nullptr == attr || nullptr == attr->key()) {
+                    continue;
+                }
+                if ((attr->key()->str() == "q_norm" && rope->mQNorm == nullptr) ||
+                    (attr->key()->str() == "k_norm" && rope->mKNorm == nullptr)) {
+                    delete rope;
+                    return nullptr;
+                }
+            }
+        }
+    }
+    return rope;
 }
 
 ErrorCode HexagonRoPE::onBuildCmd(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
@@ -191,6 +240,50 @@ ErrorCode HexagonRoPE::onBuildCmd(const std::vector<Tensor*>& inputs, const std:
     auto qOut = HexagonBackend::getDevicePtr(Q_output);
     auto kOut = HexagonBackend::getDevicePtr(K_output);
 
+    if (mIlvPostNorm) {
+        if (ropeDim != headDim || (headDim != 64 && headDim != 128) || mQNorm == nullptr || mKNorm == nullptr ||
+            K->length(0) != seqLen || cos == nullptr || sin == nullptr ||
+            TensorUtils::getDescribe(cos)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 ||
+            TensorUtils::getDescribe(sin)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 ||
+            (size_t)cos->elementSize() < (size_t)batch_seq * (size_t)(headDim / 2) ||
+            (size_t)sin->elementSize() < (size_t)batch_seq * (size_t)(headDim / 2)) {
+            return NOT_SUPPORT;
+        }
+        struct RopeIlvParam {
+            int batch_seq;
+            int numHead;
+            int kvnumHead;
+            int headDim;
+            float qEps;
+            float kEps;
+            int qRmsNorm;
+            int kRmsNorm;
+        } __attribute__((packed));
+        RopeIlvParam params = {batch_seq,
+                               numHead,
+                               kvnumHead,
+                               headDim,
+                               mQNorm->mEpsilon,
+                               mKNorm->mEpsilon,
+                               mQNorm->mRMSNorm ? 1 : 0,
+                               mKNorm->mRMSNorm ? 1 : 0};
+        std::pair<int, int> qGammaDev = {-1, 0};
+        std::pair<int, int> kGammaDev = {-1, 0};
+        if (mQNorm->mIniGammaBeta) {
+            qGammaDev = HexagonBackend::getDevicePtr(mQNorm->mGamma);
+        }
+        if (mKNorm->mIniGammaBeta) {
+            kGammaDev = HexagonBackend::getDevicePtr(mKNorm->mGamma);
+        }
+        std::vector<std::pair<int, int>> inputFds = {qIn, kIn, cEven, sEven, qGammaDev, kGammaDev};
+        std::vector<std::pair<int, int>> outputFds = {qOut, kOut};
+        std::vector<Tensor*> commandInputs = {Q, K, cos, sin, nullptr, nullptr};
+        dst.emplace_back();
+        dst.back().build(hexagonBackend, DSP_OP_ROPE_ILV_POSTNORM, &params, sizeof(params), inputFds, outputFds,
+                         commandInputs, outputs);
+        return NO_ERROR;
+    }
+
     if (mFuseLayerNorm) {
         std::pair<int, int> qGammaDev = {-1, 0};
         std::pair<int, int> kGammaDev = {-1, 0};
@@ -250,6 +343,16 @@ ErrorCode HexagonRoPE::onBuildCmd(const std::vector<Tensor*>& inputs, const std:
 
 bool HexagonRoPE::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (dst == nullptr) return true;
+    const bool hasSharedNorm = (mQNorm != nullptr || mKNorm != nullptr);
+    if (!canCloneTo(bn, hasSharedNorm)) {
+        return false;
+    }
+    if (mIlvPostNorm) {
+        const auto runtime = static_cast<const HexagonRuntime*>(bn->getRuntime());
+        if (runtime == nullptr || (runtime->info().capabilities & DSP_CAP_ROPE_ILV) == 0) {
+            return false;
+        }
+    }
     auto rope = new HexagonRoPE(bn);
     rope->mRopeCutHeadDim = mRopeCutHeadDim;
     rope->mNumHead = mNumHead;
@@ -258,6 +361,7 @@ bool HexagonRoPE::onClone(Backend* bn, const Op* op, Execution** dst) {
     rope->mQNorm = mQNorm;
     rope->mKNorm = mKNorm;
     rope->mFuseLayerNorm = mFuseLayerNorm;
+    rope->mIlvPostNorm = mIlvPostNorm;
     *dst = rope;
     return true;
 }

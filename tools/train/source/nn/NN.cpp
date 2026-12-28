@@ -1143,17 +1143,16 @@ bool NN::turnQuantize(Module* module, const int bits, NN::FeatureScaleStatMethod
     std::vector<int> needEraseIndices;
     for (int i = 0; i < pipModule->mSubModules.size(); i++) {
         auto& m = pipModule->mSubModules[i];
-        auto& theModule = std::get<0>(m);
+        auto& theModule = m.module;
         auto moduleType = theModule->type();
-        //auto& inputIndices = std::get<1>(m);
-        auto& outputIndices = std::get<2>(m);
+        auto& outputIndices = m.outputSlots;
 
         if (moduleType == "Conv" && i < pipModule->mSubModules.size() - 1) {
             auto& p1 = pipModule->mSubModules[i+1];
-            auto p1Module = std::get<0>(p1);
+            auto p1Module = p1.module;
             auto& p1ModuleType = p1Module->type();
-            auto& p1InputIndices = std::get<1>(p1);
-            auto& p1OutputIndices = std::get<2>(p1);
+            auto& p1InputIndices = p1.inputSlots;
+            auto& p1OutputIndices = p1.outputSlots;
 
             auto convOutputCount = pipModule->countOutputReference(outputIndices);
             bool convSingleOutputReference = ((outputIndices.size() == 1) && (convOutputCount[0] == 1));
@@ -1184,10 +1183,10 @@ bool NN::turnQuantize(Module* module, const int bits, NN::FeatureScaleStatMethod
                 }
                 // maybe there is a relu or relu6 after conv + bn
                 auto& p2 = pipModule->mSubModules[i+2];
-                auto& p2Module = std::get<0>(p2);
+                auto& p2Module = p2.module;
                 auto p2ModuleType = p2Module->type();
-                auto& p2InputIndices = std::get<1>(p2);
-                auto& p2OutputIndices = std::get<2>(p2);
+                auto& p2InputIndices = p2.inputSlots;
+                auto& p2OutputIndices = p2.outputSlots;
 
                 auto bnOutputCount = pipModule->countOutputReference(p1OutputIndices);
                 bool bnSingleOutputReference = ((p1OutputIndices.size() == 1) && (bnOutputCount[0] == 1));
@@ -1257,7 +1256,7 @@ bool NN::turnQuantize(Module* module, const int bits, NN::FeatureScaleStatMethod
     int alreadyErasedCount = 0;
     for (int i = 0; i < eraseSize; i++) {
         auto position = needEraseIndices[i] - alreadyErasedCount;
-        auto type = std::get<0>(pipModule->mSubModules[position])->type();
+        auto type = pipModule->mSubModules[position].module->type();
         MNN_ASSERT(type == "BatchNorm" || type == "ReLU" || type == "ReLU6");
         pipModule->mSubModules.erase(pipModule->mSubModules.begin() + position);
         alreadyErasedCount++;

@@ -94,15 +94,12 @@ int main(int argc, char* argv[]) {
     MNNTestSuite::get()->pStaus.forwardType = type;
     MNNTestSuite::get()->pStaus.dynamicOption = dynamicOption;
     MNNTestSuite::get()->pStaus.thread = argc > 4 ? thread : 0;
-    if (argc > 1) {
-        auto name = argv[1];
-        if (strcmp(name, "all") == 0) {
-            return MNNTestSuite::runAll(precision, flag);
-        } else {
-            return MNNTestSuite::run(name, precision, flag);
-        }
-    } else {
-        return MNNTestSuite::runAll(precision, flag);
+    // Tests use FP16 inputs and tolerances for Metal Normal. The executor and
+    // pStaus retain the requested mode for tests that need the original config.
+    const int testPrecision = type == MNN_FORWARD_METAL && precision == MNN::BackendConfig::Precision_Normal
+                                  ? MNN::BackendConfig::Precision_Low : precision;
+    if (argc > 1 && strcmp(argv[1], "all") != 0) {
+        return MNNTestSuite::run(argv[1], testPrecision, flag);
     }
-    return 0;
+    return MNNTestSuite::runAll(testPrecision, flag);
 }

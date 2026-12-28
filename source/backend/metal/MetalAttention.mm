@@ -13,9 +13,13 @@
 #import "MetalSoftmaxShader.hpp"
 #import "MetalAttention.hpp"
 #import "MetalEnv.hpp"
+#include "core/StatePolicies.hpp"
 #include "core/AttentionCommon.hpp"
+#include "core/AttentionState.hpp"
 #include "core/TensorUtils.hpp"
 #include <algorithm>
+#include <array>
+#include <climits>
 #include <cmath>
 
 #if MNN_METAL_ENABLED
@@ -36,27 +40,34 @@ AttentionBufExecution::AttentionBufExecution(Backend* backend, bool kvCache, boo
 }
 void AttentionBufExecution::_init() {
     auto mtbn = static_cast<MetalBackend*>(backend());
-    auto context = (__bridge MNNMetalContext*)mtbn->context();
-    mMeta = (KVMeta*)(mtbn->getMetaPtr());
 
     mTempQK.reset(Tensor::createDevice<float>({0, 0}));
     mTempSoftMax.reset(Tensor::createDevice<float>({0, 0}));
 
-    MNN::MetalKVCacheManager::KVCacheConfig kvconfig;
-    kvconfig.mKVCacheDir = mtbn->getRuntime()->hint().kvcacheDirPath;
-    kvconfig.mPrefixCacheDir = mtbn->getRuntime()->hint().prefixcacheDirPath;
-    kvconfig.mExpandChunk = 64;
-    kvconfig.mKvAlignNum = mKvAlignNum;
-
-    mKVCacheManager.reset(new MetalKVCacheManager(backend(), kvconfig));
-    mKVCacheManager->addReplayUser(this);
-    mKvDirOnDisk = mKVCache && !kvconfig.mKVCacheDir.empty();
+    mKvDirOnDisk = mKVCache && !mtbn->getRuntime()->hint().kvcacheDirPath.empty();
     mKvInDisk = mKvDirOnDisk;
 }
 
+bool AttentionBufExecution::onBindState(StateEntry& entry) {
+    auto previous = mKVStorage;
+    static const AttentionStateOps ops([](void* state, Backend*, AttentionPrefixView& output) {
+        return static_cast<MetalKVCache*>(state)->prefixView(output);
+    });
+    if (!mKVCache || !entry.acquireStorage(mKVStorage, createKVStorage<MetalKVCache>, &ops)) {
+        return false;
+    }
+    if (previous.get() != mKVStorage.get()) {
+        if (previous) {
+            previous->removeReplayUser(this);
+        }
+        mKVStorage->addReplayUser(this);
+    }
+    return true;
+}
+
 AttentionBufExecution::~AttentionBufExecution() {
-    if (mKVCacheManager) {
-        mKVCacheManager->removeReplayUser(this);
+    if (mKVStorage) {
+        mKVStorage->removeReplayUser(this);
     }
 }
 
@@ -427,7 +438,7 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
         if (mOutputC4) {
             keys.emplace_back("ATTENTION_C4");
         }
-        const bool dynScale = mKVCache && mKVCacheManager->useDynamicScaleBuffer();
+        const bool dynScale = mKVCache && mKVStorage->useDynamicScaleBuffer();
         const bool useKvDevTensor = !mQuantKey && !mQuantValue;
         keys.emplace_back("FATC_Q_REG");
         keys.emplace_back("FATC_QK_K32");
@@ -531,7 +542,7 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
         const int fasgLoadBatch = (fasgVb > 0 && (mHeadDim / 8) % fasgVb == 0) ? fasgVb : 0;
         // The kernel keeps the HEAD_DIM/8 Q fragments in registers instead of
         // re-issuing them from smem on every kv tile.
-        const bool dynScale = mKVCache && mKVCacheManager->useDynamicScaleBuffer();
+        const bool dynScale = mKVCache && mKVStorage->useDynamicScaleBuffer();
         std::vector<std::string> keys = {"prefill_flash_attn_sg", ftype, "HEAD_DIM_" + head_dim_str};
         if (mPlan.faSgNsg != 8) {
             keys.emplace_back("FASG_NSG_" + std::to_string(mPlan.faSgNsg));
@@ -614,7 +625,7 @@ int AttentionBufExecution::_resolveQseqSplit(const AttnFacts& f, AttnRoute route
     }
     // Both scratch tensors are live per q row: 2 * B * H * aligned_kv elements.
     const int elemBytes = f.useFp16 ? 2 : 4;
-    const int scratchKvLen = ROUND_UP(f.kvLen, mKvAlignNum);
+    const int scratchKvLen = ROUND_UP(f.kvLen, MetalKVCache::kAlignment);
     const int64_t bytesPerQRow = (int64_t)2 * f.batch * f.numHead * scratchKvLen * elemBytes;
     int split = 1;
     if (bytesPerQRow > 0) {
@@ -636,8 +647,7 @@ int AttentionBufExecution::_resolveQseqSplit(const AttnFacts& f, AttnRoute route
 }
 
 int AttentionBufExecution::_pastKvLength() const {
-    // The owning layer encodes first and has already committed this step's rows.
-    return mIsKVShared ? mKVCacheManager->kvLength() - mCurrentKvLen : mKVCacheManager->kvLength();
+    return static_cast<int>(mKVStorage->lastWriteOffset());
 }
 
 AttentionBufExecution::AttnFacts AttentionBufExecution::_collectFacts(const std::vector<Tensor*>& inputs,
@@ -660,7 +670,7 @@ AttentionBufExecution::AttnFacts AttentionBufExecution::_collectFacts(const std:
     f.kvInDisk = mKvInDisk;
     f.quantKey = mQuantKey;
     f.quantValue = mQuantValue;
-    f.dynamicScaleBuffer = mKVCacheManager->useDynamicScaleBuffer();
+    f.dynamicScaleBuffer = mKVStorage->useDynamicScaleBuffer();
     f.sinks = mHasSinks;
     // Shape only: the h2d blit is still queued, so mask bytes may be stale at encode time.
     const bool hasMask = inputs.size() > 3;
@@ -857,7 +867,7 @@ ErrorCode AttentionBufExecution::preparePipelines(const std::vector<Tensor*>& in
     const std::vector<int> shape = {mBatch, mSeqLen, mNumHead, mHeadDim, mKvNumHead, mCurrentKvLen,
                                    int(mHasTensorMask), int(mIsAddMask), maskDims, maskElements,
                                    int(mQuantKey), int(mQuantValue), int(inputs.size() > 4),
-                                   mtbn->getRuntime()->hint().attentionOption, int(mKvInDisk)};
+                                   int(mKvInDisk)};
     if (!mPipelinePlans.empty() && mPreparedShape == shape) {
         return NO_ERROR;
     }
@@ -959,72 +969,44 @@ ErrorCode AttentionBufExecution::updateExecutionState(const std::vector<Tensor*>
     return handleKVAllocMemory();
 }
 
-// Mirrors the manager's alloc dispatch: fresh allocs may go to disk, realloc keeps the current storage.
-// A prefix write/read leaves the cache on disk after file_flag returns to NoChange, so consult the manager.
-bool AttentionBufExecution::_predictKvInDisk() const {
-    if (!mKVCache) {
-        return false;
-    }
-    if (mKvDirOnDisk) {
-        return true;
-    }
-    if (mIsKVShared) {
-        return mKVCacheManager->inDisk();
-    }
-    if (nullptr == mMeta || mMeta->previous == mMeta->remove) {
-        return mMeta != nullptr && mMeta->file_name.size() > 0 &&
-               (mMeta->file_flag == KVMeta::PendingWrite || mMeta->file_flag == KVMeta::PendingRead);
-    }
-    return mKVCacheManager->inDisk();
-}
-
 ErrorCode AttentionBufExecution::updateKVCache() {
     if (!mKVCache) {
         mKvSeqLen = mCurrentKvLen;
-        mKvMaxLen = ROUND_UP(mKvSeqLen, mKvAlignNum);
+        mKvMaxLen = ROUND_UP(mKvSeqLen, MetalKVCache::kAlignment);
         return NO_ERROR;
     }
     if (!mIsKVShared) {
-        if (nullptr == mMeta || mMeta->previous == mMeta->remove) {
+        SequenceStatePolicy::Step standalone;
+        auto* sequence = SequenceStatePolicy::fromBackend(backend());
+        const auto* history = sequence ? sequence->resolveStep(standalone) : &standalone;
+        if (!history) {
+            return INPUT_DATA_ERROR;
+        }
+        if (history->resetsHistory()) {
             // Settle mode and K/V widths before alloc so cache bytes, pipelines and bindings agree.
             auto code = _resolveKvFormat();
             if (code != NO_ERROR) {
                 return code;
             }
-            mKVCacheManager->onClear();
-            code = mKVCacheManager->onAlloc(mMeta, mCurrentKvLen);
-            if (NO_ERROR != code) {
-                static_cast<MetalBackend*>(backend())->runtime()->markResourceAllocFailed();
-                return code;
-            }
-        } else {
-            auto code = mKVCacheManager->onRealloc(mMeta);
-            if (NO_ERROR != code) {
-                static_cast<MetalBackend*>(backend())->runtime()->markResourceAllocFailed();
-                return code;
-            }
         }
-    }
-    mKvSeqLen = _pastKvLength() + mCurrentKvLen;
-    if (!mIsKVShared) {
-        // Padded block decode writes mCurrentKvLen rows while meta->add commits fewer.
-        auto code = mKVCacheManager->ensureCapacity(mKvSeqLen);
+        const size_t rows = static_cast<size_t>(std::max(0, mCurrentKvLen));
+        auto code = mKVStorage->prepare(KVStepRequest(backend(), sequence, rows, rows));
         if (NO_ERROR != code) {
-            static_cast<MetalBackend*>(backend())->runtime()->markResourceAllocFailed();
+            if (OUT_OF_MEMORY == code) {
+                static_cast<MetalBackend*>(backend())->runtime()->markResourceAllocFailed();
+            }
             return code;
         }
     }
-    mKvMaxLen = mKVCacheManager->maxLength();
-    // Manager state is ground truth after alloc, incl. prefix-only disk caches.
-    mKvInDisk = mKVCacheManager->inDisk();
-    if (mIsKVShared) {
-        // The owner picked the layout; a shared layer only reads it.
-        mQuantKey = mKVCacheManager->quantKey();
-        mQuantValue = mKVCacheManager->quantValue();
-    }
+    mKvSeqLen = _pastKvLength() + mCurrentKvLen;
+    mKvMaxLen = mKVStorage->maxLength();
+    // Manager state is ground truth after alloc, incl. prefix-only disk caches and shared layers.
+    mKvInDisk = mKVStorage->inDisk();
+    mQuantKey = mKVStorage->quantKey();
+    mQuantValue = mKVStorage->quantValue();
     if (mKvMaxLen < mKvSeqLen ||
-        (mKvInDisk ? (nil == mKVCacheManager->getKeyBuffer() || nil == mKVCacheManager->getValueBuffer())
-                   : (nullptr == mKVCacheManager->getKeyTensor() || nullptr == mKVCacheManager->getValueTensor()))) {
+        (mKvInDisk ? (nil == mKVStorage->getKeyBuffer() || nil == mKVStorage->getValueBuffer())
+                   : (nullptr == mKVStorage->getKeyTensor() || nullptr == mKVStorage->getValueTensor()))) {
         MNN_ERROR("Metal Attention KV cache preparation failed.\n");
         return OUT_OF_MEMORY;
     }
@@ -1034,10 +1016,10 @@ ErrorCode AttentionBufExecution::updateKVCache() {
 ErrorCode AttentionBufExecution::handleKVAllocMemory() {
     constexpr auto allocType = Backend::DYNAMIC_IN_EXECUTION;
     // The scratch only holds the current KV window, not the whole cache capacity.
-    const int scratchKvLen = ROUND_UP(mKvSeqLen, mKvAlignNum);
+    const int scratchKvLen = ROUND_UP(mKvSeqLen, MetalKVCache::kAlignment);
     if (!mKVCache) {
         mKvSeqLen = mCurrentKvLen;
-        mKvMaxLen = ROUND_UP(mKvSeqLen, mKvAlignNum);
+        mKvMaxLen = ROUND_UP(mKvSeqLen, MetalKVCache::kAlignment);
 
         int keySize = mKvMaxLen * mBatch * mKvNumHead * mHeadDim;
         int valueSize = mBatch * mKvNumHead * mHeadDim * mKvMaxLen;
@@ -1140,6 +1122,13 @@ ErrorCode AttentionBufExecution::handleKVAllocMemory() {
 }
 
 ErrorCode AttentionBufExecution::onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+    if (!mKVStorage) {
+        if (mKVCache) {
+            return NOT_SUPPORT;
+        }
+        mKVStorage = std::make_shared<MetalKVCache>(backend());
+        mKVStorage->addReplayUser(this);
+    }
     mVeto = AttnVetoNone;
     // dims>=2 is a per-element tensor mask; lower ranks are sentinels resolved by _collectFacts.
     // core/AttentionCommon.hpp -- predicate must stay identical to CPUAttention.
@@ -1158,12 +1147,12 @@ ErrorCode AttentionBufExecution::onResize(const std::vector<Tensor*>& inputs, co
     mSeqLen = shape[1];
     mNumHead = shape[2];
     mHeadDim = shape[3];
-    mScale = (nullptr != mMeta && mMeta->attn_scale > 0.0f) ? mMeta->attn_scale : (1.0f / sqrt(mHeadDim));
+    mScale = 1.0f / sqrt(mHeadDim);
     mKvNumHead = key->shape()[2];
     mCurrentKvLen = key->shape()[1];
     mKvSeqLen = mCurrentKvLen;
-    // Align to mKvAlignNum, for simd/tensor matrix load
-    mKvMaxLen = ROUND_UP(mKvSeqLen, mKvAlignNum);
+    // Align to MetalKVCache::kAlignment, for simd/tensor matrix load
+    mKvMaxLen = ROUND_UP(mKvSeqLen, MetalKVCache::kAlignment);
     auto code = _resolveKvFormat();
     if (code != NO_ERROR) {
         return code;
@@ -1171,30 +1160,37 @@ ErrorCode AttentionBufExecution::onResize(const std::vector<Tensor*>& inputs, co
     return preparePipelines(inputs);
 }
 
-// Disk KV has no quantized layout; expansion keeps the committed one, so only resize/fresh alloc resolve.
+// The manager selects the active layout when allocating or restoring a disk prefix.
 ErrorCode AttentionBufExecution::_resolveKvFormat() {
-    const bool inDisk = _predictKvInDisk();
-    const bool quantize = mKVCache && !inDisk;
-    const int attentionOption = static_cast<MetalBackend*>(backend())->getRuntime()->hint().attentionOption;
+    const bool inDisk = mKVCache && (mKvDirOnDisk || mKVStorage->inDisk());
+    const bool quantize = mKVCache;
+    const auto& attention = backend()->getRuntime()->hint().attention;
+    const bool quantK = attention.keyCacheQuantMode != AttentionConfig::Quant::None;
+    // Metal maps legacy TurboQuant requests to dynamic int8 for both tensors.
+    const bool quantV = attention.valueCacheQuantMode != AttentionConfig::Quant::None ||
+                        attention.keyCacheQuantMode == AttentionConfig::Quant::TQ3 ||
+                        attention.keyCacheQuantMode == AttentionConfig::Quant::TQ4;
     const bool staticQuantK = quantize && mKVQuantParameter && mKVQuantParameter->kScale != 0.0f;
     const bool staticQuantV = quantize && mKVQuantParameter && mKVQuantParameter->vScale != 0.0f;
-    const bool dynamicQuantK = quantize && !staticQuantK && attentionOption % 8 >= 1;
-    const bool dynamicQuantV = quantize && !staticQuantV && attentionOption % 8 > 1;
+    const bool dynamicQuantK = quantize && !staticQuantK && quantK;
+    const bool dynamicQuantV = quantize && !staticQuantV && quantV;
     const bool hasStaticQuant = staticQuantK || staticQuantV;
-    if (hasStaticQuant && (dynamicQuantK || dynamicQuantV)) {
+    if (!inDisk && hasStaticQuant && (dynamicQuantK || dynamicQuantV)) {
         MNN_ERROR("MNN::Metal Attention: mixing static and dynamic KV cache quantization is not supported.\n");
         return NOT_SUPPORT;
     }
 
     mKvInDisk = inDisk;
-    mQuantKey = staticQuantK || dynamicQuantK;
-    mQuantValue = staticQuantV || dynamicQuantV;
+    const bool wantQuantKey = staticQuantK || dynamicQuantK;
+    mQuantKey = !inDisk && wantQuantKey;
+    const bool wantQuantValue = staticQuantV || dynamicQuantV;
+    mQuantValue = !inDisk && wantQuantValue;
     if (mKVCache && !mIsKVShared) {
-        mKVCacheManager->setBatch(mBatch);
+        mKVStorage->setBatch(mBatch);
         // Metadata with both KV scales unset still permits dynamic quantization.
-        mKVCacheManager->setKVQuantParameter(hasStaticQuant ? mKVQuantParameter : nullptr);
-        mKVCacheManager->setAttenQuantKeyValue(mQuantKey, mQuantValue);
-        mKVCacheManager->onResize(mKvNumHead, mHeadDim);
+        mKVStorage->setKVQuantParameter(hasStaticQuant ? mKVQuantParameter : nullptr);
+        mKVStorage->setAttenQuantKeyValue(wantQuantKey, wantQuantValue);
+        mKVStorage->onResize(mKvNumHead, mHeadDim);
     }
     return NO_ERROR;
 }
@@ -1297,7 +1293,7 @@ AttentionQKVParam AttentionBufExecution::_makeQKVParam(const std::vector<Tensor*
     p.q_seq_piece_len = seqLenPiece;
     p.max_kv_len = mKvMaxLen;
     p.batch = mBatch;
-    p.kv_align_len = mKvAlignNum;
+    p.kv_align_len = MetalKVCache::kAlignment;
     p.mask_batch = mHasTensorMask ? inputs[3]->length(0) : 1;
     p.mask_head_num = (mHasTensorMask && inputs[3]->dimensions() > 3) ? inputs[3]->length(1) : 1;
     // q/k are the mask's two trailing dims at any rank: [b,h,q,k] / [b,q,k] / [q,k].
@@ -1320,7 +1316,7 @@ AttentionSoftmaxParam AttentionBufExecution::_makeSoftmaxParam(int seqLenPiece) 
     int inside = 1;
     int outside = mBatch * mNumHead * seqLenPiece;
     int axis = mKvSeqLen;
-    int axis_align = ROUND_UP(axis, mKvAlignNum);
+    int axis_align = ROUND_UP(axis, MetalKVCache::kAlignment);
     AttentionSoftmaxParam sp;
     // Inside, axis, outside, plane(invalid)
     sp.v[0] = inside;
@@ -1334,12 +1330,9 @@ AttentionSoftmaxParam AttentionBufExecution::_makeSoftmaxParam(int seqLenPiece) 
     sp.v[6] = mNumHead;
     return sp;
 }
-ErrorCode AttentionBufExecution::onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
-    @autoreleasepool {
-        auto code = updateExecutionState(inputs);
-        if (code != NO_ERROR) return code;
-        return MetalExecution::onExecute(inputs, outputs);
-    }
+ErrorCode AttentionBufExecution::onBeforeExecute(const std::vector<Tensor*>& inputs,
+                                                 const std::vector<Tensor*>& outputs) {
+    return updateExecutionState(inputs);
 }
 
 void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
@@ -1357,11 +1350,11 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
     id<MTLBuffer> tempBufferK;
     id<MTLBuffer> tempBufferV;
     if (mKvInDisk) {
-        tempBufferK = mKVCacheManager->getKeyBuffer();
-        tempBufferV = mKVCacheManager->getValueBuffer();
+        tempBufferK = mKVStorage->getKeyBuffer();
+        tempBufferV = mKVStorage->getValueBuffer();
     } else if (mKVCache) {
-        tempTensorK = mKVCacheManager->getKeyTensor();
-        tempTensorV = mKVCacheManager->getValueTensor();
+        tempTensorK = mKVStorage->getKeyTensor();
+        tempTensorV = mKVStorage->getValueTensor();
     } else {
         tempTensorK = mTempK.get();
         tempTensorV = mTempV.get();
@@ -1386,13 +1379,13 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
             MetalBackend::setTensor(tempTensorV, encoder, 3);
         }
         [encoder setBytes:&copyParam length:sizeof(AttentionCopyParam) atIndex:4];
-        if (mKVCache && mKVCacheManager->getKScaleBuffer() != nil) {
-            [encoder setBuffer:mKVCacheManager->getKScaleBuffer() offset:0 atIndex:8];
-            [encoder setBuffer:mKVCacheManager->getVScaleBuffer() offset:0 atIndex:9];
+        if (mKVCache && mKVStorage->getKScaleBuffer() != nil) {
+            [encoder setBuffer:mKVStorage->getKScaleBuffer() offset:0 atIndex:8];
+            [encoder setBuffer:mKVStorage->getVScaleBuffer() offset:0 atIndex:9];
         }
 
         std::pair<MTLSize, MTLSize> gl;
-        if (mKVCache && mKVCacheManager->getKScaleBuffer() != nil) {
+        if (mKVCache && mKVStorage->getKScaleBuffer() != nil) {
             int localSize = mPlan.copySimdReduce ? 32 : 128;
             gl = std::make_pair(MTLSizeMake(1, copy_line, mBatch), MTLSizeMake(localSize, 1, 1));
         } else if (mPlan.route == AttnRoute::DecodeFusedQkSoftmax) {
@@ -1433,11 +1426,11 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
             if (mHasTensorMask) {
                 MetalBackend::setTensor(inputs[3], encoder, 8);
             }
-            if (mKVCache && mQuantKey && mKVCacheManager->getKScaleBuffer() != nil) {
-                [encoder setBuffer:mKVCacheManager->getKScaleBuffer() offset:0 atIndex:9];
+            if (mKVCache && mQuantKey && mKVStorage->getKScaleBuffer() != nil) {
+                [encoder setBuffer:mKVStorage->getKScaleBuffer() offset:0 atIndex:9];
             }
-            if (mKVCache && mQuantValue && mKVCacheManager->getVScaleBuffer() != nil) {
-                [encoder setBuffer:mKVCacheManager->getVScaleBuffer() offset:0 atIndex:10];
+            if (mKVCache && mQuantValue && mKVStorage->getVScaleBuffer() != nil) {
+                [encoder setBuffer:mKVStorage->getVScaleBuffer() offset:0 atIndex:10];
             }
             const int faTcBQ = mPlan.faTcQueryNsg * 16;
             [encoder dispatchThreadgroups:MTLSizeMake(UP_DIV(seqLenPiece, faTcBQ), mBatch * mNumHead, 1)
@@ -1465,11 +1458,11 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
             if (mHasTensorMask) {
                 MetalBackend::setTensor(inputs[3], encoder, 8);
             }
-            if (mKVCache && mQuantKey && mKVCacheManager->getKScaleBuffer() != nil) {
-                [encoder setBuffer:mKVCacheManager->getKScaleBuffer() offset:0 atIndex:9];
+            if (mKVCache && mQuantKey && mKVStorage->getKScaleBuffer() != nil) {
+                [encoder setBuffer:mKVStorage->getKScaleBuffer() offset:0 atIndex:9];
             }
-            if (mKVCache && mQuantValue && mKVCacheManager->getVScaleBuffer() != nil) {
-                [encoder setBuffer:mKVCacheManager->getVScaleBuffer() offset:0 atIndex:10];
+            if (mKVCache && mQuantValue && mKVStorage->getVScaleBuffer() != nil) {
+                [encoder setBuffer:mKVStorage->getVScaleBuffer() offset:0 atIndex:10];
             }
             [encoder dispatchThreadgroups:MTLSizeMake(UP_DIV(seqLenPiece, mPlan.faSgSeqLenPerTg), mBatch * mNumHead, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, mPlan.faSgNsg, 1)];
@@ -1489,11 +1482,11 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
             MetalBackend::setTensor(tempTensorV, encoder, 3);
             [encoder setBytes:&qkvParam length:sizeof(AttentionQKVParam) atIndex:4];
             MetalBackend::setTensor(mSdpaPartials.get(), encoder, 10);
-            if (mQuantKey && mKVCacheManager->getKScaleBuffer() != nil) {
-                [encoder setBuffer:mKVCacheManager->getKScaleBuffer() offset:0 atIndex:8];
+            if (mQuantKey && mKVStorage->getKScaleBuffer() != nil) {
+                [encoder setBuffer:mKVStorage->getKScaleBuffer() offset:0 atIndex:8];
             }
-            if (mQuantValue && mKVCacheManager->getVScaleBuffer() != nil) {
-                [encoder setBuffer:mKVCacheManager->getVScaleBuffer() offset:0 atIndex:9];
+            if (mQuantValue && mKVStorage->getVScaleBuffer() != nil) {
+                [encoder setBuffer:mKVStorage->getVScaleBuffer() offset:0 atIndex:9];
             }
             const int gridGroups = mBatch * (mNumHead / mPlan.sdpaQHeadsPerTg);
             [encoder dispatchThreadgroups:MTLSizeMake(mPlan.sdpaKvBlocks, gridGroups, 1)
@@ -1518,11 +1511,11 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
             MetalBackend::setTensor(tempTensorK, encoder, 2);
             MetalBackend::setTensor(tempTensorV, encoder, 3);
             [encoder setBytes:&qkvParam length:sizeof(AttentionQKVParam) atIndex:4];
-            if (mQuantKey && mKVCacheManager->getKScaleBuffer() != nil) {
-                [encoder setBuffer:mKVCacheManager->getKScaleBuffer() offset:0 atIndex:8];
+            if (mQuantKey && mKVStorage->getKScaleBuffer() != nil) {
+                [encoder setBuffer:mKVStorage->getKScaleBuffer() offset:0 atIndex:8];
             }
-            if (mQuantValue && mKVCacheManager->getVScaleBuffer() != nil) {
-                [encoder setBuffer:mKVCacheManager->getVScaleBuffer() offset:0 atIndex:9];
+            if (mQuantValue && mKVStorage->getVScaleBuffer() != nil) {
+                [encoder setBuffer:mKVStorage->getVScaleBuffer() offset:0 atIndex:9];
             }
             const int gridGroups = mBatch * (mNumHead / mPlan.sdpaQHeadsPerTg);
             [encoder dispatchThreadgroups:MTLSizeMake(1, gridGroups, 1)
@@ -1538,8 +1531,8 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
             MetalBackend::setTensor(tempTensorK, encoder, 2);
             [encoder setBytes:&seq_idx length:sizeof(seq_idx) atIndex:3];
             [encoder setBytes:&qkvParam length:sizeof(AttentionQKVParam) atIndex:4];
-            if (mKVCache && mQuantKey && mKVCacheManager->getKScaleBuffer() != nil) {
-                [encoder setBuffer:mKVCacheManager->getKScaleBuffer() offset:0 atIndex:8];
+            if (mKVCache && mQuantKey && mKVStorage->getKScaleBuffer() != nil) {
+                [encoder setBuffer:mKVStorage->getKScaleBuffer() offset:0 atIndex:8];
             }
             int gridZ = mPlan.qkQsplit ? group_size : 1;
             int qkGroups = mBatch * (mNumHead / group_size) * seqLenPiece;
@@ -1576,9 +1569,9 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
             }
             [encoder setBytes:&seq_idx length:sizeof(seq_idx) atIndex:3];
             [encoder setBytes:&qkvParam length:sizeof(AttentionQKVParam) atIndex:4];
-            if (mKVCache && mKVCacheManager->getKScaleBuffer() != nil) {
-                [encoder setBuffer:mKVCacheManager->getKScaleBuffer() offset:0 atIndex:8];
-                [encoder setBuffer:mKVCacheManager->getVScaleBuffer() offset:0 atIndex:9];
+            if (mKVCache && mKVStorage->getKScaleBuffer() != nil) {
+                [encoder setBuffer:mKVStorage->getKScaleBuffer() offset:0 atIndex:8];
+                [encoder setBuffer:mKVStorage->getVScaleBuffer() offset:0 atIndex:9];
             }
             int kv_start = 0, current_block_len = mKvSeqLen;
             [encoder setBytes:&kv_start length:sizeof(kv_start) atIndex:5];
@@ -1643,7 +1636,7 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
             [encoder setComputePipelineState:mKernel_softmax];
             // [mBatch, mNumHead, mSeqLen, mKvSeqLen]
             MetalBackend::setTensor(mTempQK.get(), encoder, 0);
-            // [mBatch, mNumHead, mSeqLen, ROUND_UP(mKvSeqLen, mKvAlignNum)]
+            // [mBatch, mNumHead, mSeqLen, ROUND_UP(mKvSeqLen, MetalKVCache::kAlignment)]
             MetalBackend::setTensor(mTempSoftMax.get(), encoder, 1);
             [encoder setBytes:&softmaxParam length:sizeof(AttentionSoftmaxParam) atIndex:2];
             if (mHasSinks) {
@@ -1679,7 +1672,7 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
                 pipeline = mKernelPrefill_qkv;
             }
             [encoder setComputePipelineState:pipeline];
-            // [mBatch, mNumHead, mSeqLen, ROUND_UP(mKvSeqLen, mKvAlignNum)]
+            // [mBatch, mNumHead, mSeqLen, ROUND_UP(mKvSeqLen, MetalKVCache::kAlignment)]
             MetalBackend::setTensor(mTempSoftMax.get(), encoder, 0);
             // [mBatch, mSeqLen, mNumHead, mHeadDim]
             MetalBackend::setTensor(outputs[0], encoder, 1);
@@ -1691,9 +1684,9 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
             }
             [encoder setBytes:&seq_idx length:sizeof(seq_idx) atIndex:3];
             [encoder setBytes:&qkvParam length:sizeof(AttentionQKVParam) atIndex:4];
-            if (mKVCache && mKVCacheManager->getKScaleBuffer() != nil) {
-                [encoder setBuffer:mKVCacheManager->getKScaleBuffer() offset:0 atIndex:8];
-                [encoder setBuffer:mKVCacheManager->getVScaleBuffer() offset:0 atIndex:9];
+            if (mKVCache && mKVStorage->getKScaleBuffer() != nil) {
+                [encoder setBuffer:mKVStorage->getKScaleBuffer() offset:0 atIndex:8];
+                [encoder setBuffer:mKVStorage->getVScaleBuffer() offset:0 atIndex:9];
             }
             std::pair<MTLSize, MTLSize> gl;
             if (mPlan.qkvSimdReduce) {
@@ -1714,17 +1707,18 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
     }
 
     if (mKVCache && !mIsKVShared) {
-        mKVCacheManager->setPastLength(mKVCacheManager->kvLength() + mCurrentKvLen);
+        mKVStorage->commit();
     }
     // Replay bookkeeping: capture the structural fingerprint + raw scale-buffer
     // identities so onReplayUpdate can detect path switches / KV reallocations.
     mLastEncodeSig = _pathSignature(true);
-    mLastKScaleBuffer = (mKVCache && mKVCacheManager) ? mKVCacheManager->getKScaleBuffer() : nil;
-    mLastVScaleBuffer = (mKVCache && mKVCacheManager) ? mKVCacheManager->getVScaleBuffer() : nil;
+    mBoundStorageGeneration = mKVStorage ? mKVStorage->storageGeneration() : 0;
+    mLastKScaleBuffer = (mKVCache && mKVStorage) ? mKVStorage->getKScaleBuffer() : nil;
+    mLastVScaleBuffer = (mKVCache && mKVStorage) ? mKVStorage->getVScaleBuffer() : nil;
     mLastSdpaPartials = mPlan.sdpaTwoPass ? mSdpaPartials.get() : nullptr;
-    if (mKVCache && !mKvInDisk && mKVCacheManager) {
-        mLastKTensor = mKVCacheManager->getKeyTensor();
-        mLastVTensor = mKVCacheManager->getValueTensor();
+    if (mKVCache && !mKvInDisk && mKVStorage) {
+        mLastKTensor = mKVStorage->getKeyTensor();
+        mLastVTensor = mKVStorage->getValueTensor();
     } else {
         mLastKTensor = nullptr;
         mLastVTensor = nullptr;
@@ -1740,25 +1734,30 @@ bool AttentionBufExecution::onReplayUpdate(const std::vector<Tensor*>& inputs, c
         return false;
     }
     // Reserve compaction is not idempotent across replay fallback.
-    if (mMeta && mMeta->n_reserve != 0) {
-        return false;
+    if (auto* sequence = SequenceStatePolicy::fromBackend(backend())) {
+        SequenceStatePolicy::Step standalone;
+        const auto* history = sequence->resolveStep(standalone);
+        if (!history || history->hasCompaction()) {
+            return false;
+        }
     }
-    // onExecute already advanced KV, even if validation below falls back to a normal encode.
-    if (!mPlan.isDecode() || _pathSignature(true) != mLastEncodeSig) {
+    // onBeforeExecute already advanced KV, even if validation below falls back to a normal encode.
+    if (!mPlan.isDecode() || _pathSignature(true) != mLastEncodeSig || !mKVStorage ||
+        mBoundStorageGeneration != mKVStorage->storageGeneration()) {
         return false;
     }
     // Raw scale-buffer bindings are not tensor-validated by the replay layer;
     // a KV-cache realloc swaps them, so compare identities explicitly.
-    auto kScale = mKVCacheManager ? mKVCacheManager->getKScaleBuffer() : nil;
-    auto vScale = mKVCacheManager ? mKVCacheManager->getVScaleBuffer() : nil;
+    auto kScale = mKVStorage ? mKVStorage->getKScaleBuffer() : nil;
+    auto vScale = mKVStorage ? mKVStorage->getVScaleBuffer() : nil;
     if (kScale != mLastKScaleBuffer || vScale != mLastVScaleBuffer) {
         return false;
     }
     // KV expansion resets mPastKey/V and dangles recorded Tensor* bindings.
     // Detect by tensor identity (buffer identity isn't reliable); pointers
     // are compared, never dereferenced.
-    if (mKVCacheManager->getKeyTensor() != mLastKTensor ||
-        mKVCacheManager->getValueTensor() != mLastVTensor) {
+    if (mKVStorage->getKeyTensor() != mLastKTensor ||
+        mKVStorage->getValueTensor() != mLastVTensor) {
         return false;
     }
     // Check identity before validation dereferences the possibly destroyed scratch Tensor.
@@ -1862,15 +1861,359 @@ bool AttentionBufExecution::onReplayUpdate(const std::vector<Tensor*>& inputs, c
         patchIntBytes(qk, 6, mKvSeqLen);
     }
 
-    mKVCacheManager->setPastLength(mKVCacheManager->kvLength() + mCurrentKvLen);
+    mKVStorage->commit();
     return true;
 }
+
+class MetalSparseAttention : public MetalExecution {
+    struct Cache {
+        static constexpr const char* storageType = "MNN.Metal.Sparse";
+        int length = 0;
+        id<MTLBuffer> tokens = nil;
+        int capacity = 0;
+        int kvDim = 0;
+        size_t elemBytes = 0;
+    };
+    struct Params {
+        int length, heads, headDim, kvHeads;
+        int retained, total, stride;
+        int queryOffset, queryCount;
+        int maskStride, maskGap, maskMode;
+        int splitCount;
+        int keepStride;
+        int rowStride;
+        int inlineKeep;
+    };
+
+public:
+    MetalSparseAttention(Backend* backend, const Op* op) : MetalExecution(backend), mOp(op) {
+        bindSparseAttentionState(mKVCache, backend, op);
+    }
+
+    bool onBindState(StateEntry& entry) override { return mKVCache.bindAttentionState(entry); }
+
+    bool onClone(Backend* target, const Op* op, Execution** destination) override {
+        if (!destination) {
+            return true;
+        }
+        auto execution = new MetalSparseAttention(target, op);
+        *destination = execution;
+        return true;
+    }
+
+    ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        if (outputs.size() != 1 || !validateIndexedSparseAttention(mOp, inputs)) {
+            return INPUT_DATA_ERROR;
+        }
+        auto mtbn = static_cast<MetalBackend*>(backend());
+        const bool useFp16 = mtbn->useFp16InsteadFp32();
+        const bool integerMask = inputs[3]->getType().code == halide_type_int;
+        const int headDim = inputs[0]->length(3);
+        const int group = inputs[0]->length(2) / inputs[1]->length(2);
+        if (mPipelinesReady && mCachedFp16 == useFp16 && mCachedIntMask == integerMask &&
+            mCachedHeadDim == headDim && mCachedGroup == group) {
+            return NO_ERROR;
+        }
+        auto runtime = const_cast<MetalRuntime*>(mtbn->runtime());
+        if (!runtime->supportSimdGroupReduce() || headDim > 1024) {
+            return NOT_SUPPORT;
+        }
+        const std::string scalar = useFp16 ? "half" : "float";
+        const std::string scalar4 = useFp16 ? "half4" : "float4";
+        const std::string maskType = integerMask ? "int" : scalar;
+        const std::string rounds = std::to_string((headDim + 31) / 32);
+        const bool vec4 = (headDim % 4 == 0);
+        const std::string rounds4 = std::to_string(std::max(1, (headDim / 4 + 31) / 32));
+        const std::string qh = std::to_string(group);
+        const char* names[] = {"sparse_copy", "sparse_append", "sparse_visible", "sparse_attention_partial",
+                               "sparse_attention_reduce", "sparse_keep", "sparse_prefill_fa"};
+        mGroup = group;
+        mFaCapable = useFp16 && runtime->supportSimdGroupMatrix() &&
+                     headDim % 32 == 0 && headDim <= 256 && group >= 1 && group <= 8;
+        const std::string headDimStr = std::to_string(headDim);
+        for (int index = 0; index < 7; ++index) {
+            if (index == 0 || index == 2) {
+                auto pipeline = mtbn->sparseCacheUtilityPipeline(names[index], index == 2 && integerMask);
+                if (pipeline == nil || pipeline.threadExecutionWidth != 32 ||
+                    pipeline.maxTotalThreadsPerThreadgroup < 32) {
+                    return NOT_SUPPORT;
+                }
+                mPipelines[index] = pipeline;
+                continue;
+            }
+            const bool fa = index >= 5;
+            if (fa && !mFaCapable) {
+                mPipelines[index] = nil;
+                continue;
+            }
+            std::vector<std::string> keys = {names[index], scalar, maskType, rounds, qh, vec4 ? "v4" : "v1"};
+            if (fa) {
+                keys.emplace_back("fa");
+                keys.emplace_back(headDimStr);
+            }
+            auto pipeline = runtime->findPipeline(keys);
+            if (pipeline == nil) {
+                if (runtime->pipelineCompileFailed(keys)) {
+                    if (fa) { mFaCapable = false; mPipelines[index] = nil; continue; }
+                    return NOT_SUPPORT;
+                }
+                MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
+                NSMutableDictionary* macros = [@{
+                    @"ftype" : @(scalar.c_str()),
+                    @"ftype4" : @(scalar4.c_str()),
+                    @"masktype" : @(maskType.c_str()),
+                    @"INTEGER_MASK" : @(integerMask ? 1 : 0),
+                    @"HEAD_ROUNDS" : @(rounds.c_str()),
+                    @"HEAD_VEC4" : @(vec4 ? 1 : 0),
+                    @"HEAD_ROUNDS4" : @(rounds4.c_str()),
+                    @"QH_PER_TG" : @(qh.c_str()),
+                    @"SPARSE_FA" : @(fa ? 1 : 0)
+                } mutableCopy];
+                if (fa) {
+                    [macros setValue:@(headDimStr.c_str()) forKey:@"HEAD_DIM"];
+                }
+                options.preprocessorMacros = macros;
+                pipeline = mtbn->makeComputePipelineWithSourceOption(gSparseAttention(), names[index], options);
+                runtime->insertPipeline(keys, pipeline);
+            }
+            const int minThreads = fa ? group * 32 : 32;
+            if (pipeline == nil || pipeline.threadExecutionWidth != 32 ||
+                pipeline.maxTotalThreadsPerThreadgroup < minThreads) {
+                if (fa) { mFaCapable = false; mPipelines[index] = nil; continue; }
+                return NOT_SUPPORT;
+            }
+            mPipelines[index] = pipeline;
+        }
+        mFaCapable = mFaCapable && mPipelines[5] != nil && mPipelines[6] != nil;
+        mPipelinesReady = true;
+        mCachedFp16 = useFp16;
+        mCachedIntMask = integerMask;
+        mCachedHeadDim = headDim;
+        mCachedGroup = group;
+        return NO_ERROR;
+    }
+
+    ErrorCode onBeforeExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        mParams.length = inputs[0]->length(1);
+        mParams.heads = inputs[0]->length(2);
+        mParams.headDim = inputs[0]->length(3);
+        mParams.kvHeads = inputs[1]->length(2);
+        mParams.rowStride = inputs[4]->length(2);
+
+        auto mtbn = static_cast<MetalBackend*>(backend());
+        const size_t bytes = mtbn->useFp16InsteadFp32() ? 2 : 4;
+        const int64_t kvDim = int64_t(mParams.kvHeads) * mParams.headDim;
+        if (kvDim > INT_MAX / 2) {
+            return NOT_SUPPORT;
+        }
+        SparseAttentionStep step;
+        auto code = planSparseAttention(mKVCache.context(), mKVCache.length(), mParams.length, step);
+        if (code != NO_ERROR) {
+            return code;
+        }
+        const int retained = step.keptLen;
+        const int64_t stride = 2 * kvDim;
+        mParams.total = step.committedLen;
+        code = parseSparseAttentionMaskDims(inputs[3], mParams.length, mParams.total,
+                              mParams.maskMode, mParams.maskStride, mParams.maskGap);
+        if (code != NO_ERROR) {
+            return code;
+        }
+        if (stride > INT_MAX / mParams.total) {
+            return NOT_SUPPORT;
+        }
+        const bool differentShape = mKVCache->kvDim != kvDim || mKVCache->elemBytes != bytes;
+        if (retained > 0 && differentShape) {
+            return INPUT_DATA_ERROR;
+        }
+        mParams.stride = int(stride);
+        mParams.retained = retained;
+
+        auto context = (__bridge MNNMetalContext*)mtbn->context();
+        id<MTLBuffer> next = mKVCache->tokens;
+        int capacity = differentShape ? 0 : mKVCache->capacity;
+        if (next == nil || capacity < mParams.total || step.hasCompaction() || differentShape) {
+            capacity = step.tokenCapacity(capacity, stride);
+            next = [context newDeviceBuffer:size_t(capacity) * stride * bytes access:CPUTransparent];
+            if (next == nil) {
+                return OUT_OF_MEMORY;
+            }
+        }
+
+        const int heads = mParams.heads;
+        const int headDim = mParams.headDim;
+        const int kvHeads = mParams.kvHeads;
+        mUseFa = mFaCapable && mParams.length > 1 && mParams.maskMode != 0;
+        // Short prefills can evaluate explicit index rows inside FlashAttention without a separate keep buffer.
+        const bool inlineKeep = mUseFa && mParams.total <= mParams.rowStride - 1;
+        mParams.inlineKeep = inlineKeep ? 1 : 0;
+        mParams.keepStride = (mParams.total + 31) / 32;
+        const int tile = inlineKeep ? mParams.length : std::min(mParams.length, 64);
+        mTile = tile;
+        const int maxTokens = std::min(mParams.total, std::max(mParams.rowStride - 1, 1));
+        const int fullSplit = std::max(1, std::min(256 / kvHeads, (maxTokens + 31) / 32));
+        mParams.splitCount = std::max(1, std::min(fullSplit, 2048 / (kvHeads * tile)));
+
+        const size_t visibleBytes = mParams.maskMode != 0 ? 0 : size_t(tile) * mParams.total * sizeof(int);
+        const size_t countBytes = mParams.maskMode != 0 ? 0 : size_t(tile) * sizeof(int);
+        const size_t keepBytes = (mUseFa && !inlineKeep) ? size_t(tile) * mParams.keepStride * sizeof(uint32_t) : 0;
+        const size_t partialCount = mUseFa ? 0 : size_t(tile) * heads * mParams.splitCount;
+        const size_t partialMaxBytes = partialCount * sizeof(float);
+        const size_t partialDenomBytes = partialCount * sizeof(float);
+        const size_t partialAccBytes = partialCount * headDim * sizeof(float);
+        const size_t scratchBytes = visibleBytes + countBytes + keepBytes +
+                                    partialMaxBytes + partialDenomBytes + partialAccBytes;
+        if (scratchBytes > 0 && (mScratch == nil || mScratch.length < scratchBytes)) {
+            const size_t allocation =
+                std::max(scratchBytes, size_t(mScratch.length) + std::max<size_t>(mScratch.length / 2, 4096));
+            mScratch = [context newDeviceBuffer:allocation access:CPUTransparent];
+            if (mScratch == nil) {
+                return OUT_OF_MEMORY;
+            }
+        }
+        mCountsOffset = visibleBytes;
+        mKeepOffset = visibleBytes + countBytes;
+        mPartialMaxOffset = mKeepOffset + keepBytes;
+        mPartialDenomOffset = mPartialMaxOffset + partialMaxBytes;
+        mPartialAccOffset = mPartialDenomOffset + partialDenomBytes;
+        mCopyFrom = retained > 0 && next != mKVCache->tokens ? mKVCache->tokens : nil;
+        if (mCopyFrom != nil) {
+            mCopyStep = std::move(step);
+        }
+        mKVCache->tokens = next;
+        mKVCache->capacity = capacity;
+        mKVCache->kvDim = int(kvDim);
+        mKVCache->elemBytes = bytes;
+        return NO_ERROR;
+    }
+
+    void onAfterExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                        ErrorCode status) override {
+        mCopyFrom = nil;
+        if (status == NO_ERROR) {
+            mKVCache.stage(mParams.total);
+        }
+    }
+
+    void onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                  id<MTLComputeCommandEncoder> encoder) override {
+        auto dispatch = [&](int pipeline, int groupsX, int groupsY = 1) {
+            [encoder setComputePipelineState:mPipelines[pipeline]];
+            [encoder dispatchThreadgroups:MTLSizeMake(groupsX, groupsY, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        };
+        if (mCopyFrom != nil) {
+            [encoder setBuffer:mCopyFrom offset:0 atIndex:0];
+            [encoder setBuffer:mKVCache->tokens offset:0 atIndex:1];
+            std::array<int, 4> offsets{};
+            auto copy = [&](int source, int destination, int count) {
+                offsets = {source * mParams.stride, destination * mParams.stride, count * mParams.stride, 0};
+                [encoder setBytes:offsets.data() length:sizeof(offsets) atIndex:2];
+                dispatch(0, (offsets[2] - 1) / 32 + 1);
+            };
+            mCopyStep.copyRetained(copy);
+        }
+        MetalBackend::setTensor(inputs[1], encoder, 0);
+        MetalBackend::setTensor(inputs[2], encoder, 1);
+        [encoder setBuffer:mKVCache->tokens offset:0 atIndex:2];
+        [encoder setBytes:&mParams length:sizeof(mParams) atIndex:3];
+        const int appendWidth = ((mParams.kvHeads * mParams.headDim) & 3) == 0 ? 4 : 1;
+        dispatch(1, (mParams.length * mParams.stride - 1) / (32 * appendWidth) + 1);
+
+        int maskParams[] = {mParams.total, mParams.retained, 0, mParams.maskStride, mParams.maskGap, mParams.maskMode};
+        for (int offset = 0; offset < mParams.length; offset += mTile) {
+            mParams.queryOffset = offset;
+            mParams.queryCount = std::min(mTile, mParams.length - offset);
+            if (mParams.maskMode == 0) {
+                MetalBackend::setTensor(inputs[3], encoder, 0);
+                [encoder setBuffer:mScratch offset:0 atIndex:1];
+                [encoder setBuffer:mScratch offset:mCountsOffset atIndex:2];
+                maskParams[2] = offset;
+                [encoder setBytes:maskParams length:sizeof(maskParams) atIndex:3];
+                dispatch(2, mParams.queryCount);
+            }
+            if (mUseFa) {
+                if (!mParams.inlineKeep) {
+                    MetalBackend::setTensor(inputs[4], encoder, 0);
+                    [encoder setBuffer:mScratch offset:mKeepOffset atIndex:1];
+                    [encoder setBytes:&mParams length:sizeof(mParams) atIndex:2];
+                    dispatch(5, mParams.queryCount);
+                }
+                MetalBackend::setTensor(inputs[0], encoder, 0);
+                [encoder setBuffer:mKVCache->tokens offset:0 atIndex:1];
+                [encoder setBuffer:(mParams.inlineKeep ? mKVCache->tokens : mScratch)
+                             offset:(mParams.inlineKeep ? 0 : mKeepOffset)
+                            atIndex:2];
+                MetalBackend::setTensor(inputs[4], encoder, 3);
+                MetalBackend::setTensor(outputs[0], encoder, 4);
+                [encoder setBytes:&mParams length:sizeof(mParams) atIndex:5];
+                [encoder setComputePipelineState:mPipelines[6]];
+                [encoder dispatchThreadgroups:MTLSizeMake((mParams.queryCount + 7) / 8, mParams.kvHeads, 1)
+                        threadsPerThreadgroup:MTLSizeMake(mGroup * 32, 1, 1)];
+                continue;
+            }
+            [encoder setBuffer:mKVCache->tokens offset:0 atIndex:0];
+            MetalBackend::setTensor(inputs[0], encoder, 1);
+            [encoder setBuffer:mScratch offset:0 atIndex:2];
+            [encoder setBuffer:mScratch offset:mCountsOffset atIndex:3];
+            MetalBackend::setTensor(inputs[4], encoder, 4);
+            [encoder setBuffer:mScratch offset:mPartialMaxOffset atIndex:5];
+            [encoder setBuffer:mScratch offset:mPartialDenomOffset atIndex:6];
+            [encoder setBuffer:mScratch offset:mPartialAccOffset atIndex:7];
+            [encoder setBytes:&mParams length:sizeof(mParams) atIndex:8];
+            dispatch(3, mParams.kvHeads * mParams.splitCount, mParams.queryCount);
+
+            [encoder setBuffer:mScratch offset:mPartialMaxOffset atIndex:0];
+            [encoder setBuffer:mScratch offset:mPartialDenomOffset atIndex:1];
+            [encoder setBuffer:mScratch offset:mPartialAccOffset atIndex:2];
+            MetalBackend::setTensor(outputs[0], encoder, 3);
+            [encoder setBytes:&mParams length:sizeof(mParams) atIndex:4];
+            dispatch(4, mParams.heads, mParams.queryCount);
+        }
+    }
+
+protected:
+    bool canRecordEncode() const override { return false; }
+
+private:
+    const Op* mOp;
+    SparseCacheBinding<Cache> mKVCache;
+    Params mParams = {};
+    std::array<id<MTLComputePipelineState>, 7> mPipelines;
+    id<MTLBuffer> mScratch = nil;
+    id<MTLBuffer> mCopyFrom = nil;
+    size_t mCountsOffset = 0, mKeepOffset = 0;
+    size_t mPartialMaxOffset = 0, mPartialDenomOffset = 0, mPartialAccOffset = 0;
+    SparseAttentionStep mCopyStep;
+    int mTile = 64;
+    int mGroup = 1;
+    bool mFaCapable = false;
+    bool mUseFa = false;
+    bool mPipelinesReady = false;
+    bool mCachedFp16 = false;
+    bool mCachedIntMask = false;
+    int mCachedHeadDim = 0;
+    int mCachedGroup = 0;
+};
+
 
 class AttentionBufCreator : public MetalBackend::Creator {
 public:
     virtual Execution* onCreate(const std::vector<Tensor*>& inputs, const MNN::Op* op, Backend* backend,
                                 const std::vector<Tensor*>& outputs) const override {
         auto param = op->main_as_AttentionParam();
+        if (!param) {
+            return nullptr;
+        }
+        if (param->has_token_indices()) {
+            if (inputs.size() == 6) {
+                return nullptr;
+            }
+            if (backend->getRuntime()->hint().attention.quantizedKVCache()) {
+                MNN_ERROR("Metal sparse attention: quantized KV cache is not supported.\n");
+                return nullptr;
+            }
+            return new MetalSparseAttention(backend, op);
+        }
         std::shared_ptr<KVQuantParameter> quantParam;
         if (nullptr != param->mhq_quant() && param->mhq_quant()->size() > 0) {
             MNN_ASSERT(param->mhq_quant()->size() == 4);

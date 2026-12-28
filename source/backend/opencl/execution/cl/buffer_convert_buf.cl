@@ -79,6 +79,14 @@ __kernel void buffer_convert_to_buffer(GLOBAL_SIZE_3_DIMS
 #endif
 
     MNN_STORE_OUTPUT(MNN_LOAD_INPUT(input_ptr, input_offset), output_ptr, output_offset);
+#if OUTPUT_FORMAT == MNN_DATA_FORMAT_NC4HW4
+    // The last logical channel also owns the unused lanes, including C4-to-C4 copies.
+    if (c + 1 == shape.y) {
+        for (int i = 1; (c + i) % 4 != 0; ++i) {
+            MNN_STORE_OUTPUT(0, output_ptr, output_offset + i);
+        }
+    }
+#endif
 }
 
 __kernel void buffer_copy_to_buffer(GLOBAL_SIZE_2_DIMS

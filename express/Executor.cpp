@@ -180,6 +180,10 @@ std::shared_ptr<Executor> Executor::newExecutor(MNNForwardType type,
     info.numThread = numberThread;
     info.user = const_cast<BackendConfig*>(&config);
     std::shared_ptr<Runtime> runtime(creator->onCreate(info));
+    if (nullptr == runtime) {
+        MNN_ERROR("Create Runtime Failed for %d\n", type);
+        return nullptr;
+    }
     auto executor = new Executor(runtime, type, numberThread);
     // The runtime was created from `config`; the attr must agree, otherwise
     // backends built later from this executor use the default precision.
@@ -244,21 +248,33 @@ void Executor::RuntimeManager::destroy(RuntimeManager* rtmgr) {
 void Executor::RuntimeManager::setMode(Interpreter::SessionMode mode) {
     mInside->mContent->modes.setMode(mode);
 }
+static void syncRuntimeHintToExecutor(const std::shared_ptr<Executor>& current,
+                                      const RuntimeInfo& mgrRuntime,
+                                      const RuntimeHint& hint) {
+    for (auto& iter : mgrRuntime.first) {
+        iter.second->setRuntimeHint(hint);
+    }
+    auto rt = current->getRuntime();
+    const bool mgrHasCpu = mgrRuntime.first.find(MNN_FORWARD_CPU) != mgrRuntime.first.end();
+    for (auto& iter : rt.first) {
+        if (iter.first == MNN_FORWARD_CPU && !mgrHasCpu) {
+            RuntimeHint backupHint = hint;
+            const auto& curHint = iter.second->hint();
+            backupHint.useCachedMmap = curHint.useCachedMmap;
+            backupHint.weightMemoryPath = curHint.weightMemoryPath;
+            iter.second->setRuntimeHint(backupHint);
+        } else {
+            iter.second->setRuntimeHint(hint);
+        }
+    }
+}
 void Executor::RuntimeManager::setHint(Interpreter::HintMode mode, int value) {
     mInside->mContent->modes.setHint(mode, value);
-    auto current = ExecutorScope::Current();
-    auto rt = current->getRuntime();
-    for (auto& iter : rt.first) {
-        iter.second->setRuntimeHint(mInside->mContent->modes.runtimeHint);
-    }
+    syncRuntimeHintToExecutor(ExecutorScope::Current(), mInside->mRuntime, mInside->mContent->modes.runtimeHint);
 }
 void Executor::RuntimeManager::setHint(Interpreter::HintMode mode, int* value, size_t size) {
     mInside->mContent->modes.setHint(mode, value, size);
-    auto current = ExecutorScope::Current();
-    auto rt = current->getRuntime();
-    for (auto& iter : rt.first) {
-        iter.second->setRuntimeHint(mInside->mContent->modes.runtimeHint);
-    }
+    syncRuntimeHintToExecutor(ExecutorScope::Current(), mInside->mRuntime, mInside->mContent->modes.runtimeHint);
 }
 void Executor::RuntimeManager::setExternalPath(std::string path, int type) {
     if (type == MNN::Interpreter::EXTERNAL_NPU_FILE_DIR) {
@@ -267,17 +283,10 @@ void Executor::RuntimeManager::setExternalPath(std::string path, int type) {
     }
     mInside->mContent->modes.setExternalPath(path, type);
 }
-void Executor::RuntimeManager::setHintPtr(Interpreter::HintMode mode, void* value) {
-    if (mode == Interpreter::KVCACHE_INFO) {
-        mInside->mContent->pMeta = value;
-    }
-}
 
-void Executor::RuntimeManager::applyMetaToRuntime() const {
-    for (auto& iter : mInside->mRuntime.first) {
-        iter.second->pMeta = mInside->mContent->pMeta;
-    }
-}
+void Executor::RuntimeManager::setHintPtr(Interpreter::HintMode, void*) {}
+
+void Executor::RuntimeManager::applyMetaToRuntime() const {}
 
 bool Executor::RuntimeManager::getInfo(Interpreter::SessionInfoCode code, void* ptr) {
     // Only support get memory
@@ -286,7 +295,7 @@ bool Executor::RuntimeManager::getInfo(Interpreter::SessionInfoCode code, void* 
             auto dst     = (float*)ptr;
             float summer = mInside->mRuntime.second->onGetMemoryInMB();
             for (auto& r : mInside->mRuntime.first) {
-                if (r.second.get() != mInside->mRuntime.second.get()) {
+                if (nullptr != r.second && r.second.get() != mInside->mRuntime.second.get()) {
                     summer += r.second->onGetMemoryInMB();
                 }
             }
@@ -349,8 +358,16 @@ Executor::RuntimeManager* Executor::RuntimeManager::createRuntimeManager(const S
         }
     }
     auto rt = glo->_getOrCreateRuntime(type, config.backendConfig, numThread, false);
+    if (nullptr == rt && type != config.backupType) {
+        MNN_PRINT("Can't create Runtime for type=%d, use %d instead\n", type, config.backupType);
+        type = config.backupType;
+        numThread = config.numThread;
+        rt = glo->_getOrCreateRuntime(type, config.backendConfig, numThread, false);
+    }
     res->mInside->mRuntime.second = originRt.second;
-    res->mInside->mRuntime.first.insert(std::make_pair(type, rt));
+    if (nullptr != rt) {
+        res->mInside->mRuntime.first.insert(std::make_pair(type, rt));
+    }
     res->mInside->mInfo = rt;
     res->mInside->mContent->mNumberThread = numThread;
     if (nullptr != config.backendConfig) {
@@ -434,7 +451,7 @@ bool Executor::RuntimeManager::setExternalFile(std::string fileName, int64_t off
 }
 
 void Executor::RuntimeManager::updateCache() {
-    if (nullptr == mInside->mCache) {
+    if (nullptr == mInside->mCache || nullptr == mInside->mInfo) {
         return;
     }
     std::lock_guard<std::mutex> _l(mLock);
@@ -526,8 +543,8 @@ void Executor::_makeCache(const std::vector<EXPRP>& expr, bool forceCPU) {
     auto rt = current->getRuntime();
     Schedule::ScheduleInfo scheduleInfo;
     scheduleInfo.externalWeightPath = current->getAttr()->externalFile;
-    scheduleInfo.pipelineInfo.resize(1);
-    auto& pipeline = scheduleInfo.pipelineInfo[0].second;
+    scheduleInfo.pipelines.resize(1);
+    auto& pipeline = scheduleInfo.pipelines[0].ops;
     std::vector<std::shared_ptr<BufferStorage>> opBuffers;
     while (!dfsStack.empty()) {
         auto expr = dfsStack.top();
@@ -631,17 +648,17 @@ void Executor::_makeCache(const std::vector<EXPRP>& expr, bool forceCPU) {
     }
     cahce->mCacheBuffers = std::move(opBuffers);
     // Don't report error when use expr dynamic compute, which will be called in model convert
-    scheduleInfo.pipelineInfo[0].first.reportError = false;
+    scheduleInfo.pipelines[0].backend.reportError = false;
     if (forceCPU) {
-        scheduleInfo.pipelineInfo[0].first.info.type = MNN_FORWARD_CPU;
+        scheduleInfo.pipelines[0].backend.info.type = MNN_FORWARD_CPU;
     } else {
-        scheduleInfo.pipelineInfo[0].first.info.type = current->getAttr()->firstType;
+        scheduleInfo.pipelines[0].backend.info.type = current->getAttr()->firstType;
         // numThread aliases gpuMode for GPU backends; without it the geometry
         // context sees the Backend::Info default instead of the executor's mode.
-        scheduleInfo.pipelineInfo[0].first.info.numThread = current->getAttr()->numThread;
+        scheduleInfo.pipelines[0].backend.info.numThread = current->getAttr()->numThread;
     }
-    scheduleInfo.pipelineInfo[0].first.needComputeShape = false;
-    scheduleInfo.pipelineInfo[0].first.needComputeGeometry = mLazyMode != LAZY_CONTENT;
+    scheduleInfo.pipelines[0].backend.needComputeShape = false;
+    scheduleInfo.pipelines[0].backend.needComputeGeometry = mLazyMode != LAZY_CONTENT;
     cahce->mSession.reset(new Session(std::move(scheduleInfo), group, std::move(rt)));
     cahce->mInputs = inputCaches;
     cahce->mInputInside = std::move(extraInputs);

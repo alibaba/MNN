@@ -2,14 +2,14 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #endif
 
-// Decode-time GEMV for a whole FusedLinear group: 2-4 conv1x1 projections that
+// Decode-time GEMV for a whole FusedLinear group: 2-5 conv1x1 projections that
 // share one input activation, computed in a single dispatch.
 //
 // Two flavours, both int4 weights (QUANT_BIT 4), no channel leaves:
 //   FUSE_SILU_MUL: NUM_CONV == 2, gate/up. One workgroup owns the same output
 //                  tile of both convs, so the MUL_SILU epilogue happens in
 //                  registers and neither projection is ever written to DRAM.
-//   otherwise:     NUM_CONV in 2..4 (q/k/v[/w]) writing their own outputs. The
+//   otherwise:     NUM_CONV in 2..5 (q/k/v[/w]) writing their own outputs. The
 //                  workgroup's tile index selects the member, so the group is
 //                  one dispatch instead of one per member.
 //
@@ -98,6 +98,11 @@ __constant sampler_t SAMPLER = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP |
         barrier(CLK_LOCAL_MEM_FENCE);                  \
     }
 
+__kernel void projection_row_mul(__global FLOAT4* projected, __global const FLOAT4* scales, int rows) {
+    const int row = get_global_id(1);
+    projected[get_global_id(0) * rows + row] *= scales[row].x;
+}
+
 #if WGS >= 8
 __kernel void fused_proj_gemv_buf(GLOBAL_SIZE_DIM_2 __global const FLOAT* input, FP_WEIGHT_ARG(weight0),
                                   FP_WEIGHT_ARG(weight1),
@@ -107,6 +112,9 @@ __kernel void fused_proj_gemv_buf(GLOBAL_SIZE_DIM_2 __global const FLOAT* input,
 #if NUM_CONV > 3
                                   FP_WEIGHT_ARG(weight3),
 #endif
+#if NUM_CONV > 4
+                                  FP_WEIGHT_ARG(weight4),
+#endif
                                   __global const FLOAT* scaleOffset0, __global const FLOAT* scaleOffset1,
 #if NUM_CONV > 2
                                   __global const FLOAT* scaleOffset2,
@@ -114,12 +122,18 @@ __kernel void fused_proj_gemv_buf(GLOBAL_SIZE_DIM_2 __global const FLOAT* input,
 #if NUM_CONV > 3
                                   __global const FLOAT* scaleOffset3,
 #endif
+#if NUM_CONV > 4
+                                  __global const FLOAT* scaleOffset4,
+#endif
                                   __global const FLOAT* bias0, __global const FLOAT* bias1,
 #if NUM_CONV > 2
                                   __global const FLOAT* bias2,
 #endif
 #if NUM_CONV > 3
                                   __global const FLOAT* bias3,
+#endif
+#if NUM_CONV > 4
+                                  __global const FLOAT* bias4,
 #endif
                                   __global FLOAT* output0,
 #ifndef FUSE_SILU_MUL
@@ -130,10 +144,13 @@ __kernel void fused_proj_gemv_buf(GLOBAL_SIZE_DIM_2 __global const FLOAT* input,
 #if NUM_CONV > 3
                                   __global FLOAT* output3,
 #endif
+#if NUM_CONV > 4
+                                  __global FLOAT* output4,
+#endif
 #endif
                                   __private const int srcChannelC4, __private const int blockDim,
-                                  __private const int4 dstChannelC4, __private const int4 ocTiles,
-                                  __private const float4 coef) {
+                                  __private const int8 dstChannelC4, __private const int8 ocTiles,
+                                  __private const float8 coef) {
     const int lid = get_local_id(0);
     const int gid = get_global_id(1);
     const int loop = srcChannelC4;
@@ -173,6 +190,12 @@ __kernel void fused_proj_gemv_buf(GLOBAL_SIZE_DIM_2 __global const FLOAT* input,
             if (tile >= ocTiles.z) {
                 tile -= ocTiles.z;
                 ci = 3;
+#if NUM_CONV > 4
+                if (tile >= ocTiles.w) {
+                    tile -= ocTiles.w;
+                    ci = 4;
+                }
+#endif
             }
 #endif
         }
@@ -190,8 +213,13 @@ __kernel void fused_proj_gemv_buf(GLOBAL_SIZE_DIM_2 __global const FLOAT* input,
     }
 #endif
 #if NUM_CONV > 3
-    else {
+    else if (ci == 3) {
         FP_ACCUM(weight3, scaleOffset3, dstChannelC4.w, coef.w, tile, acc)
+    }
+#endif
+#if NUM_CONV > 4
+    else if (ci == 4) {
+        FP_ACCUM(weight4, scaleOffset4, dstChannelC4.s4, coef.s4, tile, acc)
     }
 #endif
     FP_REDUCE(acc, res)
@@ -208,8 +236,13 @@ __kernel void fused_proj_gemv_buf(GLOBAL_SIZE_DIM_2 __global const FLOAT* input,
         }
 #endif
 #if NUM_CONV > 3
-        else {
+        else if (ci == 3) {
             vstore8(CONVERT_FLOAT8(res + CONVERT_COMPUTE_FLOAT8(vload8(0, bias3 + oc8))), 0, output3 + oc8);
+        }
+#endif
+#if NUM_CONV > 4
+        else if (ci == 4) {
+            vstore8(CONVERT_FLOAT8(res + CONVERT_COMPUTE_FLOAT8(vload8(0, bias4 + oc8))), 0, output4 + oc8);
         }
 #endif
     }

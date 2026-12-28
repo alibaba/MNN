@@ -2886,6 +2886,9 @@ kernel void linear_attn_chunk64_recurrent_inplace(
             attn_out[ck_output_offset(b, token, h, n0 + n, param)] = ftype(outAcc[i]);
         }
 
+        // All SIMD groups read every state tile for O. Finish those reads
+        // before any group updates its own tiles for the next chunk.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         // state = exp(gc_last)*state + k_dec^T @ v_new.
         const float totalDecay = exp(gcTg[CK_CHUNK - 1]);
         for (int mt = int(sgitg); mt < CK_DK_TILES; mt += CK_NSG) {

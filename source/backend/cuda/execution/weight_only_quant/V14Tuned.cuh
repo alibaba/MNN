@@ -94,7 +94,7 @@ __global__ void __launch_bounds__(128, 8) int4GemvTunedKernel(const Bank bank) {
 }
 
 template <typename Bank>
-struct Int4TunedGroup { Bank banks[4]; int count; };
+struct Int4TunedGroup { Bank banks[5]; int count; };
 
 template <typename Bank>
 __global__ void __launch_bounds__(128, 8) int4GemvTunedGroupKernel(const Int4TunedGroup<Bank> group) {
@@ -139,7 +139,7 @@ inline bool launchInt4GemvTuned(const Bank& bank, bool fp16, int sm, cudaStream_
 
 template <typename Bank>
 inline bool launchInt4GemvTunedGroup(const Bank* banks, int count, bool fp16, cudaStream_t stream = nullptr) {
-    if (!fp16 || !banks || count < 2 || count > 4) return false;
+    if (!fp16 || !banks || count < 2 || count > 5) return false;
     Int4TunedGroup<Bank> group = {};
     group.count = count;
     int blocks = 0;

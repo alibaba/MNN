@@ -153,22 +153,13 @@ MNN_CPU_TARGET=%d effective ARM features: fp16=%d, i8sdot=%d, i8mm=%d, sme2=%d
 `ConvInt8TiledExecutor` 选完 `mGemmKernel` 后临时打印函数指针，或在候选 kernel 里各插一次
 一次性打印——**不要用「CPU 支持 i8mm」推断「这个 op 走了 i8mm」**。
 
-## 四、ARM 侧事故台账
+## 四、ARM 检查索引
 
-规则写在层文档里，本表只做「症状 → 去哪」的索引。
-
-| 事故 | 提交 | 症状 | 规则在哪 |
-|---|---|---|---|
-| 线程数被烘焙进权重打包边界 | `812e1bed34` | 只在某些线程档位错（t5–t8 输出全废，t1–t4 正常）；尾部无人计算 + 越界写 | [`../runtime-and-scheduling.md`](../runtime-and-scheduling.md) §2.2 |
-| 逻辑分块粒度 ≠ 物理 chunk | `0fd8efff1e` | 短 prompt 全对，kv 超过 chunk 尺寸后乱码 | [`../layout-and-memory.md`](../layout-and-memory.md) §二 |
-| 缓存扩容使 peak RSS +190MB | `bb6bdcf827` | 吞吐正常，peak RSS 莫名上涨 | [`../layout-and-memory.md`](../layout-and-memory.md) §四 |
-| 删掉「看起来多余的」memset | `bb6bdcf827`（同一改动） | 只在多线程 + 特定 chunk 尺寸下乱码 | [`../layout-and-memory.md`](../layout-and-memory.md) §五 |
-| ThreadPool 自旋/空闲策略 | `142f294b0c`、`502dc4511b` | 全 worker 停在 `__psynch_cvwait` 死锁；或 decode worker 睡死 kv2048 -13%；或异构核 prefill 悬崖 | [`../runtime-and-scheduling.md`](../runtime-and-scheduling.md) §1.4 |
-| fp16 元数据特性的门控漏掉 sdot 档 | `732764f02b` | v8.2-only 设备静默停在旧路径：不报错、结果仍对，只是特性（与性能）缺失 | [`../../kernel/arch/arm.md`](../../kernel/arch/arm.md) §4.6 |
-| 手写 asm 把长生命周期值放进 linker-scratch 寄存器 | `ef8ddb6269` | 某些链接布局下 w4 fp16 GEMM 的 metadata 标志被 veneer 改写，结果错乱 | [`../../kernel/arch/arm.md`](../../kernel/arch/arm.md) §3.1 |
-
-这些事故的共同点：**都不崩在改动点上，都需要特定维度（线程数 / prompt 长度 / chunk 尺寸 / ISA 档 / 链接布局）才暴露。**
-所以 ARM 侧任何涉及线程数、分块或 ISA 档门控的改动，验证必须跨维度，不能用一档代表全部（见 §五）。
+| 检查项 | 参考 |
+|---|---|
+| 线程划分与权重打包、线程池等待 | [调度](../runtime-and-scheduling.md) §2.2、§1.4 |
+| 逻辑分块、缓存扩容和清零范围 | [布局与内存](../layout-and-memory.md) §二、§四、§五 |
+| FP16 元数据选路和寄存器约束 | [ARM 内核](../../kernel/arch/arm.md) §4.6、§3.1 |
 
 ## 五、ARM 侧的降档与精度覆盖
 
@@ -190,7 +181,7 @@ x86_64 侧是 0..4 且含义不同，见 [`x86_64.md`](x86_64.md)。
 两条轴要**交叉**跑，不是各跑一遍：`MNN_CPU_TARGET=0` 会把 fp16 一起关掉（§三），
 所以「fp16 × 基线档」这一格拿不到，能覆盖的是 target 1/2/3 各配 precision 1 和 2。
 
-线程数维度按 §四 的台账处理：1 / 4 / 超过 P 核数各一档。
+线程数覆盖单线程、4 线程和超过 P 核数的配置。
 
 ## 六、诊断面代码坐标速查
 
@@ -204,7 +195,7 @@ x86_64 侧是 0..4 且含义不同，见 [`x86_64.md`](x86_64.md)。
 | int8 表与 ISA 分层 | `compute/Int8FunctionsOpt.cpp`；tile 常量 `Int8FunctionsOpt.h`；取值函数 `MNNGetGemmUnit*` |
 | Backend 选择顺序 | `CPUBackend.cpp`（fp16 → bf16 → DEFAULT_BACKEND → AVX2 → 基础） |
 | executor 侧表快照 | `ConvInt8TiledExecutor.cpp`；来源 `CPUBackend.cpp` |
-| 线程数与工作划分 | `CPUBackend.cpp` 的 `computeThreadNumber()`、`computeDivideSizes()` |
+| 线程数与工作划分 | `CPUBackend::threadNumber()`、`computeDivideSizes()` |
 | SME/NEON 非对称划分 | `ConvInt8TiledExecutor.cpp`；`mDivides` 声明在同名 `.hpp` |
 | 权重打包 | `ConvInt8TiledExecutor.cpp` 的 `reorderWeight()`、`packWeightAndQuantInfo()` |
 | ThreadPool 等待策略 | `cpu/ThreadPool.cpp`：常量与 `MNNThreadPoolRelax`、worker 循环（`ThreadPool::init()` 里的线程 lambda）、主线程等待（`ThreadPool::enqueueInternal()` 尾部的 `do-while`） |

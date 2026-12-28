@@ -12,6 +12,7 @@
 #include "CPUCast.hpp"
 #include "backend/cpu/compute/CommonOptFunction.h"
 #include "core/Execution.hpp"
+#include "core/OpCommonUtils.hpp"
 #include "core/Concurrency.h"
 #include "core/TensorUtils.hpp"
 #include "MNN_generated.h"
@@ -24,6 +25,11 @@ CPULayerNorm::CPULayerNorm(std::shared_ptr<Resource> res, Backend* backend) : Ex
 
 std::shared_ptr<CPULayerNorm::Resource> CPULayerNorm::makeResource(const MNN::Op* op, Backend* backend) {
     const auto* layer_norm_param = op->main_as_LayerNorm();
+    const bool useCachedMmap = backend->getRuntime()->hint().useCachedMmap > 1;
+    const int gammasize = OpCommonUtils::layerNormWeightCount(layer_norm_param, useCachedMmap);
+    if (gammasize < 0) {
+        return nullptr;
+    }
     std::shared_ptr<CPULayerNorm::Resource> res(new Resource);
     res->mAxis = 0;
     if (nullptr != layer_norm_param->axis()) {
@@ -32,18 +38,7 @@ std::shared_ptr<CPULayerNorm::Resource> CPULayerNorm::makeResource(const MNN::Op
     res->mGroup = layer_norm_param->group();
     res->mEpsilon = layer_norm_param->epsilon();
     res->mRMSNorm = layer_norm_param->useRMSNorm();
-    bool hasGammaBeta = (layer_norm_param->gamma() && layer_norm_param->beta());
-    int gammasize = 0;
-    if (hasGammaBeta) {
-        MNN_ASSERT(layer_norm_param->gamma()->size() == layer_norm_param->beta()->size());
-        gammasize = layer_norm_param->gamma()->size();
-    }
-    hasGammaBeta = hasGammaBeta || (layer_norm_param->external() && layer_norm_param->external()->size() > 1 &&
-                                    layer_norm_param->external()->data()[1] > 0);
-    if (hasGammaBeta && gammasize == 0) {
-        gammasize = layer_norm_param->external()->data()[1] / sizeof(float);
-    }
-    if (hasGammaBeta) {
+    if (gammasize > 0) {
         res->mIniGammaBeta = true;
         // Use uint8_t to avoid lowp reduce float bytes
         res->mGamma.reset(Tensor::createDevice<uint8_t>({gammasize * 4}));
@@ -54,7 +49,6 @@ std::shared_ptr<CPULayerNorm::Resource> CPULayerNorm::makeResource(const MNN::Op
             MNN_ERROR("Out of memory when gamma is acquired in CPULayerNorm.\n");
             return nullptr;
         }
-        bool useCachedMmap = backend->getRuntime()->hint().useCachedMmap > 1;
         if (useCachedMmap) {
             return res;
         }
@@ -72,7 +66,7 @@ ErrorCode CPULayerNorm::onExecute(const std::vector<Tensor*>& inputs, const std:
     const float* beta = mResource->mIniGammaBeta ? mResource->mBeta->host<float>() : nullptr;
     auto bn = static_cast<CPUBackend*>(backend());
     auto core = bn->functions();
-    auto threadNumber = ALIMIN(bn->computeThreadNumber(mOutterSize), mOutterSize);
+    auto threadNumber = ALIMIN(bn->threadNumber(), mOutterSize);
     auto int8core = bn->int8Functions();
     int bytes = core->bytes;
     auto inputQuan = TensorUtils::getDescribe(inputs[0])->quantAttr.get();

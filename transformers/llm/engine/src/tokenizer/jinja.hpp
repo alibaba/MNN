@@ -2085,7 +2085,26 @@ private:
         }
         if (check(Token::Punctuation) && peek().value == "(") {
             advance();
+            if (check(Token::Punctuation) && peek().value == ")") {
+                advance();
+                return mnn_make_unique<ListExpr>(std::vector<std::unique_ptr<Expr>>{});
+            }
             auto expr = parse_expression();
+            if (check(Token::Punctuation) && peek().value == ",") {
+                std::vector<std::unique_ptr<Expr>> items;
+                items.push_back(std::move(expr));
+                while (check(Token::Punctuation) && peek().value == ",") {
+                    advance();
+                    if (check(Token::Punctuation) && peek().value == ")") {
+                        break;
+                    }
+                    items.push_back(parse_expression());
+                }
+                if (check(Token::Punctuation) && peek().value == ")") {
+                    advance();
+                }
+                return mnn_make_unique<ListExpr>(std::move(items));
+            }
             if (check(Token::Punctuation) && peek().value == ")") advance();
             return expr;
         }

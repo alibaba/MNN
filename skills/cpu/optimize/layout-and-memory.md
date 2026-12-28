@@ -74,7 +74,7 @@ MNN_FLASH_ATTENTION_BLOCK_DECODE = 2048    // 单线程 decode 专用
 并把 K/V 连续流从 64KB 拉到 2MB，实测 DRAM 有效带宽 35 → 49 GB/s；
 kv≈4160 上 256→512→1024→2048→4096 = 14.7→12.9→11.8→11.1→11.2 ms，**2048 已经撞到单核流墙**。
 
-选择逻辑在 `CPUKVCacheManager.hpp flashAttentionChunkKv()`，只在
+选择逻辑在 `CPUKVCache.hpp flashAttentionChunkKv()`，只在
 **单线程 + V 不量化 + K 是 None/Int8** 时才用宽 chunk。该函数自身的注释写清了为什么其余情况留在 64：
 多线程 decode 会退化，且 V-int8 的 PV 调用点**写死了** `MNN_FLASH_ATTENTION_BLOCK_SIZE`。
 
@@ -157,7 +157,7 @@ per-forward scratch 甚至可能因为 block 变大而变大（短上下文 peak
 
 1. **fresh alloc 计数**：在 `EagerBufferAllocator` 复用落空、真正 `onAlloc` 的分支上，
    对 ≥ 阈值（如 2MB）的块打印 `size` 与累计 `mTotalSize`。
-2. **per-tensor churn 归因**：在扩容函数（`CPUKVCacheManager::expandKVCacheInMem`）里，
+2. **per-tensor churn 归因**：在扩容函数（`CPUKVCache::expandKVCacheInMem`）里，
    alloc K 前/后、alloc V 后各取一次 fresh 字节快照，差值即各自 churn——避免把多类缓存混算。
 3. **env 覆盖粒度做同 build A/B**：给粒度选择逻辑加临时 env override（chunk=64/256/2048），
    一次构建对比完，不要反复切 git 重建。
@@ -194,13 +194,13 @@ PV matmul 会算到 `ROUND_UP(length, lP)` 行，超出真实长度的 lP-paddin
 | 现状 | 单线程 flash float **跳过**；多线程保留 | 补上前沿 tile 的清零 |
 
 多线程为什么保留分配时 memset：它的 64 行 chunk 让 buffer 本来就小，省不下 RSS，
-而且实测**依赖**清零的 padding 行（去掉就乱码）。锚点 `CPUKVCacheManager.cpp`。
+而且实测**依赖**清零的 padding 行（去掉就乱码）。锚点 `CPUKVCache.cpp`。
 
 **3. "写时补零"本身可行，错的是粒度。** 最初的尝试是补**连续的尾行**，但 V 行在 tile 内
 按 `lP` 交错存放，连续 memset 会溢出到下一个 tile。正确做法是**整块清 tile**：
 前沿跨进新 tile 时按 `UP_DIV(mHeadDim, hP)` 个 hP 组各清一段，
 既保证 `ROUND_UP(length, lP)` 以下全部初始化，又不碰已用区之外的页。
-锚点 `CPUKVCacheManager.cpp`。
+锚点 `CPUKVCache.cpp`。
 
 规则：
 
@@ -250,9 +250,9 @@ ARM 侧的事故索引见 [`arch/arm.md`](arch/arm.md) §四。
 | BF16 表（整体拷贝 + 只改 matmul） | `cpu/bf16/BF16Functions.cpp` |
 | `matmulBytes` 消费点 | `CPUMatMul.cpp`、`DenseConvolutionTiledExecutor.cpp`、`kleidiai/KleidiAIDenseConvolution.cpp` |
 | flash attention 两个块尺寸 | `compute/CommonOptFunction.h`（紧邻的注释里有实测数据） |
-| 宽 chunk 的启用条件 | `CPUKVCacheManager.hpp` |
-| 分配时跳过 V memset（单线程 flash float） | `CPUKVCacheManager.cpp` |
-| 写入时清前沿 lP-tile | `CPUKVCacheManager.cpp` |
+| 宽 chunk 的启用条件 | `CPUKVCache.hpp` |
+| 分配时跳过 V memset（单线程 flash float） | `CPUKVCache.cpp` |
+| 写入时清前沿 lP-tile | `CPUKVCache.cpp` |
 | 权重 reorder / pack | `compute/ConvInt8TiledExecutor.cpp` |
 | 分配入口（含 `>= size` 原地复用） | `CPUBackend.cpp` 的 `allocBuffer` |
 | 静态分配器（恒 Eager） | `CPUBackend.cpp` |

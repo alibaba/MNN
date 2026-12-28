@@ -134,6 +134,7 @@ static int sync_attention_init_common_state(SyncAttentionTaskState *state, __fp1
   state->act_vtcm           = NULL;
   state->act_vtcm_stride    = 0;
   state->activation_in_vtcm = 0;
+  state->qo_tiles_direct    = 0;
   state->O = O;
   state->Q = Q;
   state->mask = mask;
@@ -182,9 +183,20 @@ int sync_attention(__fp16 *restrict O, const __fp16 *restrict Q, const float *re
   state.worker_workspace_bytes = sync_attention_head_workspace_bytes(task_rows, state.N);
   state.online_pages = 0;
 
+  if (sync_attention_try_hvx_decode(&state)) {
+    return 0;
+  }
+
   if (sync_attention_should_segment_prefill(&state)) {
     sync_attention_run_segmented_prefill(&state);
   } else {
+    // Non-paged path never puts activations in VTCM, so keep Q grouping within the standard 64-row
+    // DDR workspace bound (protects both performance and mixed old-host deployments).
+    if (state.decode_grouped && state.qo_len > 1 && task_rows > state.gqa_factor * HTP_ATTN_CAUSAL_GROUP_Q_ROWS_MAX) {
+      state.causal_group_q_rows    = HTP_ATTN_CAUSAL_GROUP_Q_ROWS_MAX;
+      task_rows                    = state.gqa_factor * HTP_ATTN_CAUSAL_GROUP_Q_ROWS_MAX;
+      state.worker_workspace_bytes = sync_attention_head_workspace_bytes(task_rows, state.N);
+    }
     n_tasks = sync_attention_finalize_causal_tasks(&state);
     sync_attention_try_vtcm_workspace(&state, task_rows);
     sync_attention_run_tasks(&state, n_tasks);
@@ -197,7 +209,7 @@ int sync_attention_pages(__fp16 *restrict O, const __fp16 *restrict Q, const flo
                          uint8_t **pastKPages, uint8_t **pastVPages, int qo_len, int seq_current, int seq_add,
                          int n_heads, int n_kv_heads, int head_dim, float scale, int mask_stride, int page_count,
                          int page_size, AsyncPushKVPagesState *async_push, int allow_online_pages, int workspace_kv,
-                         int kv_chunk) {
+                         int kv_chunk, int kv_quant_mode) {
   SyncAttentionTaskState state;
   int task_rows = 0;
   int n_tasks = 0;
@@ -222,6 +234,16 @@ int sync_attention_pages(__fp16 *restrict O, const __fp16 *restrict Q, const flo
   state.async_push = async_push;
   state.async_push_seq_begin = async_push != NULL ? async_push->seq_current : seq_current;
   state.online_pages = online_pages;
+  const int kv_qflags          = htp_attn_kv_quant_flags(kv_quant_mode);
+  state.kv_quant_k             = (kv_qflags & HTP_ATTN_KV_QUANT_K) ? 1 : 0;
+  state.kv_quant_v             = (kv_qflags & HTP_ATTN_KV_QUANT_V) ? 1 : 0;
+  state.kv_quant_start_page    = htp_attn_kv_quant_start_page(kv_quant_mode);
+  state.k_scale_offset         = state.kv_quant_k ? htp_attn_k_page_scale_offset(n_kv_heads, head_dim, page_size) : 0;
+  state.v_scale_offset         = state.kv_quant_v ? htp_attn_v_page_scale_offset(n_kv_heads, head_dim, page_size) : 0;
+
+  if (sync_attention_try_hvx_decode(&state)) {
+    return 0;
+  }
   // The online path's grouped entry (sync_attention_process_online_pages with decode_grouped=1) lays out
   // exactly gqa_factor rows and passes global_q=0, i.e. it assumes a single query position -- it is a
   // decode-only layout. Grouped-causal prefill must therefore fall back to the per-head online entry,
@@ -242,12 +264,106 @@ int sync_attention_pages(__fp16 *restrict O, const __fp16 *restrict Q, const flo
   // buffer could not be placed in VTCM, because the HMX accumulator store only reaches VTCM.
   state.scores_tile            = ATTN_SCORES_TILE && state.scores_fp16;
 
+  // On 8-worker targets (v81), wide g=128 single-pass at seq=2048 (e.g. Q3 pp2048) exceeds 8 MB VTCM
+  // with 8 concurrent score buffers, even though hmx_queue is single-threaded and 6 Softmax workers
+  // already saturate it. Capping concurrent VTCM slots to 6 (with fine-grained (kv_head, q_block)
+  // tasks so all 6 workers stay balanced) unlocks zero-online single-pass g=128 at pp2048 (+7-11%).
+  // For >2048 super-block tiling, keep all 8 workers (O(N^2) Softmax + online merge scales with workers).
+  const size_t       vtcm_total = (size_t) vtcm_manager_get_vtcm_size();
+  const unsigned int workers    = g_max_num_workers > 0 ? g_max_num_workers : 1;
+  const int          q_cap      = htp_attn_causal_group_q_cap(state.qo_len, state.gqa_factor);
+  const int          q_full     = state.qo_len < q_cap ? state.qo_len : q_cap;
+  const int          over_fused = state.N > ATTN_HMX_MAX_FUSED_PAGES * state.page_size;
+  const int tile_shape_ok = state.scores_tile && !state.online_pages && state.page_count > 0 &&
+                            state.page_size == ATTN_HMX_KV_BLOCK && (state.head_dim % 64) == 0 &&
+                            state.K_dim_padded == state.head_dim &&
+                            (state.K_dim_padded / 32) <= ATTN_HMX_KV_BLOCK_TILES && state.seq_current < state.page_size;
+  if (tile_shape_ok && !over_fused && q_cap > HTP_ATTN_CAUSAL_GROUP_Q_ROWS_MAX && state.qo_len >= q_cap &&
+      task_rows < state.gqa_factor * q_full && workers > 6) {
+    const int g6 = htp_attn_causal_group_q_rows(state.qo_len, state.N, state.head_dim, state.gqa_factor, 6, vtcm_total,
+                                                state.kv_chunk);
+    if (g6 == q_full) {
+      state.vtcm_slot_cap       = 6;
+      state.causal_group_q_rows = q_full;
+      task_rows                 = state.gqa_factor * q_full;
+    }
+  }
+
+  // For >2048 grouped-causal prefill with 256-token pages (or <=2048 when wide g=128 grouping still
+  // did not fit single-pass), tile KV into the largest super-block (8 -> 6 -> 5 -> 4 pages, i.e.
+  // 2048 -> 1536 -> 1280 -> 1024 tokens) whose VTCM working set (scores_tile + packed_Q + sv_O +
+  // softmax stage + fp32 o_acc + tile kernel weights) fits in VTCM at full g.
+  const int need_wide_tile = !over_fused && q_cap > HTP_ATTN_CAUSAL_GROUP_Q_ROWS_MAX && state.qo_len >= q_cap &&
+                             state.N > 4 * state.page_size && task_rows < state.gqa_factor * q_full;
+  if (tile_shape_ok && (over_fused || need_wide_tile)) {
+    const int cands[4] = { 8, 6, 5, 4 };
+    for (int ci = 0; ci < 4; ++ci) {
+      const int tile_pages = cands[ci];
+      const int tile_cols  = tile_pages * state.page_size;
+      if (need_wide_tile && tile_cols >= state.N) {
+        continue;
+      }
+      int tile_q = q_full;
+      if (over_fused && ci == 3 && state.causal_kv_tile_pages == 0) {
+        tile_q =
+          sync_attention_causal_group_q_rows(state.qo_len, tile_cols, state.head_dim, state.gqa_factor, state.kv_chunk);
+      }
+      const int tile_rows = tile_q * state.gqa_factor;
+      if (tile_q < 16 || tile_rows <= 0 || (tile_rows % 32) != 0 || tile_rows > 512) {
+        continue;
+      }
+      const size_t score_stride  = attn_align_2048((size_t) tile_rows * (size_t) tile_cols * sizeof(__fp16));
+      const size_t act_stride    = 2u * attn_align_2048((size_t) tile_rows * (size_t) state.head_dim * sizeof(__fp16));
+      const size_t stage_stride  = attn_align_2048(2u * (((size_t) tile_cols + 63u) & ~(size_t) 63u) * sizeof(__fp16));
+      const size_t o_acc_stride  = attn_align_2048((size_t) tile_rows * (size_t) state.head_dim * sizeof(float));
+      const size_t kern_bytes    = htp_attn_vtcm_kernel_bytes_tile(state.head_dim, state.kv_chunk, tile_pages);
+      const size_t per_worker    = score_stride + act_stride + stage_stride + o_acc_stride;
+      const size_t need_with_acc = (size_t) workers * per_worker + kern_bytes;
+      const size_t need_min      = (size_t) workers * (score_stride + act_stride) + kern_bytes;
+      const int ddr_ok = tile_q <= HTP_ATTN_CAUSAL_GROUP_Q_ROWS_MAX &&
+                         (size_t) tile_rows * (size_t) state.head_dim * sizeof(float) <= state.worker_workspace_bytes;
+      if (need_with_acc <= vtcm_total || (over_fused && ci == 3 && ddr_ok && need_min <= vtcm_total)) {
+        state.causal_kv_tile_pages = tile_pages;
+        state.causal_kv_tile_cols  = tile_cols;
+        state.causal_group_q_rows  = tile_q;
+        task_rows                  = tile_rows;
+        break;
+      }
+    }
+  }
+
   if (sync_attention_should_segment_prefill(&state)) {
     sync_attention_run_segmented_prefill(&state);
   } else {
     // Must come after the page fields above: the q-block size depends on page_count / page_size.
     n_tasks = sync_attention_finalize_causal_tasks(&state);
     sync_attention_try_vtcm_workspace(&state, task_rows);
+    const int wide_grouped =
+      state.decode_grouped && state.qo_len > 1 && task_rows > state.gqa_factor * HTP_ATTN_CAUSAL_GROUP_Q_ROWS_MAX;
+    if ((state.causal_kv_tile_pages > 0 || state.vtcm_slot_cap > 0 || wide_grouped) &&
+        !(state.scores_tile && state.qo_tiles_direct)) {
+      // Safety fallback: if VTCM could not hold both scores_tile and packed_Q+sv_O, revert to untiled
+      // <=64-Q-row path so DDR workspace never exceeds the standard 64-Q-row bound (also keeping
+      // older hosts safe when paired with a newer skel).
+      state.causal_kv_tile_pages = 0;
+      state.causal_kv_tile_cols  = 0;
+      state.vtcm_slot_cap        = 0;
+      state.total_heads          = state.n_kv_heads;
+      state.scores_tile          = ATTN_SCORES_TILE && state.scores_fp16;
+      int fallback_q =
+        sync_attention_causal_group_q_rows(state.qo_len, state.N, state.head_dim, state.gqa_factor, state.kv_chunk);
+      if (fallback_q > HTP_ATTN_CAUSAL_GROUP_Q_ROWS_MAX) {
+        fallback_q = HTP_ATTN_CAUSAL_GROUP_Q_ROWS_MAX;
+      }
+      state.causal_group_q_rows = fallback_q;
+      task_rows                 = state.gqa_factor * fallback_q;
+      state.worker_workspace_bytes =
+        state.online_pages ?
+          sync_attention_page_block_workspace_bytes(task_rows, state.online_block_size, state.K_dim_padded) :
+          sync_attention_page_head_workspace_bytes(task_rows, state.N, state.K_dim_padded);
+      n_tasks = sync_attention_finalize_causal_tasks(&state);
+      sync_attention_try_vtcm_workspace(&state, task_rows);
+    }
     sync_attention_run_tasks(&state, n_tasks);
   }
 
@@ -376,9 +492,15 @@ void sync_attention_try_vtcm_workspace(SyncAttentionTaskState *state, int task_r
   uint8_t *vtcm_base         = (uint8_t *) vtcm_manager_get_vtcm_base();
   state->scores_vtcm         = NULL;
   state->scores_vtcm_stride  = 0;
-  state->act_vtcm            = NULL;
-  state->act_vtcm_stride     = 0;
-  state->activation_in_vtcm  = 0;
+  state->act_vtcm                  = NULL;
+  state->act_vtcm_stride           = 0;
+  state->softmax_stage_vtcm        = NULL;
+  state->softmax_stage_vtcm_stride = 0;
+  state->o_acc_vtcm                = NULL;
+  state->o_acc_vtcm_stride         = 0;
+  state->activation_in_vtcm        = 0;
+  state->qo_tiles_direct           = 0;
+  state->kernel_vtcm_base          = vtcm_base;
   // Tile-layout scores need the HMX accumulator store to land in the score buffer, which only works if
   // that buffer ends up in VTCM. Withdraw the candidate until it does.
   // Tile layout covers whole 32-row M-tiles, and the activation buffers are sized for task_rows rows
@@ -391,48 +513,75 @@ void sync_attention_try_vtcm_workspace(SyncAttentionTaskState *state, int task_r
   // tile-layout P -- so the layout has to stay off whenever any block can reach that far. This used to be
   // implied by the 2048 workspace cap; it is explicit now that the grouped path covers 4096.
   const long long fused_kv         = (long long) ATTN_HMX_MAX_FUSED_PAGES * (long long) state->page_size;
+  const int       eff_cols         = state->causal_kv_tile_pages > 0 ? state->causal_kv_tile_cols : state->N_padded;
   // The fusion also requires np = K_dim_padded / 32 <= ATTN_HMX_KV_BLOCK_TILES (attention_hmx.cc:745),
   // i.e. head_dim <= 256; beyond that the fusion is skipped and the row-major SV rejects a tile-layout P.
-  const int       want_scores_tile = state->scores_tile && (task_rows % 32) == 0 && (long long) state->N <= fused_kv &&
-                               (state->K_dim_padded / 32) <= ATTN_HMX_KV_BLOCK_TILES;
+  const int       want_scores_tile = state->scores_tile && (task_rows % 32) == 0 &&
+                                     (state->causal_kv_tile_pages > 0 || (long long) state->N <= fused_kv) &&
+                                     (state->K_dim_padded / 32) <= ATTN_HMX_KV_BLOCK_TILES;
   state->scores_tile         = 0;
   // The activation region stays restricted to the grouped-causal prefill path: those are the QK/SV
   // branches whose activation staging has been taught to transform out of VTCM directly
   // (attn_stage_activation). Any other path would hand a VTCM source to the DMA engine. The score
   // region has no such constraint -- an HVX re-layout writes it and the HVX softmax reads it -- so the
   // non-pages paths (vision flash attention, plain prefill) take that half of the win as well.
-  const int act_vtcm_ok = state->page_count > 0 && state->decode_grouped;
+  const int act_vtcm_ok =
+    state->page_count > 0 && state->decode_grouped && (state->K_dim_padded / 32) <= ATTN_HMX_KV_BLOCK_TILES;
   if (vtcm_base == NULL || task_rows <= 0 || state->online_pages || state->qo_len <= 1) {
     return;
   }
-  unsigned int workers = g_max_num_workers;
+  unsigned int workers = state->vtcm_slot_cap > 0 ? (unsigned int) state->vtcm_slot_cap : g_max_num_workers;
   if (workers < 1) {
     workers = 1;
   }
-  const size_t vtcm_total   = (size_t) vtcm_manager_get_vtcm_size();
-  // Leave the kernels exactly what their bump allocations need for this shape, from the same estimate the
-  // q-group picker uses, so the two cannot disagree about what fits.
-  const size_t kernel_bytes = htp_attn_vtcm_kernel_bytes(task_rows, state->head_dim, state->kv_chunk);
+  const size_t vtcm_total       = (size_t) vtcm_manager_get_available_size();
+  // Scores go in first: they carry most of the win (an HMX store plus an HVX softmax read per q block),
+  // and are the smaller of the two regions when scores_fp16 is set, since that path only uses the lower
+  // half of the fp32-sized buffer. Strides are indexed by worker_index, which can reach
+  // g_max_num_workers - 1 regardless of how many tasks were submitted.
+  const size_t score_elem       = state->scores_fp16 ? sizeof(__fp16) : sizeof(float);
+  // Tile-layout scores cover whole 32-row M-tiles: the HMX store always writes 32 rows, even for the
+  // last partial one, so the buffer has to hold them or the store runs past its end.
+  const size_t score_rows       = want_scores_tile ? (size_t) ((task_rows + 31) / 32 * 32) : (size_t) task_rows;
+  // The grouped SV output aliases the row-major score buffer.
+  const size_t score_row_bytes  = (size_t) eff_cols * score_elem;
+  const size_t output_row_bytes = want_scores_tile ? 0 : (size_t) state->K_dim_padded * sizeof(__fp16);
+  // 2KB (one HMX fp16 tile), not 128B: kernel_vtcm_base follows these regions and the HMX mxmem
+  // operand fetch misreads VTCM when the base is not tile-aligned (sparse NaN scores).
+  const size_t score_stride =
+    attn_align_2048(score_rows * (score_row_bytes > output_row_bytes ? score_row_bytes : output_row_bytes));
+
+  const size_t linear_bytes =
+    want_scores_tile ? 0 : attn_align_2048((size_t) task_rows * state->N_padded * sizeof(__fp16));
+  const size_t single_qo_bytes =
+    attn_align_2048((size_t) task_rows * ((state->head_dim + 31) / 32 * 32) * sizeof(__fp16));
+  const size_t act_stride = linear_bytes + (state->causal_kv_tile_pages > 0 ? 2 * single_qo_bytes : single_qo_bytes);
+
+  // When BOTH scores_tile and qo_tiles_direct will be active, QK/SV kernels skip raw/act/output staging
+  // and only need their weight tiles. Only apply the tight kernel bound when scores + act both fit under
+  // it, guaranteeing qo_tiles_direct is actually enabled.
+  int max_fused_pages = ATTN_HMX_MAX_FUSED_PAGES;
+  if (state->causal_kv_tile_pages > 0) {
+    max_fused_pages = state->causal_kv_tile_pages;
+  } else if (state->kv_chunk > 0) {
+    const int actual_pages = (state->N + state->kv_chunk - 1) / state->kv_chunk;
+    if (actual_pages > 0 && actual_pages < max_fused_pages) {
+      max_fused_pages = actual_pages;
+    }
+  }
+  const int want_qo_direct =
+    want_scores_tile && act_vtcm_ok && (state->head_dim % 64) == 0 && (state->K_dim_padded == state->head_dim);
+  const size_t kernel_bytes_tile = htp_attn_vtcm_kernel_bytes_tile(state->head_dim, state->kv_chunk, max_fused_pages);
+  size_t       kernel_bytes      = htp_attn_vtcm_kernel_bytes(task_rows, state->head_dim, state->kv_chunk);
+  if (want_qo_direct && kernel_bytes_tile < kernel_bytes &&
+      (size_t) workers * (score_stride + act_stride) + kernel_bytes_tile <= vtcm_total) {
+    kernel_bytes = kernel_bytes_tile;
+  }
   if (vtcm_total <= kernel_bytes) {
     return;
   }
   const size_t budget = vtcm_total - kernel_bytes;
 
-  // Scores go in first: they carry most of the win (an HMX store plus an HVX softmax read per q block),
-  // and are the smaller of the two regions when scores_fp16 is set, since that path only uses the lower
-  // half of the fp32-sized buffer. Strides are indexed by worker_index, which can reach
-  // g_max_num_workers - 1 regardless of how many tasks were submitted.
-  const size_t score_elem   = state->scores_fp16 ? sizeof(__fp16) : sizeof(float);
-  // Tile-layout scores cover whole 32-row M-tiles: the HMX store always writes 32 rows, even for the
-  // last partial one, so the buffer has to hold them or the store runs past its end.
-  const size_t score_rows   = want_scores_tile ? (size_t) ((task_rows + 31) / 32 * 32) : (size_t) task_rows;
-  // The grouped SV output aliases the row-major score buffer.
-  const size_t score_row_bytes = (size_t) state->N_padded * score_elem;
-  const size_t output_row_bytes = want_scores_tile ? 0 : (size_t) state->K_dim_padded * sizeof(__fp16);
-  // 2KB (one HMX fp16 tile), not 128B: kernel_vtcm_base follows these regions and the HMX mxmem
-  // operand fetch misreads VTCM when the base is not tile-aligned (sparse NaN scores).
-  const size_t score_stride =
-      attn_align_2048(score_rows * (score_row_bytes > output_row_bytes ? score_row_bytes : output_row_bytes));
   if ((size_t) workers * score_stride > budget) {
     return;  // keep everything in the DDR workspace the host allocated
   }
@@ -444,15 +593,37 @@ void sync_attention_try_vtcm_workspace(SyncAttentionTaskState *state, int task_r
   // Then linear_S + temp_O, laid out exactly like sync_attention_page_offsets so the call site splits them
   // the same way. On the tile path linear_S aliases the score region (P is written over S in place), so
   // only temp_O is left -- which is what lets this fit at seq 2048, where the pair needed 8.7 MB.
-  const size_t linear_bytes =
-    state->scores_tile ? 0 : attn_align_2048((size_t) task_rows * state->N_padded * sizeof(__fp16));
-  const size_t act_stride =
-    linear_bytes + attn_align_2048((size_t) task_rows * ((state->head_dim + 31) / 32 * 32) * sizeof(__fp16));
+  // For KV super-block tiling, allocate 2x temp_O so packed_Q persists across super-blocks while SV writes sv_O.
   if (act_vtcm_ok && used + (size_t) workers * act_stride <= budget) {
     state->act_vtcm           = vtcm_base + used;
     state->act_vtcm_stride    = act_stride;
     state->activation_in_vtcm = 1;
+    state->qo_tiles_direct =
+      state->scores_tile && (state->head_dim % 64) == 0 && (state->K_dim_padded == state->head_dim);
     used += (size_t) workers * act_stride;
+  }
+  if (state->scores_tile) {
+    // HVX vector loads/stores bypass L1D and go straight to L2; staging the 2 softmax rows in VTCM
+    // eliminates L2 read/write traffic across Passes 1-3 for both single-pass and KV super-block paths.
+    const size_t stage_row_elems = ((size_t) eff_cols + 63u) & ~(size_t) 63u;
+    const size_t stage_stride    = attn_align_2048(2u * stage_row_elems * sizeof(__fp16));
+    if (used + (size_t) workers * stage_stride <= budget) {
+      state->softmax_stage_vtcm        = vtcm_base + used;
+      state->softmax_stage_vtcm_stride = stage_stride;
+      used += (size_t) workers * stage_stride;
+    } else if (state->causal_kv_tile_pages == 0 && state->act_vtcm != NULL && state->act_vtcm_stride >= stage_stride) {
+      // On single-pass tile softmax, temp_O (act_vtcm) is dead between QK (packed_Q consumed) and SV.
+      state->softmax_stage_vtcm        = state->act_vtcm;
+      state->softmax_stage_vtcm_stride = state->act_vtcm_stride;
+    }
+  }
+  if (state->causal_kv_tile_pages > 0 && state->scores_tile && state->qo_tiles_direct) {
+    const size_t o_acc_stride = attn_align_2048((size_t) task_rows * (size_t) state->head_dim * sizeof(float));
+    if (used + (size_t) workers * o_acc_stride <= budget) {
+      state->o_acc_vtcm        = vtcm_base + used;
+      state->o_acc_vtcm_stride = o_acc_stride;
+      used += (size_t) workers * o_acc_stride;
+    }
   }
   state->kernel_vtcm_base = (uint8_t*)attn_align_2048((uintptr_t)vtcm_base + used);
 }

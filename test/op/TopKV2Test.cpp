@@ -153,6 +153,9 @@ static std::vector<VARP> _MoeRoute(VARP logits, VARP k, VARP axis, VARP bias) {
 
 static bool runRouteSigmoid(int precision) {
     const float tol = precision == 2 ? 0.002f : 1e-5f;
+    // Metal stores the inputs, sigmoid result and ranking score in the device scalar type.
+    const auto store = getCurrentType() == MNN_FORWARD_METAL && precision == 2
+                           ? convertFP32ToFP16 : keepFP32Precision;
     std::mt19937 rng(7);
     std::uniform_real_distribution<float> dist(-6.0f, 6.0f);
     for (int width : {8, 60, 64, 129}) {
@@ -187,8 +190,8 @@ static bool runRouteSigmoid(int precision) {
                     std::vector<float> refP(width), refS(width);
                     std::vector<int> order(width);
                     for (int i = 0; i < width; ++i) {
-                        refP[i] = 1.0f / (1.0f + expf(-x[r * width + i]));
-                        refS[i] = refP[i] + biasPtr[i];
+                        refP[i] = store(1.0f / (1.0f + expf(-store(x[r * width + i]))));
+                        refS[i] = store(refP[i] + store(biasPtr[i]));
                         order[i] = i;
                         if (fabsf(probs[r * width + i] - refP[i]) > tol) {
                             MNN_ERROR("MoeRoute prob mismatch: width=%d rows=%d k=%d [%d,%d] %f vs %f\n",

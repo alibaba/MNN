@@ -45,9 +45,6 @@ Expr::Inside::~Inside() {
             delete t;
         }
     }
-    if (nullptr != mHostTensor) {
-        delete mHostTensor;
-    }
 }
 
 
@@ -122,6 +119,9 @@ bool Utils::releaseMemoryForHostTensor(Tensor* dest) {
     return true;
 }
 Tensor* Utils::getTensor(VARP var) {
+    if (nullptr == var.get()) {
+        return nullptr;
+    }
     return (Tensor*)(var->getTensor());
 }
 EXPRP Utils::makeRaster(const std::vector<VARP>& vars, const std::vector<int>& regions, const std::vector<int>& shape, halide_type_t dataType, MNN_DATA_FORMAT format) {

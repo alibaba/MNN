@@ -15,16 +15,46 @@
 #include "Command.hpp"
 #include "NonCopyable.hpp"
 #include "BufferAllocator.hpp"
+#include <memory>
+#include <utility>
+#include <vector>
 #include <future>
 #include <atomic>
 
 namespace MNN {
 
 struct Op;
+struct ModuleContext;
+
 class Execution;
 
 class Runtime;
 class Backend;
+class Tensor;
+struct AttentionConfig {
+    enum class Quant : int { None, Int8, TQ3, TQ4 };
+    Quant keyCacheQuantMode = Quant::None;
+    Quant valueCacheQuantMode = Quant::None;
+    bool useFlashAttention = true;
+
+    static AttentionConfig parseAttentionOption(int option) {
+        AttentionConfig config;
+        config.useFlashAttention = option / 8 == 1;
+        const int mode = option % 8;
+        if (mode > 0 && mode <= 6) {
+            config.keyCacheQuantMode = mode <= 2 ? Quant::Int8 : mode <= 4 ? Quant::TQ3 : Quant::TQ4;
+            if (mode % 2 == 0) {
+                config.valueCacheQuantMode = config.keyCacheQuantMode;
+            }
+        }
+        return config;
+    }
+
+    bool quantizedKVCache() const {
+        return keyCacheQuantMode != Quant::None || valueCacheQuantMode != Quant::None;
+    }
+};
+
 struct RuntimeHint {
     // 0: Defer, 1: Eager
     int memoryAllocatorType = 0;
@@ -34,16 +64,7 @@ struct RuntimeHint {
     int cpuDecreaseRate = 50;
     int dynamicQuantOption = 0;
 
-    // attentionOption % 8:
-    // 0: Do not quantize
-    // 1: Q,K: Int8, V: Float
-    // 2: Q,K,V: Int8
-
-    // attentionOption / 8:
-    // 0: don't use flash attention
-    // 1: use flash attention
-
-    int attentionOption = 8;
+    AttentionConfig attention;
 
     // the kvcache size limit of each layer
     // if the size of kvcache in memory exceeds the limit
@@ -137,13 +158,15 @@ public:
     };
 
 public:
+    enum class StateBinding : uint8_t { Session, GraphIO };
+
     /**
      * @brief initializer.
      * @param type  forward type.
+     * @param binding  whether state is owned by the session or passed through graph I/O.
      */
-    Backend(MNNForwardType type) : mType(type) {
-        // nothing to do
-    }
+    Backend(MNNForwardType type, StateBinding binding = StateBinding::Session) : mType(type), mStateBinding(binding) {}
+    StateBinding stateBinding() const { return mStateBinding; }
 
     /**
      * @brief deinitializer.
@@ -161,6 +184,9 @@ public:
      */
     virtual Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                 const MNN::Op* op) = 0;
+
+    // Called before resize when the pipeline contains an execution on the fallback backend.
+    virtual void onFallback() {}
 
     /**
      * @brief callback before resize ops.
@@ -275,18 +301,19 @@ public:
     }
 
 public:
-    void* getMetaPtr() {
-        return mMetaPtr;
+    const std::shared_ptr<const ModuleContext>& getModuleContext() const {
+        return mModuleContext;
     }
-    void setMetaPtr(void* ptr) {
-        mMetaPtr = ptr;
+    void setModuleContext(std::shared_ptr<const ModuleContext> context) {
+        mModuleContext = std::move(context);
     }
     // path of the NPU model directory
     std::string pNPUModelDirPath = ".";
 
 private:
     const MNNForwardType mType;
-    void* mMetaPtr;
+    const StateBinding mStateBinding;
+    std::shared_ptr<const ModuleContext> mModuleContext;
 };
 
 /** Each backend belong to a runtime*/
@@ -408,8 +435,6 @@ public:
     // Returns -1.0f if profiling is not supported or not enabled.
     virtual float onGetLastGpuTimeMs() const { return -1.0f; }
 
-    // TODO: Move to Backend
-    void* pMeta = nullptr;
 private:
     std::future<int> mFuture;
     RuntimeHint mHint;

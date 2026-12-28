@@ -819,7 +819,6 @@
 		A01C0412000000000000000C /* MetalReplay.mm in Sources */ = {isa = PBXBuildFile; fileRef = A01C0412000000000000000B /* MetalReplay.mm */; };
 		A01C0412000000000000000E /* MetalROIAlign.mm in Sources */ = {isa = PBXBuildFile; fileRef = A01C0412000000000000000D /* MetalROIAlign.mm */; };
 		A01C04120000000000000010 /* MetalTopKV2.mm in Sources */ = {isa = PBXBuildFile; fileRef = A01C0412000000000000000F /* MetalTopKV2.mm */; };
-		A01C04120000000000000012 /* GeometryFusedProj.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A01C04120000000000000011 /* GeometryFusedProj.cpp */; };
 		A01C04120000000000000014 /* GeometryGatedRMSNorm.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A01C04120000000000000013 /* GeometryGatedRMSNorm.cpp */; };
 /* End PBXBuildFile section */
 
@@ -1664,7 +1663,6 @@
 		A01C0412000000000000000B /* MetalReplay.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = "MetalReplay.mm"; sourceTree = "<group>"; };
 		A01C0412000000000000000D /* MetalROIAlign.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = "MetalROIAlign.mm"; sourceTree = "<group>"; };
 		A01C0412000000000000000F /* MetalTopKV2.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = "MetalTopKV2.mm"; sourceTree = "<group>"; };
-		A01C04120000000000000011 /* GeometryFusedProj.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "GeometryFusedProj.cpp"; sourceTree = "<group>"; };
 		A01C04120000000000000013 /* GeometryGatedRMSNorm.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "GeometryGatedRMSNorm.cpp"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -1848,7 +1846,6 @@
 				48FD12BC2466A88C009E9102 /* GeometryImageOp.cpp */,
 				48747D52245D9E33000B9709 /* ConvertUtils.cpp */,
 				48747D53245D9E33000B9709 /* GeometryOPRegister.cpp */,
-				A01C04120000000000000011 /* GeometryFusedProj.cpp */,
 				A01C04120000000000000013 /* GeometryGatedRMSNorm.cpp */,
 				48747D54245D9E33000B9709 /* GeometryPermute.cpp */,
 				48747D55245D9E33000B9709 /* GeometryTile.cpp */,
@@ -3704,7 +3701,6 @@
 				A01C0412000000000000000C /* MetalReplay.mm in Sources */,
 				A01C0412000000000000000E /* MetalROIAlign.mm in Sources */,
 				A01C04120000000000000010 /* MetalTopKV2.mm in Sources */,
-				A01C04120000000000000012 /* GeometryFusedProj.cpp in Sources */,
 				A01C04120000000000000014 /* GeometryGatedRMSNorm.cpp in Sources */,
 				4888772B215B639F0079B12E /* Matrix.cpp in Sources */,
 				92FF045823AA0B7100AC97F6 /* ShapeReduction.cpp in Sources */,

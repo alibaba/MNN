@@ -406,6 +406,9 @@ typedef Scalar_<double> Scalar;
 // Scalar End
 
 static void getVARPSize(VARP var, int* height, int* width, int* channel) {
+    if (nullptr == var.get()) {
+        return;
+    }
     auto info = var->getInfo();
     if (!info) {
         return;
@@ -432,17 +435,17 @@ static void getVARPSize(VARP var, int* height, int* width, int* channel) {
     }
 }
 static int getVARPHeight(VARP var) {
-    int h, w, c;
+    int h = 0, w = 0, c = 0;
     getVARPSize(var, &h, &w, &c);
     return h;
 }
 static int getVARPWidth(VARP var) {
-    int h, w, c;
+    int h = 0, w = 0, c = 0;
     getVARPSize(var, &h, &w, &c);
     return w;
 }
 static int getVARPChannel(VARP var) {
-    int h, w, c;
+    int h = 0, w = 0, c = 0;
     getVARPSize(var, &h, &w, &c);
     return c;
 }

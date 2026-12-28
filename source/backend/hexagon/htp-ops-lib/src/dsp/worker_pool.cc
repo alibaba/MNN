@@ -313,6 +313,11 @@ void worker_pool_synctoken_wait(worker_synctoken_t *token) {
   (void)qurt_sem_destroy(&sync->state.done);
 }
 
+void worker_pool_synctoken_destroy(worker_synctoken_t *token) {
+  MNNWorkerSyncToken *sync = (MNNWorkerSyncToken *) token;
+  (void) qurt_sem_destroy(&sync->state.done);
+}
+
 AEEResult worker_pool_set_thread_priority(worker_pool_context_t context, unsigned int prio) {
   MNNWorkerPool *pool = (MNNWorkerPool *)(context != NULL ? context : g_default_pool);
   if (pool == NULL) {

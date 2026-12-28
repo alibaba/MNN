@@ -385,7 +385,7 @@ static id<MTLComputePipelineState> loadPrefillPipeline(MetalBackend* backend, co
 }
 
 // The group holds its own launch geometry; reuse this member's Tensor prefill specialization.
-id<MTLComputePipelineState> MetalConv1x1WQuant::multiProjPrefillPipeline() const {
+id<MTLComputePipelineState> MetalConv1x1WQuant::multiProjPrefillPipeline(int count) const {
     auto metal = static_cast<MetalBackend*>(backend());
     const auto* param = static_cast<const Param*>(mConstBuffer.contents);
     QuantPrefillShape shape;
@@ -404,6 +404,9 @@ id<MTLComputePipelineState> MetalConv1x1WQuant::multiProjPrefillPipeline() const
     }
     auto description = describeQuantPrefill(multiProjPlan, shape);
     description.main.specialize("FQ_MULTI_PROJ_OUTPUT");
+    if (count == 5) {
+        description.main.specialize("FQ_PROJ_5");
+    }
     return loadPrefillPipeline(metal, description.main);
 }
 

@@ -23,7 +23,7 @@ public:
     MetalExecution(Backend *backend);
     virtual ~MetalExecution() = default;
     virtual void invalidateReplay();
-    virtual ErrorCode onExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
+    virtual ErrorCode onExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) final;
     virtual void onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, id<MTLComputeCommandEncoder> encoder) = 0;
     // Query the packed-weight executor without RTTI or re-deriving weight
     // residency from the Op.
@@ -40,6 +40,11 @@ public:
 
 protected:
     ErrorCode mEncodeStatus = NO_ERROR;
+    virtual ErrorCode onBeforeExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
+        return NO_ERROR;
+    }
+    virtual void onAfterExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs,
+                                ErrorCode status) {}
     // Encode-replay (see MetalReplay.hpp). Return false for ops whose encode
     // depends on per-token CPU state that buffer-binding replay can't capture
     // (e.g. attention's kv-length grids / param contents).

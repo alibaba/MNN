@@ -11,13 +11,6 @@
 
 #define MNN_OP_SUPPORT_LOG
 
-#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
-// The buffer variant compiles VulkanFusedProj. VulkanRuntime.cpp is shared
-// with the image variant and keys STATUS_SUPPORT_FUSED_PROJ off this define
-// (the image variant's VulkanBackend.hpp does not define it).
-#define MNN_VULKAN_SUPPORT_FUSED_PROJ 1
-#endif
-
 #include <map>
 #include <vector>
 #include <MNN/ErrorCode.hpp>
@@ -48,6 +41,7 @@ namespace MNN {
 
 namespace MNN {
 class VulkanBasicExecution;
+class VulkanBasicExecutionInDirect;
 typedef std::tuple<VkBuffer, VkDeviceSize, VkDeviceSize> VULKAN_TENSOR;
 class VulkanBackend : public Backend {
 public:
@@ -65,6 +59,7 @@ public:
     virtual void onResizeBegin() override;
     virtual void onReallocResizeBegin() override;
     virtual ErrorCode onResizeEnd() override;
+    ErrorCode onResizeEnd(const std::vector<Command*>& commands) override;
     virtual void onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTensor) const override;
     virtual const Runtime* getRuntime() override {
         return mRuntime;
@@ -109,9 +104,32 @@ public:
     // through the regular per-op creators.
     static Creator* getCreator(OpType t);
 
+#ifdef MNN_VULKAN_NX
+    struct NxQuantCache {
+        bool valid = false;
+        VkBuffer inputBuffer = VK_NULL_HANDLE;
+        VkDeviceSize inputOffset = 0;
+        VkDeviceSize inputBytes = 0;
+        VkBuffer quantBuffer = VK_NULL_HANDLE;
+        VkBuffer paramsBuffer = VK_NULL_HANDLE;
+        VkBuffer sumBuffer = VK_NULL_HANDLE;
+        uint32_t rows = 0;
+        uint32_t K = 0;
+        uint32_t padK = 0;
+    };
+#endif
+
     void pushCommand(VkCommandBuffer buffer) const;
-    std::shared_ptr<VulkanCommandPool::Buffer> acquireIndirectSegmentForRecord();
-    void finishIndirectRecordedOp();
+    void deferRecording(VulkanBasicExecutionInDirect* op) { mPendingOps.push_back(op); }
+#ifdef MNN_VULKAN_NX
+    const NxQuantCache& nxQuantCache() const { return mNxQuantCache; }
+    void setNxQuantCache(const NxQuantCache& cache) { mNxQuantCache = cache; }
+    void invalidateNxQuantCache() const { mNxQuantCache.valid = false; }
+    void invalidateNxQuantIfWritten(const std::vector<Tensor*>& outputs);
+#else
+    void invalidateNxQuantCache() const {}
+    void invalidateNxQuantIfWritten(const std::vector<Tensor*>&) {}
+#endif
 
     inline VulkanRuntime::GPUType gpuType() const {
         return mRuntime->mGpuType;
@@ -152,16 +170,14 @@ public:
 private:
     void _finish() const;
     void _requireHostBuffer(size_t size) const;
-    void _resetIndirectSegments();
-    void _sealIndirectSegment();
+    ErrorCode _recordSegments(const std::vector<Command*>& commands);
     mutable std::shared_ptr<VulkanBuffer> mHostBuffer;
 
     std::shared_ptr<VulkanCommandPool::Buffer> mCmdBufferForCopy;
     BufferAllocator* mCurrentDynamicBufferPool = nullptr;
     std::vector<std::shared_ptr<BufferAllocator>> mDynamicBufferPool;
-    std::vector<std::shared_ptr<VulkanCommandPool::Buffer>> mIndirectSegments;
-    std::shared_ptr<VulkanCommandPool::Buffer> mCurrentIndirectSegment;
-    int mCurrentIndirectSegmentOpCount = 0;
+    std::vector<VulkanBasicExecutionInDirect*> mPendingOps;
+    std::shared_ptr<BufferAllocator> mWorkspace[2];
 
     mutable std::vector<VkCommandBuffer> mCmdBuffers;
     mutable std::shared_ptr<VulkanFence> mFence;
@@ -172,6 +188,9 @@ private:
     static constexpr int kIndirectSegmentOpLimit = 10;
 
     bool mUseFP16{false};
+#ifdef MNN_VULKAN_NX
+    mutable NxQuantCache mNxQuantCache;
+#endif
 
 #ifdef ENABLE_VULKAN_TIME_PROFILE
     std::shared_ptr<VulkanTimeProfiler> mTimeProfiler;

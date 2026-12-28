@@ -138,6 +138,25 @@ HexagonTMac* HexagonTMac::create(Backend* backend, const Op* op, const std::vect
     if (ic <= 0 || oc <= 0 || (ic % 64) != 0 || (oc % 32) != 0) {
         return nullptr;
     }
+    // T-MAC only handles 1-bit IDST (type == 1) weights. Reject non-1-bit ops before
+    // ConvolutionCommon::load() so 4/8-bit LLM layers are not read/decrypted twice.
+    auto quan = conv2d->quanParameter();
+    if (quan->type() != 1) {
+        return nullptr;
+    }
+    if (quan->aMaxOrBits() != 0 && quan->aMaxOrBits() != 1) {
+        return nullptr;
+    }
+    if (quan->aMaxOrBits() == 0) {
+        const int64_t max1BitBytes = ((int64_t)ic * oc + 7) / 8 + 64;
+        if (conv2d->external() != nullptr && conv2d->external()->size() >= 2 &&
+            conv2d->external()->data()[1] > max1BitBytes) {
+            return nullptr;
+        }
+        if (quan->buffer() != nullptr && (int64_t)quan->buffer()->size() > max1BitBytes) {
+            return nullptr;
+        }
+    }
 
     auto quanCommon = ConvolutionCommon::load(op, backend, false, true, nullptr);
     if (!quanCommon || quanCommon->originBits != 1 || quanCommon->alpha.get() == nullptr ||
@@ -261,6 +280,9 @@ bool HexagonTMac::onClone(Backend* bn, const Op* op, Execution** dst) {
     }
     if (dst == nullptr) {
         return true;
+    }
+    if (!canCloneTo(bn, true)) {
+        return false;
     }
     auto exe = new HexagonTMac(bn, mResource);
     *dst = exe;

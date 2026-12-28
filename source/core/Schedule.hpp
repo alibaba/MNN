@@ -59,7 +59,7 @@ public:
         bool mPass = false;
         std::vector<int> mNeedCompareContent;
     };
-    /** pipeline info */
+    /** Per-op scheduling and execution state. */
     struct OpCacheInfo {
         /** op */
         const Op* op;
@@ -75,10 +75,12 @@ public:
 
         /**Command buffer for execute*/
         CommandBuffer executeBuffer;
-        
+
         std::map<const Op*, std::shared_ptr<Execution>> executionCache;
         OpResizeCache computeCache;
-        
+        /** True when preRearrangeWeights stripped inline parameters from op. */
+        bool strippedInlineParams = false;
+
         /** For CONSTANT info, can release indexes after resize*/
         std::vector<int> releaseAbleInputs;
     };
@@ -88,23 +90,41 @@ public:
     struct BackendCache {
         Backend::Info info;
         BackendConfig config;
-        std::pair<std::shared_ptr<Backend>, std::shared_ptr<Backend>> cache;
+        std::shared_ptr<Backend> primary;
+        std::shared_ptr<Backend> backup;
         bool needComputeShape = true;
         bool needComputeGeometry = true;
         bool reportError = true;
         bool inputBackendChange = false;
         std::map<Tensor*, TENSORCACHE> inputTensorCopyCache;
     };
-    typedef std::pair<BackendCache, std::vector<OpCacheInfo>> PipelineInfo;
+    struct PipelineInfo {
+        BackendCache backend;
+        std::vector<OpCacheInfo> ops;
+    };
+
+    // Constant tensors keep their original graph indices. Each session fills the
+    // remaining slots with its own input, output and intermediate tensors.
+    struct SharedConstResource {
+        // Release tensors before their allocating backends, then release the runtimes.
+        std::shared_ptr<Runtime> defaultRuntime;
+        std::shared_ptr<Runtime> constReplaceRuntime;
+        std::shared_ptr<Backend> defaultBackend;
+        std::shared_ptr<Backend> constReplaceBackend;
+        std::vector<std::shared_ptr<Tensor>> allTensors;
+    };
 
     /** schedule info */
     struct ScheduleInfo {
         /** pipelines with backend info */
-        std::vector<PipelineInfo> pipelineInfo;
+        std::vector<PipelineInfo> pipelines;
         /** input tensors map */
         std::map<std::string, Tensor*> inputTensors;
         /** output tensors map */
         std::map<std::string, Tensor*> outputTensor;
+        /** Default and replace Runtimes for const backends (outlive allTensors and backends) */
+        std::shared_ptr<Runtime> defaultRuntime;
+        std::shared_ptr<Runtime> constReplaceRuntime;
         /** all tensors */
         std::vector<std::shared_ptr<Tensor>> allTensors;
         /** input valid for resize*/

@@ -42,7 +42,7 @@
 ② Converter 图优化 (tools/converter/source/optimizer/postconvert/)
    FuseTransformerC4.cpp（融合算子的唯一创建者）
    ├─ fuseProjGroups()              构造 FusedLinear（管线第一步，见 §2）：
-   │    fuseAttentionProjGroups        attention q/k/v(+输出门) → 3~4 成员
+   │    fuseAttentionProjGroups        attention q/k/v + 可选索引投影和输出门 → 3~5 成员
    │    fuseLinearAttentionProjGroups  linear-attn qkv/z/b/a → 4 成员
    │    fuseGateUpProjGroups           dense SwiGLU gate/up → act_silu_mul
    ├─ foldBinaryLnIntoFusedProj()   把前置 LayerNorm 吸进 FusedLinear（置 has_ln）
@@ -51,9 +51,8 @@
                                     Reshape/Cast*/RMSNorm/SILU/MUL 链就地构造成 GatedRMSNorm
                                     （旧模型里导出期发出的两种 op 仍被识别/加工）
         ↓
-③ Geometry 兜底 (source/geometry/)
-   GeometryFusedProj.cpp::_keepWhole()      Metal / OpenCL-buffer / Vulkan-buffer / CUDA 整体透传
-                                            （后两者是组合执行，见 §3）；其余 ⇒ 拆回原始 conv1x1 图
+③ Geometry (source/geometry/)
+   FusedLinear                             保留原算子，各后端直接执行
    GeometryGatedRMSNorm.cpp                 谓词不过 ⇒ 分解成 LayerNorm + SILU + MUL
         ↓
 ④ Metal 运行时 (source/backend/metal/)
@@ -82,7 +81,7 @@
 `lora_split` 时 qkv/gateup 自动置 0，保持成员 conv 独立可匹配 lora 权重）：
 
 ```
---disable_fuse_qkv_proj        关掉 q/k/v（及 linear-attn 四路）分组
+--disable_fuse_qkv_proj        关闭 Attention 投影分组，保留 LinearAttention 必需的四路分组
 --disable_fuse_gate_up_proj    关掉 MLP gate/up 分组
 --disable_fuse_ln_proj         关掉 LayerNorm 吸收
 ```
@@ -116,7 +115,7 @@ Qwen3.5 linear-attention 的输出门控段（RMSNorm × SiLU(z) 的双输入形
 
 | 函数 | 行 | 作用 |
 |---|---|---|
-| `fuseProjGroups()` | 管线第一步 | **构造 FusedLinear**：`fuseAttentionProjGroups`（RoPE q/k + attention v + 可选输出门投影）、`fuseLinearAttentionProjGroups`（qkv/z/b/a）、`fuseGateUpProjGroups`（SILU+MUL 两侧的等宽 conv 对）。把各成员 Convolution2D 的 external/bias/quan 参数**原样搬入** `FusedLinearParam.convs`（offset 不变，量化字节不变）；morph 到最早成员的 op 位置上，成员各自的 post Convert/Reshape 原样保留，多余的 pre 链删除。粒度开关：`--transformerFuseQkvProj / --transformerFuseGateUpProj`，`ln_fold` 位由 `--transformerFuseLnProj` 决定 |
+| `fuseProjGroups()` | 管线第一步 | **构造 FusedLinear**：`fuseAttentionProjGroups`（RoPE q/k + attention v，可选共享输入的 index_qk_proj 和 q_gate_proj）、`fuseLinearAttentionProjGroups`（qkv/z/b/a）、`fuseGateUpProjGroups`（SILU+MUL 两侧的等宽 conv 对）。把各成员 Convolution2D 的 external/bias/quan 参数**原样搬入** `FusedLinearParam.convs`（offset 不变，量化字节不变）；morph 到最早成员的 op 位置上，成员各自的 post Convert/Reshape 原样保留，多余的 pre 链删除。粒度开关：`--transformerFuseQkvProj / --transformerFuseGateUpProj`，`ln_fold` 位由 `--transformerFuseLnProj` 决定 |
 | `foldBinaryLnIntoFusedProj()` | | 把 `FusedLinear` 前面的 residual-add + LayerNorm 折进去，置 `has_ln` |
 | `fuseFusedGateUpOutputC4()` | | gate/up 输出的 C4 布局整理 |
 | GatedRMSNorm 折叠 | `canFoldGatedNorm` + `matchHiddenBlockFromLinearAttention` 的 legacy 分支 | linear-attention 区域匹配成功后，把 Reshape/Cast*/RMSNorm/SILU/MUL 链就地 morph 成 `GatedRMSNorm`，并**删掉两侧 identity Reshape**（kernel 索引已吸收两次 C4 重排，输出直接喂 out_proj）；旧模型里导出期发出的 GatedRMSNorm op 走识别分支 |
@@ -134,31 +133,13 @@ convs[1]=up，`out = up * silu(gate)`）。构造顺序沿用旧导出约定：q
 
 ---
 
-## 3. Geometry 兜底：其余后端拆回去
+## 3. 融合投影的后端执行
 
-`source/geometry/GeometryFusedProj.cpp:48 _keepWhole()`
+`FusedLinear` 整体交给目标后端。`FusedProjCommon::validParams` 校验投影参数和输入输出数量。
+后端根据数据布局、精度、权重和形状选择内核。验证时先用回调核对算子数量和实际后端，
+再用设备分析工具确认 dispatch 数量。一个融合算子内部仍可能调用多个内核。
 
-四个后端把 `FusedLinear` 整体透传：
-- **Metal**：原生融合 kernel（`nativeEnvelopeOk + allMembersAre1x1`）；
-- **OpenCL-buffer**：组合执行容器 `FusedProjBufExecution`（env `MNN_OPENCL_FUSED_PROJ_DISABLE` 可关）；
-- **Vulkan-buffer / CUDA**：组合执行容器（`VulkanFusedProj` / CUDA `FusedProjExecution`），
-  经 `STATUS_SUPPORT_FUSED_PROJ` runtime status 握手（Vulkan image 变体与旧运行时答 0 自动关门），
-  谓词是 `FusedProjCommon::compositeEnvelopeOk`（额外要求全部成员为 int 量化 type=1——
-  fp16 权重成员在 Vulkan 会落到 `VulkanConvolutionImpl::create` 的不确定分支，保守走分解）。
-  组合容器把成员 conv / 二元 RMSNorm / MUL_SILU 作为子执行驱动，数值与分解路径逐字节等价，
-  保留整 op 是为将来收敛 kernel 数做准备。CUDA 无本仓 CI，生产启用前需 Linux+NVIDIA 人工验证；
-  CUDA Memory_High（或未编译 MNN_LOW_MEMORY）时成员 conv 走 float 反量化路径，LLM 权重显存放大。
-
-其它情况在 geometry 阶段把它**拆回原始的 conv1x1 子图**（外加 LayerNorm / SiLU-Mul）。
-所以同一个 .mnn 模型在任何后端上跑得到完全相同的数值结果，只是没有融合收益。
-
-`GeometryGatedRMSNorm` 同理：`OpCommonUtils::gatedRMSNormFusable` 通过才整 op 透传，
-否则分解 `LayerNorm + SILU + MUL`。非 Metal 后端一律走分解；Metal 上 prefill 与 decode
-都融合（见 §5.1）。
-
-> ⚠️ **geometry 的保留门与后端 Creator 的接受条件必须是同一个谓词**——这条坑见 §5.2，
-> 是本仓踩过两次的同构 bug。OpenCL/Vulkan/CUDA 的 creator 与 `_keepWhole` 共用
-> `FusedProjCommon` 里的谓词，新增拒绝条件必须加进谓词而不是 creator。
+`GatedRMSNorm` 有独立的 Geometry 实现，见 §5。
 
 ---
 

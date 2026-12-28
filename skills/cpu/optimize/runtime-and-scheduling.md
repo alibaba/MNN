@@ -38,55 +38,20 @@
   ThreadPool / GCD / 串行分支都没有。全仓库目前无人使用它——想用之前先补齐四个分支的定义，
   否则默认构建直接编不过。
 
-### 1.2 线程数是四段决策，不是一个数字
+### 1.2 从配置到执行的线程数
 
 | 段 | 位置 | 决定什么 |
 |---|------|---------|
 | 用户配置 | `ScheduleConfig::numberThread` / `Interpreter` hint | 期望的并发度 |
 | Runtime | `CPURuntime::mThreadNumber`，亲和性 `mCpuIds`/`mCpuMask` | 池子实际有多少 worker、绑在哪些核 |
 | Backend | `CPUBackend::threadNumber()`（`CPUBackend.hpp`） | 各 executor 默认拿到的并发度 |
-| Executor | `computeThreadNumber(workItems)`（`CPUBackend.cpp`） | **按 workload 形状下调** |
+| Executor | 任务数、输出通道和 tile 数 | 独立任务不足时减少实际工作线程 |
 
-**`computeThreadNumber` 是 opt-in 的**，全仓库只有 5 个调用点：
-`CPUAttention.cpp`、`ConvInt8TiledExecutor.cpp`（两处）、`CPURoPE.cpp`、
-`CPULayerNorm.cpp`。其余 executor 用的都是裸 `threadNumber()`。
-新写 executor 时**不会自动获得 P 核上限保护**，得自己调。
+Prefill 和 Decode 都以 `threadNumber()` 为准。Apple 的 `hw.perflevel0.physicalcpu` 只统计最高性能等级，不能用它推断应启动多少线程。核的实际分配由系统调度。
 
-它的逻辑很短，但两个前提都容易漏：
+### 1.3 异构核工作划分
 
-```cpp
-// CPUBackend.cpp
-int CPUBackend::computeThreadNumber(int workItems) const {
-    int perfCores = mCoreFunctions->perfCoreNumber;
-    if (workItems > 1 && perfCores > 0 && mThreadNumber > perfCores) {
-        return perfCores;
-    }
-    return mThreadNumber;
-}
-```
-
-- `workItems > 1`：**`workItems == 1`（decode 形状）不降档**。decode 是带宽 bound，
-  多一个 E 核仍能多搬一点数据；prefill 是计算 bound，E 核只会在 barrier 上拖尾。
-- `perfCores > 0`：`perfCoreNumber` **只在 Apple 平台被赋值**
-  （`CPURuntime.cpp`，`sysctlbyname("hw.perflevel0.physicalcpu")`）。
-  Linux/Android 分支里没有任何赋值点，它恒为 0 → **整个 P 核上限机制在 Android 上是空操作**。
-  在 Android 异构 SoC 上复现 prefill 线程悬崖时，不要以为这层保护已经生效。
-
-`perfCoreNumber` 挂在 `CoreFunctions` 上，所以二级表要显式带过去：
-`CommonOptFunction.cpp` 从 `gCPUInfo` 拷入基表，`Arm82Functions.cpp` 单独拷一次。
-新加这类"运行时拓扑信息"字段时同理，机制见
-[`cpu/kernel/dispatch-and-register.md`](../kernel/dispatch-and-register.md) §3.2。
-
-### 1.3 大小核有两套机制，而且互斥
-
-MNN 对异构核有两条完全不同的应对，**它们不能叠加**：
-
-| 机制 | 做法 | 触发 |
-|------|------|------|
-| A. 降并发 | 只用 P 核数量个线程（§1.2） | executor 主动调 `computeThreadNumber` |
-| B. 不等分 | 用满所有线程，但给弱核少分活（`mGroupWithComputeRate`） | 构造 `CPUBackend` 时满足四个条件 |
-
-机制 B 的四个门（`CPUBackend.cpp`，任一不满足就整段跳过）：
+查看 `CPUBackend.cpp` 中的分组条件。
 
 1. `mThreadNumber > 1` 且 `mPower != Power_Low`
 2. `hint().cpuDecreaseRate` 落在 `(0, 100)`（默认 50，见 `Backend.hpp`，
@@ -94,42 +59,17 @@ MNN 对异构核有两条完全不同的应对，**它们不能叠加**：
 3. `MNNGetCPUInfo()->groups.size() >= 2`（只有一个核簇就没有异构问题）
 4. 计算强度门：`mComputeI` 按能力位取 28 / 14 / 7（i8mm / dot / 都没有）
 
-第 4 条的用法在 `computeDivideSizes` 里：
-
-```cpp
-// CPUBackend.cpp
-void CPUBackend::computeDivideSizes(int size, int* dst, float avgDiv, int threads) const {
-    if (threads <= 0 || threads > mThreadNumber) {
-        threads = mThreadNumber;
-    }
-    // Group rates are defined over the full thread set; a capped caller needs an even split.
-    if (mGroupWithComputeRate.size() <= 1 || (avgDiv > 0 && avgDiv < mComputeI) || threads != mThreadNumber) {
-        // 等分
-        ...
-        return;
-    }
-    // 按 group rate 加权分
-```
-
-三条回到等分的路：group 只有一个、**调用方传进来的 `avgDiv` 低于 `mComputeI`**（低计算强度的活
-不值得做非对称划分，加权只会让弱核成为新瓶颈）、以及 **`threads != mThreadNumber`**。
-
-最后一条是 A 与 B 互斥的根因：一旦调用方用 `computeThreadNumber` 把 `threads` 压到 P 核数，
-`threads != mThreadNumber` 成立，**加权划分整段失效，退回等分**。这是刻意的（的注释写了
-group rate 是按全线程集定义的），但读代码时很容易以为两个机制会同时生效。
-
-调查大小核问题时，先确认自己在哪个机制上：打印 `mGroupWithComputeRate.size()`、
-实际 `threads`、以及调用方传的 `avgDiv`。三个值定了，划分结果就是确定的。
+`computeDivideSizes()` 使用后端线程数。只有一个分组或 `0 < avgDiv < mComputeI` 时等分，否则按组加权。
 
 ### 1.4 ThreadPool 的等待与唤醒：四条正确性要点
 
-`ThreadPool.cpp`。这块被专门调过，**改自旋/睡眠策略时四条要求必须同时满足，缺任一条各有独特故障**：
+修改 `ThreadPool.cpp` 的自旋和睡眠策略时，核对以下四项。
 
 | 要点 | 代码 | 违反后果 |
 |------|------|---------|
 | notify 前必须持锁一次 | （`{ std::lock_guard _l(mQueueMutex); }` 空临界区后再 `notify_all`） | 漏唤 → 死锁：全 worker 停在 `__psynch_cvwait`，主线程 barrier 空转 |
 | 空闲计时状态（计数**和**时间戳）随每次完成整体重置 | （`worked` 后同时清 `spin`、`idleYields`、`idleStart`） | 只重置计数 → worker 在 64 次 yield 后误睡 |
-| 空闲预算必须**时间制** | （`kWorkerIdleTimeout = 8ms`，每 64 次 yield 拿 `steady_clock::now() - idleStart` 比较） | 次数制 → decode worker 睡死（yield 成本随负载差一个数量级），kv2048 −13% |
+| 空闲预算必须**时间制** | （`kWorkerIdleTimeout = 8ms`，每 64 次 yield 拿 `steady_clock::now() - idleStart` 比较） | 按次数计时会受单次 yield 耗时波动影响 |
 | 预算耗尽后**不清零** | （`MNNThreadPoolRelax` 里 `spin` 到顶后不复位，本次等待剩余时间一直走 `yield()`） | 清零 → 退化成"spin 512 + yield 1"循环，仍在满速自旋 |
 
 背景机制（这是为什么要有 `kThreadPoolSpinBudget` 的原因）：
@@ -144,9 +84,7 @@ group rate 是按全线程集定义的），但读代码时很容易以为两个
 主线程侧的 barrier：先自己跑 slice 0，再轮询其余 flag，中间也走 `MNNThreadPoolRelax`。
 `MNN_THREAD_POOL_MAX_TASKS`为 2，意味着同时在飞的 task 槽只有两个。
 
-改这块之前先记住两条已经付过学费的结论：barrier 开销由 **op 数 × 单次成本**放大，
-所以只在 decode 这种"每 token 上百个小 op"的形态下才显著；而空闲自旋与 E 核拖尾是**两个独立机制**，
-必须分开量化、一起修，只修一个只能恢复一部分。ARM 侧的事故记录见 [`arch/arm.md`](arch/arm.md) §四。
+分别测量 barrier 开销和异构核心的等待时间。
 
 ### 1.5 判断 barrier 是不是瓶颈
 
@@ -166,25 +104,15 @@ group rate 是按全线程集定义的），但读代码时很容易以为两个
 
 | 工具 | 位置 | 语义 | 注意 |
 |------|------|------|------|
-| `computeDivideSizes(size, dst, avgDiv, threads)` | `CPUBackend.cpp` | 写出**前缀和边界**（`dst[i]` 是第 i 段的结束位置，不是长度），可加权 | `dst` 长度必须 ≥ `threadNumber()`；`threads` 语义见 §1.3 |
-| `multiThreadDivide(size)` | `CPUBackend.cpp` | 返回 `(sizeDivide, scheduleNumber)`，按 `pack` 对齐 | 用的是**裸 `threadNumber()`**，不参与 P 核上限；`scheduleNumber` 可能 > 线程数 |
+| `computeDivideSizes(size, dst, avgDiv)` | `CPUBackend.cpp` | 写入每段的结束位置，可加权 | `dst` 至少容纳 `threadNumber()` 个元素 |
+| `multiThreadDivide(size)` | `CPUBackend.cpp` | 按 `pack` 对齐 | `scheduleNumber` 可能大于线程数 |
 | 手写 `UP_DIV(size, threads)` | 散落各 executor | 等分 | 最容易和实际并发度脱钩 |
 
 ### 2.2 铁律：划分用的线程数必须与实际并发度同源
 
 这是 L1↔L2 交界处最贵的一类 bug。**凡是"以线程数为参数、结果被持久化或跨阶段复用"的量都要审**：
 
-- 权重打包边界（`mOcMain` / `ocMainThreads`）：`ConvInt8TiledExecutor.cpp` 的 `reorderWeight()`、
-  `packWeightAndQuantInfo()`、`calculateSmeNeonWorkDivision()`。
-  注意该字段旁的注释——`ocMain` 是**构造期**按池子满线程数烘焙的，
-  所以推导时必须用 `ocMainThreads` 而不是 execute 期被 cap 后的 `threads`，
-  否则 SME 线程会越过边界去读 NEON 布局的权重。
-- `mDivides` 之类的划分数组，以及任何"按线程数开的数组 / buffer"。
-- SME/NEON 非对称划分：`ConvInt8TiledExecutor.cpp`。
-
-审的方法：确认 `computeDivideSizes(size, dst, avgDiv, threads)` 的 `threads`
-与调用方实际开的并发度**是同一个表达式**，而不是"看起来都是线程数"。
-ARM 侧的真实事故（`812e1bed34`：t5–t8 输出全废、越界写）记在 [`arch/arm.md`](arch/arm.md) §四。
+`ConvInt8TiledExecutor` 的 SME/NEON 权重边界、`mDivides` 和每线程暂存区都要按同一后端线程数计算。Dense GateUp 混合路径通过通道队列分工，SME 任务只由指定的 worker 执行。
 
 ### 2.3 分片轴的选择会切换代码路径
 
@@ -198,8 +126,8 @@ ConvInt8TiledExecutor.cpp   mSplitByOc = true;            // 默认按 OC 分
 
 由此产生两个必须分别测的形状：
 
-- **`planeSize == 1`（decode）**：`threads` 不降档（§1.2），倾向按 OC 分。
-- **`planeSize >> threads`（prefill）**：`threads` 被 cap 到 P 核，倾向按 plane 分。
+- Decode（`planeSize == 1`）倾向按输出通道分。
+- Prefill（`planeSize >> threads`）倾向按 plane 分。
 
 同一段代码在这两个形状下走的是不同分支。**只测 prefill 或只测单线程，覆盖率是结构性不足，
 不是"测得少"**——完整的六个轴见
@@ -253,8 +181,6 @@ L2 层典型的 launch/编排问题与对策：
 3. **保留**原 Command、`BufferStorage`、子 `Op` 指针和 Execution——已重排的权重就是靠这个复用的；
 4. 验证：首次 cold prefill、至少两个从未出现过的新 shape、主 tile 两侧的 tail。
 
-树里第一个实现是 `source/geometry/GeometryFusedProj.cpp` 的 `GeometryFusedProj::onRecompute`
-（`MNN_SUPPORT_TRANSFORMER_FUSE`），可照它的校验粒度写。
 
 **闭合证据链**用三样东西，不要靠推断：Execution 构造次数、子 `Op` 地址、weight-reorder 计时。
 
@@ -281,7 +207,7 @@ L2 改动（划分 / tiling / 编排）：
 - [ ] 列出所有"以线程数为参数"的量，逐个确认与实际并发度同源（§2.2）
 - [ ] decode（`planeSize == 1`）与 prefill（`planeSize >> threads`）分别测
 - [ ] 确认改动没有把某个 shape 推到未测过的分支上（`mSplitByOc`、`mUseBatchQuan`）
-- [ ] 越界写是这类改动的主要风险：按线程数开的数组，长度用的是 cap 前还是 cap 后的值
+- [ ] 检查每线程缓冲能否容纳最大并发度。
 
 两类共同：
 
@@ -299,7 +225,7 @@ L2 改动（划分 / tiling / 编排）：
 | ThreadPool 常量与退避 | `source/backend/cpu/ThreadPool.cpp` |
 | worker 主循环（自旋 → 计时 → 睡眠） | `ThreadPool.cpp` |
 | 主线程 notify + barrier | `ThreadPool.cpp` |
-| 线程数上限 | `CPUBackend.cpp computeThreadNumber()` |
+| 后端线程数 | `CPUBackend.hpp threadNumber()` |
 | P 核数探测（**仅 Apple**） | `CPURuntime.cpp` |
 | 异构加权划分构造 | `CPUBackend.cpp` |
 | 划分实现（含三条等分回退） | `CPUBackend.cpp computeDivideSizes()` |
@@ -311,5 +237,4 @@ L2 改动（划分 / tiling / 编排）：
 | 并行门限 | `Concurrency.h`；调用点 `CPUBinary.cpp`、`CPURaster.cpp` |
 | `onRecompute` 默认实现（返回 `false`） | `source/geometry/GeometryComputer.hpp` |
 | `onRecompute` 调用点与双重门禁 | `source/geometry/GeometryComputerUtils.cpp` |
-| 树里第一个 `onRecompute` 实现 | `source/geometry/GeometryFusedProj.cpp` |
 | decode tuning（不预热 prefill） | `transformers/llm/engine/src/llm.cpp Llm::tuning()` |

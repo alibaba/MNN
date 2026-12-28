@@ -94,6 +94,10 @@ public:
                         cl_uint             /* num_events_in_wait_list */,
                         const cl_event *    /* event_wait_list */,
                         cl_event *          /* event */);
+    using clEnqueueCopyBufferToImageFunc = cl_int(CL_API_CALL*)(
+        cl_command_queue /* command_queue */, cl_mem /* src_buffer */, cl_mem /* dst_image */, size_t /* src_offset */,
+        const size_t* /* dst_origin */, const size_t* /* region */, cl_uint /* num_events_in_wait_list */,
+        const cl_event* /* event_wait_list */, cl_event* /* event */);
 
     using clCreateContextFromTypeFunc = cl_context (CL_API_CALL *)(const cl_context_properties *, cl_device_type,
                                                        void(CL_CALLBACK *)( // NOLINT(readability/casting)
@@ -211,6 +215,7 @@ public:
     MNN_CL_DEFINE_FUNC_PTR(clCreateCommandQueue);
     MNN_CL_DEFINE_FUNC_PTR(clReleaseCommandQueue);
     MNN_CL_DEFINE_FUNC_PTR(clEnqueueCopyBuffer);
+    MNN_CL_DEFINE_FUNC_PTR(clEnqueueCopyBufferToImage);
     MNN_CL_DEFINE_FUNC_PTR(clEnqueueMapBuffer);
     MNN_CL_DEFINE_FUNC_PTR(clEnqueueMapImage);
     MNN_CL_DEFINE_FUNC_PTR(clEnqueueCopyImage);

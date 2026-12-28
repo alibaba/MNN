@@ -1,0 +1,21 @@
+[
+  {
+    "op": "CannLlmVm",
+    "input_desc": [
+      { "name": "act_arena", "param_type": "required", "format": ["ND"], "type": ["int8"] },
+      { "name": "kv_arena",  "param_type": "required", "format": ["ND"], "type": ["int8"] },
+      { "name": "w_bank0",   "param_type": "required", "format": ["ND"], "type": ["int8"] },
+      { "name": "w_bank1",   "param_type": "required", "format": ["ND"], "type": ["int8"] },
+      { "name": "w_bank2",   "param_type": "required", "format": ["ND"], "type": ["int8"] },
+      { "name": "w_bank3",   "param_type": "required", "format": ["ND"], "type": ["int8"] },
+      { "name": "w_bank4",   "param_type": "required", "format": ["ND"], "type": ["int8"] },
+      { "name": "w_bank5",   "param_type": "required", "format": ["ND"], "type": ["int8"] },
+      { "name": "w_bank6",   "param_type": "required", "format": ["ND"], "type": ["int8"] },
+      { "name": "w_bank7",   "param_type": "required", "format": ["ND"], "type": ["int8"] },
+      { "name": "cmd_buf",   "param_type": "required", "format": ["ND"], "type": ["int32"] }
+    ],
+    "output_desc": [
+      { "name": "status",    "param_type": "required", "format": ["ND"], "type": ["float16"] }
+    ]
+  }
+]

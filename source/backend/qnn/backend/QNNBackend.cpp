@@ -6,6 +6,7 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 
+#include "core/StatePolicies.hpp"
 #include "QNNBackend.hpp"
 #include "QNNOpPackageUtils.hpp"
 #include "core/MNNFileUtils.h"
@@ -2329,17 +2330,21 @@ public:
             }
         }
         // If has remove, remove invalid state
-        auto meta = (KVMeta*)(ctx->backend()->getMetaPtr());
-        if (nullptr != meta && mStateInput.size() > 0) {
+        auto* sequence = SequenceStatePolicy::fromBackend(ctx->backend());
+        SequenceStatePolicy::Step standalone;
+        const SequenceStatePolicy::Step* step = nullptr;
+        if (sequence && !mStateInput.empty()) {
+            step = sequence->resolveStep(standalone);
+            if (!step || step->hasCompaction() || step->removedLen > mStateCurrent ||
+                step->appendLen > mStateMaxSize - (mStateCurrent - step->removedLen)) {
+                MNN_ERROR("Unsupported or invalid KV state update\n");
+                return false;
+            }
             auto maskPtr = (mnn_qnn_fp16_t*)mMask->mPtr;
-            if (meta->remove > 0) {
-                if (meta->remove > mStateCurrent) {
-                    MNN_ERROR("QNN: Error: Remove %d larger than current = %d\n", meta->remove, mStateCurrent);
-                    return false;
-                }
-                mStateCurrent-= meta->remove;
+            if (step->removedLen > 0) {
+                mStateCurrent-= step->removedLen;
                 const mnn_qnn_fp16_t minValueFp16 = mnn_qnn_float_to_fp16(mMinValue);
-                for (int i=0; i<meta->remove; ++i) {
+                for (int i=0; i<step->removedLen; ++i) {
                     maskPtr[i + mStateCurrent] = minValueFp16;
                 }
             }
@@ -2356,14 +2361,10 @@ public:
             }
         }
         // Update State
-        if (nullptr != meta && mStateInput.size() > 0) {
+        if (step) {
             auto maskPtr = (mnn_qnn_fp16_t*)mMask->mPtr;
-            if (meta->add + mStateCurrent > mStateMaxSize) {
-                MNN_ERROR("QNN: Error: KV length %d larger than max size = %d\n", meta->add + mStateCurrent, mStateMaxSize);
-                return false;
-            }
             const mnn_qnn_fp16_t zeroFp16 = mnn_qnn_float_to_fp16(0.0f);
-            for (int i=0; i<meta->add; ++i) {
+            for (int i=0; i<step->appendLen; ++i) {
                 maskPtr[i + mStateCurrent] = zeroFp16;
             }
             // Temply use StateOutputs[0] size to compute seq_len
@@ -2376,10 +2377,10 @@ public:
                     auto srcOffset = y * input.inside * seqLen;
                     auto dst = (uint8_t*)input.data->mPtr + dstOffset * bytes;
                     auto src = (uint8_t*)input.update[mShapeIndex]->mPtr + srcOffset * bytes;
-                    ::memcpy(dst, src, meta->add * input.inside * bytes);
+                    ::memcpy(dst, src, step->appendLen * input.inside * bytes);
                 }
             }
-            mStateCurrent += meta->add;
+            mStateCurrent += step->appendLen;
         }
         return true;
     }
@@ -2455,7 +2456,9 @@ private:
     MemChunk mChunk;
 };
 
-QnnBackend::QnnBackend(const QnnRuntime* runtime) : Backend(runtime->mInfo.type), mPower(runtime->mPower) {
+// QNN exports K/V as graph inputs and outputs in both conversion and execution modes.
+QnnBackend::QnnBackend(const QnnRuntime* runtime)
+    : Backend(runtime->mInfo.type, StateBinding::GraphIO), mPower(runtime->mPower) {
     mRuntime = runtime;
     if (runtime->mQnnOfflineContextModel) {
         mOfflineHostAllocator.reset(new EagerBufferAllocator(BufferAllocator::Allocator::createDefault()));

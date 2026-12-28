@@ -21,6 +21,8 @@
 #include "llm/llm.hpp"
 #include "core/FileLoader.hpp"
 
+#include "core/Backend.hpp"
+
 namespace MNN {
 namespace Transformer {
 
@@ -97,11 +99,17 @@ public:
         result.path = path;
         return result;
     }
+    // Path of a model file named in the config, like embedding_file() but for names only known at runtime.
+    std::string modelFile(const std::string& name) const { return base_dir_ + name; }
 
+#if defined(__GNUC__)
+    __attribute__((visibility("hidden")))
+#endif
     Express::Module* loadModule(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs,
                                 const std::string& path,
-                                const std::shared_ptr<Express::Executor::RuntimeManager>& runtime,
-                                const Express::Module::Config* config, const std::string& weight = "") const;
+                                const std::shared_ptr<Express::Executor::RuntimeManager>& runtimeManager,
+                                const Express::Module::Config* config, const std::string& weight = "",
+                                std::shared_ptr<const ModuleContext> context = nullptr) const;
     std::map<std::string, Express::VARP> loadVariables(const std::string& path) const;
 
     // Resolve virtual paths independently of the host filesystem.
@@ -293,6 +301,12 @@ public:
     // Fixed-length generation for benchmarks; normal responses still stop at EOS.
     bool ignore_eos() const {
         return config_.value("ignore_eos", false);
+    }
+
+    int attention_mode() const {
+        const int mode = config_.value("attention_mode", config_.value("quant_qkv", 8));
+        // Reused KV supports quantizing keys only in the legacy int8 flash mode.
+        return reuse_kv() && mode == 10 ? 9 : mode;
     }
 
     bool reuse_kv() const {
@@ -529,10 +543,6 @@ public:
         return config_.value("ple_quant", std::vector<int64_t>{});
     }
 
-    float attn_scale() const {
-        return config_.value("attn_scale", 0.0f);
-    }
-
     int num_kv_shared_layers() const {
         return config_.value("num_kv_shared_layers", 0);
     }
@@ -580,14 +590,6 @@ public:
 
     std::string attention_mask() const {
         return config_.value("attention_mask", "int");
-    }
-
-    std::string attention_type() const {
-        return config_.value("attention_type", "full");
-    }
-
-    int sliding_window() const {
-        return config_.value("sliding_window", 0);
     }
 
     bool attention_fused() const {

@@ -1,8 +1,13 @@
 #include "LlmDelegate.hpp"
 #include "llmconfig.hpp"
+#include "core/StatePolicies.hpp"
 
 namespace MNN {
 namespace Transformer {
+
+bool LlmDelegate::commitSequence() {
+    return mModuleContext->get<MNN::SequenceStatePolicy>()->sync() == SequenceStateError::None;
+}
 
 #ifdef MNN_LLM_TORQ
 Llm* createTorqDelegate(const std::shared_ptr<LlmConfig>& config);

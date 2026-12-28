@@ -3,6 +3,12 @@
 #include "AllShader.h"
 namespace MNN {
 void VulkanShaderMap::init() {
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+mMaps.insert(std::make_pair("glsl_binaryImage_FUSED_PROJ_comp", std::make_pair(glsl_binaryImage_FUSED_PROJ_comp,glsl_binaryImage_FUSED_PROJ_comp_len)));
+#endif
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+mMaps.insert(std::make_pair("glsl_hyper_connection_comp", std::make_pair(glsl_hyper_connection_comp,glsl_hyper_connection_comp_len)));
+#endif
 mMaps.insert(std::make_pair("glsl_dwweightcopy_comp", std::make_pair(glsl_dwweightcopy_comp,glsl_dwweightcopy_comp_len)));
 mMaps.insert(std::make_pair("glsl_deconvCol2Im_comp", std::make_pair(glsl_deconvCol2Im_comp,glsl_deconvCol2Im_comp_len)));
 mMaps.insert(std::make_pair("glsl_softmaxImage_comp", std::make_pair(glsl_softmaxImage_comp,glsl_softmaxImage_comp_len)));

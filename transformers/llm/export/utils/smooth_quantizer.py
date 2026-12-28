@@ -245,8 +245,7 @@ class SmoothQuantizer:
                     functools.partial(stat_input_hook, name=name)
                 )
             )
-        layer_kwargs = self._select_layer_kwargs(layer, self.module_kwargs)
-        module_kwargs = self._sanitize_kwargs(layer_kwargs, layer)
+        module_kwargs = self._sanitize_kwargs(self.module_kwargs, layer)
 
         self.inps = self._module_forward(self.inps, layer, module_kwargs)
         for h in handles:
@@ -270,21 +269,6 @@ class SmoothQuantizer:
             if k in module_signature:
                 sanitized_kwargs[k] = v
         return sanitized_kwargs
-
-    def _select_layer_kwargs(self, module, inputs_kwargs):
-        selected_kwargs = dict(inputs_kwargs)
-        attention_mask = selected_kwargs.get("attention_mask", None)
-        if attention_mask is None:
-            return selected_kwargs
-
-        if getattr(self.model.config, "attention_type", None) != "mix":
-            return selected_kwargs
-
-        if isinstance(attention_mask, torch.Tensor) and attention_mask.dim() >= 1 and attention_mask.shape[0] == 2:
-            layer_type = getattr(module, "layer_type", None)
-            is_sliding = layer_type in ("linear_attention", "sliding_attention")
-            selected_kwargs["attention_mask"] = attention_mask[int(is_sliding)]
-        return selected_kwargs
 
     @torch.no_grad()
     def _module_forward(
@@ -480,8 +464,7 @@ class SmoothQuantizer:
                     functools.partial(stat_io_hook, name=name)
                 )
             )
-        layer_kwargs = self._select_layer_kwargs(layer, self.module_kwargs)
-        module_kwargs = self._sanitize_kwargs(layer_kwargs, layer)
+        module_kwargs = self._sanitize_kwargs(self.module_kwargs, layer)
 
         self.inps = self._module_forward(self.inps, layer, module_kwargs)
         for h in handles:

@@ -204,10 +204,10 @@ __global__ void groupNormNHWCScaleKernel(GroupNormNHWCParams params)
 
     // Compute the mean.
     float mean = sum * params.invHWC;
-    // Compute the variance.
-    float var = sumSq * params.invHWC - (mean * mean);
-    // Compute the inverse of the stddev.
-    float invStdDev = var <= 0.F ? 1.F : rsqrtf(var);
+    // Clamp negative roundoff before adding epsilon.
+    float var = fmaxf(sumSq * params.invHWC - mean * mean, 0.F) + params.epsilon;
+    // Keep constant groups finite when the model omits epsilon.
+    float invStdDev = var == 0.F ? 1.F : rsqrtf(var);
 
     // The first activation loaded by that block.
     int32_t hwBegin = blockIdx.y * params.hwPerBlock;

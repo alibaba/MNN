@@ -94,7 +94,7 @@ EOF
 | **Prompt 长度** | 短 (~50 tok) + 中 (~512 tok) + 长 (~2048 tok) | 触发不同 kernel 路径（`AttnRoute`：decode/prefill × sdpa/faTc/faSg/三段，及 `qkSimdMatrix` / `qkTensorMatrix` 特化） |
 | **FA on / off** | config `attention_mode` ∈ {8, 10}（FA on）与 {0, 1, 2}（FA off）各一份 | 决定走 flash-attn 还是三段 pipeline (prefill_qk[_tensor] + softmax + prefill_qkv[_tensor])。两条路径都要正确（无 env 覆盖，改 config 换路） |
 | **CAUSAL_TRI（数据驱动，无 env）** | 用真实 mask 张量 vs 标量哨兵 mask 两类模型覆盖 | causal-tri/bound 现由 `AttnFacts::causal`（inputs[3] 形状）自动 gate，非手动 env。**任何 attention/softmax 改动都要同时覆盖 causal（标量 mask）与非 causal（真实张量 mask）两条路径**，见下方 § "Attention causal 假设" |
-| **每一个新增 env var** | 默认（不设）+ 每个显式值都跑一遍 | Env 只在 static 初始化时读一次（`static const int kX = getenv(...)`），不同值 = 完全不同分支 |
+| **受改动影响的[环境变量](env-registry.md)** | 覆盖默认行为和各有效取值 | 每次切换都重启进程，避免复用已缓存的配置 |
 | **至少 2 个模型 shape** | `head_dim ∈ {64, 128, 256}` × `group_size ∈ {1, 2, 4, 8}` | Qwen3-0.6B (D=128, G=2)、Qwen3-4B (D=128, G=4)、Qwen3.5-2B (D=256, G=4) — 每个都可能踩不同 layout / stride 分支 |
 | **Mask 语义（数据驱动）** | 非 causal 模型（SWA / prefix LM / bidirectional）**无需再设 env** | Metal 从 mask 张量形状自动判定：真实张量 ⇒ 逐元素 honor、关全部 causal 优化；标量/无 mask+kvcache ⇒ causal。若非 causal 仍乱码，查 `gen_attention_mask` 是否为该模型产出真实张量 mask（非误走标量）。详见下方 § "Attention causal 假设"。 |
 
@@ -117,8 +117,6 @@ for M in qwen3-0.6b-head-b32 qwen3-4b-head-b32 qwen3.5-0.8b-head-b32 qwen3.5-2b-
   echo
 done
 ```
-
-新增 env var 时把外层循环再加一维（`for E in 0 1 default; do ...`）。
 
 ### Step 4. 只在 Step 2/3 全过后才跑性能对比
 

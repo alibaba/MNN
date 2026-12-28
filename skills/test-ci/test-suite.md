@@ -170,25 +170,21 @@ recommending deletion:
 
 ## Bugfix 单测提交原则
 
-- **不默认给每个 bugfix 新增仓库单测**。优先复用已有测试、模型 smoke 或最小复现验证，避免重复用例和
-  一次性复现代码持续膨胀。
-- **开发时可以写临时单测，但不要随修复提交**。临时用例或脚本留在本地或临时目录，提交前从 diff 中
-  排除；它们用于定位和验证，不自动成为仓库的长期维护内容。
-- **提交到仓库的单测必须审查必要性，理由充分才添加**。评估现有覆盖的缺口、问题再次发生的风险与影响、
-  用例能否稳定捕获回归，以及代码量、构建/运行和维护成本；在 CR/PR 中说明为什么已有验证不足、
-  该用例有什么长期价值。仅为证明本次修复有效、重复已有覆盖或照抄实现逻辑，不足以支持新增单测。
-- **确需长期覆盖时，优先小幅扩展已有用例**，再考虑新增独立单测；保持用例最小，并确认修复前失败、
-  修复后通过。不提交新增单测也必须完成修复验证，在 CR/PR 中记录复现方式、修复前后结果和已执行的验证。
+- **每个修复都验证，按需提交单测。** 优先跑已有测试、模型或最小复现。临时用例和脚本留在本地，在 CR/PR 记录复现方法、修复前后结果和实际验证。
+- **逐组说明现有断言漏掉的回归。** 追加到旧文件也要权衡复发风险、影响、稳定性及构建、运行和维护成本。用独立预期验证修复前失败、修复后通过。
+- **优先补一个输入或断言。** 核对参数展开后的组合数和耗时。文件已达数千行时，先合并等价组合，复用数据构造和比较逻辑，保留独有覆盖。测试职责独立且现有用例难以表达时再另建。
 
 ## Adding a new test
 
 For bugfixes, first apply the [unit-test submission policy](#bugfix-单测提交原则).
 Use the steps below when a committed test is warranted; a bugfix alone does not require adding one.
 
-1. Write the C++ test under `test/<area>/` (one file, registered with
-   `MNNTestSuiteRegister`). For operators the full template + conventions are in
+1. Look for an existing case in `test/<area>/` by operation, expression API or
+   registered name. Prefer adding the smallest missing input or assertion to
+   the same fixture. Reuse the setup and reference calculation across inputs.
+   Register new cases with `MNNTestSuiteRegister`. For operators see
    [`docs/testing.md`](../../docs/testing.md) § "新增算子测试".
-2. **Re-run `cmake` before building.** `test/CMakeLists.txt` collects sources
+2. **Re-run `cmake` if you added a file.** `test/CMakeLists.txt` collects sources
    with `GLOB_RECURSE`, which CMake expands at **configure** time — a new file
    is *not* picked up by an incremental `cmake --build`, and the test is simply
    absent from `run_test.out` with no error. Run `cmake .` in the build dir (or

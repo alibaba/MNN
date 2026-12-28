@@ -6,6 +6,8 @@
 //
 
 #include "generate.hpp"
+#include "llm/attention_mask.hpp"
+#include <numeric>
 
 using namespace MNN::Express;
 namespace MNN {
@@ -16,293 +18,159 @@ MtpGeneration::MtpGeneration(Llm* llm, std::shared_ptr<LlmContext> context, std:
 }
     
 bool MtpGeneration::load(Module::Config module_config) {
-    mMtpMeta.reset(new KVMeta);
-    mLlm->mRuntimeManager->setHintPtr(Interpreter::KVCACHE_INFO, mMtpMeta.get());
-    
-    mMtpModules.resize(1);
     auto mtp_path = mLlm->mConfig->mtp_model();
     
     std::vector<std::string> inputNames{"input_embed", "hidden_states", "attention_mask", \
         "position_ids", "logits_index"};
     std::vector<std::string> outputNames {"logits"};
-    mMtpModules[0].reset(
-        mLlm->mConfig->loadModule(inputNames, outputNames, mtp_path, mLlm->mRuntimeManager, &module_config));
-    if (mMtpModules[0] == nullptr) {
+    mMtpModule.reset(
+        mLlm->mConfig->loadModule(inputNames, outputNames, mtp_path, mLlm->mRuntimeManager, &module_config, "", makeSequenceContext()));
+    if (mMtpModule == nullptr) {
         MNN_ERROR("MTP: failed to load mtp model %s\n", mtp_path.c_str());
         return false;
     }
-    int verify_length = mLlm->mDraftLength + 1;
-    // speculative decode module
-    for(int i = 1; i <= verify_length; i++) {
-        mMtpModulePool[std::make_pair(i, true)].reset(Module::clone(mMtpModules[0].get()));
+    mDecodeModules.resize(std::max(0, mLlm->mDraftLength) + 1);
+    for (auto& clone : mDecodeModules) {
+        clone.reset(Module::clone(mMtpModule.get()));
+        if (!clone) {
+            return false;
+        }
     }
-    // prefill module
-    mMtpModulePool[std::make_pair(mLlm->mPrefillKey, false)] = mMtpModules[0];
     mHiddenStateIndex = mLlm->getOutputIndex("hidden_states");
+    if (mHiddenStateIndex < 0) {
+        MNN_ERROR("MTP requires the target hidden_states output.\n");
+        return false;
+    }
     return true;
 }
 
-std::vector<VARP> MtpGeneration::mtpForward(const std::vector<int>& input_ids, VARP hidden_states) {
-    CHECK_LLM_RUNNING_RET(mContext, std::vector<VARP>());
-    
-    auto input_embeds = mLlm->embedding(input_ids);
-    if(input_embeds == nullptr) {
-        return {};
+bool MtpGeneration::beforeForward(const GenerationParams* previous, VARP next, int kept) {
+    if (kept == 0 || !previous || previous->outputs.empty()) {
+        // Disk restores and raw KV edits lack matching target hidden states.
+        mTargetOnly = kept != 0;
+        moduleContext(mMtpModule)->get<SequenceStatePolicy>()->eraseHistory();
+        mPendingEmbeds.clear();
+        mPendingHidden.clear();
+        return true;
     }
-    auto outputs = mtpForward(input_embeds, hidden_states);
-    return outputs;
+    return mTargetOnly || advance(*previous, next, kept, nullptr);
 }
-    
-std::vector<VARP> MtpGeneration::mtpForward(Express::VARP input_embeds, VARP hidden_states) {
-    int seq_len         = input_embeds->getInfo()->dim[0];
-    mMtpMeta->add          = seq_len;
-    auto attention_mask = mLlm->gen_attention_mask(seq_len);
-    auto position_ids = mLlm->gen_position_ids(seq_len);
 
-    VARP logitsIndex;
-    bool inDecode = mContext->gen_seq_len > 0;
-    bool isAllLogists = inDecode ? true : false;
-    int seqLenKey = inDecode ? seq_len : mLlm->mPrefillKey;
-    auto moduleKey = std::make_pair(seqLenKey, isAllLogists);
-    
-    if(mMtpModulePool.find(moduleKey) == mMtpModulePool.end()) {
-        MNN_PRINT("Warning: mtp module need new clone, cloning now.\n");
-        mLlm->mRuntimeManager->setHintPtr(Interpreter::KVCACHE_INFO, mMtpMeta.get());
-        mMtpModulePool[moduleKey].reset(Module::clone(mMtpModules[0].get()));
+// Draft row i consumes target hidden[i] and embedding[i+1]. The next block
+// supplies the boundary embedding, including across turns and chunked prefill.
+bool MtpGeneration::advance(const GenerationParams& param, VARP next, int end, VARP* logits) {
+    auto* sequence = moduleContext(mMtpModule)->get<SequenceStatePolicy>();
+    SequenceStatePolicy::Step step;
+    if (sequence->analyze(step) != SequenceStateError::None) {
+        return false;
     }
-    
-    // mtp decode get all index, prefill get l;ast index
-    if (isAllLogists) {
-        logitsIndex = mLlm->logitsAllIdx;
+    const int start = static_cast<int>(step.keptLen);
+    const int width = mLlm->mConfig->hidden_size();
+    const int length = end - start;
+    const int pending = static_cast<int>(mPendingEmbeds.size() / width);
+    const int rows = length - pending;
+    if (rows == 0 && !logits) {
+        return true; // Already advanced while proposing this block.
+    }
+    if (rows <= 0 || !param.input_embeds.get() || size_t(mHiddenStateIndex) >= param.outputs.size() || !next.get()) {
+        return false;
+    }
+    auto hidden = param.outputs[mHiddenStateIndex];
+    if (param.input_embeds->getInfo()->size / width < rows || hidden->getInfo()->size / width < rows) {
+        MNN_ERROR("MTP requires one hidden state per target token\n");
+        return false;
+    }
+    if (hidden->getInfo()->order == NC4HW4) {
+        hidden = _Convert(hidden, NCHW);
+    }
+    auto last = next->readMap<float>();
+    auto states = hidden->readMap<float>();
+    if (!last || !states) {
+        return false;
+    }
+    // Batch single-token continuations until drafting resumes. Bound the
+    // retained history even when the caller only ever uses generate(1).
+    constexpr int maxPendingRows = 32;
+    if (!logits && rows == 1 && length < maxPendingRows) {
+        mPendingEmbeds.insert(mPendingEmbeds.end(), last, last + width);
+        mPendingHidden.insert(mPendingHidden.end(), states, states + width);
+        return true;
+    }
+    auto shifted = _Input({length, 1, width}, NCHW);
+    auto dst = shifted->writeMap<float>();
+    dst = std::copy(mPendingEmbeds.begin(), mPendingEmbeds.end(), dst);
+    if (rows > 1) {
+        auto input = param.input_embeds->readMap<float>();
+        if (!input) {
+            return false;
+        }
+        dst = std::copy(input + width, input + rows * width, dst);
+    }
+    std::copy_n(last, width, dst);
+    if (pending || hidden->getInfo()->size != rows * width) {
+        auto joined = _Input({length, 1, width}, NCHW);
+        auto out = std::copy(mPendingHidden.begin(), mPendingHidden.end(), joined->writeMap<float>());
+        std::copy_n(states, rows * width, out);
+        hidden = joined;
+    }
+
+    auto scores = forwardMtp(shifted, hidden, start);
+    if (!scores.get()) {
+        return false;
+    }
+    mPendingEmbeds.clear();
+    mPendingHidden.clear();
+    if (logits) {
+        *logits = scores;
+    }
+    return true;
+}
+
+VARP MtpGeneration::forwardMtp(VARP shifted, VARP hidden, int start) {
+    const int length = shifted->getInfo()->dim[0];
+    const int end = start + length;
+    hidden = _Reshape(hidden, shifted->getInfo()->dim);
+    auto positions = _Input({1, length}, NCHW, halide_type_of<int>());
+    auto ids = positions->writeMap<int>();
+    std::iota(ids, ids + length, start);
+    VARP mask;
+    const auto type = mLlm->mConfig->attention_mask();
+    if (type == "float" || type == "none") {
+        mask = mLlm->gen_attention_mask(length);
     } else {
-        logitsIndex = mLlm->logitsLastIdx;
+        mask = _Input({1, 1, length, end}, NCHW, halide_type_of<int>());
+        fillCausalInt(mask->writeMap<int>(), length, end, start);
     }
-    std::vector<Express::VARP> outputs;
-    std::vector<Express::VARP> inputs = {input_embeds, hidden_states, attention_mask, \
-        position_ids, logitsIndex};
-    outputs = mMtpModulePool[moduleKey]->onForward(inputs);
-    
-    mMtpMeta->sync();
-    
-#if DEBUG_MODE == 3
-    {
-        std::ofstream outFile("input_embed.txt");
-        auto temp = input_embeds->readMap<float>();
-        for (size_t i = 0; i < input_embeds->getInfo()->size; ++i) {
-            outFile << temp[i] << " "; // 每个数字后加空格
-        }
-        outFile.close();
-    }
-    {
-        std::ofstream outFile("hidden_states.txt");
-        auto temp = hidden_states->readMap<float>();
-        for (size_t i = 0; i < hidden_states->getInfo()->size; ++i) {
-            outFile << temp[i] << " "; // 每个数字后加空格
-        }
-        outFile.close();
-    }
-    {
-        std::ofstream outFile("attention_mask.txt");
-        auto temp = attention_mask->readMap<float>();
-        for (size_t i = 0; i < attention_mask->getInfo()->size; ++i) {
-            outFile << temp[i] << " "; // 每个数字后加空格
-        }
-        outFile.close();
-    }
-    {
-        std::ofstream outFile("position_ids.txt");
-        auto temp = position_ids->readMap<int>();
-        for (size_t i = 0; i < position_ids->getInfo()->size; ++i) {
-            outFile << temp[i] << " "; // 每个数字后加空格
-        }
-        outFile.close();
-    }
-#endif
-   
-    return outputs;
+    auto& module = size_t(length) <= mDecodeModules.size() ? mDecodeModules[length - 1] : mMtpModule;
+    auto outputs = forwardDraft(module, {shifted, hidden, mask, positions, mLlm->logitsLastIdx});
+    return outputs.empty() ? VARP() : outputs[0];
 }
-    
-    
+
 void MtpGeneration::generate(GenerationParams& param) {
-    int max_token = param.max_new_tokens;
-    VARP input_embeds = param.input_embeds;
-    if(input_embeds == nullptr && !param.input_ids.empty()) {
-        auto input_ids = param.input_ids;
-        std::vector<int> current_ids(input_ids.begin()+1, input_ids.end());
-        current_ids.push_back(mContext->current_token);
-        input_embeds = mLlm->embedding(current_ids);
-    }
-    VARP prev_hidden_states = param.outputs[mHiddenStateIndex];
-    
-    // generate first draft
-    std::vector<int> mtp_draft(mLlm->mDraftLength);
-    {
-        mMtpMeta->remove = 0;
-        auto cur_embed = mLlm->embedding({mContext->current_token});
-        auto pre_embeds = _Split(input_embeds, {1, input_embeds->getInfo()->dim[0]-1}, 0);
-        auto prefill_embeds = _Concat({pre_embeds[1], cur_embed}, 0);
-
-        auto mtpDraft = mtpForward(prefill_embeds, prev_hidden_states);
-        
-        auto sample_size = mtpDraft[0]->getInfo()->dim[mtpDraft[0]->getInfo()->dim.size() - 1];
-        for(int i = 0; i < mLlm->mDraftLength; i++) {
-            auto sample_offset = i * sample_size;
-            mtp_draft[i] = mLlm->sample(mtpDraft[0], sample_offset, sample_size);
+    generateDrafts(param, [&](std::vector<int>& drafts, int limit, int) {
+        if (mTargetOnly) {
+            return true;
         }
-    }
-
-    bool stop = false;
-    int len = 0;
-    // speculative total decode token numbers
-    int spl_decode = 0;
-    // speculative accept token numbers
-    int spl_accept = 0;
-    // speculative number of times
-    int spl_count = 0;
-
-    while (len < max_token) {
-        if(mContext->status == LlmStatus::USER_CANCEL || mContext->status == LlmStatus::INTERNAL_ERROR) {
-            break;
+        VARP scores;
+        if (!advance(param, draftEmbedding(drafts), mContext->all_seq_len, &scores)) {
+            return false;
         }
-        if (param.timeout_ms > 0 && (mContext->prefill_us + mContext->decode_us) / 1000 >= param.timeout_ms) {
-            mContext->status = LlmStatus::TIMEOUT;
-            break;
+        const auto* logits = scores->getInfo();
+        const int vocab = logits->dim.empty() ? 0 : logits->dim.back();
+        if (vocab <= 0 || logits->size < vocab) {
+            return false;
         }
-        MNN::Timer _t;
-        std::vector<int> drafts;
-        drafts.push_back(mContext->current_token);
-        
-        auto decodeStr = mLlm->tokenizer_decode(mContext->current_token);
-        {
-            std::lock_guard<std::mutex> _l(mContext->mutex);
-            mContext->generate_str += decodeStr;
+        const int heads = std::min(limit - 1, static_cast<int>(logits->size / vocab));
+        for (int i = 0; i < heads; ++i) {
+            const int token = mLlm->sample(scores, i * vocab, vocab);
+            if (token < 0) {
+                return false;
+            }
+            drafts.push_back(token);
         }
-        if (nullptr != mContext->os) {
-            *mContext->os << decodeStr;
-            *mContext->os << std::flush;
-        }
-        // mContext->current_token add to gen_seq_len
-        mLlm->updateContext(0, 1);
-
-        {
-            drafts.insert(drafts.end(), mtp_draft.begin(), mtp_draft.end());
-            mLlm->mMeta->add = drafts.size();
-
-            AUTOTIME;
-            // do draft token parallel verify
-            auto outputs = mLlm->forwardVec(drafts);
-            if(outputs.empty()) {
-                break;
-            }
-            auto logits = outputs[0];
-            if (logits->getInfo()->size == 0) {
-                break;
-            }
-
-            // verify draft token whether be accepted
-            int i_dft = draftVerify(logits, drafts, stop);
-            
-            // MTP Draft Generate
-            {
-                AUTOTIME;
-                std::vector<int> currentIds;
-                for(int i = 1; i < i_dft; i++) {
-                    currentIds.push_back(drafts[i]);
-                }
-                currentIds.push_back(mContext->current_token);
-                auto prev_hidden_states = outputs[1];
-                auto mtpDraft = mtpForward(currentIds, prev_hidden_states);
-                mMtpMeta->remove         = drafts.size() - i_dft;
-
-                auto sample_size = mtpDraft[0]->getInfo()->dim[mtpDraft[0]->getInfo()->dim.size() - 1];
-                
-                for(int i = 0; i < mLlm->mDraftLength; i++) {
-                    auto sample_offset = (i * mtpDraft[0]->getInfo()->dim[1] + i_dft - 1) * sample_size;
-                    mtp_draft[i] = mLlm->sample(mtpDraft[0], sample_offset, sample_size);
-                }
-                
-            }
-            // clear dirty kv-cache
-            mLlm->mMeta->remove = drafts.size() - i_dft;
-            len += i_dft;
-
-            // update context state
-            mLlm->updateContext(i_dft, i_dft-1);
-            
-            // count time cost
-            mContext->decode_us += _t.durationInUs();
-
-            // add all accept tokens to string
-            {
-                std::lock_guard<std::mutex> _l(mContext->mutex);
-                mContext->history_tokens.insert(mContext->history_tokens.end(), drafts.begin(), drafts.begin() + i_dft);
-                mContext->output_tokens.insert(mContext->output_tokens.end(), drafts.begin(), drafts.begin() + i_dft);
-            }
-            
-        #ifdef DUMP_PROFILE_INFO
-            spl_decode += drafts.size();
-            spl_accept += i_dft;
-            spl_count++;
-        #endif
-            if(stop) {
-                {
-                    std::lock_guard<std::mutex> _l(mContext->mutex);
-                    mContext->history_tokens.push_back(mContext->current_token);
-                    mContext->output_tokens.push_back(mContext->current_token);
-                }
-                mLlm->updateContext(0, 1);
-                break;
-            }
-            if (mLlm->is_stop(mContext->current_token)) {
-                {
-                    std::lock_guard<std::mutex> _l(mContext->mutex);
-                    mContext->history_tokens.push_back(mContext->current_token);
-                    mContext->output_tokens.push_back(mContext->current_token);
-                }
-                mLlm->updateContext(0, 1);
-                if (nullptr != mContext->os) {
-                    *mContext->os << mContext->end_with << std::flush;
-                }
-                break;
-            }
-        }
-    }
-    if(len >= max_token) {
-        mContext->status = LlmStatus::MAX_TOKENS_FINISHED;
-    }
-#ifdef DUMP_PROFILE_INFO
-    // draft accept rate if adopt speculative decoding
-    float spl_accept_rate = 100.0 * spl_accept / spl_decode;
-    int verify_length = mLlm->mDraftLength + 1;
-
-    MNN_PRINT("\n============== MTP Decoding Statistics Start ===============\n");
-    MNN_PRINT("Average mtp decode accept rate: %.2f%%\n", spl_accept_rate);
-    MNN_PRINT("Verify length is: %d\n", verify_length);
-
-    // speculative decoding vs autoregressive decoding cost time rate
-    // assume add 10% time with every additional token decoding
-    float overhead = 0.2;
-    for(int i = 0; i < 3; i++) {
-        float spl_cost_rate = 1.0 + (verify_length * overhead);
-        // original autoregressive decoding cost times
-        float arg_time = spl_accept;
-        // speculative decoding cost times
-        float spl_time = spl_count * spl_cost_rate;
-        // add mtp head cost time, assume mtp need 10% main cost each mtp layer
-        spl_time *= spl_cost_rate;
-        float speed_up = 1.0 * arg_time / spl_time;
-        MNN_PRINT("\nIf assume0: decode each mtp head need %.2f%% of main model cost\n", overhead*100);
-        MNN_PRINT("If assume1: decode %d token is %.2f times consumption than single token decoding\n", verify_length, spl_cost_rate);
-        MNN_PRINT("Total speed up is around: %.2fx\n", speed_up);
-        
-        overhead -= 0.05;
-    }
-    MNN_PRINT("============== MTP Decoding Statistics End =================\n");
-
-#endif
-    return;
+        return true;
+    });
 }
 
-    
 } // namespace Transformer
 } // namespace MNN

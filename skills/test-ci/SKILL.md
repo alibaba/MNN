@@ -1,193 +1,34 @@
 ---
 name: test-ci
-description: Run MNN tests / benchmarks on host or real devices. Covers two parallel tracks — (1) the regression / CI suite (static checks, host-side tests, on-device Android arm64 matrix via ./test.sh + test_stages.json) and (2) one-command iOS real-device LLM benchmarking (prefill/decode tok/s, branch comparison). Use when the user asks to run the tests, run CI, smoke-test a build, verify a change on a device, benchmark on-device (Android or iPhone/iPad), or add / select / retune a test stage.
+description: 运行或调整 MNN 静态检查、主机和 Android 回归，验证 iOS podspec，在 iPhone 或 iPad 实测 LLM 性能，审查测试覆盖与跳过项。
 ---
 
-# MNN Test / CI SKILL (index)
+# MNN 测试与 CI
 
-This skill is an **index**. Pick the document that matches the task and follow it:
+从仓库根目录调用脚本。自行构建或运行测试二进制时，使用当前工作区的构建目录，并在产物所在目录运行。
 
-| Document | Use when |
-|----------|----------|
-| [`test-suite.md`](test-suite.md) | Run the regression / CI suite — static checks, host (local) tests, the on-device **Android** arm64 matrix (`./test.sh` + `test_stages.json`); add / select / retune a test stage; audit stale CI scripts; add a new test. |
-| [`ios-llm-bench.md`](ios-llm-bench.md) | Benchmark LLM prefill/decode speed on a real **iPhone/iPad** (`ios_llm_bench.sh`); compare branches on iOS Metal/CPU; verify Metal kernel changes on device. |
+| 目标 | 入口 |
+|---|---|
+| 静态检查、主机 CPU 回归 | [test.sh](../../test.sh) 的 `./test.sh static` 或 `./test.sh local` |
+| Android arm64 真机 | `adb devices` 确认授权，再跑 `./test.sh android <serial> [filter]`。默认 `all`，可选 `cpu`、`opencl`、`opencl-image`、`opencl-buffer`、`vulkan`、`gpu`、`unit`、`lowmem`、`android-ci` |
+| 配置阶段、增补用例或查日志 | [回归分册](test-suite.md) · [测试矩阵](../../test_stages.json) · [字段和示例](../../docs/testing.md) |
+| iPhone/iPad 的 Metal 或 CPU 跑分 | 按 [iOS LLM 实测](ios-llm-bench.md) 运行 `ios_llm_bench.sh`，分开报告 prefill 和 decode |
 
-The two tracks are independent: Android/host regression testing goes through
-`test.sh`, while iOS LLM benchmarking goes through
-`transformers/llm/engine/ios/ios_llm_bench.sh`.
+## 判断是否通过
 
-| File | Role |
-|------|------|
-| [`test.sh`](../../test.sh) | Bash driver. `static`, `local` (host CPU), and `android <serial>` modes. |
-| [`test_stages.json`](../../test_stages.json) | Declarative stage matrix. **Edit this** to add / drop / retune stages — no shell edits needed for the common cases. It is self-documenting via its `_documentation` block. |
-| [`docs/testing.md`](../../docs/testing.md) | 中文测试文档：阶段说明、字段表、新增算子测试流程。 |
+- 看退出码、阶段汇总和 `logs/test-<UTC-timestamp>/<stage>.log`。分清通过、失败和跳过。`run_test.out` 过滤为空也会报成功，核对注册名、`passed:N` 和实际后端。动态形状从运行时张量或 dump 核实选中的 shape。
+- `LLM_MODEL_DIR` 指向已有模型可免下载，也可设 `LLM_MODEL_SOURCE=modelscope`。模型准备失败可能只跳过 LLM 阶段。Android 用 `ANDROID_NDK`、`ANDROID_EXTRA_CMAKE` 固定构建条件。
+- 后端或布局改动再跑 `llm_demo`，用短输入和跨过 prefill 分支阈值的长输入。固定模型、提示字节、greedy 和后端，隔离缓存。多行默认按行提问，检查截断、答案语义，代码答案需编译验证。出现 `Init Metal Error` 或 `Can't Find type=1 backend, use 0 instead` 就没有验证到 Metal。
+- 修复先看[单测提交原则](test-suite.md#bugfix-单测提交原则)。优先复用现有断言和输入，新建测试文件后重新配置 CMake。[新算子](../add-new-op/SKILL.md)要有独立参考。改阶段优先编辑 JSON，跳过项用精确名称并写入 `_documentation.skip_rationale`。删旧脚本前查外部 CI、打包和手动入口，改名同步产物前缀、配置和文档。
 
+## iOS podspec
 
-## Quick start
-
-```bash
-# Static checks only:
-./test.sh static
-
-# Host regression (CPU only): build + unit suite + smoke + LLM smoke.
-./test.sh local
-
-# Full on-device matrix on the attached arm64 device:
-./test.sh android <serial>          # e.g. ./test.sh android R5CY71BJJ9D
-```
-
-`<serial>` comes from `adb devices` (the script prefers `adbk` and falls back
-to `adb`). If the device shows as `unauthorized`, the user must tap **Allow USB
-debugging** on the phone first.
-
-## Running a subset (filters)
-
-Android mode takes an optional filter as the third argument:
+1. 看相对目标分支的完整改动。核对新增、删除、移动和改名的 SDK 文件在 CMake 与 `MNN.podspec` 的 `s.source_files`、ARM82 子规格、`s.requires_arc` 中是否一致。顺注册查实现、宏、头文件和系统框架。两边都漏的文件生成器查不出。排除测试和未集成的后端。
+2. 在装有 Xcode 的 macOS 上从仓库根目录执行。检查也会重建 `build_podspec_gen/` 并临时改写 spec，先保护本地修改。源码调整保留版本，正式升版用目标版本。
 
 ```bash
-./test.sh android <serial> cpu        # CPU unit + lowmem + llm
-./test.sh android <serial> opencl     # OpenCL unit (image+buffer) + opencl smoke
-./test.sh android <serial> vulkan     # Vulkan unit + vulkan smoke
-./test.sh android <serial> gpu        # opencl + vulkan
-./test.sh android <serial> unit       # all unit/op stages only
-./test.sh android <serial> lowmem     # only the low-memory matrix
-./test.sh android <serial> android-ci # bench + smoke + llm only (no unit/lowmem)
+version=$(awk -F'"' '/s[.]version[[:space:]]*=/ {print $2; exit}' MNN.podspec)
+test -n "$version" && ./tools/script/generate_podspec.sh --check --version "$version"
 ```
 
-Valid filters: `all` (default) · `cpu` · `opencl` · `opencl-image` ·
-`opencl-buffer` · `vulkan` · `gpu` · `unit` · `lowmem` · `android-ci`.
-
-## Reading the result (agent-friendly)
-
-* Each stage prints a delimited `═══ stage: <name> ═══` block, then a
-  `PASS` / `FAIL` / `SKIP` line.
-* A final **summary** prints `total / passed / failed / skipped` and one line
-  per stage. `SKIP` is not a failure — it means the prerequisite was absent
-  (e.g. a GPU library, a model, or a missing build artefact).
-* **Exit code is non-zero iff any stage failed.** Gate automation on the exit
-  code, not on log scraping.
-* Combined stdout/stderr for every stage is saved under
-  `logs/test-<UTC-timestamp>/<stage>.log` — read the named log of a failing
-  stage for the trailing output. `rc=137` ≈ OOM-kill, `rc=139` ≈ SIGSEGV.
-
-## Dynamic-shape device smoke tests
-
-A zero exit code only proves that a backend context ran; it does not prove that
-the requested input shape selected the intended dynamic context. For a
-shape-sensitive device test, record and validate the runtime-observed input
-shape (for example, from a backend dump manifest or the runner's input tensor)
-before treating the test as dynamic-shape coverage.
-
-## Environment variables
-
-| Var | Mode | Meaning |
-|-----|------|---------|
-| `ANDROID_NDK` | android | NDK root. Falls back to `$HOME/android-ndk-r21`. |
-| `ANDROID_EXTRA_CMAKE` | android | Extra cmake flags appended to the build (e.g. `-DMNN_SME2=OFF`) — handy for bisecting a backend regression. |
-| `LLM_MODEL_DIR` | both | Path to an existing on-disk MNN-format LLM model. When set, that directory is used **as-is and nothing is downloaded**. Defaults to `models/<repo-basename>/`. |
-| `LLM_MODEL_REPO` | both | Model repo id for the LLM smoke test. Default `taobao-mnn/Qwen2.5-0.5B-Instruct-MNN`. |
-| `LLM_MODEL_SOURCE` | both | Download source when `LLM_MODEL_DIR` is unset: `huggingface` (default) or `modelscope`. |
-| `LLM_MODEL_URL_BASE` | both | Override the resolve URL prefix outright (wins over `LLM_MODEL_SOURCE`). |
-| `MNN_TEST_SKIP` | both | Comma list of exact test names to skip (also set per-stage via the JSON `skip` field). |
-
-### Offline / no-network and mainland-China notes
-
-LLM model provisioning is **lazy**: the download (or `LLM_MODEL_DIR` check) is
-deferred until the `llm` stage actually runs, and a provisioning failure skips
-**only** that stage. So the unit / smoke / bench stages run fine with no
-network.
-
-```bash
-# Already have the model on disk → no download attempt at all:
-LLM_MODEL_DIR=/path/to/Qwen2.5-0.5B-Instruct-MNN ./test.sh local
-
-# huggingface.co unreachable (e.g. mainland China) → fetch from ModelScope:
-LLM_MODEL_SOURCE=modelscope ./test.sh android <serial>
-```
-
-For the built-in default model the ModelScope org is remapped automatically
-(`taobao-mnn/*` → `MNN/*`); an explicitly-set `LLM_MODEL_REPO` is used verbatim.
-
-### LLM backend/layout smoke
-
-For backend or tensor-layout optimizations, do not stop at operator tests. Run
-an end-to-end `llm_demo` correctness smoke with a short prompt and another
-prompt long enough to cross backend prefill branch thresholds. This catches
-real exported-graph layout bugs where an op test covers only the output format,
-but the graph also changes an input tensor format.
-
-### macOS Metal answer A/B checks
-
-For answer-level comparisons between two macOS Metal runtimes:
-
-* A Metal config does not prove that Metal ran. In a restricted execution
-  context, `MTLCreateSystemDefaultDevice()` may return `nil`, after which
-  `llm_demo` prints `Init Metal Error` / `Can't Find type=1 backend, use 0
-  instead` and silently produces a plausible CPU answer. Run in a GPU-visible
-  context and fail the case on either fallback marker.
-* Use the same exported model, prompt bytes, backend settings and greedy
-  sampler on both sides. Isolate each runtime's `tmp_path` / working directory
-  so cache reuse cannot cross the A/B boundary.
-* Decide the multi-line prompt contract before running. `llm_demo` normally
-  treats every non-empty line as a separate prompt; if one file is intended to
-  be one long prompt, flatten or use an explicitly one-line-aware runner and
-  record the transformed-input checksum.
-* Fixed token limits can stop in the middle of a UTF-8 token and can leave code
-  answers incomplete. Exact matches are strong evidence, but low character
-  similarity after an early greedy fork needs semantic review. For code
-  prompts, use a large enough budget and compile/test the extracted code before
-  claiming functional correctness.
-
-## Configuring stages
-
-Editing [`test_stages.json`](../../test_stages.json) is the supported way to
-add, drop, or retune unit / lowmem / smoke / bench stages. Every parameter
-(forward type, precision, gpuMode, thread count, tag, memory mode,
-dynamic-quant option, KleidiAI flag, per-stage skip list, smoke model list,
-benchmark args) lives there, and the `_documentation` block at the top of the
-file explains every field and every `skip` entry's rationale.
-
-* **Add a stage that runs an existing test in a new config** → add an object to
-  `android.stages` (or `local.stages`). See `docs/testing.md` § "增加专门阶段".
-* **Skip a known-broken test on one stage** → add its exact name to that
-  stage's `skip` array **and** document why under `_documentation.skip_rationale`.
-* **Add a smoke model / bench entry** → see `docs/testing.md` § "新增 smoke 模型或 bench 阶段".
-
-## Auditing stale CI/test scripts
-
-When asked to clean up old CI or test scripts, build a usage map before
-recommending deletion:
-
-* Prefer `git ls-files` plus targeted `rg`/`git grep` over broad filesystem
-  scans, so generated build directories and local experiments do not look like
-  maintained CI surface.
-* Classify scripts by role: active CI entrypoints, declarative test driver,
-  release/package scripts, manual benchmark helpers, third-party vendored
-  tests, and local device/debug helpers.
-* Treat lack of in-repo references as a "review/deprecate" signal, not proof
-  of dead code; internal CI systems can invoke tracked files by convention.
-  Prefer a staged deprecation plan unless a script is both unreferenced and
-  clearly superseded by `test.sh` / `test_stages.json`.
-* When renaming or consolidating test entrypoints, grep for both executable
-  names and generated-artifact prefixes. Update CI config, `.gitignore`,
-  `test_stages.json` self-documentation, developer docs, skill docs, and code
-  comments in the same change so the old entrypoint disappears completely.
-
-## Adding a new test
-
-For bugfixes, first apply the [unit-test submission policy](test-suite.md#bugfix-单测提交原则):
-keep development-only tests local, and commit a new test only when its necessity has been reviewed and justified.
-
-See [`test-suite.md`](test-suite.md) § "Adding a new test" for the full steps.
-Two traps worth knowing up front: `test/CMakeLists.txt` globs sources at
-**configure** time, so a new test file needs a `cmake` re-run before it exists in
-`run_test.out`; and `run_test.out` prints an all-passed line even when the filter
-matched nothing, so confirm `passed:N`.
-
-For deeper work on operators themselves, see the
-[`add-new-op`](../add-new-op/SKILL.md) skill.
-
-## Read next
-
-`docs/testing.md` is the authoritative deep reference — read it for the per-stage
-breakdown, the stage-object field table, and worked examples.
+3. 有差异先修目标归属或[生成器](../../cmake/generate_podspec.cmake)，再跑 `./tools/script/generate_podspec.sh --version "$version"`，审阅完整 diff、复查并一并提交。影响编译或链接时，运行 `pod lib lint MNN.podspec --allow-warnings --verbose` 或按 Pod 源文件、宏和依赖实际链接 iOS 目标。明确未验证项及原因。

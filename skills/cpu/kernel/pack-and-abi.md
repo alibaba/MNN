@@ -168,7 +168,7 @@ fp16 与 fp32 的后处理是**不同的 kernel**（`MNNGemmInt8AddBiasScale_*_U
 | 消费者 | 坐标 |
 |---|---|
 | Attention | `CPUAttention.cpp` |
-| KV cache | `CPUKVCacheManager.cpp` |
+| KV cache | `CPUKVCache.cpp` |
 | Conv 通用 | `CPUConvolution.cpp` |
 | Conv tiled（float） | `compute/ConvolutionTiledExecutor.cpp` |
 | Conv int8 tiled | `compute/ConvInt8TiledExecutor.cpp` |

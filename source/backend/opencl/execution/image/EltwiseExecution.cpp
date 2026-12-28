@@ -179,6 +179,9 @@ public:
             MNN_ASSERT(inputs.size() > 1);
 
             switch (op->main_as_BinaryOp()->opType()) {
+                case BinaryOpOperation_MUL_SILU:
+                    OPENCL_CREATOR_CHECK(new EltwiseExecution(inputs, outputs,
+                        "in0*(in1*native_recip((float4)1+native_exp(-in1)))", op, backend));
                 case BinaryOpOperation_MUL: OPENCL_CREATOR_CHECK(new EltwiseExecution(inputs, outputs, "in0*in1", op, backend));
                 case BinaryOpOperation_ADD: OPENCL_CREATOR_CHECK(new EltwiseExecution(inputs, outputs, "in0+in1", op, backend));
                 case BinaryOpOperation_SUB: OPENCL_CREATOR_CHECK(new EltwiseExecution(inputs, outputs, "in0-in1", op, backend));

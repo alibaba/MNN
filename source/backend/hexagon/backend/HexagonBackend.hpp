@@ -58,6 +58,7 @@ public:
     MemChunk allocCommandSlot(int size) const;
     void freeCommandSlot(const MemChunk& chunk) const;
     bool pushCommand(const MemChunk& cmdChunk, int cmdSize, bool needCopy, bool dirty) const;
+    bool hasPendingCommand() const;
     int commandSerial() const;
     // Returns false and latches HexagonRuntime::dspFailed() on DSP submission/sync failure.
     bool flushCommand() const;
@@ -74,6 +75,7 @@ public:
     void markHostOutput(const Tensor* tensor) const;
     void markHostOutput(const MemChunk& chunk, int size) const;
     void markHexagonOutput(const Tensor* tensor) const;
+    void markHexagonOutput(int fd, int offset, int size) const;
     bool hasPendingHexagonWrite(const Tensor* tensor) const;
 
 private:

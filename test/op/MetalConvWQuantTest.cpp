@@ -216,7 +216,9 @@ public:
         // keeps W4/8 in the in-shader dequant path (g4mN / sg-matrix gemm).
         std::vector<CaseShape> shapes = {
             {512, 256, 1, 1, 32, "2sg decode + split K (oc%8==0)", false},
-            {512, 252, 1, 1, 32, "2sg decode no-splitk (oc%8!=0)", false},
+            {512, 252, 1, 1, 32, "2sg decode split K, odd quads (oc%8==4) with a tail quad", false},
+            {10240, 4, 1, 1, 64, "2sg decode split K, single quad (oc=4 hyper-connection inject)", true},
+            {10240, 324, 1, 1, 64, "2sg decode split K, oc=324 (81 quads, tail threadgroup)", true},
             {2048, 64, 1, 1, 32, "2sg decode + Q4 block32", true},
             {2048, 64, 1, 1, 64, "2sg decode + Q4 block64", true},
             {2048, 64, 1, 1, 128, "2sg decode + Q4 block128", true},
@@ -318,7 +320,7 @@ MNNTestSuiteRegister(MetalConvWQuantTest, "op/conv_wquant_metal");
 
 class MetalConvFp16MetadataTest : public MNNTestCase {
     static bool checkCase(int ic, int oc, int blockSize, int nbits, bool asymmetric, int aMin, float quantScale,
-                          int& metalConvs) {
+                          int& metalConvs, int bitHint = 0) {
         const int blocks = ic / blockSize, offset = 1 << (nbits - 1);
         const int codeMin = asymmetric ? -offset : 1 - offset;
         const int codeRange = offset - codeMin;
@@ -343,6 +345,9 @@ class MetalConvFp16MetadataTest : public MNNTestCase {
         auto encoded = IDSTEncoder::encode(nullptr, alpha, blockSize, oc * blocks, asymmetric, codes.data(), aMin,
                                            {nbits, false, 16});
         encoded->quantScale = quantScale;
+        if (bitHint) {
+            encoded->aMaxOrBits = bitHint;
+        }
         MNNTEST_ASSERT(encoded->scaleStorage == ScaleStorageType_FP16 && encoded->alpha.empty());
         MNNTEST_ASSERT(encoded->alphaFp16.size() == alpha.size());
         for (int i = 0; i < alpha.size(); ++i) {
@@ -446,6 +451,8 @@ public:
             MNNTEST_ASSERT(checkCase(128, 40, 64, nbits, true, -(1 << (nbits - 1)), 1.0f, metalConvs));
         }
         MNNTEST_ASSERT(checkCase(128, 40, 64, 8, true, 0, 1.0f, metalConvs));
+        // A stale INT4 hint must not direct an INT8 payload into a half-sized destination.
+        MNNTEST_ASSERT(checkCase(128, 40, 64, 8, true, 1, 1.0f, metalConvs, 4));
         MNNTEST_ASSERT(checkCase(64, 17, 32, 4, false, 1, 1.7f, metalConvs));
         MNNTEST_ASSERT(checkCase(64, 17, 32, 4, true, 1, 1.7f, metalConvs));
         MNNTEST_ASSERT(checkCase(128, 40, 64, 4, true, -8, 1.7f, metalConvs));

@@ -35,13 +35,14 @@ static bool supportPrearrangeClone(const Op* op) {
            op->main_type() == OpParameter_IndexedLinearParam ||
            op->main_type() == OpParameter_FusedLinearParam ||
 #endif
-           op->type() == OpType_Attention || op->type() == OpType_Scale || op->type() == OpType_RoPE ||
+           op->type() == OpType_Attention || op->type() == OpType_SparseAttentionIndexer ||
+           op->type() == OpType_Scale || op->type() == OpType_RoPE ||
            op->type() == OpType_GatherV2;
 }
 
 static void collectStaticModuleExecutions(const StaticModule* module, ExecutionCacheMap& executeMap) {
     auto session = module->getSession();
-    std::vector<Schedule::OpCacheInfo> opCaches = session->getPipelineInfo(0).second;
+    std::vector<Schedule::OpCacheInfo> opCaches = session->getPipelineInfo(0).ops;
     for (auto& opCache : opCaches) {
         const auto& exeCache = opCache.executionCache;
         for (const auto& exeItem : exeCache) {
@@ -94,8 +95,11 @@ static bool cloneBaseExecution(std::shared_ptr<Execution>& exe, const ExecutionC
         prefer = backupBackend;
         fallback = backend;
     }
-    baseExe->onClone(prefer, op, &copyExecution);
-    if (copyExecution == nullptr) {
+    if (nullptr == srcBackend || srcBackend->type() == prefer->type()) {
+        baseExe->onClone(prefer, op, &copyExecution);
+    }
+    if (copyExecution == nullptr && fallback != prefer &&
+        (nullptr == srcBackend || srcBackend->type() == fallback->type())) {
         baseExe->onClone(fallback, op, &copyExecution);
     }
     std::unique_ptr<Execution> cloned(copyExecution);
@@ -106,18 +110,43 @@ static bool cloneBaseExecution(std::shared_ptr<Execution>& exe, const ExecutionC
     return true;
 }
 
+template <typename T>
+static bool clearInlineVector(std::vector<T>& vec) {
+    if (vec.empty()) {
+        return false;
+    }
+    vec.clear();
+    return true;
+}
+
+static bool clearConv2DInlineParams(Convolution2DT* conv) {
+    if (conv == nullptr) {
+        return false;
+    }
+    bool stripped = false;
+    stripped |= clearInlineVector(conv->bias);
+    stripped |= clearInlineVector(conv->weight);
+    if (nullptr != conv->symmetricQuan) {
+        stripped |= clearInlineVector(conv->symmetricQuan->bias);
+        stripped |= clearInlineVector(conv->symmetricQuan->weight);
+    }
+    if (nullptr != conv->quanParameter) {
+        stripped |= clearInlineVector(conv->quanParameter->alpha);
+        stripped |= clearInlineVector(conv->quanParameter->buffer);
+    }
+    return stripped;
+}
+
 static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLINT
     Schedule::ScheduleInfo& scheduleInfo, Backend* firstbackend, Backend* backupBackend, const Module::Config& config) {
     ExecutionCacheMap base_executions;
     collectBaseExecutions(config.base, base_executions);
     FileLoader loader(scheduleInfo.externalWeightPath.c_str());
-    auto&& pipelineInfo = scheduleInfo.pipelineInfo[0].second;
-    std::vector<std::shared_ptr<BufferStorage>> splitOps(pipelineInfo.size());
-    // KV Cache sharing: registry of Attention executions by layer_index for clone-based reuse
-    std::map<int, std::shared_ptr<Execution>> kvAttentionRegistry;
-    for (int i = 0; i < pipelineInfo.size(); ++i) {
-        auto& info = pipelineInfo[i];
-        auto op = pipelineInfo[i].op;
+    auto& ops = scheduleInfo.pipelines.front().ops;
+    std::vector<std::shared_ptr<BufferStorage>> splitOps(ops.size());
+    for (int i = 0; i < ops.size(); ++i) {
+        auto& info = ops[i];
+        auto op = ops[i].op;
         std::unique_ptr<OpT> op_table(op->UnPack());
         std::shared_ptr<Execution> exe;
         Backend* backend = firstbackend;
@@ -140,7 +169,7 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
                     auto tempInput = info.inputs[0];
                     auto tempOutput = info.outputs[0];
                     auto common = conv2d->common();
-                    if (scheduleInfo.pipelineInfo[0].first.needComputeGeometry) {
+                    if (scheduleInfo.pipelines[0].backend.needComputeGeometry) {
                         // Set default shape to create execution
                         int ow = 2, oh = 2;
                         int iw = (common->kernelX() - 1) * common->dilateX() + common->strideX() * (ow - 1) + 1;
@@ -173,60 +202,8 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
                     }
                 }
                 if (OpParameter_Convolution2D == op_table->main.type) {
-                    op_table->main.AsConvolution2D()->bias.clear();
-                    op_table->main.AsConvolution2D()->weight.clear();
-                    if (nullptr != op_table->main.AsConvolution2D()->symmetricQuan) {
-                        op_table->main.AsConvolution2D()->symmetricQuan->bias.clear();
-                        op_table->main.AsConvolution2D()->symmetricQuan->weight.clear();
-                    }
-                    if (nullptr != op_table->main.AsConvolution2D()->quanParameter) {
-                        op_table->main.AsConvolution2D()->quanParameter->alpha.clear();
-                        op_table->main.AsConvolution2D()->quanParameter->buffer.clear();
-                    }
-                }
-                break;
-            }
-            case MNN::OpType_Attention:
-            case MNN::OpType_LinearAttention: {
-                // KV Cache sharing: clone from source Attention's execution instead of creating new
-                if (op->type() == OpType_Attention && op->main_type() == OpParameter_AttentionParam) {
-                    auto param = op->main_as_AttentionParam();
-                    int kvSharedIdx = param ? param->kv_shared_layer_index() : -1;
-                    if (kvSharedIdx >= 0) {
-                        auto srcIt = kvAttentionRegistry.find(kvSharedIdx);
-                        if (srcIt != kvAttentionRegistry.end()) {
-                            Execution* cloned = nullptr;
-                            if (srcIt->second->onClone(srcIt->second->backend(), op, &cloned) && cloned) {
-                                exe.reset(cloned);
-                            }
-                        }
-                        if (exe == nullptr) {
-                            // Leave it to Pipeline, which reports the failed share instead of
-                            // creating a private kvcache.
-                            break;
-                        }
-                    }
-                }
-                if (exe == nullptr) {
-                    exe.reset(backend->onCreate({}, {}, op));
-                    if (exe.get() == nullptr) {
-                        exe.reset(backupBackend->onCreate({}, {}, op));
-                    }
-                }
-                if (nullptr == exe) {
-                    break;
-                }
-                // The exe can't clone
-                if (!exe->onClone(nullptr, op, nullptr)) {
-                    exe = nullptr;
-                    break;
-                }
-                // Register Attention execution for KV Cache sharing
-                if (op->type() == OpType_Attention && op->main_type() == OpParameter_AttentionParam) {
-                    auto param = op->main_as_AttentionParam();
-                    int layerIndex = param ? param->layer_index() : -1;
-                    if (layerIndex >= 0) {
-                        kvAttentionRegistry[layerIndex] = exe;
+                    if (clearConv2DInlineParams(op_table->main.AsConvolution2D())) {
+                        info.strippedInlineParams = true;
                     }
                 }
                 break;
@@ -262,17 +239,18 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
                     for (auto& expert : param->linears) {
                         if (!expert)
                             continue;
-                        expert->weight.clear();
-                        expert->bias.clear();
-                        if (expert->quanParameter) {
-                            expert->quanParameter->buffer.clear();
-                            expert->quanParameter->alpha.clear();
-                            expert->quanParameter->alphaFp16.clear();
-                            expert->quanParameter->index.clear();
+                        if (clearConv2DInlineParams(expert.get())) {
+                            info.strippedInlineParams = true;
                         }
-                        if (expert->symmetricQuan) {
-                            expert->symmetricQuan->weight.clear();
-                            expert->symmetricQuan->bias.clear();
+                        if (expert->quanParameter) {
+                            if (!expert->quanParameter->alphaFp16.empty()) {
+                                expert->quanParameter->alphaFp16.clear();
+                                info.strippedInlineParams = true;
+                            }
+                            if (!expert->quanParameter->index.empty()) {
+                                expert->quanParameter->index.clear();
+                                info.strippedInlineParams = true;
+                            }
                         }
                     }
                 }
@@ -283,23 +261,6 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
             case MNN::OpType_FusedLinear: {
                 cloneBaseExecution(exe, base_executions, op, backend, backupBackend);
                 if (exe == nullptr) {
-                    // Pre-create on every backend that takes the op whole, so the member weights are
-                    // allocated once here and every session shares them through executionCache. A
-                    // backend that decomposes the op in geometry must not pre-create.
-                    // Mirror GeometryFusedProj::_keepWhole. METAL / OPENCL / HEXAGON keep the op whole
-                    // unconditionally and so decide by type here; VULKAN / CUDA answer through
-                    // STATUS_SUPPORT_FUSED_PROJ (their composite path may be compiled out). Getting this
-                    // wrong lets a backend fall through and allocate one copy of every fused projection
-                    // weight per session (2.2 GiB of Hexagon int4 weights became 3.7 GiB, which
-                    // exhausted the DSP-addressable memory and made the model unusable).
-                    auto runtime = backend->getRuntime();
-                    const bool keepsWhole =
-                        backend->type() == MNN_FORWARD_METAL || backend->type() == MNN_FORWARD_OPENCL ||
-                        backend->type() == MNN_FORWARD_HEXAGON ||
-                        (runtime != nullptr && runtime->onGetRuntimeStatus(STATUS_SUPPORT_FUSED_PROJ) != 0);
-                    if (!keepsWhole) {
-                        break;
-                    }
                     std::shared_ptr<BufferStorage> tmpstorage;
                     exe.reset(OpCommonUtils::createExecutionWithExternal(backend, info.inputs, info.outputs, op,
                                                                          &loader, tmpstorage));
@@ -331,24 +292,14 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
                     // Slim the member conv weights from the repacked op, same as
                     // the standalone Convolution case above.
                     for (auto& conv : fused->convs) {
-                        conv->bias.clear();
-                        conv->weight.clear();
-                        if (nullptr != conv->symmetricQuan) {
-                            conv->symmetricQuan->bias.clear();
-                            conv->symmetricQuan->weight.clear();
-                        }
-                        if (nullptr != conv->quanParameter) {
-                            conv->quanParameter->alpha.clear();
-                            conv->quanParameter->buffer.clear();
+                        if (clearConv2DInlineParams(conv.get())) {
+                            info.strippedInlineParams = true;
                         }
                     }
                 }
                 break;
             }
 #endif
-            default: {
-                break;
-            }
         }
         flatbuffers::FlatBufferBuilder opBuilder;
         opBuilder.Finish(Op::Pack(opBuilder, op_table.get()));
@@ -417,12 +368,13 @@ void StaticModule::resetInputOutputs() {
         if (des->usage != Tensor::InsideDescribe::CONSTANT && des->usage != Tensor::InsideDescribe::TRAINABLE) {
             des->usage = Tensor::InsideDescribe::INPUT;
         }
-        pipelineInfo.first.inputTensorCopyCache.insert(
+        pipelineInfo.backend.inputTensorCopyCache.insert(
             std::make_pair(mInputTensors[i], std::make_tuple(nullptr, nullptr, true, true)));
         mPrevInputTensor[i].first = nullptr;
         mPrevInputTensor[i].second = MNN_FORWARD_CPU;
     }
     mOutputTensors.resize(mResource->mOutputFromTensor.size());
+    mOutputHostTensors.clear();
     for (int i = 0; i < mResource->mOutputFromTensor.size(); ++i) {
         mOutputTensors[i] = mSession->getTensor(mResource->mOutputs[mResource->mOutputFromTensor[i]]);
         auto des = TensorUtils::getDescribe(mOutputTensors[i]);
@@ -431,8 +383,7 @@ void StaticModule::resetInputOutputs() {
         }
     }
     // Mask Geometry Compute Mid Tensor release able indexes
-    auto& infos = pipelineInfo;
-    for (auto& info : infos.second) {
+    for (auto& info : pipelineInfo.ops) {
         info.releaseAbleInputs.clear();
         if (info.type != Schedule::Type::CONSTANT) {
             continue;
@@ -444,7 +395,7 @@ void StaticModule::resetInputOutputs() {
             }
         }
     }
-    for (auto& info : infos.second) {
+    for (auto& info : pipelineInfo.ops) {
         for (auto t : info.inputs) {
             auto des = TensorUtils::getDescribe(t);
             if (des->usage == Tensor::InsideDescribe::CONSTANT && des->isMutable) {
@@ -459,7 +410,7 @@ void StaticModule::resetInputOutputs() {
             des->useCount++;
         }
     }
-    for (auto& info : infos.second) {
+    for (auto& info : pipelineInfo.ops) {
         if (info.type != Schedule::Type::CONSTANT) {
             continue;
         }
@@ -477,14 +428,13 @@ void StaticModule::resetInputOutputs() {
 
 StaticModule::StaticModule(std::vector<int> inputs, std::vector<int> outputs,
                            std::vector<std::shared_ptr<BufferStorage>>&& buffer, Schedule::ScheduleInfo&& scheduleInfo,
-                           std::shared_ptr<Schedule::ScheduleInfo> sharedConst, Session::ModeGroup&& mode,
-                           std::shared_ptr<Executor::RuntimeManager> rtm, const Module::Config& config) {
+                           std::shared_ptr<Schedule::SharedConstResource> sharedConst, Session::ModeGroup&& mode,
+                           std::shared_ptr<Executor::RuntimeManager> rtm, const Module::Config& config,
+                           std::shared_ptr<const ModuleContext> context) {
     setType("StaticModule");
     mResource.reset(new Resource);
     mRuntimeManager = rtm;
     MNN_ASSERT(nullptr != rtm);
-    // Apply before createPipelineBackend creates Backends.
-    rtm->applyMetaToRuntime();
     auto rt = rtm->getInside()->mRuntime;
     mResource->mSharedConst = sharedConst;
     mResource->mModes = std::move(mode);
@@ -494,19 +444,19 @@ StaticModule::StaticModule(std::vector<int> inputs, std::vector<int> outputs,
     mResource->mModes.outputMode = Interpreter::Session_Output_User;
     std::shared_ptr<BufferStorage> net_storage;
     std::map<const Op*, std::pair<std::shared_ptr<Execution>, DataType>> exeCache;
-    MNN_ASSERT(1 == scheduleInfo.pipelineInfo.size());
-    auto& bnCache = scheduleInfo.pipelineInfo[0].first;
+    MNN_ASSERT(1 == scheduleInfo.pipelines.size());
+    auto& bnCache = scheduleInfo.pipelines[0].backend;
     // Create Backend for prearrange
-    Session::createPipelineBackend(scheduleInfo.pipelineInfo[0], rt, rtm->getInside()->mContent->pMeta);
-    if (nullptr == bnCache.cache.first || nullptr == bnCache.cache.second) {
+    Session::createPipelineBackend(bnCache, rt, context);
+    if (nullptr == bnCache.primary || nullptr == bnCache.backup) {
         MNN_ERROR("[MNN:Express] Create Backend Error\n");
         return;
     }
-    bnCache.cache.first->pNPUModelDirPath = rtm->getInside()->mContent->mNpuDir;
-    bnCache.cache.second->pNPUModelDirPath = rtm->getInside()->mContent->mNpuDir;
+    bnCache.primary->pNPUModelDirPath = rtm->getInside()->mContent->mNpuDir;
+    bnCache.backup->pNPUModelDirPath = rtm->getInside()->mContent->mNpuDir;
     if (config.rearrange) {
         mResource->mBuffer =
-            preRearrangeWeights(scheduleInfo, bnCache.cache.first.get(), bnCache.cache.second.get(), config);
+            preRearrangeWeights(scheduleInfo, bnCache.primary.get(), bnCache.backup.get(), config);
     } else {
         mResource->mBuffer = std::move(buffer);
     }
@@ -554,6 +504,9 @@ StaticModule::StaticModule(std::vector<int> inputs, std::vector<int> outputs,
 
     bool canResize = scheduleInfo.validForResize && mResource->mModes.inputMode == Interpreter::Session_Input_Inside;
     mSession.reset(new Session(std::move(scheduleInfo), mResource->mModes, std::move(rt)));
+    if (!mSession->valid()) {
+        return;
+    }
     resetInputOutputs();
     if (canResize && (!config.rearrange)) {
         mSession->resize();
@@ -567,18 +520,26 @@ void StaticModule::onClearCache() {
         for (int i = 0; i < mPrevInputTensor.size(); ++i) {
             mPrevInputTensor[i].first = nullptr;
         }
-        for (auto& iter : mSession->getPipelineInfo(0).first.inputTensorCopyCache) {
+        for (auto& iter : mSession->getPipelineInfo(0).backend.inputTensorCopyCache) {
             std::get<3>(iter.second) = true;
         }
     }
 }
 ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
+    if (nullptr == mSession) {
+        MNN_ERROR("StaticModule::_resize: session is null\n");
+        return INVALID_VALUE;
+    }
+    if (inputs.size() > mInputTensors.size()) {
+        MNN_ERROR("StaticModule::_resize: input size (%zu) exceeds expected (%zu)\n", inputs.size(), mInputTensors.size());
+        return INVALID_VALUE;
+    }
     ErrorCode code = NO_ERROR;
     auto& pipelineInfo = mSession->getPipelineInfo(0);
     auto rtmInside = mRuntimeManager->getInside();
     int curStatus = 0;
     if (mResource->mModes.inputMode == Interpreter::Session_Input_User) {
-        pipelineInfo.first.inputBackendChange = false;
+        pipelineInfo.backend.inputBackendChange = false;
         bool needResize = false;
         if (mResource->mUseContentInputs) {
             // Shape inference reads some inputs' CONTENT (e.g. the LLM logits-index
@@ -604,6 +565,10 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
                         continue;
                     }
                     auto inputTensor = Utils::getTensor(inputs[i]);
+                    if (nullptr == inputTensor) {
+                        MNN_ERROR("StaticModule::_resize: null input tensor at index %d\n", i);
+                        return INVALID_VALUE;
+                    }
                     if (inputTensor->getType().code == halide_type_float && !mResource->mInputNeedCPU[i]) {
                         // Only float inputs consumed by shape inference need content comparison.
                         continue;
@@ -636,11 +601,15 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
                 continue;
             }
             auto inputTensor = Utils::getTensor(inputs[i]);
+            if (nullptr == inputTensor) {
+                MNN_ERROR("StaticModule::_resize: null input tensor at index %d\n", i);
+                return INVALID_VALUE;
+            }
             Schedule::TENSORCACHE* cacheTensor = nullptr;
             // Loop submodules may receive updated contents at the same Tensor address.
             // Refresh backend copies on each forward, even when the address is unchanged.
-            auto copyCache = pipelineInfo.first.inputTensorCopyCache.find(mInputTensors[i]);
-            if (copyCache != pipelineInfo.first.inputTensorCopyCache.end()) {
+            auto copyCache = pipelineInfo.backend.inputTensorCopyCache.find(mInputTensors[i]);
+            if (copyCache != pipelineInfo.backend.inputTensorCopyCache.end()) {
                 std::get<3>(copyCache->second) = true;
             }
             if (mPrevInputTensor[i].first != inputTensor) {
@@ -650,11 +619,11 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
                     newType = newBackend->type();
                 }
                 if (mPrevInputTensor[i].second != newType) {
-                    pipelineInfo.first.inputBackendChange = true;
+                    pipelineInfo.backend.inputBackendChange = true;
                 }
-                auto cacheIter = pipelineInfo.first.inputTensorCopyCache.find(mInputTensors[i]);
+                auto cacheIter = pipelineInfo.backend.inputTensorCopyCache.find(mInputTensors[i]);
                 cacheTensor = &cacheIter->second;
-                MNN_ASSERT(cacheIter != pipelineInfo.first.inputTensorCopyCache.end());
+                MNN_ASSERT(cacheIter != pipelineInfo.backend.inputTensorCopyCache.end());
                 std::get<3>(cacheIter->second) = true;
                 mPrevInputTensor[i] = std::make_pair(inputTensor, newType);
                 if (std::get<0>(*cacheTensor) != nullptr && std::get<1>(*cacheTensor) == nullptr) {
@@ -673,11 +642,11 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
             if (des->dimensionFormat != srcDes->dimensionFormat) {
                 // Shape alone does not describe a copy tensor: its layout belongs to the previous input.
                 // Rebuild the cache before updating the format, even when the extents have not changed.
-                auto cacheIter = pipelineInfo.first.inputTensorCopyCache.find(mInputTensors[i]);
-                MNN_ASSERT(cacheIter != pipelineInfo.first.inputTensorCopyCache.end());
+                auto cacheIter = pipelineInfo.backend.inputTensorCopyCache.find(mInputTensors[i]);
+                MNN_ASSERT(cacheIter != pipelineInfo.backend.inputTensorCopyCache.end());
                 cacheTensor = &cacheIter->second;
                 *cacheTensor = std::make_tuple(nullptr, nullptr, true, true);
-                pipelineInfo.first.inputBackendChange = true;
+                pipelineInfo.backend.inputBackendChange = true;
                 needResize = true;
             }
             bool needCopy = false;
@@ -702,12 +671,12 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
                 needMalloc = mInputTensors[i]->buffer().host != srcPtr;
                 mInputTensors[i]->buffer().host = srcPtr;
                 mInputTensors[i]->buffer().device = 0;
-                TensorUtils::getDescribeOrigin(mInputTensors[i])->setBackend(pipelineInfo.first.cache.second.get());
+                TensorUtils::getDescribeOrigin(mInputTensors[i])->setBackend(pipelineInfo.backend.backup.get());
                 TensorUtils::getDescribeOrigin(mInputTensors[i])->cpuDynamicNode = nullptr;
                 if (nullptr == srcDes->quantAttr.get()) {
                     // For device need copy, cache device tensor
-                    auto cacheIter = pipelineInfo.first.inputTensorCopyCache.find(mInputTensors[i]);
-                    MNN_ASSERT(cacheIter != pipelineInfo.first.inputTensorCopyCache.end());
+                    auto cacheIter = pipelineInfo.backend.inputTensorCopyCache.find(mInputTensors[i]);
+                    MNN_ASSERT(cacheIter != pipelineInfo.backend.inputTensorCopyCache.end());
                     std::get<0>(cacheIter->second) = inputTensor;
                     std::get<1>(cacheIter->second) = nullptr;
                     std::get<2>(cacheIter->second) = false;
@@ -762,6 +731,10 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
                 continue;
             }
             auto inputTensor = Utils::getTensor(inputs[i]);
+            if (nullptr == inputTensor) {
+                MNN_ERROR("StaticModule::_resize: null input tensor at index %d\n", i);
+                return INVALID_VALUE;
+            }
             auto srcDes = TensorUtils::getDescribe(inputTensor);
             auto des = TensorUtils::getDescribe(mInputTensors[i]);
             des->dimensionFormat = srcDes->dimensionFormat;
@@ -781,8 +754,11 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
             if (nullptr == mInputTensors[i]) {
                 continue;
             }
-            auto exprInfo = inputs[i]->expr();
             auto inputTensor = Utils::getTensor(inputs[i]);
+            if (nullptr == inputTensor) {
+                MNN_ERROR("StaticModule::_resize: null input tensor at index %d\n", i);
+                return INVALID_VALUE;
+            }
             mInputTensors[i]->copyFromHostTensor(inputTensor);
         }
     }
@@ -808,21 +784,24 @@ ErrorCode StaticModule::_execute() {
 
 std::vector<Express::VARP> StaticModule::onForward(const std::vector<Express::VARP>& inputs) {
     AUTOTIME;
-    // Apply before resize/clone may construct new Backends (e.g. onClone path).
-    if (mRuntimeManager) {
-        mRuntimeManager->applyMetaToRuntime();
-    }
     std::vector<Express::VARP> outputs;
     bool runResize = (!mShapeInferSeperate) || inputs.size() > 0;
     bool runCompute = (!mShapeInferSeperate) || inputs.size() == 0;
     if (runResize) {
+        mOutputVars.clear();
         outputs.resize(mResource->mOutputNumbers);
         for (auto& iter : mResource->mOutputFromInput) {
+            if (iter.second < 0 || iter.second >= (int)inputs.size()) {
+                return {};
+            }
             outputs[iter.first] = inputs[iter.second];
         }
     }
     if (mResource->mOutputFromTensor.empty()) {
         return outputs;
+    }
+    if (nullptr == mSession) {
+        return {};
     }
     Variable::compute(inputs);
 #ifdef MNN_DUMP_MEMORY
@@ -852,28 +831,60 @@ std::vector<Express::VARP> StaticModule::onForward(const std::vector<Express::VA
             // Check if needed recopy
             auto inside = var->expr().first->inside();
             if (nullptr != inside->mHostTensor) {
-                inside->mOutputTensors[0]->copyToHostTensor(inside->mHostTensor);
+                if (nullptr != inside->mHostTensor->buffer().host && !inside->mHostTensorDirty) {
+                    inside->mOutputTensors[0]->copyToHostTensor(inside->mHostTensor.get());
+                } else {
+                    inside->mHostTensorDirty = true;
+                }
             }
         }
         return {};
     }
     auto& pipelineInfo = mSession->getPipelineInfo(0);
+    if (mOutputHostTensors.size() != mOutputTensors.size()) {
+        mOutputHostTensors.resize(mOutputTensors.size());
+    }
+    constexpr size_t kMaxHostReadbackCacheBytes = 16 * 1024 * 1024;
     for (int i = 0; i < mOutputTensors.size(); ++i) {
         auto tensor = Tensor::clone(mOutputTensors[i]);
         outputs[mResource->mOutputFromTensor[i]] = Express::Variable::create(Express::Expr::create(tensor, true));
+        auto inside = outputs[mResource->mOutputFromTensor[i]]->expr().first->inside();
+        auto des = TensorUtils::getDescribe(tensor);
+        const size_t outputBytes = tensor->usize();
+        if ((WrapExecution::needWrap(tensor, nullptr) || (des->quantAttr != nullptr && des->applyQuant)) &&
+            outputBytes > 0 && outputBytes <= kMaxHostReadbackCacheBytes) {
+            if (nullptr == mOutputHostTensors[i] || mOutputHostTensors[i].use_count() > 1) {
+                mOutputHostTensors[i] = std::make_shared<Tensor>();
+            }
+            inside->mHostTensor = mOutputHostTensors[i];
+            inside->mHostTensorDirty = true;
+        } else if (nullptr != mOutputHostTensors[i] && mOutputHostTensors[i].use_count() == 1) {
+            mOutputHostTensors[i].reset();
+        }
+        auto& runtime = mSession->getRuntime();
         auto backend = TensorUtils::getDescribeOrigin(tensor)->getBackend();
-        if (backend == pipelineInfo.first.cache.first.get()) {
-            outputs[mResource->mOutputFromTensor[i]]->expr().first->inside()->mHoldBackend =
-                pipelineInfo.first.cache.first;
-        } else if (backend == pipelineInfo.first.cache.second.get()) {
-            outputs[mResource->mOutputFromTensor[i]]->expr().first->inside()->mHoldBackend =
-                pipelineInfo.first.cache.second;
+        if (backend == pipelineInfo.backend.primary.get()) {
+            auto iter = runtime.first.find(pipelineInfo.backend.info.type);
+            if (iter != runtime.first.end()) {
+                inside->mHoldRuntime = iter->second;
+            }
+            inside->mHoldBackend = pipelineInfo.backend.primary;
+        } else if (backend == pipelineInfo.backend.backup.get()) {
+            inside->mHoldRuntime = runtime.second;
+            inside->mHoldBackend = pipelineInfo.backend.backup;
         } else if (backend == mResource->mSharedConst->defaultBackend.get()) {
-            outputs[mResource->mOutputFromTensor[i]]->expr().first->inside()->mHoldBackend =
-                mResource->mSharedConst->defaultBackend;
+            inside->mHoldRuntime = mResource->mSharedConst->defaultRuntime ? mResource->mSharedConst->defaultRuntime : runtime.second;
+            inside->mHoldBackend = mResource->mSharedConst->defaultBackend;
         } else if (backend == mResource->mSharedConst->constReplaceBackend.get()) {
-            outputs[mResource->mOutputFromTensor[i]]->expr().first->inside()->mHoldBackend =
-                mResource->mSharedConst->constReplaceBackend;
+            if (mResource->mSharedConst->constReplaceRuntime) {
+                inside->mHoldRuntime = mResource->mSharedConst->constReplaceRuntime;
+            } else {
+                auto iter = runtime.first.find(mResource->mSharedConst->constReplaceBackend->type());
+                if (iter != runtime.first.end()) {
+                    inside->mHoldRuntime = iter->second;
+                }
+            }
+            inside->mHoldBackend = mResource->mSharedConst->constReplaceBackend;
         }
     }
     if (mShapeInferSeperate && runResize) {
@@ -896,11 +907,12 @@ Module* StaticModule::clone(CloneContext* ctx) const {
     if (mResource->mOutputFromTensor.empty()) {
         return this->cloneBaseTo(ctx, module);
     }
-    // mSession->clone may construct new Backends.
-    ctx->pRuntimeManager->applyMetaToRuntime();
     auto rt = ctx->pRuntimeManager->getInside()->mRuntime;
-    module->mSession.reset(
-        mSession->clone(std::move(rt), mResource->mSharedConst, ctx->pRuntimeManager->getInside()->mContent->pMeta));
+    module->mSession.reset(mSession->clone(std::move(rt), *mResource->mSharedConst));
+    if (!module->mSession->valid()) {
+        delete module;
+        return nullptr;
+    }
     module->resetInputOutputs();
     return this->cloneBaseTo(ctx, module);
 }

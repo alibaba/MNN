@@ -17,7 +17,7 @@ public:
     virtual bool onComputeSize(const MNN::Op* op, const std::vector<Tensor*>& inputs,
                                const std::vector<Tensor*>& outputs) const override {
         auto flatten = op->main_as_Flatten();
-        if (nullptr == flatten || inputs.empty() || outputs.empty()) {
+        if (nullptr == flatten || inputs.empty() || outputs.empty() || nullptr == inputs[0] || nullptr == outputs[0]) {
             return false;
         }
         auto axis = flatten->axis();
@@ -28,6 +28,13 @@ public:
         }
         if (endAxis < 0) {
             endAxis += dim;
+        }
+        if (axis < 0 || axis > dim || endAxis < 0 || (endAxis > 0 && (endAxis >= dim || endAxis < axis))) {
+            return false;
+        }
+        int outDims = (endAxis == 0) ? 2 : (dim - endAxis + axis);
+        if (outDims < 0 || outDims > MNN_MAX_TENSOR_DIM) {
+            return false;
         }
         int inside = 1;
         int middle = 1;
@@ -67,8 +74,9 @@ class ReshapeComputer : public SizeComputer {
 public:
     virtual bool onComputeSize(const MNN::Op* op, const std::vector<Tensor*>& inputs,
                                const std::vector<Tensor*>& outputs) const override {
-        MNN_ASSERT(1 == inputs.size() || 2 == inputs.size());
-        MNN_ASSERT(1 == outputs.size());
+        if ((1 != inputs.size() && 2 != inputs.size()) || 1 != outputs.size() || nullptr == inputs[0] || nullptr == outputs[0]) {
+            return false;
+        }
         auto input                = inputs[0];
         auto output               = outputs[0];
         outputs[0]->buffer().type = inputs[0]->buffer().type;
@@ -80,15 +88,29 @@ public:
         if (1 == inputs.size()) {
             // Const shape
             if (OpParameter_Reshape == mainType) {
-                auto shape = op->main_as_Reshape()->dims();
+                auto reshape = op->main_as_Reshape();
+                if (nullptr == reshape || nullptr == reshape->dims()) {
+                    return false;
+                }
+                auto shape = reshape->dims();
                 dimSize    = shape->size();
+                if (dimSize < 0 || dimSize > MNN_MAX_TENSOR_DIM) {
+                    return false;
+                }
                 for (int i = 0; i < dimSize; ++i) {
                     shapes[i] = shape->data()[i];
                 }
             } else {
                 // For old model compability
-                auto shape = op->main_as_QuantizedReshape()->dims();
+                auto qreshape = op->main_as_QuantizedReshape();
+                if (nullptr == qreshape || nullptr == qreshape->dims()) {
+                    return false;
+                }
+                auto shape = qreshape->dims();
                 dimSize    = shape->size();
+                if (dimSize < 0 || dimSize > MNN_MAX_TENSOR_DIM) {
+                    return false;
+                }
                 for (int i = 0; i < dimSize; ++i) {
                     shapes[i] = shape->data()[i];
                 }
@@ -96,16 +118,25 @@ public:
         } else {
             // shape which is getted at the runtime
             auto inputShape = inputs[1];
+            if (nullptr == inputShape) {
+                return false;
+            }
             // For the model convert from tensorflow, the format is NHWC, otherwise NCHW
             fromTf          = TensorUtils::getDescribe(inputShape)->dimensionFormat == MNN_DATA_FORMAT_NHWC;
             dimSize         = inputShape->elementSize();
+            if (dimSize < 0 || dimSize > MNN_MAX_TENSOR_DIM) {
+                return false;
+            }
             auto dimType = MNN_DATA_FORMAT_NHWC;
-            if (OpParameter_Reshape == mainType) {
+            if (OpParameter_Reshape == mainType && nullptr != op->main_as_Reshape()) {
                 dimType = op->main_as_Reshape()->dimType();
             }
             if (inputShape->buffer().type == halide_type_of<int32_t>()) {
                 auto dim = inputShape->host<int32_t>();
-                if ((inputFormat == MNN_DATA_FORMAT_NC4HW4) && dimType == MNN_DATA_FORMAT_NHWC) {
+                if (dimSize > 0 && nullptr == dim) {
+                    return false;
+                }
+                if (dimSize == 4 && (inputFormat == MNN_DATA_FORMAT_NC4HW4) && dimType == MNN_DATA_FORMAT_NHWC) {
                     //NCHW / NC4HW4
                     //NHWC -> NCHW
                     shapes[0] = dim[0];
@@ -119,7 +150,10 @@ public:
                 }
             } else if (inputShape->buffer().type == halide_type_of<int64_t>()) {
                 auto dim = inputShape->host<int64_t>();
-                if ((inputFormat == MNN_DATA_FORMAT_NC4HW4) && dimType == MNN_DATA_FORMAT_NHWC) {
+                if (dimSize > 0 && nullptr == dim) {
+                    return false;
+                }
+                if (dimSize == 4 && (inputFormat == MNN_DATA_FORMAT_NC4HW4) && dimType == MNN_DATA_FORMAT_NHWC) {
                     //NCHW / NC4HW4
                     //NHWC -> NCHW
                     shapes[0] = (int)dim[0];
@@ -157,6 +191,9 @@ public:
             // TODO: Reshape 0 is not allowed if the input element count is not
             // 0 for TensorFlow.
             if (reshapeDim == 0 && (!fromTf)) {
+                if (i >= input->buffer().dimensions) {
+                    return false;
+                }
                 output->buffer().dim[i].extent = input->buffer().dim[i].extent;
             } else {
                 output->buffer().dim[i].extent = reshapeDim;

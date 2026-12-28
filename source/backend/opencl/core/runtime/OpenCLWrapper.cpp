@@ -263,6 +263,7 @@ bool OpenCLSymbols::LoadLibraryFromPath(const std::string &library_path) {
     MNN_LOAD_FUNCTION_PTR(clEnqueueReadBuffer);
     MNN_LOAD_FUNCTION_PTR(clEnqueueWriteBuffer);
     MNN_LOAD_FUNCTION_PTR(clEnqueueCopyBuffer);
+    MNN_LOAD_FUNCTION_PTR(clEnqueueCopyBufferToImage);
     MNN_LOAD_FUNCTION_PTR(clWaitForEvents);
     MNN_LOAD_FUNCTION_PTR(clReleaseEvent);
     MNN_LOAD_FUNCTION_PTR(clCreateContext);
@@ -710,6 +711,18 @@ cl_int CL_API_CALL clEnqueueCopyImage(cl_command_queue queue,
     auto func = MNN::OpenCLSymbolsOperator::getOpenclSymbolsPtr()->clEnqueueCopyImage;
     MNN_CHECK_NOTNULL(func);
     return func(queue, src_image, dst_image, src_origin, dst_origin, region, num_events_in_wait_list, event_wait_list, event);
+}
+
+cl_int CL_API_CALL clEnqueueCopyBufferToImage(cl_command_queue command_queue, cl_mem src_buffer, cl_mem dst_image,
+                                              size_t src_offset, const size_t* dst_origin, const size_t* region,
+                                              cl_uint num_events_in_wait_list, const cl_event* event_wait_list,
+                                              cl_event* event) {
+    auto func = MNN::OpenCLSymbolsOperator::getOpenclSymbolsPtr()->clEnqueueCopyBufferToImage;
+    if (func == nullptr) {
+        return CL_INVALID_OPERATION;
+    }
+    return func(command_queue, src_buffer, dst_image, src_offset, dst_origin, region, num_events_in_wait_list,
+                event_wait_list, event);
 }
 
 // clCreateCommandQueueWithProperties wrapper

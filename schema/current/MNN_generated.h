@@ -24,6 +24,9 @@ struct ExtraT;
 struct StringVec;
 struct StringVecT;
 
+struct SparseAttentionIndexerParam;
+struct SparseAttentionIndexerParamT;
+
 struct AttentionParam;
 struct AttentionParamT;
 
@@ -89,6 +92,8 @@ inline const flatbuffers::TypeTable *PluginTypeTable();
 inline const flatbuffers::TypeTable *ExtraTypeTable();
 
 inline const flatbuffers::TypeTable *StringVecTypeTable();
+
+inline const flatbuffers::TypeTable *SparseAttentionIndexerParamTypeTable();
 
 inline const flatbuffers::TypeTable *AttentionParamTypeTable();
 
@@ -308,6 +313,8 @@ enum OpType {
   OpType_FusedLinear = 307,
   OpType_GatedRMSNorm = 308,
   OpType_IndexedLinear = 309,
+  OpType_SparseAttentionIndexer = 310,
+  OpType_HyperConnection = 401,
   OpType_Extra = 512,
   OpType_ConvInt8 = 513,
   OpType_Int8ToFloat = 514,
@@ -322,7 +329,7 @@ enum OpType {
   OpType_MAX = OpType_GridSample
 };
 
-inline const OpType (&EnumValuesOpType())[187] {
+inline const OpType (&EnumValuesOpType())[189] {
   static const OpType values[] = {
     OpType_AbsVal,
     OpType_QuantizedAdd,
@@ -501,6 +508,8 @@ inline const OpType (&EnumValuesOpType())[187] {
     OpType_FusedLinear,
     OpType_GatedRMSNorm,
     OpType_IndexedLinear,
+    OpType_SparseAttentionIndexer,
+    OpType_HyperConnection,
     OpType_Extra,
     OpType_ConvInt8,
     OpType_Int8ToFloat,
@@ -827,6 +836,7 @@ inline const char * const *EnumNamesOpType() {
     "FusedLinear",
     "GatedRMSNorm",
     "IndexedLinear",
+    "SparseAttentionIndexer",
     "",
     "",
     "",
@@ -917,8 +927,7 @@ inline const char * const *EnumNamesOpType() {
     "",
     "",
     "",
-    "",
-    "",
+    "HyperConnection",
     "",
     "",
     "",
@@ -1133,6 +1142,36 @@ inline const char *EnumNameOpType(OpType e) {
   return EnumNamesOpType()[index];
 }
 
+enum SparseAttentionAlgorithm {
+  SparseAttentionAlgorithm_QSA = 0,
+  SparseAttentionAlgorithm_SlidingWindow = 1,
+  SparseAttentionAlgorithm_MIN = SparseAttentionAlgorithm_QSA,
+  SparseAttentionAlgorithm_MAX = SparseAttentionAlgorithm_SlidingWindow
+};
+
+inline const SparseAttentionAlgorithm (&EnumValuesSparseAttentionAlgorithm())[2] {
+  static const SparseAttentionAlgorithm values[] = {
+    SparseAttentionAlgorithm_QSA,
+    SparseAttentionAlgorithm_SlidingWindow
+  };
+  return values;
+}
+
+inline const char * const *EnumNamesSparseAttentionAlgorithm() {
+  static const char * const names[] = {
+    "QSA",
+    "SlidingWindow",
+    nullptr
+  };
+  return names;
+}
+
+inline const char *EnumNameSparseAttentionAlgorithm(SparseAttentionAlgorithm e) {
+  if (e < SparseAttentionAlgorithm_QSA || e > SparseAttentionAlgorithm_SlidingWindow) return "";
+  const size_t index = static_cast<int>(e);
+  return EnumNamesSparseAttentionAlgorithm()[index];
+}
+
 enum OpParameter {
   OpParameter_NONE = 0,
   OpParameter_QuantizedAdd = 1,
@@ -1239,11 +1278,12 @@ enum OpParameter {
   OpParameter_RoPEParam = 102,
   OpParameter_FusedLinearParam = 103,
   OpParameter_IndexedLinearParam = 104,
+  OpParameter_SparseAttentionIndexerParam = 105,
   OpParameter_MIN = OpParameter_NONE,
-  OpParameter_MAX = OpParameter_IndexedLinearParam
+  OpParameter_MAX = OpParameter_SparseAttentionIndexerParam
 };
 
-inline const OpParameter (&EnumValuesOpParameter())[105] {
+inline const OpParameter (&EnumValuesOpParameter())[106] {
   static const OpParameter values[] = {
     OpParameter_NONE,
     OpParameter_QuantizedAdd,
@@ -1349,7 +1389,8 @@ inline const OpParameter (&EnumValuesOpParameter())[105] {
     OpParameter_ShapeParam,
     OpParameter_RoPEParam,
     OpParameter_FusedLinearParam,
-    OpParameter_IndexedLinearParam
+    OpParameter_IndexedLinearParam,
+    OpParameter_SparseAttentionIndexerParam
   };
   return values;
 }
@@ -1461,13 +1502,14 @@ inline const char * const *EnumNamesOpParameter() {
     "RoPEParam",
     "FusedLinearParam",
     "IndexedLinearParam",
+    "SparseAttentionIndexerParam",
     nullptr
   };
   return names;
 }
 
 inline const char *EnumNameOpParameter(OpParameter e) {
-  if (e < OpParameter_NONE || e > OpParameter_IndexedLinearParam) return "";
+  if (e < OpParameter_NONE || e > OpParameter_SparseAttentionIndexerParam) return "";
   const size_t index = static_cast<int>(e);
   return EnumNamesOpParameter()[index];
 }
@@ -1890,6 +1932,10 @@ template<> struct OpParameterTraits<FusedLinearParam> {
 
 template<> struct OpParameterTraits<IndexedLinearParam> {
   static const OpParameter enum_value = OpParameter_IndexedLinearParam;
+};
+
+template<> struct OpParameterTraits<SparseAttentionIndexerParam> {
+  static const OpParameter enum_value = OpParameter_SparseAttentionIndexerParam;
 };
 
 struct OpParameterUnion {
@@ -2755,6 +2801,14 @@ struct OpParameterUnion {
     return type == OpParameter_IndexedLinearParam ?
       reinterpret_cast<const IndexedLinearParamT *>(value) : nullptr;
   }
+  SparseAttentionIndexerParamT *AsSparseAttentionIndexerParam() {
+    return type == OpParameter_SparseAttentionIndexerParam ?
+      reinterpret_cast<SparseAttentionIndexerParamT *>(value) : nullptr;
+  }
+  const SparseAttentionIndexerParamT *AsSparseAttentionIndexerParam() const {
+    return type == OpParameter_SparseAttentionIndexerParam ?
+      reinterpret_cast<const SparseAttentionIndexerParamT *>(value) : nullptr;
+  }
 };
 
 bool VerifyOpParameter(flatbuffers::Verifier &verifier, const void *obj, OpParameter type);
@@ -3061,6 +3115,115 @@ inline flatbuffers::Offset<StringVec> CreateStringVec(
 
 flatbuffers::Offset<StringVec> CreateStringVec(flatbuffers::FlatBufferBuilder &_fbb, const StringVecT *_o, const flatbuffers::rehasher_function_t *_rehasher = nullptr);
 
+struct SparseAttentionIndexerParamT : public flatbuffers::NativeTable {
+  typedef SparseAttentionIndexerParam TableType;
+  SparseAttentionAlgorithm algorithm;
+  bool kv_cache;
+  int32_t compress_ratio;
+  int32_t token_budget;
+  float epsilon;
+  int32_t window_size;
+  SparseAttentionIndexerParamT()
+      : algorithm(SparseAttentionAlgorithm_QSA),
+        kv_cache(true),
+        compress_ratio(4),
+        token_budget(2048),
+        epsilon(0.000001f),
+        window_size(0) {
+  }
+};
+
+struct SparseAttentionIndexerParam FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
+  typedef SparseAttentionIndexerParamT NativeTableType;
+  static const flatbuffers::TypeTable *MiniReflectTypeTable() {
+    return SparseAttentionIndexerParamTypeTable();
+  }
+  SparseAttentionAlgorithm algorithm() const {
+    return static_cast<SparseAttentionAlgorithm>(GetField<int8_t>(4, 0));
+  }
+  bool kv_cache() const {
+    return GetField<uint8_t>(6, 1) != 0;
+  }
+  int32_t compress_ratio() const {
+    return GetField<int32_t>(8, 4);
+  }
+  int32_t token_budget() const {
+    return GetField<int32_t>(10, 2048);
+  }
+  float epsilon() const {
+    return GetField<float>(12, 0.000001f);
+  }
+  int32_t window_size() const {
+    return GetField<int32_t>(14, 0);
+  }
+  bool Verify(flatbuffers::Verifier &verifier) const {
+    return VerifyTableStart(verifier) &&
+           VerifyField<int8_t>(verifier, 4) &&
+           VerifyField<uint8_t>(verifier, 6) &&
+           VerifyField<int32_t>(verifier, 8) &&
+           VerifyField<int32_t>(verifier, 10) &&
+           VerifyField<float>(verifier, 12) &&
+           VerifyField<int32_t>(verifier, 14) &&
+           verifier.EndTable();
+  }
+  SparseAttentionIndexerParamT *UnPack(const flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  void UnPackTo(SparseAttentionIndexerParamT *_o, const flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  static flatbuffers::Offset<SparseAttentionIndexerParam> Pack(flatbuffers::FlatBufferBuilder &_fbb, const SparseAttentionIndexerParamT* _o, const flatbuffers::rehasher_function_t *_rehasher = nullptr);
+};
+
+struct SparseAttentionIndexerParamBuilder {
+  flatbuffers::FlatBufferBuilder &fbb_;
+  flatbuffers::uoffset_t start_;
+  void add_algorithm(SparseAttentionAlgorithm algorithm) {
+    fbb_.AddElement<int8_t>(4, static_cast<int8_t>(algorithm), 0);
+  }
+  void add_kv_cache(bool kv_cache) {
+    fbb_.AddElement<uint8_t>(6, static_cast<uint8_t>(kv_cache), 1);
+  }
+  void add_compress_ratio(int32_t compress_ratio) {
+    fbb_.AddElement<int32_t>(8, compress_ratio, 4);
+  }
+  void add_token_budget(int32_t token_budget) {
+    fbb_.AddElement<int32_t>(10, token_budget, 2048);
+  }
+  void add_epsilon(float epsilon) {
+    fbb_.AddElement<float>(12, epsilon, 0.000001f);
+  }
+  void add_window_size(int32_t window_size) {
+    fbb_.AddElement<int32_t>(14, window_size, 0);
+  }
+  explicit SparseAttentionIndexerParamBuilder(flatbuffers::FlatBufferBuilder &_fbb)
+        : fbb_(_fbb) {
+    start_ = fbb_.StartTable();
+  }
+  SparseAttentionIndexerParamBuilder &operator=(const SparseAttentionIndexerParamBuilder &);
+  flatbuffers::Offset<SparseAttentionIndexerParam> Finish() {
+    const auto end = fbb_.EndTable(start_);
+    auto o = flatbuffers::Offset<SparseAttentionIndexerParam>(end);
+    return o;
+  }
+};
+
+inline flatbuffers::Offset<SparseAttentionIndexerParam> CreateSparseAttentionIndexerParam(
+    flatbuffers::FlatBufferBuilder &_fbb,
+    SparseAttentionAlgorithm algorithm = SparseAttentionAlgorithm_QSA,
+    bool kv_cache = true,
+    int32_t compress_ratio = 4,
+    int32_t token_budget = 2048,
+    float epsilon = 0.000001f,
+    int32_t window_size = 0) {
+  SparseAttentionIndexerParamBuilder builder_(_fbb);
+  builder_.add_window_size(window_size);
+  builder_.add_epsilon(epsilon);
+  builder_.add_token_budget(token_budget);
+  builder_.add_compress_ratio(compress_ratio);
+  builder_.add_kv_cache(kv_cache);
+  builder_.add_algorithm(algorithm);
+  return builder_.Finish();
+}
+
+flatbuffers::Offset<SparseAttentionIndexerParam> CreateSparseAttentionIndexerParam(flatbuffers::FlatBufferBuilder &_fbb, const SparseAttentionIndexerParamT *_o, const flatbuffers::rehasher_function_t *_rehasher = nullptr);
+
 struct AttentionParamT : public flatbuffers::NativeTable {
   typedef AttentionParam TableType;
   bool kv_cache;
@@ -3069,11 +3232,13 @@ struct AttentionParamT : public flatbuffers::NativeTable {
   int32_t kv_shared_layer_index;
   std::vector<std::unique_ptr<TensorQuantInfoT>> mhq_quant;
   bool output_c4;
+  bool has_token_indices;
   AttentionParamT()
       : kv_cache(true),
         layer_index(-1),
         kv_shared_layer_index(-1),
-        output_c4(false) {
+        output_c4(false),
+        has_token_indices(false) {
   }
 };
 
@@ -3100,6 +3265,9 @@ struct AttentionParam FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
   bool output_c4() const {
     return GetField<uint8_t>(14, 0) != 0;
   }
+  bool has_token_indices() const {
+    return GetField<uint8_t>(16, 0) != 0;
+  }
   bool Verify(flatbuffers::Verifier &verifier) const {
     return VerifyTableStart(verifier) &&
            VerifyField<uint8_t>(verifier, 4) &&
@@ -3111,6 +3279,7 @@ struct AttentionParam FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
            verifier.VerifyVector(mhq_quant()) &&
            verifier.VerifyVectorOfTables(mhq_quant()) &&
            VerifyField<uint8_t>(verifier, 14) &&
+           VerifyField<uint8_t>(verifier, 16) &&
            verifier.EndTable();
   }
   AttentionParamT *UnPack(const flatbuffers::resolver_function_t *_resolver = nullptr) const;
@@ -3139,6 +3308,9 @@ struct AttentionParamBuilder {
   void add_output_c4(bool output_c4) {
     fbb_.AddElement<uint8_t>(14, static_cast<uint8_t>(output_c4), 0);
   }
+  void add_has_token_indices(bool has_token_indices) {
+    fbb_.AddElement<uint8_t>(16, static_cast<uint8_t>(has_token_indices), 0);
+  }
   explicit AttentionParamBuilder(flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
     start_ = fbb_.StartTable();
@@ -3158,12 +3330,14 @@ inline flatbuffers::Offset<AttentionParam> CreateAttentionParam(
     int32_t layer_index = -1,
     int32_t kv_shared_layer_index = -1,
     flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<TensorQuantInfo>>> mhq_quant = 0,
-    bool output_c4 = false) {
+    bool output_c4 = false,
+    bool has_token_indices = false) {
   AttentionParamBuilder builder_(_fbb);
   builder_.add_mhq_quant(mhq_quant);
   builder_.add_kv_shared_layer_index(kv_shared_layer_index);
   builder_.add_layer_index(layer_index);
   builder_.add_kv_shared_layer(kv_shared_layer);
+  builder_.add_has_token_indices(has_token_indices);
   builder_.add_output_c4(output_c4);
   builder_.add_kv_cache(kv_cache);
   return builder_.Finish();
@@ -4732,6 +4906,9 @@ struct Op FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
   const IndexedLinearParam *main_as_IndexedLinearParam() const {
     return main_type() == OpParameter_IndexedLinearParam ? static_cast<const IndexedLinearParam *>(main()) : nullptr;
   }
+  const SparseAttentionIndexerParam *main_as_SparseAttentionIndexerParam() const {
+    return main_type() == OpParameter_SparseAttentionIndexerParam ? static_cast<const SparseAttentionIndexerParam *>(main()) : nullptr;
+  }
   const flatbuffers::String *name() const {
     return GetPointer<const flatbuffers::String *>(10);
   }
@@ -5183,6 +5360,10 @@ template<> inline const FusedLinearParam *Op::main_as<FusedLinearParam>() const 
 
 template<> inline const IndexedLinearParam *Op::main_as<IndexedLinearParam>() const {
   return main_as_IndexedLinearParam();
+}
+
+template<> inline const SparseAttentionIndexerParam *Op::main_as<SparseAttentionIndexerParam>() const {
+  return main_as_SparseAttentionIndexerParam();
 }
 
 struct OpBuilder {
@@ -5982,6 +6163,47 @@ inline flatbuffers::Offset<StringVec> CreateStringVec(flatbuffers::FlatBufferBui
       _data);
 }
 
+inline SparseAttentionIndexerParamT *SparseAttentionIndexerParam::UnPack(const flatbuffers::resolver_function_t *_resolver) const {
+  auto _o = new SparseAttentionIndexerParamT();
+  UnPackTo(_o, _resolver);
+  return _o;
+}
+
+inline void SparseAttentionIndexerParam::UnPackTo(SparseAttentionIndexerParamT *_o, const flatbuffers::resolver_function_t *_resolver) const {
+  (void)_o;
+  (void)_resolver;
+  { auto _e = algorithm(); _o->algorithm = _e; };
+  { auto _e = kv_cache(); _o->kv_cache = _e; };
+  { auto _e = compress_ratio(); _o->compress_ratio = _e; };
+  { auto _e = token_budget(); _o->token_budget = _e; };
+  { auto _e = epsilon(); _o->epsilon = _e; };
+  { auto _e = window_size(); _o->window_size = _e; };
+}
+
+inline flatbuffers::Offset<SparseAttentionIndexerParam> SparseAttentionIndexerParam::Pack(flatbuffers::FlatBufferBuilder &_fbb, const SparseAttentionIndexerParamT* _o, const flatbuffers::rehasher_function_t *_rehasher) {
+  return CreateSparseAttentionIndexerParam(_fbb, _o, _rehasher);
+}
+
+inline flatbuffers::Offset<SparseAttentionIndexerParam> CreateSparseAttentionIndexerParam(flatbuffers::FlatBufferBuilder &_fbb, const SparseAttentionIndexerParamT *_o, const flatbuffers::rehasher_function_t *_rehasher) {
+  (void)_rehasher;
+  (void)_o;
+  struct _VectorArgs { flatbuffers::FlatBufferBuilder *__fbb; const SparseAttentionIndexerParamT* __o; const flatbuffers::rehasher_function_t *__rehasher; } _va = { &_fbb, _o, _rehasher}; (void)_va;
+  auto _algorithm = _o->algorithm;
+  auto _kv_cache = _o->kv_cache;
+  auto _compress_ratio = _o->compress_ratio;
+  auto _token_budget = _o->token_budget;
+  auto _epsilon = _o->epsilon;
+  auto _window_size = _o->window_size;
+  return MNN::CreateSparseAttentionIndexerParam(
+      _fbb,
+      _algorithm,
+      _kv_cache,
+      _compress_ratio,
+      _token_budget,
+      _epsilon,
+      _window_size);
+}
+
 inline AttentionParamT *AttentionParam::UnPack(const flatbuffers::resolver_function_t *_resolver) const {
   auto _o = new AttentionParamT();
   UnPackTo(_o, _resolver);
@@ -5997,6 +6219,7 @@ inline void AttentionParam::UnPackTo(AttentionParamT *_o, const flatbuffers::res
   { auto _e = kv_shared_layer_index(); _o->kv_shared_layer_index = _e; };
   { auto _e = mhq_quant(); if (_e) { _o->mhq_quant.resize(_e->size()); for (flatbuffers::uoffset_t _i = 0; _i < _e->size(); _i++) { _o->mhq_quant[_i] = std::unique_ptr<TensorQuantInfoT>(_e->Get(_i)->UnPack(_resolver)); } } };
   { auto _e = output_c4(); _o->output_c4 = _e; };
+  { auto _e = has_token_indices(); _o->has_token_indices = _e; };
 }
 
 inline flatbuffers::Offset<AttentionParam> AttentionParam::Pack(flatbuffers::FlatBufferBuilder &_fbb, const AttentionParamT* _o, const flatbuffers::rehasher_function_t *_rehasher) {
@@ -6013,6 +6236,7 @@ inline flatbuffers::Offset<AttentionParam> CreateAttentionParam(flatbuffers::Fla
   auto _kv_shared_layer_index = _o->kv_shared_layer_index;
   auto _mhq_quant = _o->mhq_quant.size() ? _fbb.CreateVector<flatbuffers::Offset<TensorQuantInfo>> (_o->mhq_quant.size(), [](size_t i, _VectorArgs *__va) { return CreateTensorQuantInfo(*__va->__fbb, __va->__o->mhq_quant[i].get(), __va->__rehasher); }, &_va ) : 0;
   auto _output_c4 = _o->output_c4;
+  auto _has_token_indices = _o->has_token_indices;
   return MNN::CreateAttentionParam(
       _fbb,
       _kv_cache,
@@ -6020,7 +6244,8 @@ inline flatbuffers::Offset<AttentionParam> CreateAttentionParam(flatbuffers::Fla
       _layer_index,
       _kv_shared_layer_index,
       _mhq_quant,
-      _output_c4);
+      _output_c4,
+      _has_token_indices);
 }
 
 inline LinearAttentionParamT *LinearAttentionParam::UnPack(const flatbuffers::resolver_function_t *_resolver) const {
@@ -7193,6 +7418,10 @@ inline bool VerifyOpParameter(flatbuffers::Verifier &verifier, const void *obj, 
       auto ptr = reinterpret_cast<const IndexedLinearParam *>(obj);
       return verifier.VerifyTable(ptr);
     }
+    case OpParameter_SparseAttentionIndexerParam: {
+      auto ptr = reinterpret_cast<const SparseAttentionIndexerParam *>(obj);
+      return verifier.VerifyTable(ptr);
+    }
     default: return false;
   }
 }
@@ -7627,6 +7856,10 @@ inline void *OpParameterUnion::UnPack(const void *obj, OpParameter type, const f
       auto ptr = reinterpret_cast<const IndexedLinearParam *>(obj);
       return ptr->UnPack(resolver);
     }
+    case OpParameter_SparseAttentionIndexerParam: {
+      auto ptr = reinterpret_cast<const SparseAttentionIndexerParam *>(obj);
+      return ptr->UnPack(resolver);
+    }
     default: return nullptr;
   }
 }
@@ -8049,6 +8282,10 @@ inline flatbuffers::Offset<void> OpParameterUnion::Pack(flatbuffers::FlatBufferB
       auto ptr = reinterpret_cast<const IndexedLinearParamT *>(value);
       return CreateIndexedLinearParam(_fbb, ptr, _rehasher).Union();
     }
+    case OpParameter_SparseAttentionIndexerParam: {
+      auto ptr = reinterpret_cast<const SparseAttentionIndexerParamT *>(value);
+      return CreateSparseAttentionIndexerParam(_fbb, ptr, _rehasher).Union();
+    }
     default: return 0;
   }
 }
@@ -8469,6 +8706,10 @@ inline OpParameterUnion::OpParameterUnion(const OpParameterUnion &u) FLATBUFFERS
     }
     case OpParameter_IndexedLinearParam: {
       FLATBUFFERS_ASSERT(false);  // IndexedLinearParamT not copyable.
+      break;
+    }
+    case OpParameter_SparseAttentionIndexerParam: {
+      value = new SparseAttentionIndexerParamT(*reinterpret_cast<SparseAttentionIndexerParamT *>(u.value));
       break;
     }
     default:
@@ -8998,6 +9239,11 @@ inline void OpParameterUnion::Reset() {
       delete ptr;
       break;
     }
+    case OpParameter_SparseAttentionIndexerParam: {
+      auto ptr = reinterpret_cast<SparseAttentionIndexerParamT *>(value);
+      delete ptr;
+      break;
+    }
     default: break;
   }
   value = nullptr;
@@ -9192,12 +9438,14 @@ inline const flatbuffers::TypeTable *OpTypeTypeTable() {
     { flatbuffers::ET_INT, 0, 0 },
     { flatbuffers::ET_INT, 0, 0 },
     { flatbuffers::ET_INT, 0, 0 },
+    { flatbuffers::ET_INT, 0, 0 },
+    { flatbuffers::ET_INT, 0, 0 },
     { flatbuffers::ET_INT, 0, 0 }
   };
   static const flatbuffers::TypeFunction type_refs[] = {
     OpTypeTypeTable
   };
-  static const int64_t values[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 512, 513, 514, 515, 517, 518, 600, 601, 603, 604 };
+  static const int64_t values[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 401, 512, 513, 514, 515, 517, 518, 600, 601, 603, 604 };
   static const char * const names[] = {
     "AbsVal",
     "QuantizedAdd",
@@ -9376,6 +9624,8 @@ inline const flatbuffers::TypeTable *OpTypeTypeTable() {
     "FusedLinear",
     "GatedRMSNorm",
     "IndexedLinear",
+    "SparseAttentionIndexer",
+    "HyperConnection",
     "Extra",
     "ConvInt8",
     "Int8ToFloat",
@@ -9388,7 +9638,25 @@ inline const flatbuffers::TypeTable *OpTypeTypeTable() {
     "GridSample"
   };
   static const flatbuffers::TypeTable tt = {
-    flatbuffers::ST_ENUM, 187, type_codes, type_refs, values, names
+    flatbuffers::ST_ENUM, 189, type_codes, type_refs, values, names
+  };
+  return &tt;
+}
+
+inline const flatbuffers::TypeTable *SparseAttentionAlgorithmTypeTable() {
+  static const flatbuffers::TypeCode type_codes[] = {
+    { flatbuffers::ET_CHAR, 0, 0 },
+    { flatbuffers::ET_CHAR, 0, 0 }
+  };
+  static const flatbuffers::TypeFunction type_refs[] = {
+    SparseAttentionAlgorithmTypeTable
+  };
+  static const char * const names[] = {
+    "QSA",
+    "SlidingWindow"
+  };
+  static const flatbuffers::TypeTable tt = {
+    flatbuffers::ST_ENUM, 2, type_codes, type_refs, nullptr, names
   };
   return &tt;
 }
@@ -9499,7 +9767,8 @@ inline const flatbuffers::TypeTable *OpParameterTypeTable() {
     { flatbuffers::ET_SEQUENCE, 0, 100 },
     { flatbuffers::ET_SEQUENCE, 0, 101 },
     { flatbuffers::ET_SEQUENCE, 0, 102 },
-    { flatbuffers::ET_SEQUENCE, 0, 103 }
+    { flatbuffers::ET_SEQUENCE, 0, 103 },
+    { flatbuffers::ET_SEQUENCE, 0, 104 }
   };
   static const flatbuffers::TypeFunction type_refs[] = {
     QuantizedAddTypeTable,
@@ -9605,7 +9874,8 @@ inline const flatbuffers::TypeTable *OpParameterTypeTable() {
     ShapeParamTypeTable,
     RoPEParamTypeTable,
     FusedLinearParamTypeTable,
-    IndexedLinearParamTypeTable
+    IndexedLinearParamTypeTable,
+    SparseAttentionIndexerParamTypeTable
   };
   static const char * const names[] = {
     "NONE",
@@ -9712,10 +9982,11 @@ inline const flatbuffers::TypeTable *OpParameterTypeTable() {
     "ShapeParam",
     "RoPEParam",
     "FusedLinearParam",
-    "IndexedLinearParam"
+    "IndexedLinearParam",
+    "SparseAttentionIndexerParam"
   };
   static const flatbuffers::TypeTable tt = {
-    flatbuffers::ST_UNION, 105, type_codes, type_refs, nullptr, names
+    flatbuffers::ST_UNION, 106, type_codes, type_refs, nullptr, names
   };
   return &tt;
 }
@@ -9825,6 +10096,32 @@ inline const flatbuffers::TypeTable *StringVecTypeTable() {
   return &tt;
 }
 
+inline const flatbuffers::TypeTable *SparseAttentionIndexerParamTypeTable() {
+  static const flatbuffers::TypeCode type_codes[] = {
+    { flatbuffers::ET_CHAR, 0, 0 },
+    { flatbuffers::ET_BOOL, 0, -1 },
+    { flatbuffers::ET_INT, 0, -1 },
+    { flatbuffers::ET_INT, 0, -1 },
+    { flatbuffers::ET_FLOAT, 0, -1 },
+    { flatbuffers::ET_INT, 0, -1 }
+  };
+  static const flatbuffers::TypeFunction type_refs[] = {
+    SparseAttentionAlgorithmTypeTable
+  };
+  static const char * const names[] = {
+    "algorithm",
+    "kv_cache",
+    "compress_ratio",
+    "token_budget",
+    "epsilon",
+    "window_size"
+  };
+  static const flatbuffers::TypeTable tt = {
+    flatbuffers::ST_TABLE, 6, type_codes, type_refs, nullptr, names
+  };
+  return &tt;
+}
+
 inline const flatbuffers::TypeTable *AttentionParamTypeTable() {
   static const flatbuffers::TypeCode type_codes[] = {
     { flatbuffers::ET_BOOL, 0, -1 },
@@ -9832,6 +10129,7 @@ inline const flatbuffers::TypeTable *AttentionParamTypeTable() {
     { flatbuffers::ET_INT, 0, -1 },
     { flatbuffers::ET_INT, 0, -1 },
     { flatbuffers::ET_SEQUENCE, 1, 0 },
+    { flatbuffers::ET_BOOL, 0, -1 },
     { flatbuffers::ET_BOOL, 0, -1 }
   };
   static const flatbuffers::TypeFunction type_refs[] = {
@@ -9843,10 +10141,11 @@ inline const flatbuffers::TypeTable *AttentionParamTypeTable() {
     "layer_index",
     "kv_shared_layer_index",
     "mhq_quant",
-    "output_c4"
+    "output_c4",
+    "has_token_indices"
   };
   static const flatbuffers::TypeTable tt = {
-    flatbuffers::ST_TABLE, 6, type_codes, type_refs, nullptr, names
+    flatbuffers::ST_TABLE, 7, type_codes, type_refs, nullptr, names
   };
   return &tt;
 }

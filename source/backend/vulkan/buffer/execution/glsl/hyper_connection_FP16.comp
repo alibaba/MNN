@@ -1,0 +1,14 @@
+//
+//  hyper_connection_FP16.comp
+//  MNN
+//
+//  Created by MNN on 2026/12/15.
+//  Copyright © 2018, Alibaba Group Holding Limited
+//
+
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define HC_STORAGE float16_t
+#include "../../../component/HyperConnection.glsl"

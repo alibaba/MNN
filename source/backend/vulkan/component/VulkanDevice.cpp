@@ -9,6 +9,8 @@
 #include "backend/vulkan/component/VulkanDevice.hpp"
 #include <string.h>
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 //#define MNN_VULKAN_PRINT_EXT
 namespace MNN {
 static uint32_t _getLocalMemorySize(const VkPhysicalDeviceMemoryProperties& memProty) {
@@ -54,6 +56,171 @@ static VulkanDevice::SubgroupInfo _querySubgroupInfo(VkPhysicalDevice physicalDe
     info.quadAllStages = subgroupProperties.quadOperationsInAllStages;
     return info;
 }
+
+#ifdef MNN_VULKAN_NX
+static bool _queryDataGraphInfo(VkInstance instance, VkPhysicalDevice physicalDevice,
+                                const std::vector<VkExtensionProperties>& extensions,
+                                const std::vector<VkQueueFamilyProperties>& queues, VulkanDevice::DataGraphInfo& info,
+                                uint32_t& queueFamilyIndex) {
+    // Explicit KHR dependencies keep feature negotiation independent of core promotion.
+    const char* requiredExtensions[] = {
+        VK_ARM_DATA_GRAPH_EXTENSION_NAME,
+        VK_ARM_TENSORS_EXTENSION_NAME,
+        VK_ARM_DATA_GRAPH_INSTRUCTION_SET_TOSA_EXTENSION_NAME,
+        VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
+        VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
+        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+    };
+    for (const char* extension : requiredExtensions) {
+        if (!_hasExtension(extensions, extension)) {
+            return false;
+        }
+    }
+
+    auto getFeatures2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+        vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2"));
+    auto getProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+        vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
+    info.getFormatProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties2>(
+        vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFormatProperties2"));
+    info.getQueueFamilyProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyDataGraphPropertiesARM>(
+        vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceQueueFamilyDataGraphPropertiesARM"));
+    info.getEngineOperationProperties =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyDataGraphEngineOperationPropertiesARM>(
+            vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceQueueFamilyDataGraphEngineOperationPropertiesARM"));
+    if (!getFeatures2 || !getProperties2 || !info.getFormatProperties2 || !info.getQueueFamilyProperties ||
+        !info.getEngineOperationProperties) {
+        return false;
+    }
+    VkPhysicalDeviceProperties2 properties2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    getProperties2(physicalDevice, &properties2);
+    if (properties2.properties.apiVersion < VK_API_VERSION_1_3) {
+        return false;
+    }
+
+    VkPhysicalDeviceDataGraphFeaturesARM graph{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DATA_GRAPH_FEATURES_ARM};
+    VkPhysicalDeviceTensorFeaturesARM tensors{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TENSOR_FEATURES_ARM};
+    VkPhysicalDeviceSynchronization2Features sync2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
+    VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    features.pNext = &graph;
+    graph.pNext = &tensors;
+    tensors.pNext = &sync2;
+    sync2.pNext = &maintenance5;
+    getFeatures2(physicalDevice, &features);
+    if (!graph.dataGraph || !graph.dataGraphShaderModule || !tensors.tensors || !sync2.synchronization2 ||
+        !maintenance5.maintenance5) {
+        return false;
+    }
+
+    bool linearInt8Tensors = true;
+    for (VkFormat type : {VK_FORMAT_R8_SINT, VK_FORMAT_R32_SINT}) {
+        VkTensorFormatPropertiesARM tensorFormat{VK_STRUCTURE_TYPE_TENSOR_FORMAT_PROPERTIES_ARM};
+        VkFormatProperties2 format{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
+        format.pNext = &tensorFormat;
+        info.getFormatProperties2(physicalDevice, type, &format);
+        if (!(tensorFormat.linearTilingTensorFeatures & VK_FORMAT_FEATURE_2_TENSOR_DATA_GRAPH_BIT_ARM)) {
+            linearInt8Tensors = false;
+            break;
+        }
+    }
+
+    // Foreign engines require external memory and semaphore interop.
+    for (uint32_t family = 0; family < queues.size(); ++family) {
+        const VkQueueFlags requiredFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_DATA_GRAPH_BIT_ARM;
+        if (queues[family].queueCount == 0 || (queues[family].queueFlags & requiredFlags) != requiredFlags) {
+            continue;
+        }
+        uint32_t count = 0;
+        if (info.getQueueFamilyProperties(physicalDevice, family, &count, nullptr) != VK_SUCCESS || count == 0) {
+            continue;
+        }
+        std::vector<VkQueueFamilyDataGraphPropertiesARM> graphProperties(count);
+        for (auto& property : graphProperties) {
+            property.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_DATA_GRAPH_PROPERTIES_ARM;
+        }
+        if (info.getQueueFamilyProperties(physicalDevice, family, &count, graphProperties.data()) != VK_SUCCESS) {
+            continue;
+        }
+        bool matchedTosa = false;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& property = graphProperties[i];
+            if (property.engine.isForeign ||
+                property.engine.type != VK_PHYSICAL_DEVICE_DATA_GRAPH_PROCESSING_ENGINE_TYPE_DEFAULT_ARM ||
+                property.operation.operationType !=
+                    VK_PHYSICAL_DEVICE_DATA_GRAPH_OPERATION_TYPE_SPIRV_EXTENDED_INSTRUCTION_SET_ARM ||
+                std::strncmp(property.operation.name, "TOSA.", 5) != 0) {
+                continue;
+            }
+            VkQueueFamilyDataGraphTOSAPropertiesARM tosa{VK_STRUCTURE_TYPE_QUEUE_FAMILY_DATA_GRAPH_TOSA_PROPERTIES_ARM};
+            if (info.getEngineOperationProperties(physicalDevice, family, &property,
+                                                  reinterpret_cast<VkBaseOutStructure*>(&tosa)) != VK_SUCCESS ||
+                tosa.profileCount == 0) {
+                continue;
+            }
+            matchedTosa = true;
+            // Format and shape suitability remain per-graph checks; MNN_VULKAN_FORCE_NX=1 opts in
+            // other TOSA 1.0 PRO-INT data-graph devices beyond the default Mali-G2-Ultra-NX allowlist.
+            const char* forceNxEnv = std::getenv("MNN_VULKAN_FORCE_NX");
+            const bool forceNx = forceNxEnv != nullptr && std::strcmp(forceNxEnv, "1") == 0;
+            if (linearInt8Tensors && std::strcmp(property.operation.name, "TOSA.001000.1") == 0 &&
+                (forceNx || std::strstr(properties2.properties.deviceName, "Mali-G2-Ultra-NX") != nullptr)) {
+                for (uint32_t profile = 0; profile < tosa.profileCount; ++profile) {
+                    if (std::strcmp(tosa.pProfiles[profile].name, "PRO-INT") == 0 &&
+                        (tosa.pProfiles[profile].qualityFlags & VK_DATA_GRAPH_TOSA_QUALITY_ACCELERATED_ARM)) {
+                        info.nxInt8Candidate = true;
+                    }
+                }
+            }
+            if (info.nxInt8Candidate) {
+                break;
+            }
+        }
+        if (matchedTosa) {
+            info.tensorProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TENSOR_PROPERTIES_ARM;
+            properties2.pNext = &info.tensorProperties;
+            getProperties2(physicalDevice, &properties2);
+            queueFamilyIndex = family;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool _loadDataGraphFunctions(VkDevice device, VulkanDevice::DataGraphInfo& info) {
+    bool loaded = true;
+#define MNN_LOAD_DATA_GRAPH(field, function)                                               \
+    info.field = reinterpret_cast<PFN_##function>(vkGetDeviceProcAddr(device, #function)); \
+    loaded = loaded && info.field != nullptr;
+    MNN_LOAD_DATA_GRAPH(createTensor, vkCreateTensorARM)
+    MNN_LOAD_DATA_GRAPH(destroyTensor, vkDestroyTensorARM)
+    MNN_LOAD_DATA_GRAPH(getTensorMemoryRequirements, vkGetTensorMemoryRequirementsARM)
+    MNN_LOAD_DATA_GRAPH(bindTensorMemory, vkBindTensorMemoryARM)
+    MNN_LOAD_DATA_GRAPH(createTensorView, vkCreateTensorViewARM)
+    MNN_LOAD_DATA_GRAPH(destroyTensorView, vkDestroyTensorViewARM)
+    MNN_LOAD_DATA_GRAPH(createPipelines, vkCreateDataGraphPipelinesARM)
+    MNN_LOAD_DATA_GRAPH(createSession, vkCreateDataGraphPipelineSessionARM)
+    MNN_LOAD_DATA_GRAPH(destroySession, vkDestroyDataGraphPipelineSessionARM)
+    MNN_LOAD_DATA_GRAPH(getSessionBindPointRequirements, vkGetDataGraphPipelineSessionBindPointRequirementsARM)
+    MNN_LOAD_DATA_GRAPH(getSessionMemoryRequirements, vkGetDataGraphPipelineSessionMemoryRequirementsARM)
+    MNN_LOAD_DATA_GRAPH(bindSessionMemory, vkBindDataGraphPipelineSessionMemoryARM)
+    MNN_LOAD_DATA_GRAPH(cmdDispatch, vkCmdDispatchDataGraphARM)
+#undef MNN_LOAD_DATA_GRAPH
+    info.cmdPipelineBarrier2 =
+        reinterpret_cast<PFN_vkCmdPipelineBarrier2>(vkGetDeviceProcAddr(device, "vkCmdPipelineBarrier2"));
+    if (!info.cmdPipelineBarrier2) {
+        info.cmdPipelineBarrier2 =
+            reinterpret_cast<PFN_vkCmdPipelineBarrier2>(vkGetDeviceProcAddr(device, "vkCmdPipelineBarrier2KHR"));
+    }
+    info.getBufferMemoryRequirements2 = reinterpret_cast<PFN_vkGetBufferMemoryRequirements2>(
+        vkGetDeviceProcAddr(device, "vkGetBufferMemoryRequirements2"));
+    if (!info.getBufferMemoryRequirements2) {
+        info.getBufferMemoryRequirements2 = reinterpret_cast<PFN_vkGetBufferMemoryRequirements2>(
+            vkGetDeviceProcAddr(device, "vkGetBufferMemoryRequirements2KHR"));
+    }
+    return loaded && info.cmdPipelineBarrier2 != nullptr && info.getBufferMemoryRequirements2 != nullptr;
+}
+#endif
 
 VulkanDevice::VulkanDevice(std::shared_ptr<VulkanInstance> instance)
     : mOwner(true),
@@ -159,17 +326,20 @@ VulkanDevice::VulkanDevice(std::shared_ptr<VulkanInstance> instance)
         pNextChain = &mCoopMatInfo.enabledCoopMatFeatures;
     }
 
+    auto pushExtIfMissing = [&](const char* name) {
+        for (const char* e : deviceExtensions) {
+            if (std::strcmp(e, name) == 0) {
+                return;
+            }
+        }
+        deviceExtensions.push_back(name);
+    };
+
     // Configure shaderInt8 + 8-bit storage (W8A8 cooperative-matrix path).
     // Chained after FP16 so we can merge into FP16's existing feature struct
     // when both succeed via the same path.
     checkInt8(availableDeviceExtensions);
     if (mInt8Info.supportInt8) {
-        auto pushExtIfMissing = [&](const char* name) {
-            for (const char* e : deviceExtensions) {
-                if (std::strcmp(e, name) == 0) return;
-            }
-            deviceExtensions.push_back(name);
-        };
         if (mInt8Info.int8FromExtension) {
             pushExtIfMissing(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
             pushExtIfMissing(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
@@ -193,6 +363,45 @@ VulkanDevice::VulkanDevice(std::shared_ptr<VulkanInstance> instance)
         }
     }
 
+#ifdef MNN_VULKAN_NX
+    // Separate enable structs avoid accidentally enabling unrelated queried features.
+    VkPhysicalDeviceDataGraphFeaturesARM graphFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DATA_GRAPH_FEATURES_ARM};
+    VkPhysicalDeviceTensorFeaturesARM tensorFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TENSOR_FEATURES_ARM};
+    VkPhysicalDeviceSynchronization2Features sync2Features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
+    VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5Features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    const bool enableDataGraph = _queryDataGraphInfo(mInstance->get(), mPhysicalDevice, availableDeviceExtensions,
+                                                     queueFamilyProperties, mDataGraphInfo, mQueueFamilyIndex);
+    if (enableDataGraph) {
+        queueCreateInfo.queueFamilyIndex = mQueueFamilyIndex;
+        pushExtIfMissing(VK_ARM_DATA_GRAPH_EXTENSION_NAME);
+        pushExtIfMissing(VK_ARM_TENSORS_EXTENSION_NAME);
+        pushExtIfMissing(VK_ARM_DATA_GRAPH_INSTRUCTION_SET_TOSA_EXTENSION_NAME);
+        pushExtIfMissing(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+        pushExtIfMissing(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+        pushExtIfMissing(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+        maintenance5Features.maintenance5 = VK_TRUE;
+        maintenance5Features.pNext = pNextChain;
+        sync2Features.synchronization2 = VK_TRUE;
+        sync2Features.pNext = &maintenance5Features;
+        tensorFeatures.tensors = VK_TRUE;
+        tensorFeatures.pNext = &sync2Features;
+        graphFeatures.dataGraph = VK_TRUE;
+        graphFeatures.dataGraphShaderModule = VK_TRUE;
+        graphFeatures.pNext = &tensorFeatures;
+        pNextChain = &graphFeatures;
+        // Guard against speculative/widened tail loads crossing a 4 KB page boundary on exact-page-sized SSBOs.
+        VkPhysicalDeviceFeatures supportedFeatures{};
+        vkGetPhysicalDeviceFeatures(mPhysicalDevice, &supportedFeatures);
+        if (supportedFeatures.robustBufferAccess) {
+            deviceFeatures2.features.robustBufferAccess = VK_TRUE;
+        }
+    } else {
+        mDataGraphInfo = {};
+    }
+#endif
+
     deviceFeatures2.pNext = pNextChain;
 
     // Create Device. Get Queue.
@@ -212,9 +421,17 @@ VulkanDevice::VulkanDevice(std::shared_ptr<VulkanInstance> instance)
     mDevice = VK_NULL_HANDLE;
     CALL_VK(vkCreateDevice(mPhysicalDevice, &deviceCreateInfo, nullptr, &mDevice));
     if (VK_NULL_HANDLE == mDevice) {
+#ifdef MNN_VULKAN_NX
+        mDataGraphInfo = {};
+#endif
         MNN_ERROR("Can't create vk device\n");
         return;
     }
+#ifdef MNN_VULKAN_NX
+    if (enableDataGraph) {
+        mDataGraphInfo.supported = _loadDataGraphFunctions(mDevice, mDataGraphInfo);
+    }
+#endif
     getDeviceQueue(mQueueFamilyIndex, 0, mQueue);
 
     // Query device properties.
@@ -244,7 +461,6 @@ VulkanDevice::VulkanDevice(std::shared_ptr<VulkanInstance> instance)
     std::vector<VkExtensionProperties> extensions(extensionCount);
     vkEnumerateDeviceExtensionProperties(mPhysicalDevice, nullptr, &extensionCount, extensions.data());
 }
-
 }
 
 VulkanDevice::VulkanDevice(std::shared_ptr<VulkanInstance> instance, VkPhysicalDevice physicalDevice, VkDevice device,
@@ -510,16 +726,21 @@ const void VulkanDevice::destroySampler(const VkSampler& sampler, const VkAlloca
     vkDestroySampler(mDevice, sampler, allocator);
 }
 
-const VkResult VulkanDevice::createPipelineCache(VkPipelineCache& pipelineCache,
-                                                 const VkAllocationCallbacks* allocator) const {
+const VkResult VulkanDevice::createPipelineCache(VkPipelineCache& pipelineCache, const VkAllocationCallbacks* allocator,
+                                                 const void* initialData, size_t initialDataSize) const {
     VkPipelineCacheCreateInfo pipelineCacheInfo{
         /* .sType           = */ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
         /* .pNext           = */ nullptr,
         /* .flags           = */ 0, // reserved, must be 0
-        /* .initialDataSize = */ 0,
-        /* .pInitialData    = */ nullptr,
+        /* .initialDataSize = */ initialData ? initialDataSize : 0,
+        /* .pInitialData    = */ initialData,
     };
     return vkCreatePipelineCache(mDevice, &pipelineCacheInfo, allocator, &pipelineCache);
+}
+
+const VkResult VulkanDevice::getPipelineCacheData(const VkPipelineCache& pipelineCache, size_t& dataSize,
+                                                  void* data) const {
+    return vkGetPipelineCacheData(mDevice, pipelineCache, &dataSize, data);
 }
 
 const void VulkanDevice::destroyPipelineCache(const VkPipelineCache& pipelineCache,

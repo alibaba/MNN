@@ -124,7 +124,6 @@ private:
     Llm* mThinker;
     std::shared_ptr<Executor::RuntimeManager> mProcessorRuntimeManager, mQwen3RuntimeManager;
     std::shared_ptr<Executor::RuntimeManager> mQwen3CpRuntimeManager;
-    std::shared_ptr<KVMeta> mQwen3CpMeta;
     VARP ditForward(const int codec_size, const int* codec_tokens, const float* initial_noise = nullptr);
     VARP bigvganForward(VARP mel);
     VARP token2wav(const std::vector<int>& codec_tokens);
@@ -197,6 +196,7 @@ private:
     std::vector<int> processMediaContent(const std::string& mode, const std::string& content,
                                          const MultimodalPrompt& prompt);
     void addPositionIds(int count);
+    bool canUseTextPositions(int axes) const;
     void responseInterleaved(const std::vector<int>& input_ids, std::ostream* os, const char* end_with,
                              int max_new_tokens);
     bool responseLfm3(const std::vector<int>& input_ids, std::ostream* os, int max_new_tokens);

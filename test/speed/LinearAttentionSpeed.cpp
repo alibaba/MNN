@@ -41,7 +41,7 @@ static void fillBeta(float* data, int size) {
 }
 
 static std::shared_ptr<Module> _makeModule(
-    int numKHeads, int numVHeads, int headKDim, int headVDim, bool useL2Norm, int numThread = 1)
+    int numKHeads, int numVHeads, int headKDim, int headVDim, bool useL2Norm, bool gateFold, int numThread = 1)
 {
     auto qkv   = _Input();
     auto gate   = _Input();
@@ -59,6 +59,15 @@ static std::shared_ptr<Module> _makeModule(
     param->head_k_dim    = headKDim;
     param->head_v_dim    = headVDim;
     param->use_qk_l2norm = useL2Norm;
+    if (gateFold) {
+        // Exported Qwen4-Exp folds the decay/beta elementwise chain into the op, so
+        // inputs 1/2 are the raw a/b projections rather than precomputed gate/beta.
+        param->gate_fold = true;
+        for (int h = 0; h < numVHeads; ++h) {
+            param->gate_coef.push_back(-(1.0f + 3.0f * (h % 16)));
+            param->gate_bias.push_back(0.5f * (h % 7));
+        }
+    }
 
     auto o = Variable::create(Expr::create(op.get(), {qkv, gate, beta, convW}));
     auto buffer = Variable::save({o});
@@ -84,6 +93,7 @@ public:
         struct TestCase {
             int numKHeads, numVHeads, headKDim, headVDim, seqLen, K_conv;
             const char* name;
+            bool gateFold;
         };
 
         std::vector<TestCase> cases = {
@@ -114,6 +124,11 @@ public:
             {16, 32, 128, 128, 512, 4, "q36_prefill512"},
             {16, 32, 128, 128, 2048, 4, "q36_prefill2048"},
             {16, 32, 128, 128, 1, 4, "q36_decode"},
+            // Qwen4-Exp gated deltanet: 16 k heads / 32 v heads, dk=dv=128, gate folded.
+            {16, 32, 128, 128, 1, 4, "decode_qwen4_H16x32_d128", true},
+            {16, 32, 128, 128, 512, 4, "prefill512_qwen4_H16x32_d128", true},
+            {16, 32, 128, 128, 2048, 4, "prefill2048_qwen4_H16x32_d128", true},
+            {16, 32, 128, 128, 8192, 4, "prefill8192_qwen4_H16x32_d128", true},
         };
 
         // A host _Input var is re-uploaded and fp32->fp16 converted on every
@@ -143,7 +158,7 @@ public:
             int val_dim = tc.numVHeads * tc.headVDim;
             int D = 2 * key_dim + val_dim;
 
-            auto module = _makeModule(tc.numKHeads, tc.numVHeads, tc.headKDim, tc.headVDim, useL2Norm, numThread);
+            auto module = _makeModule(tc.numKHeads, tc.numVHeads, tc.headKDim, tc.headVDim, useL2Norm, tc.gateFold, numThread);
             if (!module) {
                 MNN_PRINT("Error: failed to create module for %s\n", tc.name);
                 return false;

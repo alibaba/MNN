@@ -54,6 +54,9 @@ bool HexagonScale::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (nullptr == dst) {
         return true;
     }
+    if (!canCloneTo(bn, true)) {
+        return false;
+    }
     *dst = new HexagonScale(bn, mScaleBias, mHasBias);
     return true;
 }

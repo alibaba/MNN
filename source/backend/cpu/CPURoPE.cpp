@@ -225,7 +225,7 @@ ErrorCode CPURoPE::onExecute(const std::vector<Tensor*>& inputs, const std::vect
     ropeDim = (ropeDim / 2) * 2;
     int ropeHalfDim = ropeDim / 2;
     int totalWork = batch * seqLen;
-    int threadNum = std::min(static_cast<CPUBackend*>(backend())->computeThreadNumber(totalWork), totalWork);
+    int threadNum = std::min(static_cast<CPUBackend*>(backend())->threadNumber(), totalWork);
     auto core = static_cast<CPUBackend*>(backend())->functions();
     MNN_ASSERT(mInterleaved || core->MNNRoPECompute != nullptr);
 

@@ -27,6 +27,14 @@ class LlmConfig(PretrainedConfig):
         self.conv_L_cache = kwargs.pop("conv_L_cache", 0)
         self.rope_parameters = kwargs.pop("rope_parameters", None)
         self.qk_norm_after_rope = kwargs.pop("qk_norm_after_rope", False)
+        self.rms_norm_eps = kwargs.pop("rms_norm_eps", 1e-6)
+        self.hc_count = kwargs.pop("hc_count", 0)
+        self.hc_lowrank = kwargs.pop("hc_lowrank", 0)
+        self.indexer_n_heads = kwargs.pop("indexer_n_heads", 0)
+        self.indexer_kv_heads = kwargs.pop("indexer_kv_heads", 0)
+        self.indexer_head_dim = kwargs.pop("indexer_head_dim", 0)
+        self.indexer_budget = kwargs.pop("indexer_budget", 0)
+        self.indexer_compress_ratio = kwargs.pop("indexer_compress_ratio", 0)
         self.model_map = kwargs.pop("model_map", {})
         super().__init__(**kwargs)
 
@@ -132,10 +140,7 @@ class LlmConfig(PretrainedConfig):
             else:
                 llm_config.head_dim = llm_config.hidden_size // llm_config.num_attention_heads
 
-        # Determine attention type.
-        # Only `sliding_attention` layers need a sliding-window mask and
-        # therefore the "mix" path.  `linear_attention` layers (e.g. Qwen3.5)
-        # do not use the attention mask at all, so they are treated as full.
+        # Sliding layers share an indexer. Full and linear layers keep their own operators.
         sliding_attn_layers = []
         if hasattr(llm_config, 'layer_types') and llm_config.layer_types:
             for i in range(len(llm_config.layer_types)):

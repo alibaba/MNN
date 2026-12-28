@@ -54,7 +54,7 @@ __global__ void ARGMAX_SECOND_STEP(const int count, const int outside, const int
         for(int j=1; j<dims; j++) {
             T value = inpPtr[j * inside];
             if(maxValue < value) {
-                maxIndex = baseInputIndex[j];
+                maxIndex = baseInputIndex[j * inside];
                 maxValue = value;
             }
         }

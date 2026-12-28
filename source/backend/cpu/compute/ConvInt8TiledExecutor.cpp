@@ -412,15 +412,9 @@ static void _computeReorderKernelSumFp16(float* weightKernelSum, int32_t* params
 }
 
 static inline void calculateSmeNeonWorkDivision(int& ocMain, int& ocBranch, std::vector<int>& divides, int oc,
-                                                int threads, int pack, int planeSize, int divisionRatio, int smeCores,
-                                                int ocMainThreads) {
-    // workload
-    // ocMain is the SME/NEON weight-packing boundary chosen at construction time with the pool's
-    // full thread count; derive it with ocMainThreads so the boundary stays identical even when the
-    // execute-time thread count is capped (computeThreadNumber). Otherwise SME threads would read
-    // NEON-packed weights past the boundary.
+                                                int threads, int pack, int planeSize, int divisionRatio, int smeCores) {
     auto ocDivPack = UP_DIV(oc, pack);
-    auto workUnit = UP_DIV(ocDivPack, divisionRatio * smeCores + 1 * (ocMainThreads - smeCores));
+    auto workUnit = UP_DIV(ocDivPack, divisionRatio * smeCores + threads - smeCores);
     int calOcMain = ALIMIN(ROUND_UP(workUnit * pack * smeCores * divisionRatio, GEMM_INT8_UNIT_SME2_128), oc);
     if (calOcMain <= ocMain) { // The purpose of this function is to increase the value of ocMain.
         return;
@@ -1277,15 +1271,6 @@ ErrorCode DenseConvInt8TiledExecutor::onResize(const std::vector<Tensor*>& input
     int kernelCount = mCommon->kernelY() * mCommon->kernelX();
     int inputPlane = batch * inputs[0]->width() * inputs[0]->height();
     auto planeSize = output->width() * output->height() * output->batch();
-    // Prefill-shaped (many-row) convolutions are compute-bound: split them
-    // across performance cores only. Decode (planeSize == 1) stays
-    // bandwidth-bound and keeps every thread.
-    threads = static_cast<CPUBackend*>(backend())->computeThreadNumber(planeSize);
-    if (mMixedKernel) {
-        // The mixed SME/NEON kernel was selected at construction with threads >= 4; keep the flag
-        // consistent by never capping below 4 here.
-        threads = ALIMAX(threads, 4);
-    }
 
     int UNIT, SRC_UNIT, DST_XUNIT;
     mRelatedFunctions.MNNGetGemmUnit(&UNIT, &SRC_UNIT, &DST_XUNIT);
@@ -1426,8 +1411,7 @@ ErrorCode DenseConvInt8TiledExecutor::onResize(const std::vector<Tensor*>& input
             } else {
                 mDivides.resize(threads + 1);
                 mDivides[0] = 0;
-                static_cast<CPUBackend*>(backend())->computeDivideSizes(totalWork, mDivides.data() + 1, flop / ios,
-                                                                        threads);
+                static_cast<CPUBackend*>(backend())->computeDivideSizes(totalWork, mDivides.data() + 1, flop / ios);
             }
             for (int i = 0; i < mDivides.size(); ++i) {
                 mDivides[i] *= part;
@@ -1436,7 +1420,7 @@ ErrorCode DenseConvInt8TiledExecutor::onResize(const std::vector<Tensor*>& input
             // workload
             mOcMain = 0; // initialize for mixed kernel, before calculate
             calculateSmeNeonWorkDivision(mOcMain, mOcBranch, mDivides, outC, threads, pack, planeSize, mRatioDecode,
-                                         mSmeCores, static_cast<CPUBackend*>(backend())->threadNumber());
+                                         mSmeCores);
             mThreadNums = threads;
         }
     }
@@ -1448,8 +1432,7 @@ ErrorCode DenseConvInt8TiledExecutor::onResize(const std::vector<Tensor*>& input
         } else {
             mDivides.resize(threads + 1);
             mDivides[0] = 0;
-            static_cast<CPUBackend*>(backend())->computeDivideSizes(mTileCount, mDivides.data() + 1, flop / ios,
-                                                                    threads);
+            static_cast<CPUBackend*>(backend())->computeDivideSizes(mTileCount, mDivides.data() + 1, flop / ios);
         }
     }
     if (mResourceInt8->mWeightQuantInfoMode) {
@@ -2289,12 +2272,7 @@ ErrorCode DenseConvInt8TiledExecutor::onExecute(const std::vector<Tensor*>& inpu
     }
 
     // Declare variables used in dynamic quantization
-    int threads = static_cast<CPUBackend*>(backend())->computeThreadNumber(plane);
-    if (mMixedKernel) {
-        // Must match the clamp in onResize: division layout, temp buffers and the concurrency
-        // launch below all assume the same thread count.
-        threads = ALIMAX(threads, 4);
-    }
+    int threads = static_cast<CPUBackend*>(backend())->threadNumber();
     int dropBranch = 0;
 
 #ifdef MNN_LOW_MEMORY
@@ -2448,7 +2426,7 @@ ErrorCode DenseConvInt8TiledExecutor::onExecute(const std::vector<Tensor*>& inpu
             int tmpMain = mOcMain;
             int tmpBranch = mOcBranch;
             calculateSmeNeonWorkDivision(tmpMain, tmpBranch, mDividesTmp, oc, threads, PackUnit, plane, mRatioPrefill,
-                                         mSmeCores, threads);
+                                         mSmeCores);
             auto updatedSmeWork = mDividesTmp[mSmeCores];
 
             if (updatedSmeWork - mOriginSmeWork > 0 &&

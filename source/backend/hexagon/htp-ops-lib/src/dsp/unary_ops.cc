@@ -577,11 +577,9 @@ static inline void htp_ops_unary_run_task(HtpOpsUnaryTaskState* state, int size)
   }
 
   state->n_tasks = n_tasks;
-  worker_pool_job_t job;
-  job.fptr = htp_ops_unary_fixed_worker;
-
   worker_pool_synctoken_init(&(state->sync_ctx), n_tasks);
   HtpOpsUnaryFixedTask* tasks = WORKER_POOL_STACK_ALLOC(HtpOpsUnaryFixedTask, n_tasks);
+  worker_pool_job_t    *jobs            = WORKER_POOL_STACK_ALLOC(worker_pool_job_t, n_tasks);
   const int total_blocks = (size + state->grain - 1) / state->grain;
   const int blocks_per_task = (total_blocks + n_tasks - 1) / n_tasks;
   for (int i = 0; i < n_tasks; ++i) {
@@ -598,8 +596,13 @@ static inline void htp_ops_unary_run_task(HtpOpsUnaryTaskState* state, int size)
     tasks[i].state = state;
     tasks[i].start = start;
     tasks[i].count = end - start;
-    job.dptr = tasks + i;
-    worker_pool_submit(NULL, job);
+    jobs[i].fptr   = htp_ops_unary_fixed_worker;
+    jobs[i].dptr   = tasks + i;
+  }
+  if (worker_pool_enqueue_batch(NULL, jobs, (unsigned) n_tasks) != 0) {
+    for (int i = 0; i < n_tasks; ++i) {
+      htp_ops_unary_fixed_worker(tasks + i, 0);
+    }
   }
   worker_pool_synctoken_wait(&(state->sync_ctx));
 }

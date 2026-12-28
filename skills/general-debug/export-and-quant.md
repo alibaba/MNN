@@ -6,7 +6,7 @@
 > 权重完好但 fp16 长序列才错见 [`fp16-range.md`](fp16-range.md)；
 > 权重在磁盘缓存里被换成垃圾见 [`stale-cache.md`](stale-cache.md)。
 >
-> **边界**：不读不改 `schema/private/`、`source/internal/`。
+> 遵守[仓库访问限制](../../AGENTS.md#restricted-access)，不得读取、修改或引用受限文件。
 
 **触发**（满足以下之一强烈怀疑本类）：
 - 低 bit（Q4）导出输出乱码/退化，Q8 或 fp 导出完全正常；

@@ -18,6 +18,29 @@ if(POLICY CMP0091)
   cmake_policy(SET CMP0091 NEW)
 endif()
 project(MNN VERSION ${MNN_VERSION} LANGUAGES C CXX ASM)
+
+# Legacy build locations disable Xcode's separate indexing workspace.
+# Set a per-user default only for standalone macOS projects.
+if(CMAKE_GENERATOR STREQUAL "Xcode" AND CMAKE_SYSTEM_NAME STREQUAL "Darwin"
+   AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    execute_process(COMMAND /usr/bin/id -un OUTPUT_VARIABLE mnn_xcode_user OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(mnn_xcode_user)
+        set(mnn_workspace "${PROJECT_BINARY_DIR}/${PROJECT_NAME}.xcodeproj/project.xcworkspace")
+        set(mnn_user_dir "${mnn_workspace}/xcuserdata/${mnn_xcode_user}.xcuserdatad")
+        set(mnn_settings "${mnn_user_dir}/WorkspaceSettings.xcsettings")
+        execute_process(COMMAND /usr/libexec/PlistBuddy -c "Print :BuildLocationStyle" "${mnn_settings}"
+                        RESULT_VARIABLE mnn_read_result OUTPUT_QUIET ERROR_QUIET)
+        if(NOT mnn_read_result EQUAL 0)
+            file(MAKE_DIRECTORY "${mnn_user_dir}")
+            execute_process(COMMAND /usr/libexec/PlistBuddy -c "Add :BuildLocationStyle string UniqueDerivedDataSubfolder"
+                            "${mnn_settings}" RESULT_VARIABLE mnn_add_result OUTPUT_QUIET)
+            if(NOT mnn_add_result EQUAL 0)
+                message(WARNING "Could not set the Xcode build location in ${mnn_settings}")
+            endif()
+        endif()
+    endif()
+endif()
+
 # complier options
 set(CMAKE_C_STANDARD 99)
 IF (NOT (CMAKE_CXX_STANDARD EQUAL 17))
@@ -318,6 +341,8 @@ option(MNN_QNN_OFFLINE_CONTEXT "Enable QNN offline Context wrapper compatibility
 option(MNN_NPU_BACKENDS_SHARED "Build enabled NPU backends as explicit shared plugins" OFF)
 option(MNN_RKNN "Enable RKNN runtime and converter support" OFF)
 option(MNN_HEXAGON "Enable Hexagon DSP backend" OFF)
+option(MNN_CANN "Enable Huawei CANN / Kirin NPU backend" OFF)
+option(MNN_CANN_EMBED_OMC "Embed Kirin AscendC VM .omc binaries inside MNN_CANN" ON)
 option(MNN_HEXAGON_ASAN "Enable Hexagon backend internal memory consistency checks" OFF)
 option(MNN_HEXAGON_APP_POWER_HOLD "Keep the DSP power vote across command flushes and release it after idle (for app processes)" OFF)
 
@@ -685,6 +710,7 @@ endif()
 # Metal
 if(MNN_METAL AND APPLE)
     target_compile_options(MNNCore PRIVATE -DMNN_METAL_ENABLED=1)
+    set_property(SOURCE source/geometry/GeometryBinary.cpp APPEND PROPERTY COMPILE_DEFINITIONS MNN_METAL_ENABLED=1)
     include(${CMAKE_CURRENT_LIST_DIR}/source/backend/metal/CMakeLists.txt)
     list(APPEND MNN_TARGETS MNNMetal)
     list(APPEND MNN_OBJECTS_TO_LINK $<TARGET_OBJECTS:MNNMetal>)
@@ -732,13 +758,24 @@ IF(MNN_RKNN)
 ENDIF()
     
 IF(MNN_HEXAGON)
-    # Global, like MNN_RKNN_ENABLED above: the GatedRMSNorm geometry has to know at compile time whether
-    # this backend exists, and it lives in MNNTransform. Without the flag the geometry would keep the op
-    # whole in a build that has no creator for it -- and no backend implements it on CPU to fall back to.
-    add_definitions(-DMNN_HEXAGON_ENABLED=1)
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/source/backend/hexagon)
-    list(APPEND MNN_TARGETS MNN_Hexagon)
-    list(APPEND MNN_OBJECTS_TO_LINK $<TARGET_OBJECTS:MNN_Hexagon>)
+    IF(TARGET MNN_Hexagon AND NOT MNN_NPU_BACKENDS_SHARED)
+        add_definitions(-DMNN_HEXAGON_ENABLED=1)
+        list(APPEND MNN_TARGETS MNN_Hexagon)
+        list(APPEND MNN_OBJECTS_TO_LINK $<TARGET_OBJECTS:MNN_Hexagon>)
+        list(APPEND MNN_EXTRA_DEPENDS ${CMAKE_DL_LIBS})
+    ENDIF()
+ENDIF()
+
+# CANN (Huawei Kirin NPU)
+IF(MNN_CANN)
+    add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/source/backend/cann)
+    IF(TARGET MNN_CANN AND NOT MNN_NPU_BACKENDS_SHARED)
+        add_definitions(-DMNN_CANN_ENABLED=1)
+        list(APPEND MNN_TARGETS MNN_CANN)
+        list(APPEND MNN_OBJECTS_TO_LINK $<TARGET_OBJECTS:MNN_CANN>)
+        list(APPEND MNN_EXTRA_DEPENDS ${CMAKE_DL_LIBS})
+    ENDIF()
 ENDIF()
 
 # NEUROPILOT
@@ -849,6 +886,7 @@ endif()
 if (MNN_INTERNAL AND NOT OHOS) # TODO: support OHOS logging
     target_compile_options(MNNCore PRIVATE -DMNN_INTERNAL_ENABLED)
     target_compile_options(MNN_Express PRIVATE -DMNN_INTERNAL_ENABLED)
+    target_compile_options(MNNCPU PRIVATE -DMNN_INTERNAL_ENABLED)
     include(${CMAKE_CURRENT_LIST_DIR}/source/internal/logging/CMakeLists.txt)
     if(CMAKE_SYSTEM_NAME MATCHES "^Linux")
         list(APPEND MNN_EXTRA_DEPENDS "-lcurl -lssl -lcrypto")

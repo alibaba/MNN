@@ -13,7 +13,7 @@
 const char * file_path = "C:\\Windows\\Temp\\file_utils_test_temp_file";
 #elif defined(__ANDROID__)
 const char * file_path = "/data/local/tmp/file_utils_test_temp_file";
-#elif defined(__APPLE__) || defined(__linux__) || defined(__unix__)
+#elif !defined(MNN_BUILD_FOR_IOS) && (defined(__APPLE__) || defined(__linux__) || defined(__unix__))
 const char * file_path = "/tmp/file_utils_test_temp_file";
 #else
 const char * file_path = "./file_utils_test_temp_file";

@@ -21,7 +21,8 @@ struct BufferStorage;
 namespace Express {
 class StaticModule : public Module {
 public:
-    StaticModule(std::vector<int> inputs, std::vector<int> outputs, std::vector<std::shared_ptr<BufferStorage>>&& buffer, Schedule::ScheduleInfo&& scheduleInfo, std::shared_ptr<Schedule::ScheduleInfo> sharedConst, Session::ModeGroup&& mode, std::shared_ptr<Executor::RuntimeManager> rt, const Module::Config& config);
+    StaticModule(std::vector<int> inputs, std::vector<int> outputs, std::vector<std::shared_ptr<BufferStorage>>&& buffer, Schedule::ScheduleInfo&& scheduleInfo, std::shared_ptr<Schedule::SharedConstResource> sharedConst, Session::ModeGroup&& mode, std::shared_ptr<Executor::RuntimeManager> rt, const Module::Config& config,
+                 std::shared_ptr<const ModuleContext> context);
     virtual ~ StaticModule();
     virtual std::vector<Express::VARP> onForward(const std::vector<Express::VARP>& inputs) override;
     virtual void onClearCache() override;
@@ -47,7 +48,7 @@ private:
         // First: outputIndex, Second: input var index
         std::vector<std::pair<int, int>> mOutputFromInput;
         bool mUseContentInputs = false;
-        std::shared_ptr<Schedule::ScheduleInfo> mSharedConst;
+        std::shared_ptr<Schedule::SharedConstResource> mSharedConst;
         Session::ModeGroup mModes;
         std::vector<std::shared_ptr<BufferStorage>> mBuffer;
         std::vector<bool> mInputNeedCPU;
@@ -62,8 +63,9 @@ private:
     std::shared_ptr<Resource> mResource;
     bool mShapeInferSeperate = false;
     std::vector<MNN::Express::VARP> mOutputVars;
+    std::vector<std::shared_ptr<Tensor>> mOutputHostTensors;
     std::shared_ptr<MNN::Express::Executor::RuntimeManager> mRuntimeManager;
 };
-}
+} // namespace Express
 }
 #endif

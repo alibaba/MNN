@@ -12,9 +12,11 @@
 #define CPUATTENTION_HPP
 
 #include <functional>
+#include "core/AttentionCommon.hpp"
+#include "core/AttentionState.hpp"
 #include "core/Execution.hpp"
 #include "core/OpCommonUtils.hpp"
-#include "CPUKVCacheManager.hpp"
+#include "CPUKVCache.hpp"
 #include "MNN/ErrorCode.hpp"
 
 namespace MNN {
@@ -26,6 +28,7 @@ public:
     virtual ErrorCode onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     virtual ErrorCode onExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override;
+    bool onBindState(StateEntry& entry) override;
 
 protected:
     virtual bool tryExecuteFastPath(const int8_t* query, int8_t* output, int seqLen, int kvSeqLen, int paddingLength,
@@ -46,7 +49,6 @@ protected:
     int eP, lP, hP, mPack; // float matmul packing
     int eP8, lP8, hP8;    // GemmInt8 packing
     int mQNumHead, mKvNumHead, mHeadDim;
-    KVMeta* mMeta;
 
     // common
     std::shared_ptr<Tensor> mPackQ, mPackQKV, mRunningMax, mRunningSum, mTempOut, mExpfDiffMax;
@@ -55,7 +57,7 @@ protected:
     // tokens reuse one allocation instead of five static-pool alloc/free cycles
     // per layer per token.
     std::shared_ptr<Tensor> mSoftmMaxQ, mNewPackQK, mQKBlockScratch, mKvSplitPartials, mPvSubBlockScratch;
-    std::shared_ptr<CPUKVCacheManager> mKVCacheManager = nullptr;
+    std::shared_ptr<CPUKVCache> mKVStorage;
     bool mUseFlashAttention = true;
 
     // KV cache quantization mode
@@ -73,6 +75,62 @@ protected:
     std::function<void(const float*, int8_t*, size_t, const float*, ssize_t, ssize_t, const float*, ssize_t)> mQuantFunc;
     decltype(CoreInt8Functions::Int8GemmKernel) mInt8GemmKernel;
 };
+
+inline void resizeSparseTokens(std::vector<uint8_t>& tokens, size_t rowBytes, const SparseAttentionStep& step) {
+    if (step.hasCompaction()) {
+        step.copyRetained([&](int src, int dst, int count) {
+            if (src != dst) {
+                ::memmove(tokens.data() + dst * rowBytes, tokens.data() + src * rowBytes, count * rowBytes);
+            }
+        });
+    }
+    tokens.resize(step.committedLen * rowBytes);
+}
+
+struct CPUSparseMask {
+    bool causalSentinel = false;
+    bool bidirectional = false;
+    int maskStride = 0;
+    int maskGap = 0;
+    const float* floatMask = nullptr;
+    const int* intMask = nullptr;
+
+    bool visible(int query, int token, int retained) const {
+        if (causalSentinel) {
+            return token <= retained + query;
+        }
+        if (bidirectional || token < maskGap) {
+            return true;
+        }
+        const size_t offset = static_cast<size_t>(query) * maskStride + (token - maskGap);
+        return floatMask ? floatMask[offset] == 0.0f : intMask[offset] != 0;
+    }
+};
+
+inline ErrorCode parseSparseMask(const Tensor* maskTensor, const float* floatMaskData, int length,
+                                 const SparseAttentionStep& step, CPUSparseMask& out) {
+    const int retained = step.keptLen;
+    const int total = step.committedLen;
+    int mode = 0;
+    auto code = parseSparseAttentionMaskDims(maskTensor, length, total, mode, out.maskStride, out.maskGap);
+    if (code != NO_ERROR) {
+        return code;
+    }
+    out.causalSentinel = mode == 1;
+    out.bidirectional = mode == 2;
+    out.floatMask = floatMaskData;
+    out.intMask = floatMaskData ? nullptr : maskTensor->host<int>();
+    if (mode == 0) {
+        for (int query = 0; query < length; ++query) {
+            for (int token = retained + query + 1; token < total; ++token) {
+                if (out.visible(query, token, retained)) {
+                    return INPUT_DATA_ERROR;
+                }
+            }
+        }
+    }
+    return NO_ERROR;
+}
 
 } // namespace MNN
 

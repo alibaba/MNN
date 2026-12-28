@@ -1,0 +1,180 @@
+//
+//  sparse_attention.comp
+//  MNN
+//
+//  Created by MNN on 2026/12/15.
+//  Copyright © 2018, Alibaba Group Holding Limited
+//
+
+// Shared GLSL for Vulkan buffer SparseAttention (FP32 / FP16 via FLOAT).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QueryBuf         { FLOAT data[]; } uQuery;
+layout(set = 0, binding = 1) readonly buffer KeyBuf           { FLOAT data[]; } uKey;
+layout(set = 0, binding = 2) readonly buffer ValueBuf         { FLOAT data[]; } uValue;
+layout(set = 0, binding = 3) readonly buffer MaskFloatBuf     { FLOAT data[]; } uMaskF;
+layout(set = 0, binding = 4) readonly buffer MaskIntBuf       { int data[]; }         uMaskI;
+layout(set = 0, binding = 5) readonly buffer SparseIndicesBuf { int data[]; }         uSparse;
+layout(set = 0, binding = 6) buffer CacheBuf                  { FLOAT data[]; } uCache;
+layout(set = 0, binding = 7) buffer VisibleBuf                { int data[]; }         uVisible;
+layout(set = 0, binding = 8) buffer CountsBuf                 { int data[]; }         uCounts;
+layout(set = 0, binding = 9) writeonly buffer OutputBuf       { FLOAT data[]; } uOutput;
+
+layout(set = 0, binding = 10) uniform Params {
+    ivec4 p0; // stage, length, heads, headDim
+    ivec4 p1; // kvHeads, retained, total, stride
+    ivec4 p2; // maskMode, maskStride, maskGap, intMask
+    ivec4 p3; // rowStride, 0, 0, 0
+} uParams;
+
+shared float sSum[64];
+
+int visibleCount(int maskMode, int retained, int total, int query) {
+    return maskMode == 1 ? retained + query + 1 : total;
+}
+
+void main() {
+    const int stage = uParams.p0.x;
+    const int length = uParams.p0.y;
+    const int heads = uParams.p0.z;
+    const int headDim = uParams.p0.w;
+    const int kvHeads = uParams.p1.x;
+    const int retained = uParams.p1.y;
+    const int total = uParams.p1.z;
+    const int stride = uParams.p1.w;
+    const int maskMode = uParams.p2.x;
+    const int maskStride = uParams.p2.y;
+    const int maskGap = uParams.p2.z;
+    const int intMask = uParams.p2.w;
+    const int rowStride = uParams.p3.x;
+
+    const int gx = int(gl_GlobalInvocationID.x);
+    const int kvDim = kvHeads * headDim;
+
+    if (stage == 0) {
+        // Append [K, V]
+        if (gx >= length * stride) {
+            return;
+        }
+        const int token = gx / stride;
+        const int ch = gx % stride;
+        const FLOAT val = ch < kvDim ? uKey.data[token * kvDim + ch] : uValue.data[token * kvDim + (ch - kvDim)];
+        uCache.data[retained * stride + gx] = val;
+        return;
+    }
+
+    if (stage == 1) {
+        // Dense mask compaction
+        if (maskMode != 0 || gx >= length) {
+            return;
+        }
+        const int query = gx;
+        int count = 0;
+        bool invalid = false;
+        const int visBase = query * total;
+        for (int token = 0; token < total; ++token) {
+            bool keep = false;
+            if (maskMode == 1) {
+                keep = token <= retained + query;
+            } else if (maskMode == 2 || token < maskGap) {
+                keep = true;
+            } else {
+                const int off = query * maskStride + (token - maskGap);
+                keep = intMask != 0 ? (uMaskI.data[off] != 0) : (float(uMaskF.data[off]) == 0.0);
+            }
+            if (keep && token > retained + query) {
+                invalid = true;
+            }
+            if (keep) {
+                uVisible.data[visBase + count++] = token;
+            }
+        }
+        uCounts.data[query] = invalid ? 0 : count;
+        return;
+    }
+
+    // stage == 2: one 64-thread workgroup per (head, query)
+    const int head = int(gl_WorkGroupID.x);
+    const int query = int(gl_WorkGroupID.y);
+    const int tid = int(gl_LocalInvocationID.x);
+    if (head >= heads || query >= length) {
+        return;
+    }
+
+    const int group = heads / kvHeads;
+    const int kvHead = head / group;
+    const int kvOffset = kvHead * headDim;
+    const int selBase = query * rowStride;
+    const int selCount = uSparse.data[selBase];
+    const bool useDense = selCount < 0;
+    const int tokens = useDense
+        ? (maskMode != 0 ? visibleCount(maskMode, retained, total, query) : uCounts.data[query])
+        : min(selCount, rowStride - 1);
+    const int outBase = (query * heads + head) * headDim;
+    if (tokens <= 0) {
+        for (int c = tid; c < headDim; c += 64) {
+            uOutput.data[outBase + c] = FLOAT(0.0);
+        }
+        return;
+    }
+
+    const int qBase = (query * heads + head) * headDim;
+    const float scale = inversesqrt(float(headDim));
+    const int rounds = (headDim + 63) / 64;
+    float qReg[16];
+    float acc[16];
+    for (int r = 0; r < rounds; ++r) {
+        const int c = tid + r * 64;
+        qReg[r] = c < headDim ? float(uQuery.data[qBase + c]) * scale : 0.0;
+        acc[r] = 0.0;
+    }
+    float maximum = -3.402823466e+38;
+    bool hasMax = false;
+    float denom = 0.0;
+    for (int slot = 0; slot < tokens; ++slot) {
+        const int token = useDense
+            ? (maskMode != 0 ? slot : uVisible.data[query * total + slot])
+            : uSparse.data[selBase + 1 + slot];
+        if (token < 0 || token >= total) {
+            continue;
+        }
+        const int kBase = token * stride + kvOffset;
+        const int vBase = kBase + kvDim;
+        float partial = 0.0;
+        for (int r = 0; r < rounds; ++r) {
+            const int c = tid + r * 64;
+            if (c < headDim) {
+                partial += qReg[r] * float(uCache.data[kBase + c]);
+            }
+        }
+        sSum[tid] = partial;
+        barrier();
+        for (int s = 32; s > 0; s >>= 1) {
+            if (tid < s) {
+                sSum[tid] += sSum[tid + s];
+            }
+            barrier();
+        }
+        const float dotVal = sSum[0];
+        const float nextMax = hasMax ? max(maximum, dotVal) : dotVal;
+        const float corr = hasMax ? exp(maximum - nextMax) : 0.0;
+        const float weight = exp(dotVal - nextMax);
+        denom = denom * corr + weight;
+        for (int r = 0; r < rounds; ++r) {
+            const int c = tid + r * 64;
+            if (c < headDim) {
+                acc[r] = acc[r] * corr + weight * float(uCache.data[vBase + c]);
+            }
+        }
+        maximum = nextMax;
+        hasMax = true;
+        barrier();
+    }
+    const float invDenom = denom > 0.0 ? (1.0 / denom) : 0.0;
+    for (int r = 0; r < rounds; ++r) {
+        const int c = tid + r * 64;
+        if (c < headDim) {
+            uOutput.data[outBase + c] = FLOAT(acc[r] * invDenom);
+        }
+    }
+}

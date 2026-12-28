@@ -8,6 +8,7 @@
 
 #include "cv/imgproc/filter.hpp"
 #include <cmath>
+#include <limits>
 
 namespace MNN {
 namespace CV {
@@ -21,26 +22,37 @@ static VARP PadForConv(VARP src, int kh, int kw, int padMode) {
 }
 
 static halide_type_t formatInput(VARP& src, bool fp = true) {
+    if (nullptr == src.get()) {
+        return halide_type_of<float>();
+    }
     auto info = src->getInfo();
+    if (nullptr == info || info->dim.size() < 2) {
+        src = nullptr;
+        return halide_type_of<float>();
+    }
     auto dim = info->dim;
-    int height, width, channel;
+    auto type = info->type;
+    auto order = info->order;
+    int height = 0, width = 0, channel = 0;
     getVARPSize(src, &height, &width, &channel);
     if (dim.size() != 4) {
-        if (src->getInfo()->order == NHWC) {
+        if (order == NHWC) {
             src = _Reshape(src, {1, height, width, channel});
         } else {
             src = _Convert(_Reshape(src, {1, channel, height, width}), NHWC);
         }
     }
-    if (fp && src->getInfo() && src->getInfo()->type.code != halide_type_float) {
+    if (fp && src.get() && src->getInfo() && src->getInfo()->type.code != halide_type_float) {
         src = _Cast(src, halide_type_of<float>());
     }
-    return info->type;
+    return type;
 }
 
 static VARP formatOutput(VARP src, halide_type_t type) {
-    auto dim = src->getInfo()->dim;
-    int height, width, channel;
+    if (nullptr == src.get() || nullptr == src->getInfo()) {
+        return nullptr;
+    }
+    int height = 0, width = 0, channel = 0;
     getVARPSize(src, &height, &width, &channel);
     std::vector<int> squeeze_dims {0};
     if (channel == 1) {
@@ -51,7 +63,7 @@ static VARP formatOutput(VARP src, halide_type_t type) {
         src = _Minimum(src, _Scalar<float>(255));
         src = _Maximum(src, _Scalar<float>(0));
     }
-    if (src->getInfo()) {
+    if (src.get() && src->getInfo()) {
         auto srctype = src->getInfo()->type;
         if (srctype.code == type.code && srctype.bits == type.bits) {
             return src;
@@ -62,11 +74,24 @@ static VARP formatOutput(VARP src, halide_type_t type) {
 
 template <typename T>
 static std::vector<T> VARP2Vec(const VARP& var, int ddepth) {
-    const int size = var->getInfo()->size;
+    if (nullptr == var.get() || ddepth <= 0) {
+        return {};
+    }
+    auto info = var->getInfo();
+    if (nullptr == info || info->size == 0 || !(info->type == halide_type_of<T>())) {
+        return {};
+    }
+    const size_t size = info->size;
+    if (size > (std::numeric_limits<size_t>::max() / sizeof(T)) / static_cast<size_t>(ddepth)) {
+        return {};
+    }
     const auto ptr = var->readMap<T>();
-    std::vector<float> vec(size * ddepth);
+    if (nullptr == ptr) {
+        return {};
+    }
+    std::vector<T> vec(size * static_cast<size_t>(ddepth));
     for (int i = 0; i < ddepth; i++) {
-        ::memcpy(vec.data() + i * size, ptr, size * sizeof(T));
+        ::memcpy(vec.data() + static_cast<size_t>(i) * size, ptr, size * sizeof(T));
     }
     return vec;
 }
@@ -171,18 +196,44 @@ static VARP pyr(VARP src, int borderType) {
 // Helper Function //////////////////////////////////////////////////////////////
 
 VARP filter2DImpl(VARP src, int ddepth, VARP kernel, double delta, int borderType) {
+    if (nullptr == src.get() || nullptr == src->getInfo() || nullptr == kernel.get()) {
+        return nullptr;
+    }
+    auto kinfo = kernel->getInfo();
+    if (nullptr == kinfo || kinfo->size == 0) {
+        return nullptr;
+    }
+    if (!(kinfo->type == halide_type_of<float>())) {
+        kernel = _Cast<float>(kernel);
+        if (nullptr == kernel.get()) {
+            return nullptr;
+        }
+        kinfo = kernel->getInfo();
+        if (nullptr == kinfo || kinfo->size == 0) {
+            return nullptr;
+        }
+    }
     int channel = getVARPChannel(src);
-    const auto ksize = kernel->getInfo()->dim;
-    int kheight, kwidth, kchannel;
+    int kheight = 0, kwidth = 0, kchannel = 0;
     getVARPSize(kernel, &kheight, &kwidth, &kchannel);
-    auto padSrc = PadForConv(src, kheight, kwidth, borderType);
     ddepth = ddepth < 0 ? channel : ddepth;
+    if (channel <= 0 || ddepth <= 0 || kheight <= 0 || kwidth <= 0) {
+        return nullptr;
+    }
+    auto weight = VARP2Vec<float>(kernel, ddepth);
+    if (weight.empty()) {
+        return nullptr;
+    }
+    auto padSrc = PadForConv(src, kheight, kwidth, borderType);
     std::vector<float> bias(ddepth, delta);
-    return _Conv(std::move(VARP2Vec<float>(kernel, ddepth)), std::move(bias), padSrc,
+    return _Conv(std::move(weight), std::move(bias), padSrc,
                  {channel, ddepth}, {kwidth, kheight}, VALID, {1, 1}, {1, 1}, channel);
 }
 
 VARP bilateralFilter(VARP src, int d, double sigmaColor, double sigmaSpace, int borderType) {
+    if (nullptr == src.get() || nullptr == src->getInfo()) {
+        return nullptr;
+    }
     double space_coeff = -0.5 / (sigmaSpace * sigmaSpace);
     double color_coeff = -0.5 / (sigmaColor * sigmaColor);
     int radius;
@@ -198,9 +249,17 @@ VARP bilateralFilter(VARP src, int d, double sigmaColor, double sigmaSpace, int 
     src = PadForConv(_Unsqueeze(src, {0}), d, d, REFLECT);
     dst.fix(Express::VARP::CONSTANT);
     src.fix(Express::VARP::CONSTANT);
-    int src_row, src_col, dst_row, dst_col, channel;
+    int src_row = 0, src_col = 0, dst_row = 0, dst_col = 0, channel = 0;
     getVARPSize(src, &src_row, &src_col, &channel);
     getVARPSize(dst, &dst_row, &dst_col, &channel);
+    if (src_row <= 0 || src_col <= 0 || dst_row <= 0 || dst_col <= 0 || channel <= 0) {
+        return nullptr;
+    }
+    const uchar *srcPtr = src->readMap<uchar>();
+    uchar *dstPtr = dst->writeMap<uchar>();
+    if (nullptr == srcPtr || nullptr == dstPtr) {
+        return nullptr;
+    }
 
     std::vector<double> _color_weight(channel * 256);
     std::vector<double> _space_weight(d * d);
@@ -226,8 +285,8 @@ VARP bilateralFilter(VARP src, int d, double sigmaColor, double sigmaSpace, int 
     }
 
     for (int i = 0; i < dst_row; i++) {
-        const uchar *sptr = src->readMap<uchar>() + (i + radius) * src_col * channel + radius * channel;
-        uchar *dptr = dst->writeMap<uchar>() + i * dst_col * channel;
+        const uchar *sptr = srcPtr + (i + radius) * src_col * channel + radius * channel;
+        uchar *dptr = dstPtr + i * dst_col * channel;
         if (channel == 1) {
             for (int j = 0; j < dst_col; j++) {
                 double sum = 0, wsum = 0;
@@ -275,6 +334,9 @@ VARP blur(VARP src, Size ksize, int borderType) {
 }
 
 VARP boxFilter(VARP src, int ddepth, Size ksize, bool normalize, int borderType) {
+    if (ksize.width <= 0 || ksize.height <= 0) {
+        return nullptr;
+    }
     std::vector<float> filter(ksize.area(), normalize ? 1.f / ksize.area() : 1.f);
     auto kernel = _Const(filter.data(), {ksize.height, ksize.width});
     return filter2D(src, ddepth, kernel, 0.f, borderType);
@@ -282,16 +344,28 @@ VARP boxFilter(VARP src, int ddepth, Size ksize, bool normalize, int borderType)
 
 VARP dilate(VARP src, VARP kernel, int iterations, int borderType) {
     auto type = formatInput(src);
-    int kheight, kwidth, kchannel;
+    if (nullptr == src.get() || nullptr == kernel.get() || nullptr == kernel->getInfo()) {
+        return nullptr;
+    }
+    int kheight = 0, kwidth = 0, kchannel = 0;
     getVARPSize(kernel, &kheight, &kwidth, &kchannel);
+    if (kheight <= 0 || kwidth <= 0) {
+        return nullptr;
+    }
     auto padSrc = PadForConv(src, kheight, kwidth, borderType);
     return formatOutput(_MaxPool(padSrc, {kheight, kwidth}), type);
 }
 
 VARP erode(VARP src, VARP kernel, int iterations, int borderType) {
     auto type = formatInput(src);
-    int kheight, kwidth, kchannel;
+    if (nullptr == src.get() || nullptr == kernel.get() || nullptr == kernel->getInfo()) {
+        return nullptr;
+    }
+    int kheight = 0, kwidth = 0, kchannel = 0;
     getVARPSize(kernel, &kheight, &kwidth, &kchannel);
+    if (kheight <= 0 || kwidth <= 0) {
+        return nullptr;
+    }
     // borderType set CONSTANT is zero, change to REFLECT.
     borderType = REFLECT;
     auto padSrc = PadForConv(src, kheight, kwidth, borderType);
@@ -345,6 +419,9 @@ VARP getGaborKernel(Size ksize, double sigma, double theta, double lambd, double
 }
 
 VARP getGaussianKernel(int n, double sigma) {
+    if (n <= 0) {
+        return nullptr;
+    }
     constexpr int SMALL_GAUSSIAN_SIZE = 7;
     static const float small_gaussian_tab[][SMALL_GAUSSIAN_SIZE] =
     {
@@ -438,15 +515,28 @@ VARP Laplacian(VARP src, int ddepth, int ksize, double scale, double delta, int 
 
 VARP pyrDown(VARP src, Size dstsize, int borderType) {
     auto type = formatInput(src);
-    auto res = _Convert(_Resize(_Convert(pyr(src, borderType), NC4HW4), 0.5, 0.5), NHWC);
+    if (nullptr == src.get()) {
+        return nullptr;
+    }
+    auto pyrRes = pyr(src, borderType);
+    if (nullptr == pyrRes.get()) {
+        return nullptr;
+    }
+    auto res = _Convert(_Resize(_Convert(pyrRes, NC4HW4), 0.5, 0.5), NHWC);
     return formatOutput(res, type);
 }
 
 VARP pyrUp(VARP src, Size dstsize, int borderType) {
+    if (nullptr == src.get() || nullptr == src->getInfo()) {
+        return nullptr;
+    }
     if (src->getInfo()->dim.size() == 3) {
         src = _Unsqueeze(src, {0});
     }
     auto type = formatInput(src);
+    if (nullptr == src.get()) {
+        return nullptr;
+    }
     auto res = pyr(_Convert(_Resize(_Convert(src, NC4HW4), 2, 2), NHWC), borderType);
     return formatOutput(res, type);
 }
@@ -456,10 +546,23 @@ VARP Scharr(VARP src, int ddepth, int dx, int dy, double scale, double delta, in
 }
 
 VARP sepFilter2D(VARP src, int ddepth, VARP& kernelX, VARP& kernelY, double delta, int borderType) {
-    auto dims = kernelY->getInfo()->dim;
+    if (nullptr == src.get() || nullptr == kernelX.get() || nullptr == kernelY.get()) {
+        return nullptr;
+    }
+    auto yInfo = kernelY->getInfo();
+    if (nullptr == yInfo || yInfo->dim.size() < 2) {
+        return nullptr;
+    }
+    auto dims = yInfo->dim;
     kernelY = _Reshape(kernelY, {dims[1], dims[0]});
     auto type = formatInput(src);
+    if (nullptr == src.get()) {
+        return nullptr;
+    }
     VARP mid = filter2DImpl(src, ddepth, kernelX, 0, borderType);
+    if (nullptr == mid.get()) {
+        return nullptr;
+    }
     VARP dst = filter2DImpl(mid, ddepth, kernelY, delta, borderType);
     return formatOutput(dst, type);
 }
@@ -483,6 +586,9 @@ std::pair<VARP, VARP> spatialGradient(VARP src, int ksize, int borderType) {
 }
 
 VARP sqrBoxFilter(VARP src, int ddepth, Size ksize, bool normalize, int borderType) {
+    if (nullptr == src.get() || nullptr == src->getInfo()) {
+        return nullptr;
+    }
     auto srcf = _Cast<float>(src);
     return boxFilter(srcf * srcf, ddepth, ksize, normalize, borderType);
 }

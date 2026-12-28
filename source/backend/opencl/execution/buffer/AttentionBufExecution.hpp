@@ -11,75 +11,56 @@
 #ifndef AttentionBufExecution_hpp
 #define AttentionBufExecution_hpp
 
+#include "core/AttentionState.hpp"
 #include "backend/opencl/execution/image/CommonExecution.hpp"
+#include "core/KVCache.hpp"
 #include "core/OpCommonUtils.hpp"
 
 namespace MNN {
 namespace OpenCL {
 
-class KVCacheCLManager {
+class OpenCLKVCache : private KVCache {
 public:
-    KVCacheCLManager(Backend* backend, bool kv_cache);
+    static constexpr const char* storageType = "MNN.OpenCL.KV";
+    explicit OpenCLKVCache(Backend* backend);
 
-    ~KVCacheCLManager() = default;
-    void allocKVCache(const KVMeta* meta, int seqlen);
-    bool reallocKVCache(const KVMeta* meta, int seqlen, bool isExecute = true);
-    void setArgs(int numHead, int kvNumHead, int headDim) {
-        mNumHead = numHead;
+    using KVCache::peekLengths;
+    ErrorCode prepare(SequenceStatePolicy* meta, int seqlen);
+    using KVCache::commit;
+    void setArgs(int kvNumHead, int headDim) {
         mKvNumHead = kvNumHead;
         mHeadDim = headDim;
     }
-    int pastKvLength() { return mPastLength; }
-    void addKvLength(int seq_len) { mPastLength += seq_len; }
-    int maxLength() { return mMaxLength; }
-    int numHead() { return mNumHead; }
-    const cl::Buffer* key() { return mPastKey.get(); }
-    const cl::Buffer* value() { return mPastValue.get(); }
-
-    // Called after allocKVCache completes reallocKVCache in resize phase.
-    // onExecute checks this to avoid double-executing realloc/Remove.
-    bool isReallocDone() const { return mReallocDone; }
-    void clearReallocDone() { mReallocDone = false; }
-
-    // Prefix kvcache (share prompt kvcache on disk). Set by AttentionBufExecution
-    // from the backend runtime hint. Empty means the feature is disabled.
-    void setPrefixCacheDir(const std::string& dir) { mPrefixCacheDir = dir; }
-    // True after allocKVCache detected PendingWrite for this layer: onExecute must
-    // dump the prefill kvcache to disk once the kernels have run.
-    bool savingPrefix() const { return mSaveShareKvPrefix; }
-    // Run the once-per-session prefix bookkeeping for the current meta->file_flag.
-    // Returns true when the cache was loaded from disk, meaning the caller must skip
-    // reallocKVCache. Callable from both the resize and the execute path, because a
-    // prefill whose shapes match the previous forward skips onResize entirely.
-    bool handlePrefixCache(const KVMeta* meta, int seqlen);
-    // Load the per-layer prefix kvcache files into a freshly allocated cache buffer.
-    // Returns false (and leaves the cache unallocated) when the files are missing or
-    // inconsistent with the current precision, so the caller can fall back to prefill.
-    bool loadPrefixKVCache(const KVMeta* meta, int seqlen);
-    // Dump the valid [0, mPastLength) kvcache region to the per-layer prefix files.
-    void savePrefixKVCache();
+    using KVCache::lastWriteOffset;
+    int maxLength() const { return mMaxLength; }
+    const cl::Buffer* key() const { return mPastKey.get(); }
+    const cl::Buffer* value() const { return mPastValue.get(); }
 
 private:
-    bool mKVCache;
-    bool mReallocDone = false;
-    const int mExpandChunk = 64;
+    // KVCache overrides
+    KVBackendTraits traits() const override;
+    bool isAllocated() const override;
+    size_t physicalCapacity() const override;
+    ErrorCode allocate(size_t targetCapacity, void* ctx) override;
+    ErrorCode growAndCompact(size_t targetCapacity, size_t baseLength, const std::vector<ReserveSpan>& spans,
+                             void* ctx) override;
+    ErrorCode compactInPlace(const std::vector<ReserveSpan>& spans, void* ctx) override;
+    ErrorCode compactOutOfPlace(size_t baseLength, const std::vector<ReserveSpan>& spans, void* ctx) override;
+    void clear(void* ctx) override;
+    ErrorCode loadPrefix(const std::string& keyPath, const std::string& valuePath, size_t diskSeqLen,
+                         size_t targetCapacity, void* ctx) override;
+    ErrorCode savePrefix(const std::string& keyPath, const std::string& valuePath, size_t validLength) override;
+
     std::shared_ptr<cl::Buffer> mPastKey, mPastValue;
-    int mPastLength = 0, mMaxLength = 0, mNumHead = 0, mKvNumHead = 0, mHeadDim = 0;
+    int mMaxLength = 0, mKvNumHead = 0, mHeadDim = 0;
     OpenCLBackend* mOpenCLBackend;
     int mByte = 4;
-
-    // Prefix kvcache state
-    std::string mPrefixCacheDir;        // Directory holding <name>_<layer>.k/.v files
-    bool mSaveShareKvPrefix = false;    // This layer is in PendingWrite mode
-    bool mPrefixSessionHandled = false; // Load/save already done for the current prefix session
-    size_t mPrefixSessionId = 0;
-    std::string mBasePrefixFileName; // <dir>/<name>_<layer> for this layer (no suffix)
+    std::string mPrefixCacheDir;
 };
 
 class AttentionBufExecution : public CommonExecution {
 public:
     AttentionBufExecution(const MNN::Op* op, Backend* backend, bool outputC4);
-    AttentionBufExecution(std::shared_ptr<KVCacheCLManager> manager, const MNN::Op* op, Backend* backend);
     ErrorCode longPrefillResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
     ErrorCode flashPrefillResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
     // Flash-decoding: split the kv axis across workgroups so the P*V matmul stops running
@@ -94,19 +75,19 @@ public:
     virtual ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     virtual ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override;
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override;
+    bool onBindState(StateEntry& entry) override;
     virtual void prebuildOpenCLPrograms(const std::vector<Tensor*>& inputs,
                                         const std::vector<Tensor*>& outputs) override;
 
 private:
     bool mOutputC4 = false;
-    KVMeta* mMeta;
     int getLocalSize(int size, int maxGroupSize);
     bool mIsDecode = false;
-    // KVMeta::attn_scale if set, else 1/sqrt(headDim).
+    // Model attention scale if set, else 1/sqrt(headDim).
     float attentionScale(int headDim) const;
     // Reuses another layer's kvcache: reads the shared buffers, never writes or resizes them.
     bool mIsKVShared = false;
-    void handleKVCache(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
+    void handleKVCache(const std::vector<Tensor*>& inputs);
     int mPastKvSeqlen = 0;
     int mKvSeqlen = 0;
     int mKeyValueMaxlen = 0;
@@ -117,7 +98,7 @@ private:
     RecordUpdateInfo mRgUpdateInfo;
     RecordUpdateInfo mRgVUpdateInfo;
     std::vector<RecordUpdateInfo*> mOpRecordUpdateInfo;
-    std::shared_ptr<KVCacheCLManager> mKVCacheCLManager;
+    std::shared_ptr<OpenCLKVCache> mKVStorage;
     std::shared_ptr<Tensor> mTempQK, mTempSoftMax;
 
 private:
@@ -166,7 +147,7 @@ private:
     bool mNeedKvCache = true;
     bool mHasMask = false;
     // AttentionParam::kv_cache, the export-time attribute (schema default true) -- NOT the
-    // meta-presence notion KVCacheCLManager is constructed with. Gates the causal default when
+    // meta-presence notion OpenCLKVCache is constructed with. Gates the causal default when
     // no dense mask is bound. Same source as CPUAttention::mKVCache / MetalAttention::mKVCache.
     bool mKVCache = true;
     // Shape-classified per resize (core/AttentionCommon.hpp): causal sentinel (absent

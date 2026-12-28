@@ -124,9 +124,11 @@ extern void ___FmhaV2SizeComputer__OpType_FmhaV2__();
 extern void ___FmhcaSizeComputer__OpType_Fmhca__();
 extern void ___RoPESizeComputer__OpType_RoPE__();
 extern void ___AttentionSizeComputer__OpType_Attention__();
+extern void ___SparseAttentionIndexerSizeComputer__OpType_SparseAttentionIndexer__();
 extern void ___LinearAttentionSizeComputer__OpType_LinearAttention__();
 extern void ___FusedProjSizeComputer__OpType_FusedLinear__();
 extern void ___IndexedLinearSizeComputer__OpType_IndexedLinear__();
+extern void ___HyperConnectionSizeComputer__OpType_HyperConnection__();
 #endif
 void registerShapeOps() {
 ___ShapeSizeComputer__OpType_Shape__();
@@ -252,9 +254,11 @@ ___FmhaV2SizeComputer__OpType_FmhaV2__();
 ___FmhcaSizeComputer__OpType_Fmhca__();
 ___RoPESizeComputer__OpType_RoPE__();
 ___AttentionSizeComputer__OpType_Attention__();
+___SparseAttentionIndexerSizeComputer__OpType_SparseAttentionIndexer__();
 ___LinearAttentionSizeComputer__OpType_LinearAttention__();
 ___FusedProjSizeComputer__OpType_FusedLinear__();
 ___IndexedLinearSizeComputer__OpType_IndexedLinear__();
+___HyperConnectionSizeComputer__OpType_HyperConnection__();
 #endif
 }
 }

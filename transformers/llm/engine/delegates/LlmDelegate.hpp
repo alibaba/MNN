@@ -12,6 +12,7 @@ protected:
     using Llm::mGenerateParam;
     using Llm::mGenerationStrategy;
     using Llm::mPrefixCacheMode;
+    bool commitSequence();
 };
 
 Llm* createLlmDelegate(const std::shared_ptr<LlmConfig>& config);

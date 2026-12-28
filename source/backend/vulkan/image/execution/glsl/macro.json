@@ -21,6 +21,7 @@
         "SUM"
     ],
     "binaryImage.comp":[
+        "FUSED_PROJ",
         "ADD",
         "SUB",
         "MUL",

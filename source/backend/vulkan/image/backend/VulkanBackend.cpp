@@ -32,6 +32,10 @@
 
 namespace MNN {
 
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+void registerVulkanHyperConnection();
+#endif
+
 static std::map<OpType, VulkanBackend::Creator*>* gCreator = nullptr;
 
 // Creator
@@ -61,6 +65,9 @@ static void _copyTensorToBuffer(const Tensor* source, const VulkanBuffer* dest) 
 }
 
 VulkanBackend::VulkanBackend(const VulkanRuntime* runtime) : Backend(MNN_FORWARD_VULKAN) {
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+    registerVulkanHyperConnection();
+#endif
     mRuntime = runtime;
     mDirect = (mRuntime->mGpuMode & MNNGpuMode::MNN_GPU_RECORD_BATCH) == 0;
     mDynamicMemoryPool.reset(new VulkanMemoryPool(runtime->mMemoryPool.get()));
@@ -490,6 +497,12 @@ void VulkanBackend::_allocHostBuffer(size_t size) const {
         mConverters.clear();
     }
 }
+VulkanBackend::Creator* VulkanBackend::getCreator(OpType type) {
+    auto creators = getCreatorMap();
+    auto iter = creators->find(type);
+    return iter == creators->end() ? nullptr : iter->second;
+}
+
 bool VulkanBackend::addCreator(OpType t, Creator* c) {
     auto allKind = getCreatorMap();
     allKind->insert(std::make_pair(t, c));

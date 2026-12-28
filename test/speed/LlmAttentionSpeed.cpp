@@ -14,6 +14,7 @@
 //    MNN_QWEN3_MODEL=4b ./run_test.out speed/LlmAttn 1 2
 //
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+#include "core/StatePolicies.hpp"
 #include <MNN/AutoTime.hpp>
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
@@ -22,11 +23,12 @@
 #include <limits>
 #include <vector>
 #include "MNNTestSuite.h"
+#include "RuntimeAttr.hpp"
 #include "MNN_generated.h"
 #include "core/OpCommonUtils.hpp"
 
 using namespace MNN::Express;
-using MNN::KVMeta;
+using MNN::SequenceStatePolicy;
 
 namespace {
 
@@ -89,7 +91,10 @@ static void selectModel() {
     }
 }
 
-static KVMeta gAttnMeta;
+static const std::shared_ptr<MNN::ModuleContext>& attentionContext() {
+    static auto plan = MNN::makeSequenceContext();
+    return plan;
+}
 
 // `layers` independent Attention ops sharing one forward. A single-op module
 // pays the whole Express/Session per-forward cost (~45 us measured) on one op,
@@ -127,9 +132,9 @@ static std::shared_ptr<Module> makeAttentionModule(bool kvCache, int layers = 1)
     bnConfig.power = (MNN::BackendConfig::PowerMode)status.power;
     config.backendConfig = &bnConfig;
     std::shared_ptr<Executor::RuntimeManager> rtmgr(Executor::RuntimeManager::createRuntimeManager(config));
-    rtmgr->setHintPtr(MNN::Interpreter::KVCACHE_INFO, &gAttnMeta);
+    auto context = attentionContext();
     rtmgr->setHint(MNN::Interpreter::ATTENTION_OPTION, 8); // float qkv, no kv quant
-    return std::shared_ptr<Module>(Module::load({}, {}, (uint8_t*)buffer.data(), buffer.size(), rtmgr));
+    return std::shared_ptr<Module>(rtmgr->getInside()->loadModule({}, {}, {(uint8_t*)buffer.data(), buffer.size()}, rtmgr, nullptr, context));
 }
 
 // [1, seq, head, dim], filled with small deterministic values
@@ -163,9 +168,9 @@ static float benchOne(int seq, int loop, int round) {
 
     auto attn = makeAttentionModule(true);
     auto forwardOnce = [&]() {
-        gAttnMeta.previous = 0;
-        gAttnMeta.remove = 0;
-        gAttnMeta.add = seq;
+        attentionContext()->get<MNN::SequenceStatePolicy>()->currentLength = 0;
+        attentionContext()->get<MNN::SequenceStatePolicy>()->clearErases();
+        attentionContext()->get<MNN::SequenceStatePolicy>()->setAppend(seq);
         return attn->onForward({Q, K, V, Mask})[0];
     };
     for (int i = 0; i < 3; ++i) {
@@ -213,19 +218,19 @@ static float benchDecode(int ctx, int loop, int round) {
     // Fill the cache in one prefill, exactly as generation does before its
     // first decode step.
     auto fill = [&](int n) {
-        gAttnMeta.previous = 0;
-        gAttnMeta.remove = 0;
-        gAttnMeta.add = n;
+        attentionContext()->get<MNN::SequenceStatePolicy>()->currentLength = 0;
+        attentionContext()->get<MNN::SequenceStatePolicy>()->clearErases();
+        attentionContext()->get<MNN::SequenceStatePolicy>()->setAppend(n);
         auto outs = attn->onForward({Qp, Kp, Vp, Mask});
         outs.back()->readMap<float>();
         outs.back()->unMap();
-        gAttnMeta.sync();
+        attentionContext()->get<MNN::SequenceStatePolicy>()->sync();
     };
     auto decodeOnce = [&]() {
-        gAttnMeta.remove = 0;
-        gAttnMeta.add = 1;
+        attentionContext()->get<MNN::SequenceStatePolicy>()->clearErases();
+        attentionContext()->get<MNN::SequenceStatePolicy>()->setAppend(1);
         auto outs = attn->onForward({Q1, K1, V1, Mask});
-        gAttnMeta.sync();
+        attentionContext()->get<MNN::SequenceStatePolicy>()->sync();
         return outs.back();
     };
     fill(ctx);
