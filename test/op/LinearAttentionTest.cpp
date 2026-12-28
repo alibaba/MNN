@@ -1067,8 +1067,7 @@ public:
                         int packedIndex = ((d / 4) * outputTokens + token) * 4 + d % 4;
                         int logicalIndex = token * headVDim + d;
                         float diff = fabs(resultPtr[packedIndex] - expected[logicalIndex]);
-                        if (!std::isfinite(diff) ||
-                            diff > qwenTolerance + 0.02f * fabs(expected[logicalIndex])) {
+                        if (!std::isfinite(diff) || diff > qwenTolerance + 0.02f * fabs(expected[logicalIndex])) {
                             MNN_PRINT("Qwen3.5 C4 step %d FAILED at %d: expected %.6f, got %.6f (diff=%.6f)\n",
                                       step, logicalIndex, expected[logicalIndex], resultPtr[packedIndex], diff);
                             return false;
