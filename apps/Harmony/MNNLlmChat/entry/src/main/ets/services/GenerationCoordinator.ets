@@ -214,6 +214,13 @@ export class GenerationCoordinator {
     });
   }
 
+  /** Drops the KV cache and cached prompt text so a new or restored session starts clean. */
+  resetSession(): Promise<void> {
+    return this.enqueue(async () => {
+      testNapi.resetLlm();
+    });
+  }
+
   private enqueue<T>(action: () => Promise<T>): Promise<T> {
     this.waiting++;
     const result = this.tail.then(async () => {

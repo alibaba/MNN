@@ -11,6 +11,7 @@ import { ImageActions } from '../services/ImageActions';
 export struct ImagePreviewDialog {
   controller?: CustomDialogController;
   path: string = '';
+  aiGenerated: boolean = false;
   @State private busy: boolean = false;
 
   private context(): common.UIAbilityContext {
@@ -22,7 +23,7 @@ export struct ImagePreviewDialog {
       return;
     }
     this.busy = true;
-    ImageActions.saveToGallery(this.context(), this.path).then(() => {
+    ImageActions.saveToGallery(this.context(), this.path, this.aiGenerated).then(() => {
       promptAction.showToast({ message: tr('已保存到相册') });
     }).catch((error: Error) => {
       promptAction.showToast({ message: `${tr('保存失败：')}${error.message}` });
@@ -36,7 +37,7 @@ export struct ImagePreviewDialog {
       return;
     }
     this.busy = true;
-    ImageActions.share(this.context(), this.path).then(() => {
+    ImageActions.share(this.context(), this.path, this.aiGenerated).then(() => {
     }).catch((error: Error) => {
       promptAction.showToast({ message: `${tr('分享失败：')}${error.message}` });
     }).finally(() => {
@@ -46,11 +47,25 @@ export struct ImagePreviewDialog {
 
   build() {
     Column() {
-      Image(`file://${this.path}`)
-        .objectFit(ImageFit.Contain)
-        .width('100%')
-        .layoutWeight(1)
-        .onClick(() => this.controller?.close())
+      Stack({ alignContent: Alignment.BottomEnd }) {
+        Image(`file://${this.path}`)
+          .objectFit(ImageFit.Contain)
+          .width('100%')
+          .height('100%')
+          .onClick(() => this.controller?.close())
+        if (this.aiGenerated) {
+          // Explicit AI-generated-content label (regulatory requirement).
+          Text(tr('AI 生成'))
+            .fontSize(12)
+            .fontColor(Color.White)
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .borderRadius(6)
+            .backgroundColor('rgba(0,0,0,0.55)')
+            .margin({ right: 16, bottom: 16 })
+        }
+      }
+      .width('100%')
+      .layoutWeight(1)
 
       Row({ space: 10 }) {
         Button(tr('保存图片'))

@@ -22,6 +22,7 @@ export const APP_VIDEO_FRAMES_KEY: string = 'app_video_frames';
 export const APP_VIDEO_FRAME_SIZE_KEY: string = 'app_video_frame_size';
 export const APP_DEFAULT_PROVIDER_KEY: string = 'app_default_provider';
 export const APP_LIVE_AUDIO_KEY: string = 'app_live_audio';
+const PROMPT_CACHE_MIGRATED_KEY: string = 'prompt_cache_default_migrated';
 
 interface RuntimeSettingsDocument {
   backend_type?: string;
@@ -161,7 +162,14 @@ export class SettingsStore {
       return new ModelRuntimeSettings();
     }
     try {
-      return this.hydrateSettings(JSON.parse(value) as RuntimeSettingsDocument);
+      const settings = this.hydrateSettings(JSON.parse(value) as RuntimeSettingsDocument);
+      // One-time migration: prompt cache used to default off, which made every turn
+      // re-prefill the whole history; enable it once for existing installs.
+      if (!(await this.getBoolean(PROMPT_CACHE_MIGRATED_KEY, false))) {
+        settings.promptCache = true;
+        await this.putBoolean(PROMPT_CACHE_MIGRATED_KEY, true);
+      }
+      return settings;
     } catch (error) {
       return new ModelRuntimeSettings();
     }

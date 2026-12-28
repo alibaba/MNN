@@ -19,7 +19,6 @@ import { APP_DEFAULT_PROVIDER_KEY, SettingsStore } from '../../services/Settings
 import { MarketDetailSheet } from '../../components/MarketDetailSheet';
 import { ModelMarketService } from '../../services/ModelMarketService';
 import {
-  PROVIDER_HUGGING_FACE,
   PROVIDER_MODELERS,
   PROVIDER_MODEL_SCOPE,
   ProviderAdapters
@@ -41,7 +40,8 @@ export struct MarketPage {
 
   aboutToAppear(): void {
     SettingsStore.getInstance().getString(APP_DEFAULT_PROVIDER_KEY, PROVIDER_MODEL_SCOPE).then((value: string) => {
-      if (value) {
+      // Older installs may persist the retired overseas source; fall back to ModelScope.
+      if (value && value !== 'HuggingFace') {
         this.provider = value;
       }
       this.load(false);
@@ -461,7 +461,7 @@ export struct MarketPage {
       .padding({ left: 18, right: 18, top: 18, bottom: 10 })
 
       Row({ space: 8 }) {
-        ForEach([PROVIDER_MODEL_SCOPE, PROVIDER_HUGGING_FACE, PROVIDER_MODELERS], (item: string) => {
+        ForEach([PROVIDER_MODEL_SCOPE, PROVIDER_MODELERS], (item: string) => {
           Button(item)
             .height(32)
             .fontSize(11)

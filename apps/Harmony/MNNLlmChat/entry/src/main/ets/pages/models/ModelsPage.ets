@@ -1,5 +1,6 @@
 import { tr } from '../../services/I18n';
 import { common } from '@kit.AbilityKit';
+import { AuthService } from '../../services/AuthService';
 import { promptAction } from '@kit.ArkUI';
 import { picker } from '@kit.CoreFileKit';
 import pasteboard from '@ohos.pasteboard';
@@ -60,9 +61,63 @@ export struct ModelsPage {
   @State private error: string = '';
   @State private busy: boolean = false;
   @State private menuModelId: string = '';
+  @State private accountLoggedIn: boolean = false;
+  private static loginPromptShown: boolean = false;
+
+  private refreshAccount(): void {
+    AuthService.load().then((acc) => {
+      this.accountLoggedIn = acc !== undefined;
+      // Pop the Huawei account authorization once per cold start when signed out,
+      // so real-identity verification is upfront rather than hidden in settings.
+      if (acc === undefined && !ModelsPage.loginPromptShown) {
+        ModelsPage.loginPromptShown = true;
+        setTimeout(() => {
+          console.info('[realname] auto login prompt');
+          this.getUIContext().showAlertDialog({
+            title: tr('实名核验'),
+            message: tr('按监管要求，AI 生成内容前需登录华为账号完成实名核验'),
+            primaryButton: {
+              value: tr('登录华为账号'),
+              action: () => {
+                this.doHuaweiLogin();
+              }
+            },
+            secondaryButton: {
+              value: tr('暂不'),
+              action: () => {}
+            }
+          });
+        }, 800);
+      }
+    }).catch(() => {
+      this.accountLoggedIn = false;
+    });
+  }
+
+  private async doHuaweiLogin(): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await AuthService.login(context);
+      this.accountLoggedIn = true;
+    } catch (e) {
+      this.error = tr('使用 AI 生成内容前需登录华为账号完成实名核验');
+    }
+  }
 
   aboutToAppear(): void {
+    // Account state must be read after SettingsStore init, otherwise a signed-in user
+    // is mistaken for signed-out on cold start (banner + login popup regressions).
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    AppInitializer.initialize(context).then(() => {
+      this.refreshAccount();
+    }).catch(() => {
+      this.refreshAccount();
+    });
     this.refresh(true);
+  }
+
+  onPageShow(): void {
+    this.refreshAccount();
     DownloadManager.getInstance().addOnSettledListener(this.settledListener);
   }
 
@@ -426,6 +481,23 @@ export struct ModelsPage {
   build() {
     Stack({ alignContent: Alignment.BottomEnd }) {
       Column() {
+        if (!this.accountLoggedIn) {
+          Row({ space: 8 }) {
+            Text('🔐')
+              .fontSize(14)
+            Text(tr('按监管要求，AI 生成内容前需登录华为账号完成实名核验'))
+              .fontSize(12)
+              .fontColor($r('app.color.text_secondary'))
+              .layoutWeight(1)
+            Button(tr('登录'))
+              .fontSize(12)
+              .height(28)
+              .onClick(() => this.doHuaweiLogin())
+          }
+          .width('100%')
+          .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+          .backgroundColor($r('app.color.brand_tint'))
+        }
         TextInput({ text: this.query, placeholder: tr('搜索名称或路径') })
           .backgroundColor($r('app.color.surface'))
           .borderRadius(22)
