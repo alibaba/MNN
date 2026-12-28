@@ -81,11 +81,26 @@ ErrorCode CPUDeconvolutionDepthwiseMultiInput::onResize(const std::vector<Tensor
                                                         const std::vector<Tensor*>& outputs) {
     auto kw = mCommon->kernelX();
     auto kh = mCommon->kernelY();
+    const int outputCount = inputs[0]->channel();
+    if (inputs.size() < 2 || outputCount <= 0 || kh <= 0 || kw <= 0 ||
+        (int64_t)inputs[1]->elementSize() < (int64_t)outputCount * kh * kw) {
+        MNN_ERROR("CPUDeconvolutionDepthwiseMultiInput: invalid weight tensor size\n");
+        return INPUT_DATA_ERROR;
+    }
     auto core = static_cast<CPUBackend*>(backend())->functions();
-    mWeight.reset(Tensor::createDevice<float>({UP_DIV(inputs[0]->channel(), core->pack), kh, kw, core->pack}));
-    mBias.reset(Tensor::createDevice<float>({UP_DIV(inputs[0]->channel(), core->pack), core->pack}));
-    backend()->onAcquireBuffer(mWeight.get(), Backend::DYNAMIC);
-    backend()->onAcquireBuffer(mBias.get(), Backend::DYNAMIC);
+    mWeight.reset(Tensor::createDevice<float>({UP_DIV(outputCount, core->pack), kh, kw, core->pack}));
+    mBias.reset(Tensor::createDevice<float>({UP_DIV(outputCount, core->pack), core->pack}));
+    if (inputs.size() > 2 && inputs[2]->elementSize() > mBias->elementSize()) {
+        MNN_ERROR("CPUDeconvolutionDepthwiseMultiInput: invalid bias tensor size\n");
+        return INPUT_DATA_ERROR;
+    }
+    if (!backend()->onAcquireBuffer(mWeight.get(), Backend::DYNAMIC)) {
+        return OUT_OF_MEMORY;
+    }
+    if (!backend()->onAcquireBuffer(mBias.get(), Backend::DYNAMIC)) {
+        backend()->onReleaseBuffer(mWeight.get(), Backend::DYNAMIC);
+        return OUT_OF_MEMORY;
+    }
     mInputs   = {inputs[0], mWeight.get(), mBias.get()};
     auto code = CPUDeconvolutionDepthwiseBasic::onResize(mInputs, outputs);
     backend()->onReleaseBuffer(mWeight.get(), Backend::DYNAMIC);

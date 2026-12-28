@@ -191,6 +191,7 @@ public:
         int stride_h        = 1;
         int stride_w        = 1;
         PadMode modePadding = PadMode_CAFFE;
+        std::string autoPad = "NOTSET";
         std::vector<int> outputPadding;
         std::vector<int> inputPadding;
         std::vector<int> outputShape;
@@ -214,11 +215,12 @@ public:
                     stride_w      = dataList->i()->data()[1];
                 }
             } else if (key == "auto_pad") {
-                if (attr->s()->str() == "NOTSET") {
+                autoPad = attr->s()->str();
+                if (autoPad == "NOTSET") {
                     modePadding = PadMode_CAFFE;
-                } else if (attr->s()->str() == "SAME_UPPER" || attr->s()->str() == "SAME_LOWER") {
+                } else if (autoPad == "SAME_UPPER" || autoPad == "SAME_LOWER") {
                     modePadding = PadMode_SAME;
-                } else if (attr->s()->str() == "VALID") {
+                } else if (autoPad == "VALID") {
                     modePadding = PadMode_VALID;
                 } else {
                     MNN_ERROR("Conv auto_pad not support %s\n", attr->s()->c_str());
@@ -289,8 +291,59 @@ public:
         common->pads    = inputPadding;
         common->outPads = outputPadding;
         if (!outputShape.empty()) {
-            common->hasOutputShape = true;
-            common->padMode = PadMode_SAME;
+            if (outputShape.size() == 1) {
+                outputShape = {1, outputShape[0], 1, 1};
+            } else if (outputShape.size() == 2) {
+                outputShape = {1, outputShape[0], outputShape[1], 1};
+            } else if (outputShape.size() == 3) {
+                outputShape = {outputShape[0], outputShape[2], 1, outputShape[1]};
+            } else if (outputShape.size() == 4) {
+                outputShape = {outputShape[0], outputShape[2], outputShape[3], outputShape[1]};
+            } else {
+                MNN_ERROR("ConvTranspose output_shape has unsupported length %zu\n", outputShape.size());
+                return nullptr;
+            }
+            // Resolve static ConvTranspose output_shape into explicit ONNX pads so auto_pad semantics match ONNX
+            // Runtime.
+            bool resolvedStaticPads = false;
+            auto xInfo = x->getInfo();
+            if (isDeconv && xInfo != nullptr && (xInfo->dim.size() == 3 || xInfo->dim.size() == 4)) {
+                const int ih = xInfo->dim[2];
+                const int iw = (xInfo->dim.size() == 4) ? xInfo->dim[3] : 1;
+                if (ih > 0 && iw > 0) {
+                    const int kernelH = (kh - 1) * dilation_h + 1;
+                    const int kernelW = (kw - 1) * dilation_w + 1;
+                    const int outPadH = outputPadding.size() >= 1 ? outputPadding[0] : 0;
+                    const int outPadW = outputPadding.size() >= 2 ? outputPadding[1] : 0;
+                    const int totalPadH = (ih - 1) * stride_h + outPadH + kernelH - outputShape[1];
+                    const int totalPadW = (iw - 1) * stride_w + outPadW + kernelW - outputShape[2];
+                    if (totalPadH >= 0 && totalPadW >= 0) {
+                        int padTop = 0, padBottom = 0, padLeft = 0, padRight = 0;
+                        if (autoPad == "SAME_UPPER") {
+                            padTop = totalPadH / 2;
+                            padBottom = totalPadH - padTop;
+                            padLeft = totalPadW / 2;
+                            padRight = totalPadW - padLeft;
+                        } else {
+                            padTop = totalPadH - totalPadH / 2;
+                            padBottom = totalPadH / 2;
+                            padLeft = totalPadW - totalPadW / 2;
+                            padRight = totalPadW / 2;
+                        }
+                        common->padMode = PadMode_CAFFE;
+                        common->pads = {padTop, padLeft, padBottom, padRight};
+                        common->padY = padTop;
+                        common->padX = padLeft;
+                        common->hasOutputShape = false;
+                        outputShape.clear();
+                        resolvedStaticPads = true;
+                    }
+                }
+            }
+            if (!resolvedStaticPads) {
+                common->hasOutputShape = true;
+                common->padMode = PadMode_SAME;
+            }
         }
         auto config = Global<modelConfig>::Get();
         // read weight data
@@ -389,9 +442,6 @@ public:
         }
         EXPRP convolutionExpr;
         if (!outputShape.empty()) {
-            // [1, outputHeight, outputWidth, 1]
-            outputShape.insert(outputShape.begin(), 1);
-            outputShape.push_back(1);
             auto output_shape = _Const(outputShape.data(), {4}, NHWC, halide_type_of<int>());
             if (weightDataPtr || convertToConvint8) {
                 // merge weight(bias) node to Conv parameter

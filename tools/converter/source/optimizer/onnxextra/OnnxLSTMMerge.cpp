@@ -318,7 +318,8 @@ public:
                 if (inputs[2]->readMap<float>() != nullptr && inputs[3]->readMap<float>() != nullptr && inputs[1]->readMap<float>() != nullptr) {
                     auto lstmExpr = singleLSTMOpt(lstm.get(), inputs, act0, act1, act2);
                     lstmExpr->setName(expr->name());
-                    for (int i = 0; i < lstmExpr->outputSize(); ++i) {
+                    const int outputSize = std::min(expr->outputSize(), lstmExpr->outputSize());
+                    for (int i = 0; i < outputSize; ++i) {
                         Variable::create(lstmExpr, i)->setName(expr->outputName(i));
                     }
                     return lstmExpr;
@@ -335,7 +336,8 @@ public:
                         MNN_PRINT("Use While to compute LSTM, if don't want it, add --useOriginRNNImpl \n");
                         auto lstmExpr = _LSTMToWhile(lstm.get(), inputs, act0, act1, act2);
                         lstmExpr->setName(expr->name());
-                        for (int i = 0; i < lstmExpr->outputSize(); ++i) {
+                        const int outputSize = std::min(expr->outputSize(), lstmExpr->outputSize());
+                        for (int i = 0; i < outputSize; ++i) {
                             Variable::create(lstmExpr, i)->setName(expr->outputName(i));
                         }
                         return lstmExpr;
@@ -349,7 +351,8 @@ public:
         // Y, Y_h, Y_c
         auto originLSTM = Expr::create(lstm.get(), inputs, (lstm->type == OpType_RNN ? 2 : 3));
         originLSTM->setName(expr->name());
-        for (int i = 0; i < expr->outputSize(); ++i) {
+        const int outputSize = std::min(expr->outputSize(), originLSTM->outputSize());
+        for (int i = 0; i < outputSize; ++i) {
             Variable::create(originLSTM, i)->setName(expr->outputName(i));
         }
         return originLSTM;

@@ -1062,8 +1062,10 @@ std::pair<int, int> ConvolutionCommon::convolutionTransposePad(const Tensor *inp
         const int outputWidth  = output->width();
         const int outputHeight = output->height();
 
-        const int outputWidthPadded  = (input->width() - 1) * mCommon->strideX() + mCommon->kernelX();
-        const int outputHeightPadded = (input->height() - 1) * mCommon->strideY() + mCommon->kernelY();
+        const int kernelW = (mCommon->kernelX() - 1) * mCommon->dilateX() + 1;
+        const int kernelH = (mCommon->kernelY() - 1) * mCommon->dilateY() + 1;
+        const int outputWidthPadded = (input->width() - 1) * mCommon->strideX() + kernelW;
+        const int outputHeightPadded = (input->height() - 1) * mCommon->strideY() + kernelH;
 
         const int padNeededWidth  = outputWidthPadded - outputWidth;
         const int padNeededHeight = outputHeightPadded - outputHeight;

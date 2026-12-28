@@ -18,8 +18,13 @@ public:
         auto inputTensor = inputs[0];
         int outputHeight = 0, outputWidth = 0;
         if (layer->hasOutputShape()) {
-            MNN_ASSERT(inputs.size() >= 2);
+            if (inputs.size() < 2) {
+                return false;
+            }
             auto outputShape = inputs.back();
+            if (outputShape->host<int>() == nullptr || outputShape->elementSize() < 3) {
+                return false;
+            }
             outputHeight = outputShape->host<int>()[1];
             outputWidth  = outputShape->host<int>()[2];
         }
