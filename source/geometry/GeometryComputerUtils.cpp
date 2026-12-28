@@ -267,6 +267,26 @@ ErrorCode GeometryComputerUtils::shapeComputeAndGeometryTransform(
                     TensorUtils::getDescribe(t)->memoryType = Tensor::InsideDescribe::MEMORY_BACKEND;
                 }
             }
+            struct ResizeScopeGuard {
+                Backend* backend;
+                bool active = true;
+                explicit ResizeScopeGuard(Backend* bn) : backend(bn) { backend->onResizeBegin(); }
+                ErrorCode end() {
+                    if (!active) {
+                        return NO_ERROR;
+                    }
+                    active = false;
+                    return backend->onResizeEnd();
+                }
+                ~ResizeScopeGuard() {
+                    if (active) {
+                        backend->onResizeEnd();
+                    }
+                }
+            };
+            // Keep DeferBufferAllocator nodes alive across all commands in this const-folding batch
+            // until the execution loop below finishes running them.
+            ResizeScopeGuard resizeGuard(backupBackend.get());
             for (auto& cp : cmdBufferVir.command) {
                 auto& c = *cp;
                 std::shared_ptr<BufferStorage> tmpStorge;
@@ -284,7 +304,6 @@ ErrorCode GeometryComputerUtils::shapeComputeAndGeometryTransform(
                     MNN_ERROR("Const Folder Error for %s\n", info.op->name() ? info.op->name()->c_str() : "");
                     return NO_EXECUTION;
                 }
-                backupBackend->onResizeBegin();
                 for (auto t : c.outputs) {
                     auto des = TensorUtils::getDescribeOrigin(t);
                     TensorUtils::setLinearLayout(t);
@@ -298,10 +317,10 @@ ErrorCode GeometryComputerUtils::shapeComputeAndGeometryTransform(
                 if (NO_ERROR != code) {
                     return NOT_SUPPORT;
                 }
-                code = backupBackend->onResizeEnd();
-                if (NO_ERROR != code) {
-                    return NOT_SUPPORT;
-                }
+            }
+            auto resizeCode = resizeGuard.end();
+            if (NO_ERROR != resizeCode) {
+                return NOT_SUPPORT;
             }
         }
         for (auto& cp : cmdBufferVir.command) {
@@ -326,6 +345,15 @@ ErrorCode GeometryComputerUtils::shapeComputeAndGeometryTransform(
             }
             info.computeCache.needExecuteConst = dirty;
             if (dirty) {
+                if (!needCompute) {
+                    // Another const-folded op may have reset the defer allocator since the last resize.
+                    backupBackend->onResizeBegin();
+                    auto resizeCode = cp->execution->onResize(c.inputs, c.outputs);
+                    auto endCode = backupBackend->onResizeEnd();
+                    if (NO_ERROR != resizeCode || NO_ERROR != endCode) {
+                        return NOT_SUPPORT;
+                    }
+                }
                 backupBackend->onExecuteBegin();
                 if (cpuRuntime->pCurrentStatus != NO_ERROR) {
                     return (ErrorCode)cpuRuntime->pCurrentStatus;

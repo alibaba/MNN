@@ -67,7 +67,7 @@ public:
 private:
     ErrorCode _allocForTensor(int index, bool allocInput, bool reallocPass = false);
     ErrorCode _enterExecute();
-    void _exitExecute();
+    ErrorCode _exitExecute();
     void _copyInputs();
     void _pushTuningTask(std::vector<Schedule::OpCacheInfo>&& initInfos);
     void _recycleDynamicMemory(Command* command);

@@ -43,6 +43,7 @@ WORKERPOOL_API AEEResult worker_pool_enqueue_batch(worker_pool_context_t context
 WORKERPOOL_API void worker_pool_synctoken_init(worker_synctoken_t *token, unsigned int njobs);
 WORKERPOOL_API void worker_pool_synctoken_jobdone(worker_synctoken_t *token);
 WORKERPOOL_API void worker_pool_synctoken_wait(worker_synctoken_t *token);
+WORKERPOOL_API void      worker_pool_synctoken_destroy(worker_synctoken_t *token);
 WORKERPOOL_API AEEResult worker_pool_set_thread_priority(worker_pool_context_t context, unsigned int prio);
 WORKERPOOL_API AEEResult worker_pool_get_thread_priority(worker_pool_context_t context, unsigned int *prio);
 

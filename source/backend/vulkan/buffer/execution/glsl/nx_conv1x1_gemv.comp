@@ -1,0 +1,221 @@
+precision highp float;
+precision highp int;
+
+// Decode GEMV (M = 1) reading the shared NX [padK, padN] INT8 weight tensor directly via its
+// storage-buffer alias (uint = 4 consecutive int8), eliminating the duplicate decode weight copy.
+// Two specialized pipelines are instantiated from this single SPIR-V module:
+// - USE_WIDE = 0, local_size_y = 16 (small/medium N < 4096): 16 column-quads x 16 contiguous K-slices
+//   keep 16 warps/core busy even at N = 1024, streaming sequentially down K with 2 KB shared reduction.
+// - USE_WIDE = 1, local_size_y = 1 (large N >= 4096, e.g. lm_head): 16 lanes x 4 column-quads = 256 B/warp
+//   per row with zero shared memory and zero barriers, cutting TLB/DRAM row misses 4x on wide vocab layers.
+layout(local_size_x = 16, local_size_y_id = 0, local_size_z = 1) in;
+layout(constant_id = 1) const uint USE_WIDE = 0u;
+
+layout(binding = 0) readonly buffer SrcActivation {
+    FLOAT4 A4[];
+};
+
+layout(binding = 1) readonly buffer QuantWeight {
+    uint W4[];
+};
+
+layout(binding = 2) readonly buffer WeightMeta {
+    vec4 MetaW[];
+};
+
+layout(binding = 3) writeonly buffer OutputBuffer {
+    FLOAT4 Out[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint N;
+    uint K;
+    uint padN4;
+    uint co4;
+    uint activation;
+} pc;
+
+const uint N4_PER_GROUP = 16u;
+const uint K_SLICES = 16u;
+const uint HALF_K_SLICES = 8u;
+
+shared vec4 sAcc[HALF_K_SLICES][N4_PER_GROUP];
+shared float sSumA[HALF_K_SLICES];
+
+vec4 unpackInt8x4(uint packed) {
+    int p = int(packed);
+    return vec4(float(bitfieldExtract(p, 0, 8)), float(bitfieldExtract(p, 8, 8)), float(bitfieldExtract(p, 16, 8)),
+                float(bitfieldExtract(p, 24, 8)));
+}
+
+void storeQuad(uint n4, vec4 totalAcc, float totalSumA) {
+    if (n4 >= pc.co4) {
+        return;
+    }
+    uint n = n4 << 2;
+    vec4 result = vec4(0.0);
+    for (uint lane = 0u; lane < 4u; ++lane) {
+        if (n + lane < pc.N) {
+            vec4 meta = MetaW[n + lane];
+            float value = meta.x * totalAcc[lane] + meta.y * totalSumA + meta.z;
+            if (pc.activation == 1u) {
+                value = max(value, 0.0);
+            } else if (pc.activation == 2u) {
+                value = clamp(value, 0.0, 6.0);
+            }
+            result[lane] = value;
+        }
+    }
+    Out[n4] = FLOAT4(result);
+}
+
+void main() {
+    uint fullK4 = pc.K >> 2;
+    uint tailK = pc.K & 3u;
+
+    if (USE_WIDE != 0u) {
+        uint n4_0 = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+        if (n4_0 >= pc.co4) {
+            return;
+        }
+        uint n4_1 = n4_0 + 16u;
+        uint n4_2 = n4_0 + 32u;
+        uint n4_3 = n4_0 + 48u;
+        bool full4 = n4_3 < pc.co4;
+        bool v1 = n4_1 < pc.co4;
+        bool v2 = n4_2 < pc.co4;
+
+        vec4 acc0 = vec4(0.0);
+        vec4 acc1 = vec4(0.0);
+        vec4 acc2 = vec4(0.0);
+        vec4 acc3 = vec4(0.0);
+        float sumA = 0.0;
+
+        uint rowIdx = n4_0;
+        if (full4) {
+            for (uint k4 = 0u; k4 < fullK4; ++k4) {
+                vec4 a = vec4(A4[k4]);
+                sumA += (a.x + a.y) + (a.z + a.w);
+                for (uint r = 0u; r < 4u; ++r) {
+                    float ar = a[r];
+                    acc0 += ar * unpackInt8x4(W4[rowIdx]);
+                    acc1 += ar * unpackInt8x4(W4[rowIdx + 16u]);
+                    acc2 += ar * unpackInt8x4(W4[rowIdx + 32u]);
+                    acc3 += ar * unpackInt8x4(W4[rowIdx + 48u]);
+                    rowIdx += pc.padN4;
+                }
+            }
+            if (tailK != 0u) {
+                vec4 a = vec4(A4[fullK4]);
+                for (uint i = 0u; i < tailK; ++i) {
+                    float ai = a[i];
+                    sumA += ai;
+                    acc0 += ai * unpackInt8x4(W4[rowIdx]);
+                    acc1 += ai * unpackInt8x4(W4[rowIdx + 16u]);
+                    acc2 += ai * unpackInt8x4(W4[rowIdx + 32u]);
+                    acc3 += ai * unpackInt8x4(W4[rowIdx + 48u]);
+                    rowIdx += pc.padN4;
+                }
+            }
+        } else {
+            for (uint k4 = 0u; k4 < fullK4; ++k4) {
+                vec4 a = vec4(A4[k4]);
+                sumA += (a.x + a.y) + (a.z + a.w);
+                for (uint r = 0u; r < 4u; ++r) {
+                    float ar = a[r];
+                    acc0 += ar * unpackInt8x4(W4[rowIdx]);
+                    if (v1) {
+                        acc1 += ar * unpackInt8x4(W4[rowIdx + 16u]);
+                    }
+                    if (v2) {
+                        acc2 += ar * unpackInt8x4(W4[rowIdx + 32u]);
+                    }
+                    rowIdx += pc.padN4;
+                }
+            }
+            if (tailK != 0u) {
+                vec4 a = vec4(A4[fullK4]);
+                for (uint i = 0u; i < tailK; ++i) {
+                    float ai = a[i];
+                    sumA += ai;
+                    acc0 += ai * unpackInt8x4(W4[rowIdx]);
+                    if (v1) {
+                        acc1 += ai * unpackInt8x4(W4[rowIdx + 16u]);
+                    }
+                    if (v2) {
+                        acc2 += ai * unpackInt8x4(W4[rowIdx + 32u]);
+                    }
+                    rowIdx += pc.padN4;
+                }
+            }
+        }
+        storeQuad(n4_0, acc0, sumA);
+        storeQuad(n4_1, acc1, sumA);
+        storeQuad(n4_2, acc2, sumA);
+        storeQuad(n4_3, acc3, sumA);
+        return;
+    }
+
+    uint ln4 = gl_LocalInvocationID.x;
+    uint ks = gl_LocalInvocationID.y;
+    uint n4 = gl_WorkGroupID.x * N4_PER_GROUP + ln4;
+    bool validCol = n4 < pc.co4;
+
+    uint chunkK4 = (fullK4 + K_SLICES - 1u) / K_SLICES;
+    uint kStart = ks * chunkK4;
+    uint kEnd = min(kStart + chunkK4, fullK4);
+    vec4 acc = vec4(0.0);
+    float sumA = 0.0;
+
+    uint rowIdx = (kStart << 2) * pc.padN4 + n4;
+    for (uint k4 = kStart; k4 < kEnd; ++k4) {
+        vec4 a = vec4(A4[k4]);
+        sumA += (a.x + a.y) + (a.z + a.w);
+        if (validCol) {
+            uint w0 = W4[rowIdx];
+            rowIdx += pc.padN4;
+            uint w1 = W4[rowIdx];
+            rowIdx += pc.padN4;
+            uint w2 = W4[rowIdx];
+            rowIdx += pc.padN4;
+            uint w3 = W4[rowIdx];
+            rowIdx += pc.padN4;
+            acc += a.x * unpackInt8x4(w0) + a.y * unpackInt8x4(w1) + a.z * unpackInt8x4(w2) + a.w * unpackInt8x4(w3);
+        }
+    }
+    if (tailK != 0u && ks == 0u) {
+        vec4 a = vec4(A4[fullK4]);
+        uint tailRow = (fullK4 << 2) * pc.padN4 + n4;
+        for (uint i = 0u; i < tailK; ++i) {
+            float ai = a[i];
+            sumA += ai;
+            if (validCol) {
+                acc += ai * unpackInt8x4(W4[tailRow]);
+                tailRow += pc.padN4;
+            }
+        }
+    }
+
+    if (ks >= HALF_K_SLICES) {
+        sAcc[ks - HALF_K_SLICES][ln4] = acc;
+        if (ln4 == 0u) {
+            sSumA[ks - HALF_K_SLICES] = sumA;
+        }
+    }
+    barrier();
+
+    if (ks < HALF_K_SLICES) {
+        sAcc[ks][ln4] = acc + sAcc[ks][ln4];
+        if (ln4 == 0u) {
+            sSumA[ks] = sumA + sSumA[ks];
+        }
+    }
+    barrier();
+
+    if (ks == 0u && validCol) {
+        vec4 totalAcc = (sAcc[0][ln4] + sAcc[1][ln4]) + (sAcc[2][ln4] + sAcc[3][ln4]) +
+                        (sAcc[4][ln4] + sAcc[5][ln4]) + (sAcc[6][ln4] + sAcc[7][ln4]);
+        float totalSumA = (sSumA[0] + sSumA[1]) + (sSumA[2] + sSumA[3]) + (sSumA[4] + sSumA[5]) + (sSumA[6] + sSumA[7]);
+        storeQuad(n4, totalAcc, totalSumA);
+    }
+}

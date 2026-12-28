@@ -2,6 +2,7 @@
 #include <limits>
 
 // Expr Module Start
+// clang-format off
 def_enum(data_format, Dimensionformat,
         NHWC, "NHWC",
         NC4HW4, "NC4HW4",
@@ -42,9 +43,11 @@ def_enum(Backend, MNNForwardType,
         MNN_FORWARD_USER_1, "TRT",
         MNN_FORWARD_CUDA, "CUDA",
         MNN_FORWARD_USER_0, "HIAI",
-        MNN_FORWARD_QNN, "QNN"
+        MNN_FORWARD_QNN, "QNN",
+        MNN_FORWARD_CANN, "CANN"
         )
 using MemoryMode = BackendConfig::MemoryMode;
+// clang-format on
 using PowerMode = BackendConfig::PowerMode;
 using PrecisionMode = BackendConfig::PrecisionMode;
 def_enum(MemoryMode, MemoryMode,

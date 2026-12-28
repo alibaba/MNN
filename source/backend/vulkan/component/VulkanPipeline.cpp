@@ -18,8 +18,27 @@ VulkanPipelineFactory::~VulkanPipelineFactory() {
 }
 
 void VulkanPipelineFactory::reset() {
-    mCache = nullptr;
-    mCache = new VulkanPipelineCache(mDevice);
+    // Preserve the existing driver pipeline cache across garbage collection so compiled
+    // compute and ARM data-graph pipelines (including restored caches) are not discarded.
+    if (nullptr == mCache.get()) {
+        mCache = new VulkanPipelineCache(mDevice);
+    }
+}
+
+void VulkanPipelineFactory::restoreCache(const void* data, size_t size) {
+    if (nullptr == data || 0 == size) {
+        return;
+    }
+    auto restored = new VulkanPipelineCache(mDevice, data, size);
+    if (VK_NULL_HANDLE != restored->get()) {
+        if (mCache.get() && VK_NULL_HANDLE != mCache->get()) {
+            VkPipelineCache existing = mCache->get();
+            vkMergePipelineCaches(mDevice.get(), restored->get(), 1, &existing);
+        }
+        mCache = restored;
+    } else {
+        delete restored;
+    }
 }
 
 SharedPtr<VulkanShaderModule> VulkanPipelineFactory::createShader(const std::string& key) const {
@@ -271,11 +290,53 @@ void VulkanLayout::DescriptorSet::writeImage(VkImageView view, VkSampler sampler
     mPipeline->mDevice.updateWriteDescriptorSet(writeSet);
 }
 
+static bool _validPipelineCacheHeader(const VulkanDevice& dev, const void* data, size_t size) {
+    constexpr size_t kMinHeaderBytes = 16u + VK_UUID_SIZE;
+    if (nullptr == data || size < kMinHeaderBytes) {
+        return false;
+    }
+    uint32_t headerWords[4] = {0, 0, 0, 0};
+    ::memcpy(headerWords, data, sizeof(headerWords));
+    const auto& props = dev.proty();
+    if (headerWords[0] < kMinHeaderBytes || headerWords[0] > size ||
+        headerWords[1] != uint32_t(VK_PIPELINE_CACHE_HEADER_VERSION_ONE) || headerWords[2] != props.vendorID ||
+        headerWords[3] != props.deviceID) {
+        return false;
+    }
+    return ::memcmp(static_cast<const uint8_t*>(data) + 16u, props.pipelineCacheUUID, VK_UUID_SIZE) == 0;
+}
+
 VulkanPipelineCache::VulkanPipelineCache(const VulkanDevice& dev) : mDevice(dev) {
     CALL_VK(mDevice.createPipelineCache(mCache));
 }
+VulkanPipelineCache::VulkanPipelineCache(const VulkanDevice& dev, const void* initialData, size_t initialSize)
+    : mDevice(dev) {
+    const bool validInitial = _validPipelineCacheHeader(dev, initialData, initialSize);
+    if (!validInitial || VK_SUCCESS != mDevice.createPipelineCache(mCache, nullptr, initialData, initialSize)) {
+        mCache = VK_NULL_HANDLE;
+        CALL_VK(mDevice.createPipelineCache(mCache));
+    }
+}
 VulkanPipelineCache::~VulkanPipelineCache() {
     mDevice.destroyPipelineCache(mCache);
+}
+
+bool VulkanPipelineCache::serialize(std::vector<char>& output) const {
+    output.clear();
+    if (VK_NULL_HANDLE == mCache) {
+        return false;
+    }
+    size_t size = 0;
+    if (VK_SUCCESS != mDevice.getPipelineCacheData(mCache, size, nullptr) || 0 == size) {
+        return false;
+    }
+    output.resize(size);
+    if (VK_SUCCESS != mDevice.getPipelineCacheData(mCache, size, output.data())) {
+        output.clear();
+        return false;
+    }
+    output.resize(size);
+    return true;
 }
 
 VulkanLayout::~VulkanLayout() {

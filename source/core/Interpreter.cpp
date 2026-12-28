@@ -11,6 +11,7 @@
 #include <MNN/AutoTime.hpp>
 #include <MNN/Interpreter.hpp>
 #include <algorithm>
+#include <climits>
 #include <mutex>
 #include <vector>
 #include "MNN_generated.h"
@@ -102,12 +103,12 @@ Interpreter* Interpreter::createFromFile(const char* file) {
     return createFromBufferInternal(net, true);
 }
 Interpreter* Interpreter::createFromBuffer(const void* buffer, size_t size) {
-    if (nullptr == buffer || 0 == size) {
-        MNN_PRINT("Buffer is null for create interpreter\n");
+    if (nullptr == buffer || 0 == size || size > static_cast<size_t>(INT_MAX)) {
+        MNN_PRINT("Buffer is invalid for create interpreter\n");
         return nullptr;
     }
     auto net = new Content;
-    net->buffer.reset((int)size);
+    net->buffer.reset(static_cast<int>(size));
     if (nullptr == net->buffer.get()) {
         MNN_ERROR("Memory not enough!\n");
         delete net;
@@ -670,8 +671,21 @@ RuntimeInfo Interpreter::createRuntime(const std::vector<ScheduleConfig>& config
         compute.user = config.backendConfig;
         if (mRuntimes.find(compute.type) == mRuntimes.end()) {
             auto newBn = RuntimeFactory::create(compute);
+            if (nullptr == newBn && compute.type != config.backupType) {
+                MNN_PRINT("Can't create Runtime: type=%d (%s), use type=%d (%s) instead\n", (int)compute.type,
+                          EnumNameForwardType((ForwardType)compute.type), (int)config.backupType,
+                          EnumNameForwardType((ForwardType)config.backupType));
+                compute.type = config.backupType;
+                compute.numThread = config.numThread;
+                if (mRuntimes.find(compute.type) == mRuntimes.end()) {
+                    newBn = RuntimeFactory::create(compute);
+                } else {
+                    continue;
+                }
+            }
             if (nullptr == newBn) {
-                MNN_ERROR("Can't create Runtime: %s\n", EnumNameForwardType((ForwardType)compute.type));
+                MNN_ERROR("Can't create Runtime: type=%d (%s)\n", (int)compute.type,
+                          EnumNameForwardType((ForwardType)compute.type));
                 continue;
             }
             mRuntimes[compute.type].reset(newBn);

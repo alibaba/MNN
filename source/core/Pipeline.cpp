@@ -1393,8 +1393,7 @@ ErrorCode Pipeline::execute() {
             }
         }
     }
-    _exitExecute();
-    return NO_ERROR;
+    return _exitExecute();
 }
 ErrorCode Pipeline::_enterExecute() {
     auto& mBackend = mInfo.backend.primary;
@@ -1413,11 +1412,18 @@ ErrorCode Pipeline::_enterExecute() {
     }
     return code;
 }
-void Pipeline::_exitExecute() {
+ErrorCode Pipeline::_exitExecute() {
     auto& mBackend = mInfo.backend.primary;
     auto& mBackupBackend = mInfo.backend.backup;
     mBackupBackend->onExecuteEnd();
     mBackend->onExecuteEnd();
+    if (mRuntime->pExecutionStatus != NO_ERROR) {
+        return (ErrorCode)mRuntime->pExecutionStatus;
+    }
+    if (mCpuRuntime->pExecutionStatus != NO_ERROR) {
+        return (ErrorCode)mCpuRuntime->pExecutionStatus;
+    }
+    return NO_ERROR;
 }
 
 ErrorCode Pipeline::executeCallBack(const TensorCallBackWithInfo& before, const TensorCallBackWithInfo& after) {
@@ -1471,8 +1477,7 @@ ErrorCode Pipeline::executeCallBack(const TensorCallBackWithInfo& before, const 
             }
         }
     }
-    _exitExecute();
-    return NO_ERROR;
+    return _exitExecute();
 }
 
 Pipeline::~Pipeline() {

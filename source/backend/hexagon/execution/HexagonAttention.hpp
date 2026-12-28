@@ -34,6 +34,7 @@ private:
     bool mKvCache = true;
     std::shared_ptr<HexagonKVCache> mKVStorage;
     int mPageTableCapacity = 0;
+    int mSyncedPageCount = 0;
     uint64_t mSyncedPageGeneration = (uint64_t)-1;
 };
 

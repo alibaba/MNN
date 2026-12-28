@@ -196,6 +196,7 @@ private:
     std::vector<int> processMediaContent(const std::string& mode, const std::string& content,
                                          const MultimodalPrompt& prompt);
     void addPositionIds(int count);
+    bool canUseTextPositions(int axes) const;
     void responseInterleaved(const std::vector<int>& input_ids, std::ostream* os, const char* end_with,
                              int max_new_tokens);
     bool responseLfm3(const std::vector<int>& input_ids, std::ostream* os, int max_new_tokens);

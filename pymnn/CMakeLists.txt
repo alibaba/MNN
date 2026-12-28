@@ -44,6 +44,13 @@ else()
     add_library(mnnpybridge STATIC ${SRC})
 endif()
 
+if(CMAKE_SYSTEM_NAME MATCHES "^Android")
+    target_compile_definitions(mnnpybridge PRIVATE PYMNN_ANDROID_REMOTE_LOADER=1)
+    if(MNN_BUILD_SHARED_LIBS)
+        target_compile_definitions(mnnpybridge PRIVATE PYMNN_ANDROID_REMOTE_LOADER_SHARED=1)
+    endif()
+endif()
+
 if(PYMNN_USE_ALINNPYTHON)
     target_compile_definitions(mnnpybridge PRIVATE PYMNN_USE_ALINNPYTHON)
 endif()

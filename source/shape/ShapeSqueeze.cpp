@@ -14,23 +14,34 @@ namespace MNN {
 class UnSqueezeSizeComputer : public SizeComputer {
     virtual bool onComputeSize(const MNN::Op* op, const std::vector<Tensor*>& inputs,
                                const std::vector<Tensor*>& outputs) const override {
+        if (inputs.empty() || outputs.empty() || nullptr == inputs[0] || nullptr == outputs[0]) {
+            return false;
+        }
         MNN_ASSERT(1 == outputs.size());
 
         const int* squeezeDim = nullptr;
         int squeezeDimSize    = 0;
-        if (nullptr != op->main_as_SqueezeParam()->squeezeDims()) {
-            squeezeDim     = op->main_as_SqueezeParam()->squeezeDims()->data();
-            squeezeDimSize = op->main_as_SqueezeParam()->squeezeDims()->size();
+        auto param            = (nullptr != op) ? op->main_as_SqueezeParam() : nullptr;
+        if (nullptr != param && nullptr != param->squeezeDims()) {
+            squeezeDim     = param->squeezeDims()->data();
+            squeezeDimSize = param->squeezeDims()->size();
         } else if (inputs.size() > 1) {
+            if (nullptr == inputs[1] || inputs[1]->getType().bytes() != sizeof(int)) {
+                return false;
+            }
             squeezeDim     = inputs[1]->host<int>();
             squeezeDimSize = inputs[1]->elementSize();
         }
-        auto& ob = outputs[0]->buffer();
-        auto& ib  = inputs[0]->buffer();
-        ob.dimensions = ib.dimensions + squeezeDimSize;
-        if (ob.dimensions > MNN_MAX_TENSOR_DIM || ob.dimensions < 0) {
+        if (squeezeDimSize < 0 || (squeezeDimSize > 0 && nullptr == squeezeDim)) {
             return false;
         }
+        auto& ob = outputs[0]->buffer();
+        auto& ib  = inputs[0]->buffer();
+        if (ib.dimensions < 0 || ib.dimensions > MNN_MAX_TENSOR_DIM ||
+            squeezeDimSize > MNN_MAX_TENSOR_DIM - ib.dimensions) {
+            return false;
+        }
+        ob.dimensions = ib.dimensions + squeezeDimSize;
         uint32_t mask[MNN_MAX_TENSOR_DIM];
         ::memset(mask, 0, sizeof(mask));
         for (int i = 0; i < squeezeDimSize; i++) {
@@ -38,7 +49,7 @@ class UnSqueezeSizeComputer : public SizeComputer {
             if (axis < 0) {
                 axis += ob.dimensions;
             }
-            if (axis < 0 || axis >= ob.dimensions) {
+            if (axis < 0 || axis >= ob.dimensions || mask[axis] != 0) {
                 return false;
             }
             mask[axis] = 1;
@@ -47,6 +58,9 @@ class UnSqueezeSizeComputer : public SizeComputer {
         for (int i = 0; i < ob.dimensions; i++) {
             ob.dim[i].extent = 1;
             if (mask[i] == 0) {
+                if (oDim >= ib.dimensions) {
+                    return false;
+                }
                 ob.dim[i].extent = ib.dim[oDim].extent;
                 oDim++;
             }
@@ -60,21 +74,34 @@ class UnSqueezeSizeComputer : public SizeComputer {
 class SqueezeSizeComputer : public SizeComputer {
     virtual bool onComputeSize(const MNN::Op* op, const std::vector<Tensor*>& inputs,
                                const std::vector<Tensor*>& outputs) const override {
+        if (inputs.empty() || outputs.empty() || nullptr == inputs[0] || nullptr == outputs[0]) {
+            return false;
+        }
         MNN_ASSERT(1 == outputs.size());
 
         const int* squeezeDim = nullptr;
         int squeezeDimSize    = 0;
-        if (nullptr != op->main_as_SqueezeParam()->squeezeDims()) {
-            squeezeDim     = op->main_as_SqueezeParam()->squeezeDims()->data();
-            squeezeDimSize = op->main_as_SqueezeParam()->squeezeDims()->size();
+        auto param            = (nullptr != op) ? op->main_as_SqueezeParam() : nullptr;
+        if (nullptr != param && nullptr != param->squeezeDims()) {
+            squeezeDim     = param->squeezeDims()->data();
+            squeezeDimSize = param->squeezeDims()->size();
         } else if (inputs.size() > 1) {
+            if (nullptr == inputs[1] || inputs[1]->getType().bytes() != sizeof(int)) {
+                return false;
+            }
             squeezeDim     = inputs[1]->host<int>();
             squeezeDimSize = inputs[1]->elementSize();
+        }
+        if (squeezeDimSize < 0 || (squeezeDimSize > 0 && nullptr == squeezeDim)) {
+            return false;
         }
         uint32_t mask[MNN_MAX_TENSOR_DIM];
         ::memset(mask, 0, sizeof(mask));
         auto& ob = outputs[0]->buffer();
         auto& ib = inputs[0]->buffer();
+        if (ib.dimensions < 0 || ib.dimensions > MNN_MAX_TENSOR_DIM) {
+            return false;
+        }
         for (int i = 0; i < squeezeDimSize; i++) {
             int axis = squeezeDim[i];
             if (axis < 0) {

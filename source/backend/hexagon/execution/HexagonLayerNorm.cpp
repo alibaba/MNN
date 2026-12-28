@@ -27,6 +27,9 @@ bool HexagonLayerNorm::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (nullptr == dst) {
         return true;
     }
+    if (!canCloneTo(bn, true)) {
+        return false;
+    }
     *dst = new HexagonLayerNorm(mResource, bn);
     return true;
 }

@@ -32,6 +32,13 @@ public:
             MNN_ERROR("PreluTest test failed!\n");
             return false;
         }
+        // Reject PReLU when input channels exceed slopeCount to prevent OOB slope reads.
+        auto wideInput = _Convert(_Const(std::vector<float>(16 * 3, -1.0f).data(), {1, 16, 3, 1}, NCHW), NC4HW4);
+        auto invalidOut = _PRelu(wideInput, {1.0f, 2.0f, 3.0f});
+        if (invalidOut->readMap<float>() != nullptr) {
+            MNN_ERROR("PreluTest expected error when channel > slopeCount!\n");
+            return false;
+        }
         return true;
     }
 };

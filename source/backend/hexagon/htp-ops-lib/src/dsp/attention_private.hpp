@@ -134,6 +134,10 @@ typedef struct {
   int value_c4;
   int value_token_offset;
   int value_seq_len;
+  int                kv_quant_k;
+  int                kv_quant_v;
+  size_t             k_scale_offset;
+  size_t             v_scale_offset;
   HVX_Vector* k_hvx_scratch_base;
 } PushKVTaskState;
 
@@ -153,6 +157,7 @@ typedef struct {
   int32_t value_c4;
   int32_t value_token_offset;
   int32_t value_seq_len;
+  int32_t      kv_quant_mode;
 } AsyncPushKVPagesState;
 
 typedef struct {
@@ -191,6 +196,12 @@ typedef struct {
   // sequence can still get the (larger) score win while these stay in DDR.
   uint8_t               *act_vtcm;
   size_t                 act_vtcm_stride;
+  // Per-worker fp16 softmax staging buffer (2 * eff_cols fp16) in VTCM to eliminate L2 cache traffic.
+  uint8_t               *softmax_stage_vtcm;
+  size_t                 softmax_stage_vtcm_stride;
+  // Per-worker fp32 super-block output accumulator (rows * head_dim * 4 B) in VTCM when >2048 tiled.
+  uint8_t               *o_acc_vtcm;
+  size_t                 o_acc_vtcm_stride;
   // Set when act_vtcm is live: the activation the QK/SV kernels consume (packed_Q / linear_S) is then
   // VTCM-resident and they must transform straight out of it, because the DMA engine moves DDR<->VTCM and
   // silently returns garbage for a VTCM source.
@@ -221,6 +232,10 @@ typedef struct {
   // produces, so the HMX store lands directly in the score buffer and there is no separate score store.
   // Requires scores_vtcm (HMX stores go to VTCM) and scores_fp16.
   int                    scores_tile;
+  // Set when scores_tile && activation_in_vtcm && head_dim % 64 == 0: workers pack Q directly into
+  // HMX tiles in temp_O (skipping single-threaded hmx_queue activation transform) and SV writes HMX
+  // output tiles directly into temp_O (skipping single-threaded hmx_queue output unpack).
+  int                    qo_tiles_direct;
   // Grouped-causal prefill only: how many q blocks each kv_head is split into, so total_heads becomes
   // n_kv_heads * causal_q_blocks rather than just n_kv_heads. 1 = one task per kv_head (decode).
   // Without the split the task count IS n_kv_heads (8 for this model), which fills a single scheduling
@@ -228,6 +243,25 @@ typedef struct {
   // the tail leaves most threads idle -- measured on v81 forced to 6/7 workers, that alone erased the
   // grouped path's entire 30% advantage over the segmented path.
   int                    causal_q_blocks;
+  // KV super-block tiling for >2048 grouped-causal prefill: keeps scores_tile + act_vtcm + all-page
+  // fused SV resident in VTCM at full g=64 across any sequence length via online softmax over
+  // causal_kv_tile_pages-page (1024-token) super-blocks. 0 when single-pass (seq <= 2048).
+  int                    causal_kv_tile_pages;
+  int                    causal_kv_tile_cols;
+  int                    causal_group_q_rows;
+  // Optional cap on concurrent VTCM worker slots (0 = full g_max_num_workers indexed by worker_index).
+  // When > 0, sync_attention_run_tasks dispatches at most vtcm_slot_cap jobs and each worker claims
+  // a unique slot in [0, vtcm_slot_cap) via vtcm_slot_id. Used on 8-worker targets (v81) when 6 slots
+  // unlock single-pass g=128 (pp2048) or larger 6-page super-blocks (pp3072) in 8 MB VTCM.
+  int                    vtcm_slot_cap;
+  unsigned int           vtcm_slot_id;
+  // Optional INT8 KV cache flags (from FlashAttnParam::kv_quant_mode). 0 = lossless FP16 KV.
+  // Pages with index < kv_quant_start_page remain lossless FP16; pages >= kv_quant_start_page use INT8.
+  int                    kv_quant_k;
+  int                    kv_quant_v;
+  int                    kv_quant_start_page;
+  size_t                 k_scale_offset;
+  size_t                 v_scale_offset;
 } SyncAttentionTaskState;
 
 // Store the QK attention scores as fp16 instead of fp32 in the grouped-causal PREFILL path. Halves the
@@ -311,13 +345,13 @@ void queued_attn_hmx_matmul_page_sv_block(const SyncAttentionTaskState* state, _
                                           const __fp16* linear_S, int rows, int kv_head, int page_begin,
                                           int page_end, int block_start, int block_valid);
 
-AEEResult htp_ops_push_kv(uint8_t* pPastK, uint8_t* pPastV, uint8_t* pK, uint8_t* pV, int32_t seq_current,
-                          int32_t seq_add, int32_t n_kv_heads, int32_t head_dim, int32_t max_kv_len,
-                          int32_t value_c4, int32_t value_token_offset, int32_t value_seq_len);
-AEEResult htp_ops_push_kv_pages(uint8_t** pPastKPages, uint8_t** pPastVPages, uint8_t* pK, uint8_t* pV,
+AEEResult htp_ops_push_kv(uint8_t *pPastK, uint8_t *pPastV, uint8_t *pK, uint8_t *pV, int32_t seq_current,
+                          int32_t seq_add, int32_t n_kv_heads, int32_t head_dim, int32_t max_kv_len, int32_t value_c4,
+                          int32_t value_token_offset, int32_t value_seq_len, int32_t kv_quant_mode = 0);
+AEEResult htp_ops_push_kv_pages(uint8_t **pPastKPages, uint8_t **pPastVPages, uint8_t *pK, uint8_t *pV,
                                 int32_t seq_current, int32_t seq_add, int32_t n_kv_heads, int32_t head_dim,
-                                int32_t page_count, int32_t page_size, int32_t value_c4,
-                                int32_t value_token_offset, int32_t value_seq_len);
+                                int32_t page_count, int32_t page_size, int32_t value_c4, int32_t value_token_offset,
+                                int32_t value_seq_len, int32_t kv_quant_mode = 0);
 void push_kv_pages_async_worker(void* data, int worker_index);
 int flash_attn_try_single_token_output(uint8_t* pOut, const uint8_t* pV, int32_t qo_len, int32_t seq_current,
                                        int32_t seq_add, int32_t n_heads, int32_t n_kv_heads, int32_t head_dim,
@@ -330,8 +364,14 @@ int  sync_attention_pages(__fp16 *restrict O, const __fp16 *restrict Q, const fl
                           uint8_t **pastKPages, uint8_t **pastVPages, int qo_len, int seq_current, int seq_add,
                           int n_heads, int n_kv_heads, int head_dim, float scale, int mask_stride, int page_count,
                           int page_size, AsyncPushKVPagesState *async_push, int allow_online_pages, int workspace_kv,
-                          int kv_chunk);
+                          int kv_chunk, int kv_quant_mode = 0);
 void sync_attention_run_tasks(SyncAttentionTaskState* state, int n_tasks);
+int  sync_attention_try_hvx_decode(const SyncAttentionTaskState *state);
+int  sync_attention_try_hvx_decode_direct(__fp16 *O, const __fp16 *Q, const __fp16 *pastK, const __fp16 *pastV,
+                                          uint8_t **pastKPages, uint8_t **pastVPages, const __fp16 *newK,
+                                          const __fp16 *newV, int qo_len, int seq_current, int seq_add, int n_heads,
+                                          int n_kv_heads, int head_dim, float scale, int mask_stride, const void *mask,
+                                          int mask_is_fp16, int page_count, int page_size, int kv_quant_mode = 0);
 
 extern "C" AEEResult htp_ops_flash_attn(uint8_t *pOut, uint8_t *pQ, uint8_t *pK, uint8_t *pV, uint8_t *pMask,
                                         uint8_t *pWorkspace, uint8_t *pPastK, uint8_t *pPastV, int32_t qo_len,
@@ -343,7 +383,7 @@ extern "C" AEEResult htp_ops_flash_attn_pages(uint8_t *pOut, uint8_t *pQ, uint8_
                                               int32_t qo_len, int32_t seq_current, int32_t seq_add, int32_t n_heads,
                                               int32_t n_kv_heads, int32_t head_dim, float scale, int32_t mask_stride,
                                               int32_t max_kv_len, int32_t page_count, int32_t page_size,
-                                              int32_t value_c4, int32_t workspace_kv);
+                                              int32_t value_c4, int32_t workspace_kv, int32_t kv_quant_mode);
 extern "C" AEEResult htp_ops_vision_flash_attention_fp16(uint8_t *pOut, const uint8_t *pQ, const uint8_t *pK,
                                                          const uint8_t *pV, const uint8_t *pMask, uint8_t *pWorkspace,
                                                          int batch, int tokens, int heads, int headDim, float scale,

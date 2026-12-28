@@ -39,6 +39,12 @@ DspRpcInterface::DspRpcInterface() {
     mRpcmemCacheInvalidate = reinterpret_cast<decltype(mRpcmemCacheInvalidate)>(dlsym(mLib, "rpcmem_cache_invalidate"));
     mFastrpcMmap = reinterpret_cast<decltype(mFastrpcMmap)>(dlsym(mLib, "fastrpc_mmap"));
     mFastrpcMunmap = reinterpret_cast<decltype(mFastrpcMunmap)>(dlsym(mLib, "fastrpc_munmap"));
+    mRemoteHandle64Open = reinterpret_cast<decltype(mRemoteHandle64Open)>(dlsym(mLib, "remote_handle64_open"));
+    mRemoteHandle64Close = reinterpret_cast<decltype(mRemoteHandle64Close)>(dlsym(mLib, "remote_handle64_close"));
+    mRemoteHandle64Invoke = reinterpret_cast<decltype(mRemoteHandle64Invoke)>(dlsym(mLib, "remote_handle64_invoke"));
+    mRemoteHandle64Control = reinterpret_cast<decltype(mRemoteHandle64Control)>(dlsym(mLib, "remote_handle64_control"));
+    mRemoteHandleControl = reinterpret_cast<decltype(mRemoteHandleControl)>(dlsym(mLib, "remote_handle_control"));
+    mRemoteSessionControl = reinterpret_cast<decltype(mRemoteSessionControl)>(dlsym(mLib, "remote_session_control"));
 }
 
 DspRpcInterface::~DspRpcInterface() {
@@ -49,7 +55,11 @@ DspRpcInterface::~DspRpcInterface() {
     }
 }
 
-bool DspRpcInterface::valid() const { return mLib != nullptr; }
+bool DspRpcInterface::valid() const {
+    return mLib != nullptr && mRpcmemAlloc != nullptr && mRpcmemFree != nullptr && mRpcmemToFd != nullptr &&
+           mFastrpcMmap != nullptr && mFastrpcMunmap != nullptr && mRemoteHandle64Open != nullptr &&
+           mRemoteHandle64Close != nullptr && mRemoteHandle64Invoke != nullptr;
+}
 
 void DspRpcInterface::rpcmemInit() const {
     if (mRpcmemInit != nullptr) {
@@ -90,6 +100,38 @@ int DspRpcInterface::fastrpcMmap(int domain, int fd, void* addr, int offset, siz
 
 int DspRpcInterface::fastrpcMunmap(int domain, int fd, void* addr, size_t length) const {
     return mFastrpcMunmap != nullptr ? mFastrpcMunmap(domain, fd, addr, length) : -1;
+}
+
+int DspRpcInterface::remoteHandle64Open(const char* name, uint64_t* ph) const {
+    return mRemoteHandle64Open != nullptr ? mRemoteHandle64Open(name, ph) : -1;
+}
+
+int DspRpcInterface::remoteHandle64Close(uint64_t h) const {
+    return mRemoteHandle64Close != nullptr ? mRemoteHandle64Close(h) : -1;
+}
+
+int DspRpcInterface::remoteHandle64Invoke(uint64_t h, uint32_t scalars, void* pra) const {
+    return mRemoteHandle64Invoke != nullptr ? mRemoteHandle64Invoke(h, scalars, pra) : -1;
+}
+
+int DspRpcInterface::remoteHandle64Control(uint64_t h, uint32_t req, void* data, uint32_t datalen) const {
+    return mRemoteHandle64Control != nullptr ? mRemoteHandle64Control(h, req, data, datalen) : -1;
+}
+
+int DspRpcInterface::remoteHandleControl(uint32_t req, void* data, uint32_t datalen) const {
+    return mRemoteHandleControl != nullptr ? mRemoteHandleControl(req, data, datalen) : -1;
+}
+
+int DspRpcInterface::remoteSessionControl(uint32_t req, void* data, uint32_t datalen) const {
+    return mRemoteSessionControl != nullptr ? mRemoteSessionControl(req, data, datalen) : -1;
+}
+
+bool DspRpcInterface::hasRemoteSessionControl() const {
+    return mRemoteSessionControl != nullptr;
+}
+
+bool DspRpcInterface::hasRemoteHandleControl() const {
+    return mRemoteHandleControl != nullptr;
 }
 
 void dsprpc_interface_set_active(const std::shared_ptr<DspRpcInterface>& interface) {
@@ -156,6 +198,46 @@ int fastrpc_mmap(int domain, int fd, void* addr, int offset, size_t length, enum
 int fastrpc_munmap(int domain, int fd, void* addr, size_t length) {
     auto interface = acquireDspRpcInterface();
     return interface ? interface->fastrpcMunmap(domain, fd, addr, length) : -1;
+}
+
+int mnn_fastrpc_handle64_open(const char* name, uint64_t* ph) {
+    auto interface = acquireDspRpcInterface();
+    return interface ? interface->remoteHandle64Open(name, ph) : -1;
+}
+
+int mnn_fastrpc_handle64_close(uint64_t h) {
+    auto interface = acquireDspRpcInterface();
+    return interface ? interface->remoteHandle64Close(h) : -1;
+}
+
+int mnn_fastrpc_handle64_invoke(uint64_t h, uint32_t scalars, void* pra) {
+    auto interface = acquireDspRpcInterface();
+    return interface ? interface->remoteHandle64Invoke(h, scalars, pra) : -1;
+}
+
+int mnn_fastrpc_handle64_control(uint64_t h, uint32_t req, void* data, uint32_t datalen) {
+    auto interface = acquireDspRpcInterface();
+    return interface ? interface->remoteHandle64Control(h, req, data, datalen) : -1;
+}
+
+int mnn_fastrpc_handle_control(uint32_t req, void* data, uint32_t datalen) {
+    auto interface = acquireDspRpcInterface();
+    return interface ? interface->remoteHandleControl(req, data, datalen) : -1;
+}
+
+int mnn_fastrpc_session_control(uint32_t req, void* data, uint32_t datalen) {
+    auto interface = acquireDspRpcInterface();
+    return interface ? interface->remoteSessionControl(req, data, datalen) : -1;
+}
+
+int mnn_fastrpc_has_session_control(void) {
+    auto interface = acquireDspRpcInterface();
+    return (interface && interface->hasRemoteSessionControl()) ? 1 : 0;
+}
+
+int mnn_fastrpc_has_handle_control(void) {
+    auto interface = acquireDspRpcInterface();
+    return (interface && interface->hasRemoteHandleControl()) ? 1 : 0;
 }
 
 }  // extern "C"

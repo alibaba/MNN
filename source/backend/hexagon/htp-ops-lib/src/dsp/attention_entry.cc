@@ -315,6 +315,11 @@ AEEResult htp_ops_flash_attn(uint8_t *pOut, uint8_t *pQ, uint8_t *pK, uint8_t *p
                                          value_c4)) {
     return 0;
   }
+  if (sync_attention_try_hvx_decode_direct(
+        (__fp16 *) pOut, (const __fp16 *) pQ, (const __fp16 *) pPastK, (const __fp16 *) pPastV, NULL, NULL, NULL, NULL,
+        qo_len, seq_current, seq_add, n_heads, n_kv_heads, head_dim, scale, mask_stride, pMask, 1, 0, 0)) {
+    return 0;
+  }
 
   __fp16 *outBase = (__fp16 *)(pOut);
   const __fp16 *qBase = (const __fp16 *)(pQ);
@@ -352,22 +357,33 @@ AEEResult htp_ops_flash_attn_pages(uint8_t *pOut, uint8_t *pQ, uint8_t *pK, uint
                                    uint8_t *pWorkspace, uint8_t **pPastKPages, uint8_t **pPastVPages, int32_t qo_len,
                                    int32_t seq_current, int32_t seq_add, int32_t n_heads, int32_t n_kv_heads,
                                    int32_t head_dim, float scale, int32_t mask_stride, int32_t max_kv_len,
-                                   int32_t page_count, int32_t page_size, int32_t value_c4, int32_t workspace_kv) {
+                                   int32_t page_count, int32_t page_size, int32_t value_c4, int32_t workspace_kv,
+                                   int32_t kv_quant_mode) {
   if (page_count <= 0 || page_size <= 0 || (page_size % 32) != 0) {
     return AEE_EBADPARM;
+  }
+  if (htp_attn_kv_quant_flags(kv_quant_mode) != 0 && ((head_dim % 64) != 0 || page_size != ATTN_HMX_KV_BLOCK)) {
+    return AEE_EBADPARM;
+  }
+  if (pK && pV && seq_add == 1 && qo_len == 1 && seq_current > 0 &&
+      sync_attention_try_hvx_decode_direct((__fp16 *) pOut, (const __fp16 *) pQ, NULL, NULL, pPastKPages, pPastVPages,
+                                           (const __fp16 *) pK, (const __fp16 *) pV, qo_len, seq_current, seq_add,
+                                           n_heads, n_kv_heads, head_dim, scale, mask_stride, pMask, 1, page_count,
+                                           page_size, kv_quant_mode)) {
+    return 0;
   }
   AsyncPushKVPagesState asyncPush = {};
   AsyncPushKVPagesState* asyncPushPtr = NULL;
   if (pK && pV && seq_add > 0) {
-    if (seq_current < page_size) {
+    if (seq_current < page_size || seq_add == 1) {
       const int kv_stride_bytes = n_kv_heads * head_dim * (int)sizeof(__fp16);
       int sync_push_len = seq_add;
       if (seq_current == 0 && mask_stride < 0 && qo_len > 1 && page_count == 1 &&
           seq_add > 64 && seq_add <= page_size) {
         sync_push_len = 64;
       }
-      AEEResult ret = htp_ops_push_kv_pages(pPastKPages, pPastVPages, pK, pV, seq_current, sync_push_len,
-                                            n_kv_heads, head_dim, page_count, page_size, value_c4, 0, seq_add);
+      AEEResult ret = htp_ops_push_kv_pages(pPastKPages, pPastVPages, pK, pV, seq_current, sync_push_len, n_kv_heads,
+                                            head_dim, page_count, page_size, value_c4, 0, seq_add, kv_quant_mode);
       if (ret != 0) {
         return ret;
       }
@@ -387,6 +403,7 @@ AEEResult htp_ops_flash_attn_pages(uint8_t *pOut, uint8_t *pQ, uint8_t *pK, uint
         asyncPush.value_c4 = value_c4;
         asyncPush.value_token_offset = sync_push_len;
         asyncPush.value_seq_len = seq_add;
+        asyncPush.kv_quant_mode      = kv_quant_mode;
 
         worker_pool_job_t pushJob;
         pushJob.fptr = push_kv_pages_async_worker;
@@ -394,12 +411,10 @@ AEEResult htp_ops_flash_attn_pages(uint8_t *pOut, uint8_t *pQ, uint8_t *pK, uint
         if (worker_pool_submit(NULL, pushJob) == 0) {
           asyncPushPtr = &asyncPush;
         } else {
-          ret = htp_ops_push_kv_pages(pPastKPages, pPastVPages,
-                                      pK + (size_t)sync_push_len * kv_stride_bytes,
-                                      value_c4 ? pV : pV + (size_t)sync_push_len * kv_stride_bytes,
-                                      seq_current + sync_push_len, seq_add - sync_push_len,
-                                      n_kv_heads, head_dim, page_count, page_size,
-                                      value_c4, sync_push_len, seq_add);
+          ret = htp_ops_push_kv_pages(pPastKPages, pPastVPages, pK + (size_t) sync_push_len * kv_stride_bytes,
+                                      value_c4 ? pV : pV + (size_t) sync_push_len * kv_stride_bytes,
+                                      seq_current + sync_push_len, seq_add - sync_push_len, n_kv_heads, head_dim,
+                                      page_count, page_size, value_c4, sync_push_len, seq_add, kv_quant_mode);
           if (ret != 0) {
             return ret;
           }
@@ -426,6 +441,7 @@ AEEResult htp_ops_flash_attn_pages(uint8_t *pOut, uint8_t *pQ, uint8_t *pK, uint
       asyncPush.value_c4 = value_c4;
       asyncPush.value_token_offset = 0;
       asyncPush.value_seq_len = seq_add;
+      asyncPush.kv_quant_mode      = kv_quant_mode;
 
       worker_pool_job_t pushJob;
       pushJob.fptr = push_kv_pages_async_worker;
@@ -433,9 +449,8 @@ AEEResult htp_ops_flash_attn_pages(uint8_t *pOut, uint8_t *pQ, uint8_t *pK, uint
       if (worker_pool_submit(NULL, pushJob) == 0) {
         asyncPushPtr = &asyncPush;
       } else {
-        AEEResult ret = htp_ops_push_kv_pages(pPastKPages, pPastVPages, pK, pV, seq_current, seq_add,
-                                              n_kv_heads, head_dim, page_count, page_size,
-                                              value_c4, 0, seq_add);
+        AEEResult ret = htp_ops_push_kv_pages(pPastKPages, pPastVPages, pK, pV, seq_current, seq_add, n_kv_heads,
+                                              head_dim, page_count, page_size, value_c4, 0, seq_add, kv_quant_mode);
         if (ret != 0) {
           return ret;
         }
@@ -444,6 +459,12 @@ AEEResult htp_ops_flash_attn_pages(uint8_t *pOut, uint8_t *pQ, uint8_t *pK, uint
     }
   } else if (flash_attn_try_single_token_output(pOut, pV, qo_len, seq_current, seq_add, n_heads, n_kv_heads, head_dim,
                                                 value_c4)) {
+    return 0;
+  }
+  if (asyncPushPtr == NULL &&
+      sync_attention_try_hvx_decode_direct((__fp16 *) pOut, (const __fp16 *) pQ, NULL, NULL, pPastKPages, pPastVPages,
+                                           NULL, NULL, qo_len, seq_current, seq_add, n_heads, n_kv_heads, head_dim,
+                                           scale, mask_stride, pMask, 1, page_count, page_size, kv_quant_mode)) {
     return 0;
   }
 
@@ -486,9 +507,9 @@ AEEResult htp_ops_flash_attn_pages(uint8_t *pOut, uint8_t *pQ, uint8_t *pK, uint
   (void)max_kv_len;
   int ret = sync_attention_pages(outBase, qBase, maskForAttention, workspaceBase, pPastKPages, pPastVPages, qo_len,
                                  seq_current, seq_add, n_heads, n_kv_heads, head_dim, scale, mask_stride, page_count,
-                                 page_size, asyncPushPtr, allow_online_pages, workspace_kv, kv_chunk);
+                                 page_size, asyncPushPtr, allow_online_pages, workspace_kv, kv_chunk, kv_quant_mode);
   if (asyncPushPtr != NULL) {
-    while (!asyncPush.done) {
+    while (__atomic_load_n(&asyncPush.done, __ATOMIC_ACQUIRE) == 0) {
       asm volatile("pause(#8)" ::: "memory");
     }
     if (asyncPush.status != 0) {

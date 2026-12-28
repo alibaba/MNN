@@ -41,7 +41,10 @@ typedef enum {
     MNN_FORWARD_ALL,
 
     /* Qualcomm QNN runtime backend. */
-    MNN_FORWARD_QNN = 16
+    MNN_FORWARD_QNN = 16,
+
+    /* Huawei CANN / Kirin NPU backend. */
+    MNN_FORWARD_CANN = 17
 } MNNForwardType;
 #ifdef __cplusplus
 namespace MNN {

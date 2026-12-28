@@ -95,7 +95,7 @@ static int groupedCausalWorkspaceRows(int qoLen, int nHeads, int nKvHeads, int h
     }
     // Only the upper bound matters here: the DSP picks a group size <= this one for the actual shape
     // (htp_attn_causal_group_q_rows), so sizing for the maximum is always sufficient.
-    const int qRows = std::min(qoLen, HTP_ATTN_CAUSAL_GROUP_Q_ROWS_MAX);
+    const int qRows = std::min(qoLen, htp_attn_causal_group_q_cap(qoLen, gqaFactor));
     return gqaFactor * qRows;
 }
 
@@ -116,6 +116,8 @@ struct FlashAttnParam {
     // Columns actually reserved below. The DSP bounds its non-online paths by this because the command
     // is reused after the build while the KV extent keeps growing; see sync_attention_fixed_kv().
     int workspace_kv;
+    // Bitmask of HTP_ATTN_KV_QUANT_K (bit 0) / HTP_ATTN_KV_QUANT_V (bit 1). 0 = lossless FP16 KV.
+    int kv_quant_mode;
 };
 
 struct FlashAttentionBlockParam {
@@ -315,6 +317,9 @@ bool HexagonAttention::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (nullptr == dst) {
         return true;
     }
+    if (!canCloneTo(bn)) {
+        return false;
+    }
     auto exe = new HexagonAttention(bn, op);
     *dst = exe;
     return true;
@@ -338,11 +343,13 @@ ErrorCode HexagonAttention::ensurePageTableCapacity(int pageCount) {
     if (!backend()->onAcquireBuffer(mPageTable.get(), Backend::STATIC)) {
         mPageTable.reset();
         mPageTableCapacity = 0;
+        mSyncedPageCount = 0;
         mSyncedPageGeneration = (uint64_t)-1;
         return OUT_OF_MEMORY;
     }
     ::memset(HexagonBackend::getPtr(mPageTable.get()), 0, (size_t)capacity * 4 * sizeof(int32_t));
     mPageTableCapacity = capacity;
+    mSyncedPageCount = 0;
     mSyncedPageGeneration = (uint64_t)-1;
     return NO_ERROR;
 }
@@ -352,7 +359,9 @@ void HexagonAttention::updatePageTable() {
         return;
     }
     auto pageTable = reinterpret_cast<int32_t*>(HexagonBackend::getPtr(mPageTable.get()));
-    const int pageCount = mKVStorage->pageCount();
+    const int storagePages = mKVStorage->pageCount();
+    MNN_ASSERT(storagePages <= mPageTableCapacity);
+    const int pageCount = std::min(storagePages, mPageTableCapacity);
     const auto& keyPages = mKVStorage->keyPages();
     const auto& valuePages = mKVStorage->valuePages();
     for (int i = 0; i < pageCount; ++i) {
@@ -364,6 +373,7 @@ void HexagonAttention::updatePageTable() {
         pageTable[4 * i + 3] = valueDev.second;
     }
     static_cast<HexagonBackend*>(backend())->markHostInput(mPageTable.get());
+    mSyncedPageCount = pageCount;
     mSyncedPageGeneration = mKVStorage->pageGeneration();
 }
 
@@ -532,19 +542,59 @@ ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, cons
     }
     mKVStorage->onResize(n_kv_heads, head_dim);
 
+    auto* sequence = SequenceStatePolicy::fromBackend(backend());
     int page_size = mKVStorage->pageSize();
     int seq_current = 0;
     int seq_add = kvInputLen;
-    int kv_len_now = kvInputLen;
-    int page_count = 1;
-    int max_kv_len = page_size;
-
-    if (SequenceStatePolicy::fromBackend(backend()) != nullptr) {
+    if (sequence != nullptr) {
         auto kvCode = mKVStorage->peekLengths(backend()->getModuleContext().get(), seq_current, &seq_add);
         if (NO_ERROR != kvCode) {
             return kvCode;
         }
-        kv_len_now = seq_current + seq_add;
+    }
+
+    const auto* hexRuntime = static_cast<const HexagonRuntime*>(backend()->getRuntime());
+    const auto& attnConfig = hexRuntime->hint().attention;
+    const bool skelSupportsKvQuant = (hexRuntime->info().capabilities & DSP_CAP_ATTN_KV_QUANT) != 0;
+    const bool shapeSupportsQuant = skelSupportsKvQuant && (head_dim % 64 == 0);
+    const bool isSessionStart = (sequence == nullptr || seq_current == 0);
+
+    bool quantKey = false;
+    bool quantValue = false;
+    int quantStartPage = 0;
+    const bool preserveLiveHistory = !isSessionStart && mKVStorage->pageCount() > 0;
+    if (preserveLiveHistory) {
+        // Keep the live session's active KV cache format while history is retained so
+        // mid-session config/hint changes never clear or reinterpret existing pages.
+        quantKey = mKVStorage->quantKey();
+        quantValue = mKVStorage->quantValue();
+        quantStartPage = mKVStorage->quantStartPage();
+    } else if (shapeSupportsQuant) {
+        if (attnConfig.keyCacheQuantMode == AttentionConfig::Quant::Int8) {
+            // Explicit opt-in: attention_mode 9/1 (INT8 K) or 10/2 (INT8 K+V) from page 0.
+            quantKey = true;
+            quantValue = (attnConfig.valueCacheQuantMode == AttentionConfig::Quant::Int8);
+            quantStartPage = 0;
+        } else if (attnConfig.useFlashAttention && !attnConfig.quantizedKVCache()) {
+            // Default FlashAttention (attention_mode=8): seamless adaptive hybrid INT8 K (V stays FP16).
+            // - Single-turn long prompt (>1024 tokens): page 0 (256 tokens, attention sinks) stays FP16; pages 1+ INT8
+            // K.
+            // - Short prompt / growing chat (<=1024 tokens): pages 0..3 (1024 tokens) stay FP16; pages 4+ INT8 K.
+            // Inherit the active session's start page during decode / multi-turn continuation so existing pages
+            // never change format. attention_mode=0 remains forced pure FP16.
+            quantKey = true;
+            quantValue = false;
+            quantStartPage = (seq_add > HTP_ATTN_AUTO_KV_LONG_PROMPT_TOKENS) ? HTP_ATTN_AUTO_KV_LONG_START_PAGE
+                                                                             : HTP_ATTN_AUTO_KV_GROW_START_PAGE;
+        }
+    }
+    mKVStorage->setQuantMode(quantKey, quantValue, quantStartPage);
+    const int kvQuantMode = mKVStorage->packedKvQuantMode();
+
+    int kv_len_now = seq_current + seq_add;
+    int page_count = 1;
+    int max_kv_len = page_size;
+    if (sequence != nullptr) {
         page_count = std::max(1, (std::max(1, kv_len_now) + page_size - 1) / page_size);
         max_kv_len = std::max(mKVStorage->maxLength(), page_count * page_size);
     } else {
@@ -562,11 +612,12 @@ ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, cons
         page_count = mKVStorage->pageCount();
         max_kv_len = mKVStorage->maxLength();
     }
-    auto tableCode = ensurePageTableCapacity(page_count);
+    const int requiredTablePages = std::max(page_count, mKVStorage->pageCount());
+    auto tableCode = ensurePageTableCapacity(requiredTablePages);
     if (tableCode != NO_ERROR) {
         return tableCode;
     }
-    if (mSyncedPageGeneration != mKVStorage->pageGeneration()) {
+    if (mSyncedPageGeneration != mKVStorage->pageGeneration() || mSyncedPageCount < mKVStorage->pageCount()) {
         updatePageTable();
     }
 
@@ -654,9 +705,9 @@ ErrorCode HexagonAttention::onBuildCmd(const std::vector<Tensor *> &inputs, cons
     int maskFd = maskDev.first;
     int maskOffset = maskDev.second;
 
-    FlashAttnParam params = {qo_len, seq_current,         seq_add,    n_heads,    n_kv_heads, head_dim,
-                             scale,  mask_stride,         max_kv_len, page_count, page_size,  mPageTableCapacity,
-                             1,      workspaceKvLenPadded};
+    FlashAttnParam params = {qo_len, seq_current,          seq_add,    n_heads,    n_kv_heads, head_dim,
+                             scale,  mask_stride,          max_kv_len, page_count, page_size,  mPageTableCapacity,
+                             1,      workspaceKvLenPadded, kvQuantMode};
 
     auto pageTableDev = HexagonBackend::getDevicePtr(mPageTable.get());
     std::vector<std::pair<int, int>> attnInputFds = {qDev, kDev, vDev, {maskFd, maskOffset}, pageTableDev};
@@ -718,23 +769,28 @@ ErrorCode HexagonAttention::onExecute(const std::vector<Tensor*>& inputs, const 
             cmd.setInputTensor(mPageTable.get(), kFlashAttnPageTableInputIndex);
         }
     }
-    if (mSyncedPageGeneration != mKVStorage->pageGeneration()) {
+    if (mSyncedPageGeneration != mKVStorage->pageGeneration() || mSyncedPageCount < mKVStorage->pageCount()) {
         updatePageTable();
     }
     for (auto& cmd : mCmd) {
         auto params = static_cast<FlashAttnParam*>(cmd.getParam());
-        if (params != nullptr) {
-            params->seq_current = seq_current;
-            params->seq_add = seq_add;
-            if (mUseGeneratedCausalMask) {
-                params->mask_stride = -1;
-            }
-            params->max_kv_len = mKVStorage->maxLength();
-            params->page_count = mKVStorage->pageCount();
-            params->page_size = mKVStorage->pageSize();
-            params->page_table_capacity = mPageTableCapacity;
+        if (params == nullptr) {
+            return OUT_OF_MEMORY;
         }
-        cmd.execute(true);
+        params->seq_current = seq_current;
+        params->seq_add = seq_add;
+        if (mUseGeneratedCausalMask) {
+            params->mask_stride = -1;
+        }
+        params->max_kv_len = mKVStorage->maxLength();
+        params->page_count = mKVStorage->pageCount();
+        params->page_size = mKVStorage->pageSize();
+        params->page_table_capacity = mPageTableCapacity;
+        params->kv_quant_mode = mKVStorage->packedKvQuantMode();
+        cmd.markDirty();
+        if (cmd.execute(false) != 0) {
+            return OUT_OF_MEMORY;
+        }
     }
     return NO_ERROR;
 }

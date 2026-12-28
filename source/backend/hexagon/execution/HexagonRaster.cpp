@@ -594,6 +594,34 @@ ErrorCode HexagonRaster::onBuildCmd(const std::vector<Tensor*>& inputs, const st
             region.srcStride[d] = slice.src.stride[d];
             region.dstStride[d] = slice.dst.stride[d];
         }
+        // The DSP only parallelizes a flat strided line, so collapse regions that are one onto the innermost
+        // axis; RoPE's stride-2 halves otherwise run per-element. Contiguous copies already vectorize, so keep them.
+        const bool contiguous = region.srcStride[2] == 1 && region.dstStride[2] == 1;
+        if (region.size[1] == 1 && region.size[2] == 1 && region.size[0] > 1 && region.srcStride[0] > 0 &&
+            region.dstStride[0] > 0 && !(region.srcStride[0] == 1 && region.dstStride[0] == 1)) {
+            region.size[2] = region.size[0];
+            region.srcStride[2] = region.srcStride[0];
+            region.dstStride[2] = region.dstStride[0];
+            region.size[0] = 1;
+            region.srcStride[0] = 0;
+            region.dstStride[0] = 0;
+            region.srcStride[1] = 1;
+            region.dstStride[1] = 1;
+        } else if (!contiguous && region.size[0] > 1 && region.size[1] > 1 && region.size[2] > 1 &&
+                   region.srcStride[2] > 0 && region.dstStride[2] > 0 &&
+                   (int64_t)region.srcStride[1] == (int64_t)region.size[2] * region.srcStride[2] &&
+                   (int64_t)region.srcStride[0] == (int64_t)region.size[1] * region.srcStride[1] &&
+                   (int64_t)region.dstStride[1] == (int64_t)region.size[2] * region.dstStride[2] &&
+                   (int64_t)region.dstStride[0] == (int64_t)region.size[1] * region.dstStride[1] &&
+                   (int64_t)region.size[0] * region.size[1] * region.size[2] <= INT32_MAX) {
+            region.size[2] = region.size[0] * region.size[1] * region.size[2];
+            region.size[0] = 1;
+            region.size[1] = 1;
+            region.srcStride[0] = 0;
+            region.dstStride[0] = 0;
+            region.srcStride[1] = 1;
+            region.dstStride[1] = 1;
+        }
 #ifdef HEXAGON_DEBUG
         auto& reg = regions[i];
         MNN_PRINT("i:%d, size: %d, %d, %d, srcIndex: %d, srcOffset:%d, dstOffset:%d, srcStride: %d, %d, %d, dstStride: %d, %d, %d\n", i, reg.size[0], reg.size[1], reg.size[2], reg.srcIndex, reg.srcOffset, reg.dstOffset, reg.srcStride[0], reg.srcStride[1], reg.srcStride[2], reg.dstStride[0], reg.dstStride[1], reg.dstStride[2]);

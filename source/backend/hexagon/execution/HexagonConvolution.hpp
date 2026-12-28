@@ -4,6 +4,15 @@
 #include "core/ConvolutionCommon.hpp"
 #include "HexagonExecution.hpp"
 namespace MNN {
+
+class HexagonRuntime;
+
+// Packs a raw W4 bank into the HMX int4 layout (weight plane followed by the
+// fp16 block scales). Shared with IndexedLinear, where every expert owns one
+// such bank.
+bool HexagonReorderInt4WeightForVrmpyGemv(uint8_t* dst, size_t dstBytes, const uint8_t* rawInt4Data,
+                                          const float* rawAlphaData, int ic, int oc, int nblk, bool asymmetric,
+                                          const HexagonRuntime* runtime = nullptr);
 class HexagonConvolution : public HexagonExecution {
 public:
     struct Resource {

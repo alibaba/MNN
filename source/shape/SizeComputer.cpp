@@ -42,7 +42,11 @@ void SizeComputerSuite::insert(SizeComputer* t, OpType type) {
 }
 
 SizeComputer* SizeComputerSuite::search(OpType name) {
-    auto iter = mRegistry[name];
+    const int idx = static_cast<int>(name);
+    if (idx < 0 || static_cast<size_t>(idx) >= mRegistry.size()) {
+        return nullptr;
+    }
+    auto iter = mRegistry[idx];
     if (iter == nullptr) {
         return nullptr;
     }
@@ -123,23 +127,34 @@ bool SizeComputer::computeOutputSize(const MNN::Op* op, const std::vector<Tensor
     // When op is nullptr, it means a copy op
     if (nullptr != op) {
         if (op->main_type() == OpParameter_Blob) {
+            if (outputs.empty() || nullptr == outputs[0] || nullptr == op->main_as_Blob()) {
+                return false;
+            }
             computeShapeForBlob(op->main_as_Blob(), outputs[0]);
             return true;
         }
         // For Loop Op
         if (op->type() == OpType_While && op->main_type() == OpParameter_LoopParam) {
             auto loop = op->main_as_LoopParam();
-            if (loop->extraTensorInfos() == nullptr) {
+            if (nullptr == loop || loop->extraTensorInfos() == nullptr ||
+                loop->extraTensorInfos()->size() < outputs.size()) {
                 return false;
             }
-            MNN_ASSERT(loop->extraTensorInfos()->size() == outputs.size());
             for (int i=0; i<outputs.size(); ++i) {
+                if (nullptr == outputs[i]) {
+                    return false;
+                }
                 auto des = loop->extraTensorInfos()->GetAs<TensorDescribe>(i);
-                MNN_ASSERT(des->blob() != nullptr);
+                if (nullptr == des || nullptr == des->blob()) {
+                    return false;
+                }
                 auto blob = des->blob();
                 TensorUtils::getDescribe(outputs[i])->dimensionFormat = blob->dataFormat();
                 outputs[i]->setType(blob->dataType());
                 if (blob->dims() != nullptr) {
+                    if (blob->dims()->size() > MNN_MAX_TENSOR_DIM) {
+                        return false;
+                    }
                     auto dims = blob->dims()->data();
                     outputs[i]->buffer().dimensions = blob->dims()->size();
                     for (int j=0; j<blob->dims()->size(); ++j) {
@@ -158,10 +173,18 @@ bool SizeComputer::computeOutputSize(const MNN::Op* op, const std::vector<Tensor
         }
         // Check -1 input
         for (auto& t : inputs) {
+            if (nullptr == t) {
+                return false;
+            }
             for (int i=0; i < t->dimensions(); ++i) {
                 if (t->length(i) < 0) {
                     return false;
                 }
+            }
+        }
+        for (auto& o : outputs) {
+            if (nullptr == o) {
+                return false;
             }
         }
         auto computer = computeFactory->search(op->type());
@@ -176,11 +199,20 @@ bool SizeComputer::computeOutputSize(const MNN::Op* op, const std::vector<Tensor
 
     // Default Set to the same
     if (inputs.size() >= 1 && (outputs.size() == 1 || outputs.size() == inputs.size())) {
+        if (nullptr == inputs[0] || nullptr == outputs[0]) {
+            return false;
+        }
         if (inputs[0] == outputs[0]) {
             return true;
         }
         for (int i=0; i<outputs.size(); ++i) {
+            if (nullptr == inputs[i] || nullptr == outputs[i]) {
+                return false;
+            }
             const auto& ib = inputs[i]->buffer();
+            if (ib.dimensions < 0 || ib.dimensions > MNN_MAX_TENSOR_DIM) {
+                return false;
+            }
             auto& ob       = outputs[i]->buffer();
             memcpy(ob.dim, ib.dim, sizeof(halide_dimension_t) * ib.dimensions);
             ob.dimensions                                         = ib.dimensions;
@@ -204,7 +236,8 @@ std::vector<int> SizeComputer::needInputContent(const MNN::Op* op, int inputSize
     // When op is nullptr, it means a copy op
     if (nullptr != op) {
         // when hasOutputShape = true, deconv last is outputShape
-        if (op->type() == OpType_Deconvolution && op->main_as_Convolution2D() && op->main_as_Convolution2D()->common()) {
+        if ((op->type() == OpType_Deconvolution || op->type() == OpType_DeconvolutionDepthwise) &&
+            op->main_as_Convolution2D() && op->main_as_Convolution2D()->common()) {
             if (op->main_as_Convolution2D()->common()->hasOutputShape()) {
                 return std::vector<int>{ inputSize - 1 };
             }

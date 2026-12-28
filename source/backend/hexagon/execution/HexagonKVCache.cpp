@@ -2,6 +2,7 @@
 #include "HexagonKVCache.hpp"
 #include "HexagonBackend.hpp"
 #include "HexagonRuntime.hpp"
+#include "backend/hexagon/htp-ops-lib/include/htp_attn_params.h"
 #include <algorithm>
 #include <string.h>
 
@@ -18,19 +19,41 @@ HexagonKVCache::~HexagonKVCache() {
 }
 
 void HexagonKVCache::onResize(int kv_num_head, int head_dim) {
+    if ((mKvNumHead != 0 && mKvNumHead != kv_num_head) || (mHeadDim != 0 && mHeadDim != head_dim)) {
+        onClear();
+    }
     mKvNumHead = kv_num_head;
+    mHeadDim = head_dim;
     k_icP = (head_dim + 31) / 32;
     v_ocP = (head_dim + 31) / 32;
     k_ocP = mPageSize / 32;
     v_icP = mPageSize / 32;
 }
 
-size_t HexagonKVCache::pageKeyBytes() const {
-    return (size_t)mKvNumHead * k_icP * k_ocP * 1024 * sizeof(int16_t);
+void HexagonKVCache::setQuantMode(bool quantKey, bool quantValue, int quantStartPage) {
+    const int effStart = (quantKey || quantValue) ? std::max(0, quantStartPage) : 0;
+    if (mQuantKey == quantKey && mQuantValue == quantValue && mQuantStartPage == effStart) {
+        return;
+    }
+    onClear();
+    mQuantKey = quantKey;
+    mQuantValue = quantValue;
+    mQuantStartPage = effStart;
 }
 
-size_t HexagonKVCache::pageValueBytes() const {
-    return (size_t)mKvNumHead * v_icP * v_ocP * 1024 * sizeof(int16_t);
+int HexagonKVCache::packedKvQuantMode() const {
+    const int flags = (mQuantKey ? HTP_ATTN_KV_QUANT_K : 0) | (mQuantValue ? HTP_ATTN_KV_QUANT_V : 0);
+    return htp_attn_pack_kv_quant(flags, mQuantStartPage);
+}
+
+size_t HexagonKVCache::pageKeyBytes(int pageIdx) const {
+    const int qk = (mQuantKey && pageIdx >= mQuantStartPage) ? 1 : 0;
+    return htp_attn_k_page_bytes(mKvNumHead, mHeadDim, mPageSize, qk);
+}
+
+size_t HexagonKVCache::pageValueBytes(int pageIdx) const {
+    const int qv = (mQuantValue && pageIdx >= mQuantStartPage) ? 1 : 0;
+    return htp_attn_v_page_bytes(mKvNumHead, mHeadDim, mPageSize, qv);
 }
 
 bool HexagonKVCache::resizePageCount(int pageCount) {
@@ -49,9 +72,10 @@ bool HexagonKVCache::resizePageCount(int pageCount) {
     // trade llama.cpp's KV cache makes (grow-only, never moves).
     const int oldPhysical = (int)mPastKeyPages.size();
     auto hexagonBackend = static_cast<HexagonBackend*>(mBackend);
-    const size_t kBytes = pageKeyBytes();
-    const size_t vBytes = pageValueBytes();
     while ((int)mPastKeyPages.size() < pageCount) {
+        const int pageIdx = (int)mPastKeyPages.size();
+        const size_t kBytes = pageKeyBytes(pageIdx);
+        const size_t vBytes = pageValueBytes(pageIdx);
         std::shared_ptr<Tensor> key(Tensor::createDevice<int8_t>({(int)kBytes}));
         std::shared_ptr<Tensor> value(Tensor::createDevice<int8_t>({(int)vBytes}));
         bool keyAcquired = mBackend->onAcquireBuffer(key.get(), Backend::STATIC);
@@ -127,10 +151,17 @@ ErrorCode HexagonKVCache::growAndCompact(size_t targetCapacity, size_t baseLengt
 
 void HexagonKVCache::clear(void* ctx) {
     (void)ctx;
-    // Explicit clears only run from onResize (full-history reset) or teardown, where the command
-    // queue has already been drained by onResizeBegin and ~HexagonMemObj's safety flushCommand()
-    // is nearly free. Release the sticky high-water pages physically here so a session reset
-    // returns the memory; the per-response shrink inside onExecute (onRealloc) stays logical-only.
+    // KVCache::prepare() invokes clear() inside onExecute() on history resets (e.g. llm->reset()
+    // or consecutive benchmark prompts). Keep physical pages sticky here and only drop the logical
+    // count — releasing buffers inside onExecute() triggers ~HexagonMemObj -> flushCommand() once
+    // per layer, chopping the next prefill into per-layer blocking batches (~24 ms bubble on 28L).
+    // Physical pages are released explicitly by onClear() / teardown / quant-mode transitions.
+    mLogicalPages = 0;
+    mMaxLength = 0;
+    mValid = true;
+}
+
+void HexagonKVCache::releasePhysicalPages() {
     const int oldPhysical = (int)mPastKeyPages.size();
     auto hexBackend = static_cast<HexagonBackend*>(mBackend);
     while (!mPastKeyPages.empty()) {
@@ -154,6 +185,7 @@ void HexagonKVCache::clear(void* ctx) {
 
 void HexagonKVCache::onClear() {
     resetCache();
+    releasePhysicalPages();
 }
 
 ErrorCode HexagonKVCache::update(SequenceStatePolicy* meta, int seqLen) {

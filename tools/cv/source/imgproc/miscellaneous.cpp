@@ -16,6 +16,9 @@ namespace MNN {
 namespace CV {
 
 VARP adaptiveThreshold(VARP src, double maxValue, int adaptiveMethod, int thresholdType, int blockSize, double C) {
+    if (nullptr == src.get() || nullptr == src->getInfo() || blockSize <= 0) {
+        return nullptr;
+    }
     auto origin_type = src->getInfo()->type;
     src = _Cast<float>(src);
     // get threshold
@@ -24,6 +27,9 @@ VARP adaptiveThreshold(VARP src, double maxValue, int adaptiveMethod, int thresh
         threshold = boxFilter(src, -1, {blockSize, blockSize}, true, REFLECT);
     } else {
         threshold = GaussianBlur(src, {blockSize, blockSize}, 0, 0, REFLECT);
+    }
+    if (nullptr == threshold.get()) {
+        return nullptr;
     }
     threshold = _Unsqueeze(threshold, {-1}) - _Scalar<float>(C);
 
@@ -40,7 +46,13 @@ VARP adaptiveThreshold(VARP src, double maxValue, int adaptiveMethod, int thresh
 }
 
 VARP blendLinear(VARP src1, VARP src2, VARP weight1, VARP weight2) {
+    if (nullptr == src1.get() || nullptr == src2.get() || nullptr == weight1.get() || nullptr == weight2.get()) {
+        return nullptr;
+    }
     auto inputInfo = src1->getInfo();
+    if (nullptr == inputInfo) {
+        return nullptr;
+    }
     auto origin_type = inputInfo->type;
     if (origin_type.code != halide_type_float) {
         src1 = _Cast<float>(src1);
@@ -68,6 +80,9 @@ VARP integral(VARP src, VARP& sum, int sdepth) {
 }
 
 VARP threshold(VARP src, double thresh, double maxval, int type) {
+    if (nullptr == src.get() || nullptr == src->getInfo()) {
+        return nullptr;
+    }
     auto origin_type = src->getInfo()->type;
     src = _Cast(src, halide_type_of<float>());
     auto mask = _Threshold(src, thresh);
@@ -95,6 +110,9 @@ VARP threshold(VARP src, double thresh, double maxval, int type) {
             break;
         default:
             break;
+    }
+    if (nullptr == dst.get()) {
+        return nullptr;
     }
     return _Cast(dst, origin_type);
 }

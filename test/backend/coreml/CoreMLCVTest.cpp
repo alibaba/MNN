@@ -678,14 +678,33 @@ static std::vector<CVCase> makeCases() {
         flatbuffers::FlatBufferBuilder fb;
         auto input = Op::Pack(fb, net->oplists[0].get());
         auto axes = fb.CreateVector(std::vector<int>{});
-        auto param = CreateReductionParam(fb, ReductionType_SUM, axes, 0.f, true);
-        auto op = CreateOp(fb, OpType_Reduction, fb.CreateString("empty_axes"),
-                           fb.CreateVector(std::vector<int>{0}), fb.CreateVector(std::vector<int>{1}),
-                           OpParameter_ReductionParam, param.Union());
+        ReductionParamBuilder paramBuilder(fb);
+        paramBuilder.add_operation(ReductionType_SUM);
+        paramBuilder.add_dim(axes);
+        paramBuilder.add_coeff(0.f);
+        paramBuilder.add_keepDims(true);
+        auto param = paramBuilder.Finish();
+        auto opName = fb.CreateString("empty_axes");
+        auto opInputs = fb.CreateVector(std::vector<int>{0});
+        auto opOutputs = fb.CreateVector(std::vector<int>{1});
+        OpBuilder opBuilder(fb);
+        opBuilder.add_type(OpType_Reduction);
+        opBuilder.add_name(opName);
+        opBuilder.add_inputIndexes(opInputs);
+        opBuilder.add_outputIndexes(opOutputs);
+        opBuilder.add_main_type(OpParameter_ReductionParam);
+        opBuilder.add_main(param.Union());
+        auto op = opBuilder.Finish();
         auto ops = fb.CreateVector(std::vector<flatbuffers::Offset<Op>>{input, op});
         auto names = fb.CreateVectorOfStrings(std::vector<std::string>{"input0", "output"});
         auto outputs = fb.CreateVectorOfStrings(std::vector<std::string>{"output"});
-        fb.Finish(CreateNet(fb, ops, names, 0, NetSource_CAFFE, 0, outputs, 2));
+        NetBuilder netBuilder(fb);
+        netBuilder.add_oplists(ops);
+        netBuilder.add_tensorName(names);
+        netBuilder.add_sourceType(NetSource_CAFFE);
+        netBuilder.add_outputName(outputs);
+        netBuilder.add_tensorNumber(2);
+        fb.Finish(netBuilder.Finish());
         CVCase item;
         item.name = "Reduction_empty_axes";
         item.bytes.assign(fb.GetBufferPointer(), fb.GetBufferPointer() + fb.GetSize());

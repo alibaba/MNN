@@ -7,6 +7,7 @@
 #ifndef SPEC_GENERATE_HPP
 #define SPEC_GENERATE_HPP
 
+#include <functional>
 #include "RuntimeAttr.hpp"
 #include "core/StatePolicies.hpp"
 #include <MNN/AutoTime.hpp>
@@ -30,6 +31,12 @@ struct GenerationParams {
     std::vector<MNN::Express::VARP> outputs;
     int validLogitStart = 0;
     int validLogitSize = 0;
+
+    void clearForward() {
+        input_embeds = nullptr;
+        outputs.clear();
+        validLogitStart = validLogitSize = 0;
+    }
 };
 
 class Generation {
@@ -50,10 +57,15 @@ public:
     virtual bool marksSpecBlock() const {
         return false;
     };
-    virtual void reset() {
-        // do nothing
-    };
+    virtual void reset();
+    virtual bool requiresFullReplay() const { return false; }
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
+    // Consume the previous block before the target overwrites its hidden states.
+    virtual bool beforeForward(const GenerationParams*, Express::VARP, int) { return true; }
+#endif
 protected:
+    bool emitToken(int token);
+    void writeToken(int token, bool stop);
 #if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
     Express::VARP draftEmbedding(const std::vector<int>& ids);
     Express::VARPS verifyDraft(const std::vector<int>& ids, int blockLength = 0);
@@ -62,7 +74,9 @@ protected:
                      SequenceStatePolicy::EraseReason reason = SequenceStatePolicy::EraseReason::Ordinary);
     std::vector<int> mPleTokens;
     std::vector<float> mPleFrames;
-    int draftVerify(MNN::Express::VARP logits, const std::vector<int>& drafts, bool& stop);
+    // Append up to limit - 1 candidates to the target's first token.
+    using Propose = std::function<bool(std::vector<int>& drafts, int limit, int previousAccepted)>;
+    void generateDrafts(GenerationParams& param, const Propose& propose);
 #endif
     std::shared_ptr<LlmContext> mContext;
     Llm* mLlm;
@@ -75,6 +89,7 @@ public:
     virtual void generate(GenerationParams& param);
 };
 
+#if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
 class LookaheadGeneration: public Generation {
 public:
     LookaheadGeneration(Llm* llm, std::shared_ptr<LlmContext> context, std::shared_ptr<LlmConfig> config);
@@ -93,12 +108,16 @@ public:
     virtual ~MtpGeneration() = default;
     virtual bool load(Express::Module::Config module_config) override;
     virtual void generate(GenerationParams& param) override;
+    // Draft row i depends on token i+1, including at the edit boundary.
+    bool requiresFullReplay() const override { return true; }
+    bool beforeForward(const GenerationParams* previous, Express::VARP next, int kept) override;
 private:
-    std::vector<MNN::Express::VARP> mtpForward(const std::vector<int>& input_ids, MNN::Express::VARP hidden_states);
-    std::vector<MNN::Express::VARP> mtpForward(MNN::Express::VARP input_embeds, MNN::Express::VARP hidden_states);
-
-    std::shared_ptr<MNN::Express::Module> mMtpModule;
-    std::map<int, std::shared_ptr<Express::Module>> mDecodeModules;
+    bool advance(const GenerationParams& param, Express::VARP next, int end, Express::VARP* logits);
+    Express::VARP forwardMtp(Express::VARP shifted, Express::VARP hidden, int start);
+    std::shared_ptr<Express::Module> mMtpModule;
+    std::vector<std::shared_ptr<Express::Module>> mDecodeModules;
+    std::vector<float> mPendingEmbeds, mPendingHidden;
+    bool mTargetOnly = false;
     int mHiddenStateIndex = -1;
 };
 
@@ -153,14 +172,11 @@ private:
 
     // --- The verify / accept / emit / rollback half of the speculation step ---
     struct VerifyResult {
-        int totalAccepted = 0;                  // tokens committed this step (acceptance_length + 1)
-        bool stop = false;                      // a stop token was emitted
+        int totalAccepted = 0;                  // verified rows committed this step
         MNN::Express::VARP newHiddenStates;     // target hidden_states, for the context update
     };
     // Target verify + greedy accept + emit + KV rollback for one speculation step.
-    VerifyResult verifyAcceptCommit(const std::vector<int>& block_ids);
-    // Longest draft prefix the target agrees with; sets mContext->current_token to the corrected/next token.
-    int acceptDraftPrefix(const std::vector<int>& targetArgmax, const std::vector<int>& block_ids);
+    VerifyResult verifyAcceptCommit(const std::vector<int>& block_ids, int remaining);
 
     // --- Draft production and context update ---
     MNN::Express::VARP dflashForward(const std::vector<int>& block_ids);
@@ -183,13 +199,14 @@ private:
     int mMaskTokenId;
     int mShiftLabel = 0;   // 1 when the draft head was trained with shift_label
     int mHiddenStateIndex = -1;
-    bool mInitialized = false;
 #ifdef DUMP_PROFILE_INFO
     int spl_decode = 0, spl_accept = 0, spl_count = 0;
     int64_t phase_sample_us = 0, phase_verify_us = 0, phase_verify_fwd_us = 0, phase_verify_match_us = 0;
     int64_t phase_argmax_us = 0;
 #endif
 };
+
+#endif
 
 class GenerationStrategyFactory {
 public:

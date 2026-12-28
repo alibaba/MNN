@@ -77,6 +77,23 @@ static inline HVX_Vector __attribute__((unused)) vrmpy_qbias_block_dup_hf(const 
   return Q6_V_vor_VV(e, Q6_Vw_vasl_VwR(e, 16));
 }
 
+// Single-load helper for asymmetric/symmetric vrmpy block scales: loads the 128B entry once
+// and produces both duplicated fp16 scale and qbias vectors.
+static inline void __attribute__((unused)) vrmpy_scale_qbias_block_dup_hf(const float *sw_oy_tile, int block, int asym,
+                                                                          HVX_Vector *out_scale,
+                                                                          HVX_Vector *out_qbias) {
+  const HVX_Vector raw = *(const HVX_Vector *) (sw_oy_tile + (size_t) block * VRMPY_SCALE_ENTRY_FLOATS(asym));
+  if (asym) {
+    const HVX_Vector lo = Q6_V_vand_VV(raw, Q6_V_vsplat_R(0x0000ffff));
+    const HVX_Vector hi = Q6_Vuw_vlsr_VuwR(raw, 16);
+    *out_scale          = Q6_V_vor_VV(lo, Q6_Vw_vasl_VwR(lo, 16));
+    *out_qbias          = Q6_V_vor_VV(hi, Q6_Vw_vasl_VwR(hi, 16));
+  } else {
+    *out_scale = hvx_my_wsf_to_vhf(raw, raw);
+    *out_qbias = Q6_V_vzero();
+  }
+}
+
 // packed region (mle32 accumulate): 64 lanes, lane 2*ocIn = f16(alpha(o,2p)),
 // lane 2*ocIn+1 = f16(alpha(o,2p+1)); odd tail (2p+1 >= nblk) -> 0.
 static inline HVX_Vector __attribute__((unused)) vrmpy_scale_pair_packed_hf(const float *sw_oy_tile, int nblk, int pair,

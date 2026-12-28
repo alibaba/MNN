@@ -35,6 +35,14 @@ inline const char* getDSPOpName(int type) {
         case DSP_OP_CAST: return "CAST";
         case DSP_OP_SELECT: return "SELECT";
         case DSP_OP_TOPKV2_K1_FP16: return "TOPKV2_K1_FP16";
+        case DSP_OP_TOPKV2_SMALL_FP16:
+            return "TOPKV2_SMALL_FP16";
+        case DSP_OP_INDEXED_LINEAR_FP16:
+            return "INDEXED_LINEAR_FP16";
+        case DSP_OP_ROPE_ILV_POSTNORM:
+            return "ROPE_ILV_POSTNORM";
+        case DSP_OP_MATMUL_Q4A16_BLOCK_GATEUP_FP16:
+            return "MATMUL_Q4A16_BLOCK_GATEUP_FP16";
         case DSP_OP_SOFTMAX: return "SOFTMAX";
         case DSP_OP_REDUCTION: return "REDUCTION";
         case DSP_OP_RELU6: return "RELU6";
@@ -62,6 +70,26 @@ inline const char* getDSPOpName(int type) {
         case 101: return "TENSOR_CONVERT_TYPE1_NCHW_TO_NC4HW4";
         case 102: return "TENSOR_CONVERT_TYPE2_COPY";
         case 103: return "TENSOR_CONVERT_TYPE3_FLATTEN_CW";
+        case 104:
+            return "IL_TOTAL_US";
+        case 105:
+            return "IL_ROUTE_US";
+        case 106:
+            return "IL_GATHER0_US";
+        case 107:
+            return "IL_GEMM_US";
+        case 108:
+            return "IL_EPI_GATHER_US";
+        case 109:
+            return "IL_EPI_FINAL_US";
+        case 110:
+            return "IL_CHUNKS";
+        case 111:
+            return "IL_ROWS";
+        case 112:
+            return "IL_GEMV_CALLS";
+        case 113:
+            return "IL_PAD_ROWS";
         case 120: return "UNARY_ABS";
         case 121: return "UNARY_NEG";
         case 122: return "UNARY_GELU";

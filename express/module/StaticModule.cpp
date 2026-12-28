@@ -95,8 +95,11 @@ static bool cloneBaseExecution(std::shared_ptr<Execution>& exe, const ExecutionC
         prefer = backupBackend;
         fallback = backend;
     }
-    baseExe->onClone(prefer, op, &copyExecution);
-    if (copyExecution == nullptr) {
+    if (nullptr == srcBackend || srcBackend->type() == prefer->type()) {
+        baseExe->onClone(prefer, op, &copyExecution);
+    }
+    if (copyExecution == nullptr && fallback != prefer &&
+        (nullptr == srcBackend || srcBackend->type() == fallback->type())) {
         baseExe->onClone(fallback, op, &copyExecution);
     }
     std::unique_ptr<Execution> cloned(copyExecution);
@@ -105,6 +108,33 @@ static bool cloneBaseExecution(std::shared_ptr<Execution>& exe, const ExecutionC
     }
     exe.reset(cloned.release());
     return true;
+}
+
+template <typename T>
+static bool clearInlineVector(std::vector<T>& vec) {
+    if (vec.empty()) {
+        return false;
+    }
+    vec.clear();
+    return true;
+}
+
+static bool clearConv2DInlineParams(Convolution2DT* conv) {
+    if (conv == nullptr) {
+        return false;
+    }
+    bool stripped = false;
+    stripped |= clearInlineVector(conv->bias);
+    stripped |= clearInlineVector(conv->weight);
+    if (nullptr != conv->symmetricQuan) {
+        stripped |= clearInlineVector(conv->symmetricQuan->bias);
+        stripped |= clearInlineVector(conv->symmetricQuan->weight);
+    }
+    if (nullptr != conv->quanParameter) {
+        stripped |= clearInlineVector(conv->quanParameter->alpha);
+        stripped |= clearInlineVector(conv->quanParameter->buffer);
+    }
+    return stripped;
 }
 
 static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLINT
@@ -172,15 +202,8 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
                     }
                 }
                 if (OpParameter_Convolution2D == op_table->main.type) {
-                    op_table->main.AsConvolution2D()->bias.clear();
-                    op_table->main.AsConvolution2D()->weight.clear();
-                    if (nullptr != op_table->main.AsConvolution2D()->symmetricQuan) {
-                        op_table->main.AsConvolution2D()->symmetricQuan->bias.clear();
-                        op_table->main.AsConvolution2D()->symmetricQuan->weight.clear();
-                    }
-                    if (nullptr != op_table->main.AsConvolution2D()->quanParameter) {
-                        op_table->main.AsConvolution2D()->quanParameter->alpha.clear();
-                        op_table->main.AsConvolution2D()->quanParameter->buffer.clear();
+                    if (clearConv2DInlineParams(op_table->main.AsConvolution2D())) {
+                        info.strippedInlineParams = true;
                     }
                 }
                 break;
@@ -216,17 +239,18 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
                     for (auto& expert : param->linears) {
                         if (!expert)
                             continue;
-                        expert->weight.clear();
-                        expert->bias.clear();
-                        if (expert->quanParameter) {
-                            expert->quanParameter->buffer.clear();
-                            expert->quanParameter->alpha.clear();
-                            expert->quanParameter->alphaFp16.clear();
-                            expert->quanParameter->index.clear();
+                        if (clearConv2DInlineParams(expert.get())) {
+                            info.strippedInlineParams = true;
                         }
-                        if (expert->symmetricQuan) {
-                            expert->symmetricQuan->weight.clear();
-                            expert->symmetricQuan->bias.clear();
+                        if (expert->quanParameter) {
+                            if (!expert->quanParameter->alphaFp16.empty()) {
+                                expert->quanParameter->alphaFp16.clear();
+                                info.strippedInlineParams = true;
+                            }
+                            if (!expert->quanParameter->index.empty()) {
+                                expert->quanParameter->index.clear();
+                                info.strippedInlineParams = true;
+                            }
                         }
                     }
                 }
@@ -268,15 +292,8 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
                     // Slim the member conv weights from the repacked op, same as
                     // the standalone Convolution case above.
                     for (auto& conv : fused->convs) {
-                        conv->bias.clear();
-                        conv->weight.clear();
-                        if (nullptr != conv->symmetricQuan) {
-                            conv->symmetricQuan->bias.clear();
-                            conv->symmetricQuan->weight.clear();
-                        }
-                        if (nullptr != conv->quanParameter) {
-                            conv->quanParameter->alpha.clear();
-                            conv->quanParameter->buffer.clear();
+                        if (clearConv2DInlineParams(conv.get())) {
+                            info.strippedInlineParams = true;
                         }
                     }
                 }
@@ -509,6 +526,14 @@ void StaticModule::onClearCache() {
     }
 }
 ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
+    if (nullptr == mSession) {
+        MNN_ERROR("StaticModule::_resize: session is null\n");
+        return INVALID_VALUE;
+    }
+    if (inputs.size() > mInputTensors.size()) {
+        MNN_ERROR("StaticModule::_resize: input size (%zu) exceeds expected (%zu)\n", inputs.size(), mInputTensors.size());
+        return INVALID_VALUE;
+    }
     ErrorCode code = NO_ERROR;
     auto& pipelineInfo = mSession->getPipelineInfo(0);
     auto rtmInside = mRuntimeManager->getInside();
@@ -540,6 +565,10 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
                         continue;
                     }
                     auto inputTensor = Utils::getTensor(inputs[i]);
+                    if (nullptr == inputTensor) {
+                        MNN_ERROR("StaticModule::_resize: null input tensor at index %d\n", i);
+                        return INVALID_VALUE;
+                    }
                     if (inputTensor->getType().code == halide_type_float && !mResource->mInputNeedCPU[i]) {
                         // Only float inputs consumed by shape inference need content comparison.
                         continue;
@@ -572,6 +601,10 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
                 continue;
             }
             auto inputTensor = Utils::getTensor(inputs[i]);
+            if (nullptr == inputTensor) {
+                MNN_ERROR("StaticModule::_resize: null input tensor at index %d\n", i);
+                return INVALID_VALUE;
+            }
             Schedule::TENSORCACHE* cacheTensor = nullptr;
             // Loop submodules may receive updated contents at the same Tensor address.
             // Refresh backend copies on each forward, even when the address is unchanged.
@@ -698,6 +731,10 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
                 continue;
             }
             auto inputTensor = Utils::getTensor(inputs[i]);
+            if (nullptr == inputTensor) {
+                MNN_ERROR("StaticModule::_resize: null input tensor at index %d\n", i);
+                return INVALID_VALUE;
+            }
             auto srcDes = TensorUtils::getDescribe(inputTensor);
             auto des = TensorUtils::getDescribe(mInputTensors[i]);
             des->dimensionFormat = srcDes->dimensionFormat;
@@ -717,8 +754,11 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
             if (nullptr == mInputTensors[i]) {
                 continue;
             }
-            auto exprInfo = inputs[i]->expr();
             auto inputTensor = Utils::getTensor(inputs[i]);
+            if (nullptr == inputTensor) {
+                MNN_ERROR("StaticModule::_resize: null input tensor at index %d\n", i);
+                return INVALID_VALUE;
+            }
             mInputTensors[i]->copyFromHostTensor(inputTensor);
         }
     }
@@ -751,11 +791,17 @@ std::vector<Express::VARP> StaticModule::onForward(const std::vector<Express::VA
         mOutputVars.clear();
         outputs.resize(mResource->mOutputNumbers);
         for (auto& iter : mResource->mOutputFromInput) {
+            if (iter.second < 0 || iter.second >= (int)inputs.size()) {
+                return {};
+            }
             outputs[iter.first] = inputs[iter.second];
         }
     }
     if (mResource->mOutputFromTensor.empty()) {
         return outputs;
+    }
+    if (nullptr == mSession) {
+        return {};
     }
     Variable::compute(inputs);
 #ifdef MNN_DUMP_MEMORY

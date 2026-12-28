@@ -341,6 +341,8 @@ option(MNN_QNN_OFFLINE_CONTEXT "Enable QNN offline Context wrapper compatibility
 option(MNN_NPU_BACKENDS_SHARED "Build enabled NPU backends as explicit shared plugins" OFF)
 option(MNN_RKNN "Enable RKNN runtime and converter support" OFF)
 option(MNN_HEXAGON "Enable Hexagon DSP backend" OFF)
+option(MNN_CANN "Enable Huawei CANN / Kirin NPU backend" OFF)
+option(MNN_CANN_EMBED_OMC "Embed Kirin AscendC VM .omc binaries inside MNN_CANN" ON)
 option(MNN_HEXAGON_ASAN "Enable Hexagon backend internal memory consistency checks" OFF)
 option(MNN_HEXAGON_APP_POWER_HOLD "Keep the DSP power vote across command flushes and release it after idle (for app processes)" OFF)
 
@@ -756,13 +758,24 @@ IF(MNN_RKNN)
 ENDIF()
     
 IF(MNN_HEXAGON)
-    # Global, like MNN_RKNN_ENABLED above: the GatedRMSNorm geometry has to know at compile time whether
-    # this backend exists, and it lives in MNNTransform. Without the flag the geometry would keep the op
-    # whole in a build that has no creator for it -- and no backend implements it on CPU to fall back to.
-    add_definitions(-DMNN_HEXAGON_ENABLED=1)
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/source/backend/hexagon)
-    list(APPEND MNN_TARGETS MNN_Hexagon)
-    list(APPEND MNN_OBJECTS_TO_LINK $<TARGET_OBJECTS:MNN_Hexagon>)
+    IF(TARGET MNN_Hexagon AND NOT MNN_NPU_BACKENDS_SHARED)
+        add_definitions(-DMNN_HEXAGON_ENABLED=1)
+        list(APPEND MNN_TARGETS MNN_Hexagon)
+        list(APPEND MNN_OBJECTS_TO_LINK $<TARGET_OBJECTS:MNN_Hexagon>)
+        list(APPEND MNN_EXTRA_DEPENDS ${CMAKE_DL_LIBS})
+    ENDIF()
+ENDIF()
+
+# CANN (Huawei Kirin NPU)
+IF(MNN_CANN)
+    add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/source/backend/cann)
+    IF(TARGET MNN_CANN AND NOT MNN_NPU_BACKENDS_SHARED)
+        add_definitions(-DMNN_CANN_ENABLED=1)
+        list(APPEND MNN_TARGETS MNN_CANN)
+        list(APPEND MNN_OBJECTS_TO_LINK $<TARGET_OBJECTS:MNN_CANN>)
+        list(APPEND MNN_EXTRA_DEPENDS ${CMAKE_DL_LIBS})
+    ENDIF()
 ENDIF()
 
 # NEUROPILOT

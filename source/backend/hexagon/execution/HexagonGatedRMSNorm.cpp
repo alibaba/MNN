@@ -13,6 +13,8 @@
 #include "htp_command.h"
 #include "htp_gated_rms_norm_params.h"
 
+static_assert(HTP_GATED_RMS_NORM_PACK == 64, "Keep in sync with GeometryGatedRMSNorm.cpp");
+
 namespace MNN {
 
 HexagonGatedRMSNorm::HexagonGatedRMSNorm(std::shared_ptr<HexagonLayerNorm::Resource> res, Backend* backend)
@@ -21,6 +23,9 @@ HexagonGatedRMSNorm::HexagonGatedRMSNorm(std::shared_ptr<HexagonLayerNorm::Resou
 bool HexagonGatedRMSNorm::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (nullptr == dst) {
         return true;
+    }
+    if (!canCloneTo(bn, true)) {
+        return false;
     }
     *dst = new HexagonGatedRMSNorm(mResource, bn);
     return true;

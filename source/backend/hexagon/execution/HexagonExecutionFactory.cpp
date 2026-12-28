@@ -23,6 +23,7 @@
 #include "HexagonRelu6.hpp"
 #include "HexagonPRelu.hpp"
 #include "HexagonLSTM.hpp"
+#include "HexagonIndexedLinear.hpp"
 #include "HexagonFusedLinear.hpp"
 #include "core/Macro.h"
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
@@ -71,10 +72,9 @@ static void logUnsupportedOp(const Op* op, const std::vector<Tensor*>& inputs,
                   outputs.size());
         return;
     }
-    const char* typeName = EnumNameOpType(op->type());
     const char* opName = op->name() == nullptr ? "" : op->name()->c_str();
-    MNN_PRINT("[MNN::Hexagon] create unsupported: type=%s(%d), name=%s, inputs=%zu, outputs=%zu\n",
-              typeName == nullptr ? "Unknown" : typeName, op->type(), opName, inputs.size(), outputs.size());
+    MNN_PRINT("[MNN::Hexagon] create unsupported: type=%d, name=%s, inputs=%zu, outputs=%zu\n",
+              static_cast<int>(op->type()), opName, inputs.size(), outputs.size());
 }
 
 Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tensor*>& inputs,
@@ -157,7 +157,8 @@ Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tenso
             execution = HexagonCast::create(backend, op, inputs, outputs);
             break;
         case OpType_RoPE:
-            return HexagonRoPE::create(backend, op);
+            execution = HexagonRoPE::create(backend, op);
+            break;
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
         case OpType_Attention: {
             auto param = op->main_as_AttentionParam();
@@ -173,6 +174,9 @@ Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tenso
         case OpType_TopKV2:
             execution = HexagonTopKV2::create(backend, op, inputs, outputs);
             break;
+        case OpType_ArgMax:
+            execution = HexagonArgMax::create(backend, op, inputs, outputs);
+            break;
         case OpType_Softmax:
             execution = HexagonSoftmax::create(backend, op, inputs, outputs);
             break;
@@ -180,6 +184,9 @@ Execution* HexagonExecutionFactory::create(const Op* op, const std::vector<Tenso
             execution = HexagonLSTM::create(backend, op, inputs, outputs);
             break;
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+        case OpType_IndexedLinear:
+            execution = HexagonIndexedLinear::create(backend, op, inputs, outputs);
+            break;
         case OpType_HyperConnection: {
             auto runtime = static_cast<const HexagonRuntime*>(backend->getRuntime());
             HyperConnectionConfig config;

@@ -28,6 +28,7 @@ private:
     std::shared_ptr<HexagonLayerNorm::Resource> mQNorm;
     std::shared_ptr<HexagonLayerNorm::Resource> mKNorm;
     bool mFuseLayerNorm = false;
+    bool mIlvPostNorm = false;
 };
 
 } // namespace MNN

@@ -8,14 +8,16 @@
 #include "backend/hexagon/htp-ops-lib/include/htp_command.h"
 #include "core/BufferAllocator.hpp"
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <tuple>
 #include <vector>
 namespace MNN {
-// Owns the dlopen handle of the host-side DSP library (libMNN_htpops.so) and
-// its resolved symbols. Managed via a weak_ptr singleton and held by every
-// HexagonRuntime; the last runtime destruction dlcloses the DSP libraries.
+// Owns the FastRPC driver interface (libcdsprpc.so) and embedded DSP host
+// dispatch pointers. Managed via a weak_ptr singleton and held by every
+// HexagonRuntime; the last runtime destruction releases libcdsprpc.so.
 // (defined in HexagonRuntime.cpp)
 struct HexagonContext;
 struct HexagonBuffer {
@@ -87,6 +89,8 @@ public:
     bool hasPendingHexagonWrite(int fd, int offset, int size) const;
     // Drop hazard records fully contained in [offset, offset+size) of fd after writeback.
     void clearPendingHexagonWrite(int fd, int offset, int size) const;
+    void trackHostUploadRange(int fd, int offset, int size) const;
+    void clearTrackedHostUploadRanges() const;
     // Flush dirty DSP L2 lines overlapping the 64B-aligned range before a direct host write.
     bool prepareHostWrite(int fd, int offset, int size) const;
     // Physical slot (fd, offset, paddedSize) + logical shape (n, c, hw); shared across backends on mDynamicBuffer.
@@ -99,6 +103,9 @@ public:
     // Whether a queued (not yet flushed) command reads or writes any byte of [offset, offset + size) in fd.
     bool pendingCommandTouches(int fd, int offset, int size) const;
     int commandSerial() const;
+    // Runs fn(begin, end) across [0, count) using a lazily created CPU worker pool.
+    // maxThreads <= 0 uses the runtime default (up to 8 threads).
+    void parallelFor(int count, int chunkSize, const std::function<void(int, int)>& fn, int maxThreads = 0) const;
 #ifdef MNN_HEXAGON_ASAN
     bool asanCheckAllBuffers(const char* tag) const;
 #endif
@@ -111,7 +118,17 @@ private:
         int offset = 0;
         int size = 0;
     };
+    struct PendingOutputHashSlot {
+        uint32_t gen = 0;
+        uint32_t zeroGen = 0;
+        int fd = -1;
+        int offset = 0;
+        int size = 0;
+    };
+    static constexpr size_t kPendingOutputHashSlots = 2048;
     void addSyncRecord(std::vector<SyncTensorRecord>& records, int fd, int offset, int size) const;
+    void rebuildPendingOutputHash() const;
+    void resetPendingOutputHash() const;
     // Unmap all retained lazy-weight DSP mappings before weight allocators are released.
     void releaseWeightMaps() const;
 
@@ -124,11 +141,15 @@ private:
     std::shared_ptr<BufferAllocator> mLazyWeightAlloc;
     mutable SingleBufferWithAllocator mDynamicBuffer;
     HexagonInfo mInfo;
+    bool mSessionAcquired = false;
     bool mAvailable = false;
     // Only instantiated when the backend is built with MNN_HEXAGON_APP_POWER_HOLD (the Android app).
     // Kept declared unconditionally so the class layout does not depend on that flag.
     struct PowerIdleKeeper;
     std::unique_ptr<PowerIdleKeeper> mPowerKeeper;
+    struct WeightWorkerPool;
+    mutable std::mutex mWeightWorkersMutex;
+    mutable std::unique_ptr<WeightWorkerPool> mWeightWorkers;
     mutable DSPCommandGroup* mCommandGroup = nullptr;
     mutable int mCommandGroupCount = 0;
     mutable int mCommandSerial = 1;
@@ -137,7 +158,12 @@ private:
     mutable std::vector<SyncTensorRecord> mPendingHostInputs;
     mutable std::vector<SyncTensorRecord> mPendingHostOutputs;
     mutable std::vector<SyncTensorRecord> mPendingHexagonOutputs;
-    mutable std::set<ZeroedHostWriteKey> mZeroedHostWrites;
+    mutable std::vector<SyncTensorRecord> mTrackedHostUploadRanges;
+    mutable std::vector<PendingOutputHashSlot> mPendingHexagonOutputHash;
+    mutable uint32_t mPendingHexagonOutputGen = 1;
+    mutable size_t mPendingHexagonOutputHashCount = 0;
+    mutable std::vector<ZeroedHostWriteKey> mZeroedHostWrites;
+    mutable uint32_t mZeroedHostWriteGen = 1;
     mutable bool mDspFailed = false;
     mutable std::vector<HexagonBuffer*> mCommandWeightBuffers;
     mutable size_t mCommandWeightBytes = 0;

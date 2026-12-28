@@ -2325,6 +2325,21 @@ public:
         }
         attentionSequence().sync();
 
+        if (seqLen == 32 && MNNTestSuite::get()->pStaus.forwardType == MNN_FORWARD_CPU) {
+            // The first 29 causal outputs must not depend on the three padding rows.
+            const int valid = 29;
+            attentionSequence().currentLength = 0;
+            attentionSequence().setAppend(valid);
+            auto padded = _makeAttentionModule(8, true, true);
+            Output = padded->onForward({Query, Key, valueC4, Mask})[0];
+            expected_result.resize(valid);
+            if (!compareC4Result(valid, "padded C4 value and output")) {
+                return false;
+            }
+            attentionSequence().sync();
+            attentionSequence().currentLength = seqLen;
+        }
+
         auto decodeValueC4 = vector_to_c4_value(decodeValue);
         expected_result = naiveAttentionValueC4->onExecute(decodeQuery, decodeKey, decodeValue, decodeMask, 1);
         attentionSequence().setAppend(1);

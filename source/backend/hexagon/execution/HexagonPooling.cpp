@@ -95,6 +95,9 @@ bool HexagonPooling::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (nullptr == dst) {
         return true;
     }
+    if (!canCloneTo(bn)) {
+        return false;
+    }
     auto exe = new HexagonPooling(bn, mParameter);
     exe->mKernelX = mKernelX;
     exe->mKernelY = mKernelY;

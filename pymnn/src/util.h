@@ -636,6 +636,7 @@ inline bool getScheduleConfig(PyObject* dict, MNN::ScheduleConfig &config) {
             auto backend_name = object2String(backend);
             // Avoid misusing backend not supported by the bridge and corresponding MNN library on python level,
             // then user will ask for right version bridge library to us, same like MNN.expr.Backend.* python enum
+            // clang-format off
             std::unordered_map<std::string, MNNForwardType> backend_map = {
                 // Don't care whether MNN library support corresponding backend, all backend type are usable by user,
                 // which make MNN.whl setup.py easy
@@ -649,8 +650,10 @@ inline bool getScheduleConfig(PyObject* dict, MNN::ScheduleConfig &config) {
                 {"HIAI", MNN_FORWARD_USER_0},
                 {"NN", MNN_FORWARD_NN},
                 {"QNN", MNN_FORWARD_QNN},
+                {"CANN", MNN_FORWARD_CANN},
                 {"AUTO", MNN_FORWARD_AUTO}
             };
+            // clang-format on
             auto iter = backend_map.find(backend_name);
             if (iter == backend_map.end()) {
                 // backend not support, issue on python level when development

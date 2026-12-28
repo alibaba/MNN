@@ -1,5 +1,13 @@
 #ifndef VK_GLSL_SHADER_AUTO_GENERATE_H
 #define VK_GLSL_SHADER_AUTO_GENERATE_H
+#ifdef MNN_VULKAN_NX
+extern const unsigned char glsl_nx_conv1x1_gemv_FP16_comp[];
+extern unsigned int glsl_nx_conv1x1_gemv_FP16_comp_len;
+extern const unsigned char glsl_nx_conv1x1_epilogue_FP16_comp[];
+extern unsigned int glsl_nx_conv1x1_epilogue_FP16_comp_len;
+extern const unsigned char glsl_nx_conv1x1_quant_FP16_comp[];
+extern unsigned int glsl_nx_conv1x1_quant_FP16_comp_len;
+#endif
 #ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
 extern const unsigned char glsl_int3_weight_to_pack_comp[];
 extern unsigned int glsl_int3_weight_to_pack_comp_len;

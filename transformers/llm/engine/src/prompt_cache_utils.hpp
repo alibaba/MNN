@@ -32,6 +32,17 @@ inline int evaluatedHistoryLength(const SequenceStatePolicy& sequence) {
     return sequence.currentLength;
 }
 
+// A verified speculative tail has no corresponding target tokens to invalidate.
+inline bool hasRawErase(const SequenceStatePolicy& sequence) {
+    for (const auto& action : sequence.actions()) {
+        if (action.kind == SequenceStatePolicy::Operation::Erase &&
+            action.eraseReason == SequenceStatePolicy::EraseReason::Ordinary) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline void queueHistoryEdit(SequenceStatePolicy& sequence, int begin, int end = 0) {
     const int current = evaluatedHistoryLength(sequence);
     sequence.setEraseTail(sequence.currentLength - current, SequenceStatePolicy::EraseReason::VerifiedSpeculativeTail);
@@ -47,11 +58,12 @@ inline size_t historyReplayPrefix(const SequenceStatePolicy::Step& step, bool ne
 }
 
 // Only the unchanged prefix has valid positions and causal context. Re-prefill everything after it.
-inline size_t matchEditedPromptPrefix(const std::vector<int>& history, const std::vector<int>& prompt,
-                                      const SequenceStatePolicy& meta) {
+inline size_t matchPromptPrefix(const std::vector<int>& history, const std::vector<int>& prompt,
+                                const SequenceStatePolicy& meta) {
     SequenceStatePolicy::Step plan;
-    if (!meta.hasHistoryEdit() || meta.analyze(plan) != SequenceStateError::None ||
-        size_t(evaluatedHistoryLength(meta)) > history.size()) {
+    const int evaluated = evaluatedHistoryLength(meta);
+    if (size_t(evaluated) > history.size() || meta.analyze(plan) != SequenceStateError::None ||
+        (!meta.actions().empty() && !meta.hasHistoryEdit() && !meta.hasVerifiedSpeculativeTail(evaluated))) {
         return 0;
     }
     const size_t begin = plan.unchangedPrefixLen;
@@ -173,6 +185,7 @@ struct LlmAttentionState {
     size_t restoreCheckpoint(Llm& llm, const ModuleContext& context, const std::vector<int>& kept, size_t begin, size_t previous);
     void saveCheckpoint(Llm& llm);
     void decode(Llm& llm, int maxTokens);
+    static void endPrefix(Llm& llm);
 
     static bool rewindSparse(const ModuleContext& context, int length) {
         for (const auto& weak : context.sessions) {

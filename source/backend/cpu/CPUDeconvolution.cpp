@@ -166,6 +166,16 @@ ErrorCode CPUDeconvolution::onExecute(const std::vector<Tensor *> &inputs, const
 }
 ErrorCode CPUDeconvolution::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
     if (mDynamicWeight) {
+        const size_t requiredWeightElems = (size_t)mResource->mParam.srcCount * mResource->mParam.outputCount *
+                                           mResource->mParam.fh * mResource->mParam.fw;
+        if (inputs.size() < 2 || TensorUtils::getRawSize(inputs[1]) < requiredWeightElems) {
+            MNN_ERROR("CPUDeconvolution: invalid dynamic weight tensor size\n");
+            return INPUT_DATA_ERROR;
+        }
+        if (inputs.size() >= 3 && TensorUtils::getRawSize(inputs[2]) > (size_t)mBias->length(0)) {
+            MNN_ERROR("CPUDeconvolution: invalid dynamic bias tensor size\n");
+            return INPUT_DATA_ERROR;
+        }
         bool res = backend()->onAcquireBuffer(mWeight.get(), Backend::DYNAMIC);
         if (!res) {
             return OUT_OF_MEMORY;

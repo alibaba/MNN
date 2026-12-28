@@ -40,6 +40,7 @@ Use [Retrospective](skills/retrospective/SKILL.md) after non-trivial tasks only 
 - Follow `.clang-format` and local naming (`PascalCase` classes, `camelCase` functions, `mCamelCase` members). C++ defaults to C++11. Do not rely on RTTI or exceptions. Use standard Python conventions.
 - Brace every `if`, `else if` and `else` in C-family code and shaders, including single statements and embedded shaders.
 - **No dynamic initialization at C++ namespace scope**, including headers. Use constant initialization, lazy function-local statics or on-demand construction.
+- Use FlatBuffers builders (`OpBuilder`, `NetBuilder`, `<Table>T`), not positional `CreateOp` or `CreateNet`.
 - Keep a single helper in its owning file when practical.
 - Give new hand-written sources the module's standard header with the correct filename, project, creation date and copyright. Preserve shebangs and use the language's comment syntax. Update generated files through their generators.
 - Group related functions. Explain non-obvious decisions in one or two sentences. Prefer one class or struct overview and leave change history to commits.
