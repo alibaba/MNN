@@ -66,7 +66,7 @@ public:
         Cell = _Reshape(Cell, {1, -1, hiddenSize});
         return std::make_pair(O, Cell);
     }
-    static EXPRP _LSTMToWhile(const OpT* lstmOp, std::vector<VARP> inputs, int act0, int act1, int act2) {
+    static EXPRP _LSTMToWhile(const OpT* lstmOp, const VARPS& inputs, int act0, int act1, int act2, bool reverse) {
         /** Use While and insert Convolution to compute LSTM, then we can quant the weight in LSTM*/
         auto X_Input      = inputs[0];
         auto W            = inputs[1];
@@ -125,6 +125,7 @@ public:
         std::vector<VARP> OLast;
         std::vector<VARP> CellLast;
         for (int i=0; i<direction; ++i) {
+            const bool backward = reverse || i == 1;
             // FirstPart: Gate = MatMul(X, W, B) :  N * hiddenSize, seqLength * batchSize
             // Gate = Conv(Reshape(X, {seqLength * batch, inputSize, 1, 1}))
             // Gate: seqLength * batch, N * hiddenSize, 1, 1
@@ -143,7 +144,7 @@ public:
                 GateFull->setName("Gate");
                 auto size = _Concat({batchVar, hiddenSizeVar * componentVar, one, one}, 0);
                 VARP start;
-                if (0 == i) {
+                if (!backward) {
                     start = _Concat({batchVar * step, zero, zero, zero}, 0);
                 } else {
                     auto seqLengthVar = _Slice(inputShape, _Unsqueeze(_Scalar<int32_t>(0), {0}), one);
@@ -193,7 +194,7 @@ public:
             auto whileInputs = std::vector<VARP>{seqLengthVar, cond, inputShape, FullGate, O_InitGroup[i], Cell_InitGroup[i]};
             auto whileExpr = Expr::create(loopOp.get(), whileInputs, 5);
             auto directionO = Variable::create(whileExpr, 4);
-            if (1 == i) {
+            if (backward) {
                 directionO = _Reverse(directionO, _Scalar<int>(0));
             }
             Output.emplace_back(directionO);
@@ -245,14 +246,7 @@ public:
     }
     virtual EXPRP onExecute(EXPRP expr) const override {
         auto inputs = expr->inputs();
-        if (inputs.size() == 8) {
-            MNN_ERROR("MNN LSTM not support 8th input (peepholes)\n");
-            return nullptr;
-        }
-        if (inputs.size() >= 5 && inputs[4].get() != nullptr) {
-            MNN_ERROR("MNN LSTM not support sequence_lens, all batch must be seq_length, the result may has error\n");
-            // return nullptr;
-        }
+        OnnxRNNSequence sequence;
         std::unique_ptr<OpT> lstm(new OpT);
         lstm->name       = expr->name();
         if (expr->get()->main_as_Extra()->type()->str() == "RNN") {
@@ -275,7 +269,11 @@ public:
                         lstm->main.AsLSTM()->outputCount = attUnit->i();
                         continue;
                     }
-                    if (attUnit->key()->str() == "activations") {
+                    if (attUnit->key()->str() == "direction") {
+                        sequence.reverse = attUnit->s()->str() == "reverse";
+                    } else if (attUnit->key()->str() == "layout") {
+                        sequence.batchFirst = attUnit->i() == 1;
+                    } else if (attUnit->key()->str() == "activations") {
                         auto s = attUnit->list();
                         if (nullptr != s && nullptr != s->s() && 3 <= s->s()->size()) {
                             act0 = _turnStringToAct(s->s()->GetAsString(0)->str());
@@ -288,6 +286,17 @@ public:
                     }
                 }
             }
+        }
+        if (!sequence.prepare(inputs)) {
+            return nullptr;
+        }
+        if (inputs.size() == 8) {
+            MNN_ERROR("MNN LSTM not support 8th input (peepholes)\n");
+            return nullptr;
+        }
+        if (inputs.size() >= 5 && inputs[4].get() != nullptr) {
+            MNN_ERROR("MNN LSTM not support sequence_lens, all batch must be seq_length, the result may has error\n");
+            // return nullptr;
         }
         if (act0 < 0 || act1 < 0 || act2 < 0) {
             return nullptr;
@@ -312,7 +321,8 @@ public:
         auto inputInfo = inputs[0]->getInfo();
         auto weightInfo = inputs[1]->getInfo();
         if (nullptr != inputInfo && nullptr != weightInfo && inputInfo->dim.size() > 0 && weightInfo->dim.size() > 0) {
-            if (inputInfo->dim[0] == 1 && lstm->type == OpType_LSTM && weightInfo->dim[0] == 1 && inputs.size() >= 7) {
+            if (!sequence.reverse && inputInfo->dim[0] == 1 && lstm->type == OpType_LSTM && weightInfo->dim[0] == 1 &&
+                inputs.size() >= 7) {
                 // SeqLength = 1, use unroll lstm
                 inputs[3].fix(VARP::CONSTANT);
                 if (inputs[2]->readMap<float>() != nullptr && inputs[3]->readMap<float>() != nullptr && inputs[1]->readMap<float>() != nullptr) {
@@ -333,12 +343,8 @@ public:
                     inputs[3].fix(VARP::CONSTANT);
                     if (inputs[2]->readMap<float>() != nullptr && inputs[3]->readMap<float>() != nullptr && inputs[1]->readMap<float>() != nullptr) {
                         MNN_PRINT("Use While to compute LSTM, if don't want it, add --useOriginRNNImpl \n");
-                        auto lstmExpr = _LSTMToWhile(lstm.get(), inputs, act0, act1, act2);
-                        lstmExpr->setName(expr->name());
-                        for (int i = 0; i < lstmExpr->outputSize(); ++i) {
-                            Variable::create(lstmExpr, i)->setName(expr->outputName(i));
-                        }
-                        return lstmExpr;
+                        auto result = _LSTMToWhile(lstm.get(), inputs, act0, act1, act2, sequence.reverse);
+                        return sequence.finish(expr, result);
                     }
                 }
             }
@@ -346,13 +352,15 @@ public:
         if (inputs.size() >= 5) {
             inputs.erase(inputs.begin() + 4); // ignore sequence_lens
         }
-        // Y, Y_h, Y_c
-        auto originLSTM = Expr::create(lstm.get(), inputs, (lstm->type == OpType_RNN ? 2 : 3));
-        originLSTM->setName(expr->name());
-        for (int i = 0; i < expr->outputSize(); ++i) {
-            Variable::create(originLSTM, i)->setName(expr->outputName(i));
+        if (sequence.reverse && lstm->type == OpType_LSTM && inputs.size() >= 5) {
+            // ONNX permits either initial state to be omitted. Native LSTM consumes them as a pair.
+            if (inputs.size() == 5) {
+                inputs.emplace_back(_ZerosLike(inputs[4]));
+            } else if (nullptr == inputs[4]) {
+                inputs[4] = _ZerosLike(inputs[5]);
+            }
         }
-        return originLSTM;
+        return sequence.makeNative(expr, lstm.get(), inputs, lstm->type == OpType_RNN ? 2 : 3);
     }
 };
 

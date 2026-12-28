@@ -49,8 +49,7 @@ static VARP _computeRecMain(VARP Gate, VARP HI, VARP R_zrh, VARP BR, VARP BRH, i
 
 class OnnxSequenceGRUTransform : public OnnxExtraManager::Transform {
 public:
-    static EXPRP _turnGRU2While(OpT* gru, EXPRP expr) {
-        auto inputs = expr->inputs();
+    static EXPRP _turnGRU2While(OpT* gru, const VARPS& inputs, bool reverse) {
         auto W_zrh = inputs[1];
         auto R_zrh = inputs[2];
         VARP B_2rzh = nullptr;
@@ -61,8 +60,9 @@ public:
         if (inputs.size() >= 6) {
             O_InitOrigin = inputs[5];
         }
+        // A symbolic leading dimension can appear as 1 in Express. Keep reverse traversal dynamic.
         bool singleSeq = false;
-        if (inputs[0]->getInfo() != nullptr && inputs[0]->getInfo()->dim[0] == 1) {
+        if (!reverse && inputs[0]->getInfo() != nullptr && inputs[0]->getInfo()->dim[0] == 1) {
             singleSeq = true;
             MNN_PRINT("Single SeqLength, don't use while but unrool it\n");
         }
@@ -110,6 +110,7 @@ public:
         auto hiddenSizeVar = _Unsqueeze(_Scalar<int>(hiddenSize), {0});
 
         for (int i=0; i<directionNumer; ++i) {
+            const bool backward = reverse || i == 1;
             // FirstPart: Gate = MatMul(X, W, B) :  N * hiddenSize, seqLength * batchSize
             // Gate = Conv(Reshape(X, {seqLength * batch, inputSize, 1, 1}))
             // Gate: seqLength * batch, N * hiddenSize, 1, 1
@@ -134,7 +135,7 @@ public:
                 GateFull->setName("Gate");
                 auto size = _Concat({batchVar, hiddenSizeVar * componentVar, one, one}, 0);
                 VARP start;
-                if (0 == i) {
+                if (!backward) {
                     start = _Concat({batchVar * step, zero, zero, zero}, 0);
                 } else {
                     auto seqLengthVar = _Slice(inputShape, _Unsqueeze(_Scalar<int32_t>(0), {0}), one);
@@ -171,7 +172,7 @@ public:
             auto whileInputs = std::vector<VARP>{seqLengthVar, cond, inputShape, FullGate, O_InitGroup[i]};
             auto whileExpr = Expr::create(loopOp.get(), whileInputs, 4);
             auto directionO = Variable::create(whileExpr, 3);
-            if (1 == i) {
+            if (backward) {
                 directionO = _Reverse(directionO, _Scalar<int>(0));
             }
             Output.emplace_back(directionO);
@@ -203,6 +204,7 @@ public:
         gru->main.type  = OpParameter_RNNParam;
         gru->main.value = rnnGRUParam;
 
+        OnnxRNNSequence sequence;
         auto extra = expr->get()->main_as_Extra();
         auto attr  = extra->attr();
         if (nullptr != attr) {
@@ -210,16 +212,20 @@ public:
                 auto attUnit = attr->GetAs<Attribute>(i);
                 if (attUnit->key()->str() == "hidden_size") {
                     rnnGRUParam->numUnits = static_cast<int32_t>(attUnit->i());
-                } else if(attUnit->key()->str() == "direction") {
-
+                } else if (attUnit->key()->str() == "direction") {
                     rnnGRUParam->isBidirectionalRNN = attUnit->s()->str() == "bidirectional";
+                    sequence.reverse = attUnit->s()->str() == "reverse";
+                } else if (attUnit->key()->str() == "layout") {
+                    sequence.batchFirst = attUnit->i() == 1;
                 } else if (attUnit->key()->str() == "linear_before_reset") {
                     rnnGRUParam->linearBeforeReset = static_cast<bool>(attUnit->i());
                 }
-
             }
         }
 
+        if (!sequence.prepare(inputs)) {
+            return nullptr;
+        }
         rnnGRUParam->keepAllOutputs = true;
         // In onnx, the final hidden output(Y_h) and hidden in different sequencial(Y) could be outputed both,
         // https://github.com/onnx/onnx/blob/master/docs/Operators.md#outputs-0---2
@@ -237,7 +243,7 @@ public:
         if (!config->useOriginRNNImpl) {
             if (W_zrh->readMap<void>() != nullptr && biasValid && R_zrh->readMap<void>() != nullptr) {
                 MNN_PRINT("Try to use While to compute GRU for %s, if don't want it, add --useOriginRNNImpl \n", expr->name().c_str());
-                return _turnGRU2While(gru.get(), expr);
+                return sequence.finish(expr, _turnGRU2While(gru.get(), inputs, sequence.reverse));
             }
         }
         auto W_info = W_zrh->getInfo();
@@ -302,12 +308,7 @@ public:
             gruInput.push_back(inputs[5]);
         }
 
-        auto gruExpr = Expr::create(gru.get(), gruInput, expr->outputSize());
-        gruExpr->setName(expr->name());
-        for (int i = 0; i < expr->outputSize(); ++i) {
-            Variable::create(gruExpr, i)->setName(expr->outputName(i));
-        }
-        return gruExpr;
+        return sequence.makeNative(expr, gru.get(), gruInput, expr->outputSize());
     }
 };
 static auto gRegister = []() {
