@@ -246,13 +246,13 @@ ErrorCode CPUDeconvolutionOrigin::onResize(const std::vector<Tensor*>& inputs, c
         (core->pack == 4 || core->pack == 8) && kw == 2 && kh == 2 && strideX == 2 && strideY == 2 &&
         dilateX == 1 && dilateY == 1 && padX == 0 && padY == 0 &&
         src_width == width * 2 && src_height == height * 2;
-    auto im2colOutputStride = ROUND_UP(input->channel(), lP) * eP * core->bytes;
-    mGemmInput = allocator->alloc(threadNumber * im2colOutputStride);
-    auto gemmOutputStride = kernelCount * core->pack * eP * core->bytes;
-    mGemmOutput = allocator->alloc(threadNumber * gemmOutputStride);
-    auto outputSize = batch*src_width*src_height*ocC4*core->pack*core->bytes;
+    size_t im2colOutputStride = (size_t)ROUND_UP(input->channel(), lP) * eP * core->bytes;
+    mGemmInput = allocator->alloc((size_t)threadNumber * im2colOutputStride);
+    size_t gemmOutputStride = (size_t)kernelCount * core->pack * eP * core->bytes;
+    mGemmOutput = allocator->alloc((size_t)threadNumber * gemmOutputStride);
+    size_t outputSize = (size_t)batch * src_width * src_height * ocC4 * core->pack * core->bytes;
     if (threadNumber > 1 && !sharedOutput) {
-        mExtraOutput = allocator->alloc((threadNumber-1)*outputSize);
+        mExtraOutput = allocator->alloc((size_t)(threadNumber - 1) * outputSize);
     }
     allocator->free(mGemmInput);
     allocator->free(mGemmOutput);
@@ -316,7 +316,7 @@ ErrorCode CPUDeconvolutionOrigin::onResize(const std::vector<Tensor*>& inputs, c
             }
             // Col2Im
             for (int z = 0; z < ocC4; ++z) {
-                auto dstZ = tempOutPtr + z * src_height * src_width * batch * unitBytes;
+                auto dstZ = tempOutPtr + (size_t)z * src_height * src_width * batch * unitBytes;
                 auto srcZ = colBufferPtr + kw * kh * xCount * z * unitBytes;
                 for (int x=0; x<xCount; ++x) {
                     auto indexE = xStart + x;
@@ -354,11 +354,11 @@ ErrorCode CPUDeconvolutionOrigin::onResize(const std::vector<Tensor*>& inputs, c
             auto unitBytes = core->pack * core->bytes;
             auto biasPtr = biasTensor->host<uint8_t>();
             for (int z = tId; z < ocC4; z += threadNumber) {
-                auto dstZ = outputPtr + z * src_height * src_width * batch * unitBytes;
+                auto dstZ = outputPtr + (size_t)z * src_height * src_width * batch * unitBytes;
                 if (threadNumber > 1 && !sharedOutput) {
                     for (int index = 0; index < threadNumber - 1; ++index) {
                         auto src =
-                            mExtraOutput.ptr() + index * outputSize + z * src_height * src_width * batch * unitBytes;
+                            mExtraOutput.ptr() + (size_t)index * outputSize + (size_t)z * src_height * src_width * batch * unitBytes;
                         core->MNNMatrixAdd((float*)(dstZ), (float*)(src), (float*)(dstZ),
                                            src_height * src_width * batch, 0, 0, 0, 1);
                     }

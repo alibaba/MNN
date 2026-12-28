@@ -391,7 +391,7 @@ ErrorCode DenseConvolutionTiledImpl::onResize(const std::vector<Tensor*>& inputs
         parameters[0]          = eP * lP * bytes;
         parameters[1]          = blockSize;
         parameters[2]          = outputChannel;
-        parameters[3]          = plane * unit * bytes;
+        parameters[3]          = static_cast<size_t>(plane) * unit * bytes;
         parameters[4]          = 0;
         parameters[5]          = weightStride; // Only used when block quant
         parameters[6]          = 0;
@@ -519,7 +519,7 @@ ErrorCode DenseConvolutionTiledImpl::onResize(const std::vector<Tensor*>& inputs
             parameters[0]          = eP * lP *  bytes;
             parameters[1]          = blockSize;
             parameters[2]          = outputChannel;
-            parameters[3]          = plane * unit * bytes;
+            parameters[3]          = static_cast<size_t>(plane) * unit * bytes;
             parameters[4]          = 0;
             parameters[5]          = weightStride; // Only used when block quant
             parameters[6]          = 0;
