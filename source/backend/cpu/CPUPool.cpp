@@ -71,10 +71,9 @@ public:
             }
             padType = PoolPadType_VALID;
         }
-        if(outputs.size() == 2){
-            const int packCount = UP_DIV(input->channel(), core->pack);
-            const int channels  = input->channel();
-            const int batches   = input->batch();
+        if (outputs.size() == 2) {
+            const int channels = input->channel();
+            const int batches = input->batch();
             mFunction = std::make_pair(threadNumber, [=](int tId) {
                 for (int channel = (int)tId; channel < totalDepth; channel += threadNumber) {
                     auto inputData         = input->host<uint8_t>();
@@ -83,16 +82,17 @@ public:
                     // The packed groups are ordered by channel group first and batch
                     // second, so both the base channel and the index offset derive
                     // from that order rather than from a batch-major index.
-                    const int batch       = channel % batches;
-                    const int pack        = channel / batches;
+                    const int batch = channel % batches;
+                    const int pack = channel / batches;
                     const int channelBase = batch * channels + pack * core->pack;
                     // run
                     mComputeRedice(inputData + channel * inputPlaneStride * mBytes, input->width(), input->height(),
-                             outputData + outputPlaneStride * channel * mBytes, output->width(), output->height(), kernelWidth,
-                             kernelHeight, strideWidth, strideHeight, padWidth, padHeight, padType, countType, rediceData + outputPlaneStride * channel * mBytes, channelBase);
+                                   outputData + outputPlaneStride * channel * mBytes, output->width(), output->height(),
+                                   kernelWidth, kernelHeight, strideWidth, strideHeight, padWidth, padHeight, padType,
+                                   countType, rediceData + outputPlaneStride * channel * mBytes, channelBase);
                 }
             });
-        }else{
+        } else {
             mFunction = std::make_pair(threadNumber, [=](int tId) {
                 for (int channel = (int)tId; channel < totalDepth; channel += threadNumber) {
                     auto inputData         = input->host<uint8_t>();
@@ -119,10 +119,10 @@ private:
     void(*mCompute)(const void* channelInput, int inputWidth, int inputHeight, void *channelOutput,
                            int outputWidth, int outputHeight, int kernelWidth, int kernelHeight, int strideWidth,
                            int strideHeight, int padWidth, int padHeight, int padType, int countType);
-    void(*mComputeRedice)(const void* channelInput, int inputWidth, int inputHeight, void *channelOutput,
+    void (*mComputeRedice)(const void* channelInput, int inputWidth, int inputHeight, void* channelOutput,
                            int outputWidth, int outputHeight, int kernelWidth, int kernelHeight, int strideWidth,
-                           int strideHeight, int padWidth, int padHeight, int padType, int countType, void *rediceOutput,
-                           int channelBase);
+                           int strideHeight, int padWidth, int padHeight, int padType, int countType,
+                           void* rediceOutput, int channelBase);
     std::pair<int, std::function<void(int)> > mFunction;
     int mBytes;
 };

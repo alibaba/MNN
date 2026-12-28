@@ -158,73 +158,53 @@ static void poolingMax(const T *channelInput, int inputWidth, int inputHeight, T
         }
     }
 }
-template<typename T, int MAXVALUE>
-static void poolingMaxWithRedice(const T *channelInput, int inputWidth, int inputHeight, T *channelOutput,
-                       int outputWidth, int outputHeight, int kernelWidth, int kernelHeight, int strideWidth,
-                       int strideHeight, int padWidth, int padHeight, MNN::PoolPadType padType, MNN::AvgPoolCountType countType, int *rediceOutput, int channelBase) {
+template <typename T, int PACK, int MAXVALUE>
+static void poolingMaxWithRedice(const T* channelInput, int inputWidth, int inputHeight, T* channelOutput,
+                                 int outputWidth, int outputHeight, int kernelWidth, int kernelHeight, int strideWidth,
+                                 int strideHeight, int padWidth, int padHeight, MNN::PoolPadType padType,
+                                 MNN::AvgPoolCountType countType, int* rediceOutput, int channelBase) {
+    // ONNX flattens indices over NCHW, so each packed lane needs its own channel-plane offset.
+    const int planeSize = inputWidth * inputHeight;
+    const int inputRowStride = PACK * inputWidth;
+    const int inputYStride = strideHeight * inputRowStride;
+    const int outputRowStride = PACK * outputWidth;
+    const int inputXStride = PACK * strideWidth;
 
-    // ONNX addresses a max-pooling index over the whole input tensor as
-    // ((n * C + c) * H + h) * W + w, while this kernel only records the spatial
-    // position (h * W + w). The four lanes are four consecutive channels of a
-    // packed group, so each lane needs its own channel offset.
-    const int planeSize        = inputWidth * inputHeight;
-    const int rediceLaneOffset = channelBase * planeSize;
-    const int inputStep4       = 4 * inputWidth;
-    const int inputSize4       = inputStep4 * inputHeight;
-    const int strideInputStep4 = strideHeight * inputStep4;
-    const int outputStep4      = 4 * outputWidth;
-    const int strideWidth4     = 4 * strideWidth;
-
-    const T *lineInput = channelInput + (-padHeight) * inputStep4 + (-padWidth) * 4;
+    const T* lineInput = channelInput - padHeight * inputRowStride - padWidth * PACK;
     T *lineOutput = channelOutput;
     int *lineRediceOutput = rediceOutput;
 
-    for (int oh = 0, ih = -padHeight; oh < outputHeight;
-        oh++, ih += strideHeight, lineOutput += outputStep4, lineRediceOutput += outputStep4, lineInput += strideInputStep4) {
+    for (int oh = 0, ih = -padHeight; oh < outputHeight; oh++, ih += strideHeight, lineOutput += outputRowStride,
+             lineRediceOutput += outputRowStride, lineInput += inputYStride) {
         const T *offsetInput = lineInput;
-        T *offsetOutput      = lineOutput;
-        int *offsetRediceOutput  = lineRediceOutput;
-        for (int ow = 0, iw = -padWidth; ow < outputWidth; ++ow, iw += strideWidth, offsetOutput += 4, offsetRediceOutput += 4, offsetInput += strideWidth4) {
-            T max0 = float(MAXVALUE);
-            T max1 = float(MAXVALUE);
-            T max2 = float(MAXVALUE);
-            T max3 = float(MAXVALUE);
-            int indice0 = 0, indice1 = 0, indice2 = 0, indice3 = 0;
+        T* offsetOutput = lineOutput;
+        int* offsetRediceOutput = lineRediceOutput;
+        for (int ow = 0, iw = -padWidth; ow < outputWidth;
+             ++ow, iw += strideWidth, offsetOutput += PACK, offsetRediceOutput += PACK, offsetInput += inputXStride) {
+            T maxValues[PACK];
+            int maxIndices[PACK] = {0};
+            for (int lane = 0; lane < PACK; ++lane) {
+                maxValues[lane] = T(MAXVALUE);
+            }
             const T *kernelInput = offsetInput;
-            for (int kh = 0; kh < kernelHeight && (kh + ih) >= 0 && (kh + ih) < inputHeight; kh++, kernelInput += inputStep4) {
+            for (int kh = 0; kh < kernelHeight && (kh + ih) >= 0 && (kh + ih) < inputHeight;
+                 kh++, kernelInput += inputRowStride) {
                 const T *cursorInput = kernelInput;
-                for (int kw = 0; kw < kernelWidth && (kw + iw) >= 0 && (kw + iw) < inputWidth; kw++, cursorInput += 4) {
-                    T in0 = cursorInput[0];
-                    T in1 = cursorInput[1];
-                    T in2 = cursorInput[2];
-                    T in3 = cursorInput[3];
-                    int indice = (kh + ih) * inputWidth + kw + iw;
-                    if(in0 > max0){
-                        max0 = in0;
-                        indice0 = indice;
-                    }
-                    if(in1 > max1){
-                        max1 = in1;
-                        indice1 = indice;
-                    }
-                    if(in2 > max2){
-                        max2 = in2;
-                        indice2 = indice;
-                    }
-                    if(in3 > max3){
-                        max3 = in3;
-                        indice3 = indice;
+                for (int kw = 0; kw < kernelWidth && (kw + iw) >= 0 && (kw + iw) < inputWidth;
+                     kw++, cursorInput += PACK) {
+                    const int index = (kh + ih) * inputWidth + kw + iw;
+                    for (int lane = 0; lane < PACK; ++lane) {
+                        if (cursorInput[lane] > maxValues[lane]) {
+                            maxValues[lane] = cursorInput[lane];
+                            maxIndices[lane] = index;
+                        }
                     }
                 }
             }
-            offsetOutput[0] = max0;
-            offsetOutput[1] = max1;
-            offsetOutput[2] = max2;
-            offsetOutput[3] = max3;
-            offsetRediceOutput[0] = indice0 + rediceLaneOffset;
-            offsetRediceOutput[1] = indice1 + rediceLaneOffset + planeSize;
-            offsetRediceOutput[2] = indice2 + rediceLaneOffset + 2 * planeSize;
-            offsetRediceOutput[3] = indice3 + rediceLaneOffset + 3 * planeSize;
+            for (int lane = 0; lane < PACK; ++lane) {
+                offsetOutput[lane] = maxValues[lane];
+                offsetRediceOutput[lane] = maxIndices[lane] + (channelBase + lane) * planeSize;
+            }
         }
     }
 }

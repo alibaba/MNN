@@ -13,6 +13,8 @@
 #include <memory>
 #include <vector>
 
+#include <MNN/Interpreter.hpp>
+#include <MNN/Tensor.hpp>
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 
@@ -240,6 +242,133 @@ public:
 };
 
 MNNTestSuiteRegister(MaxPoolExplicitPadsTest, "op/MaxPoolExplicitPads");
+
+class MaxPoolOnnxIndicesTest : public MNNTestCase {
+    bool runCase(int batch, int channels, int stride) {
+        const int height = 5, width = 7, kernel = 3;
+        const int outputHeight = (height - kernel) / stride + 1;
+        const int outputWidth = (width - kernel) / stride + 1;
+        NetT net;
+        net.sourceType = NetSource_ONNX;
+        net.tensorName = {"input", "values", "indices"};
+        net.outputName = {"values", "indices"};
+        net.tensorNumber = 3;
+        std::unique_ptr<OpT> inputOp(new OpT);
+        inputOp->name = "input";
+        inputOp->type = OpType_Input;
+        inputOp->outputIndexes = {0};
+        inputOp->main.type = OpParameter_Input;
+        inputOp->main.value = new InputT;
+        inputOp->main.AsInput()->dims = {batch, channels, height, width};
+        inputOp->main.AsInput()->dtype = DataType_DT_FLOAT;
+        inputOp->main.AsInput()->dformat = MNN_DATA_FORMAT_NC4HW4;
+        net.oplists.emplace_back(std::move(inputOp));
+        std::unique_ptr<OpT> poolOp(new OpT);
+        poolOp->name = "maxpool";
+        poolOp->type = OpType_Pooling;
+        poolOp->inputIndexes = {0};
+        poolOp->outputIndexes = {1, 2};
+        poolOp->main.type = OpParameter_Pool;
+        poolOp->main.value = new PoolT;
+        auto pool = poolOp->main.AsPool();
+        pool->type = PoolType_MAXPOOL;
+        pool->kernelX = pool->kernelY = kernel;
+        pool->strideX = pool->strideY = stride;
+        pool->padType = PoolPadType_VALID;
+        pool->ceilModel = false;
+        net.oplists.emplace_back(std::move(poolOp));
+        flatbuffers::FlatBufferBuilder builder;
+        builder.Finish(Net::Pack(builder, &net));
+        std::shared_ptr<Interpreter> model(Interpreter::createFromBuffer(builder.GetBufferPointer(), builder.GetSize()),
+                                           Interpreter::destroy);
+        MNNTEST_ASSERT(model != nullptr);
+        ScheduleConfig config;
+        config.type = MNN_FORWARD_CPU;
+        config.numThread = MNNTestSuite::get()->pStaus.thread > 0 ? MNNTestSuite::get()->pStaus.thread : 4;
+        BackendConfig backendConfig;
+        // Isolate FP32 pooling/indices from low-precision backend support.
+        backendConfig.precision = BackendConfig::Precision_High;
+        config.backendConfig = &backendConfig;
+        auto session = model->createSession(config);
+        MNNTEST_ASSERT(session != nullptr);
+        auto input = model->getSessionInput(session, "input");
+        MNNTEST_ASSERT(input != nullptr);
+        Tensor hostInput(input, Tensor::CAFFE);
+        auto data = hostInput.host<float>();
+        for (int nc = 0; nc < batch * channels; ++nc) {
+            for (int i = 0; i < height * width; ++i) {
+                data[nc * height * width + i] = (i * 13 + nc * 7) % 31 - 15;
+            }
+            // Every first window has two equal maxima, with channel-dependent positions and values.
+            const int first = (nc * 5 + 1) % 9, second = (first + 4) % 9;
+            for (int position : {first, second}) {
+                data[nc * height * width + (position / kernel) * width + position % kernel] = 32 + nc;
+            }
+        }
+        MNNTEST_ASSERT(input->copyFromHostTensor(&hostInput));
+        MNNTEST_ASSERT(model->runSession(session) == NO_ERROR);
+        auto values = model->getSessionOutput(session, "values");
+        auto indices = model->getSessionOutput(session, "indices");
+        MNNTEST_ASSERT(values != nullptr && indices != nullptr);
+        const std::vector<int> outputShape = {batch, channels, outputHeight, outputWidth};
+        MNNTEST_ASSERT(values->shape() == outputShape && indices->shape() == outputShape);
+        // MNN stores ONNX's flattened indices as int32 internally.
+        MNNTEST_ASSERT(values->getType() == halide_type_of<float>() && indices->getType() == halide_type_of<int>());
+        Tensor hostValues(values, Tensor::CAFFE), hostIndices(indices, Tensor::CAFFE);
+        MNNTEST_ASSERT(values->copyToHostTensor(&hostValues) && indices->copyToHostTensor(&hostIndices));
+        for (int n = 0; n < batch; ++n) {
+            for (int c = 0; c < channels; ++c) {
+                for (int oy = 0; oy < outputHeight; ++oy) {
+                    for (int ox = 0; ox < outputWidth; ++ox) {
+                        float expectedValue = -std::numeric_limits<float>::infinity();
+                        int expectedIndex = -1;
+                        for (int ky = 0; ky < kernel; ++ky) {
+                            for (int kx = 0; kx < kernel; ++kx) {
+                                const int iy = oy * stride + ky, ix = ox * stride + kx;
+                                const int index = ((n * channels + c) * height + iy) * width + ix;
+                                // Strict comparison keeps the first maximum in row-major order on ties.
+                                if (data[index] > expectedValue) {
+                                    expectedValue = data[index];
+                                    expectedIndex = index;
+                                }
+                            }
+                        }
+                        const int outputIndex = ((n * channels + c) * outputHeight + oy) * outputWidth + ox;
+                        const float actualValue = hostValues.host<float>()[outputIndex];
+                        const int actualIndex = hostIndices.host<int>()[outputIndex];
+                        if (actualValue != expectedValue || actualIndex != expectedIndex) {
+                            MNN_ERROR(
+                                "MaxPoolOnnxIndices: N=%d C=%d stride=%d at (%d,%d,%d,%d): "
+                                "value %f != %f, index %d != %d\n",
+                                batch, channels, stride, n, c, oy, ox, actualValue, expectedValue, actualIndex,
+                                expectedIndex);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+public:
+    bool run(int precision) override {
+        // Only the CPU implementation supports the second pooling output.
+        MNNTEST_CPU_ONLY();
+        for (int batch : {1, 2, 3}) {
+            for (int channels : {1, 3, 4, 5, 8, 9, 16, 17}) {
+                for (int stride : {1, 2}) {
+                    if (!runCase(batch, channels, stride)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
+MNNTestSuiteRegister(MaxPoolOnnxIndicesTest, "op/MaxPoolOnnxIndices");
 
 class AvgPoolAccumulationTest : public MNNTestCase {
     bool runCase(int size, int kernel, int pad, AvgPoolCountType countType) {
