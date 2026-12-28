@@ -3,6 +3,11 @@
 #include "AllShader.h"
 namespace MNN {
 void VulkanShaderMap::init() {
+#ifdef MNN_VULKAN_NX
+mMaps.insert(std::make_pair("glsl_nx_conv1x1_gemv_FP16_comp", std::make_pair(glsl_nx_conv1x1_gemv_FP16_comp, glsl_nx_conv1x1_gemv_FP16_comp_len)));
+mMaps.insert(std::make_pair("glsl_nx_conv1x1_epilogue_FP16_comp", std::make_pair(glsl_nx_conv1x1_epilogue_FP16_comp, glsl_nx_conv1x1_epilogue_FP16_comp_len)));
+mMaps.insert(std::make_pair("glsl_nx_conv1x1_quant_FP16_comp", std::make_pair(glsl_nx_conv1x1_quant_FP16_comp, glsl_nx_conv1x1_quant_FP16_comp_len)));
+#endif
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 mMaps.insert(std::make_pair("glsl_hyper_connection_comp", std::make_pair(glsl_hyper_connection_comp,glsl_hyper_connection_comp_len)));
 mMaps.insert(std::make_pair("glsl_hyper_connection_FP16_comp", std::make_pair(glsl_hyper_connection_FP16_comp,glsl_hyper_connection_FP16_comp_len)));

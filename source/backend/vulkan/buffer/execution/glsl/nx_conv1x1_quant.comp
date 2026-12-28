@@ -1,0 +1,188 @@
+precision highp float;
+precision highp int;
+
+// Workgroup = 8 rows x 32 k-slices (256 threads):
+// - 8 consecutive rows along local x read 64 bytes (one full 64-byte cache line) of [K/4, M, 4] FP16
+//   activations per slice, while keeping >= 16 workgroups even at bucket=128 to fill all 16 cores.
+// - For K <= 1024 (fullK4 <= 256, 8 quads/slice), activations stay in 8 f16vec4 registers across
+//   the min/max reduction, eliminating the second global read of A4 entirely.
+layout(local_size_x = 8, local_size_y = 32, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer SrcActivation {
+    FLOAT4 A4[];
+};
+
+layout(binding = 1) writeonly buffer QuantActivation {
+    uint AqPacked[];
+};
+
+layout(binding = 2) writeonly buffer ActivationParams {
+    float Params[];
+};
+
+layout(binding = 3) writeonly buffer SumActivation {
+    int SumAq[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint rows;
+    uint rowBase;
+    uint K;
+    uint padK;
+} pc;
+
+const uint ROWS = 8u;
+const uint SLICES = 32u;
+const uint MAX_CACHE = 8u;
+
+// Row (local x) is the innermost index of every shared array so that the lanes of a warp touch
+// consecutive words instead of one ROWS-way bank conflict per access.
+shared float sMin[SLICES][ROWS];
+shared float sMax[SLICES][ROWS];
+shared int sSum[SLICES][ROWS];
+shared float sScale[ROWS];
+shared float sOffset[ROWS];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint slice = gl_LocalInvocationID.y;
+    uint row = gl_WorkGroupID.x * ROWS + lane;
+    // The host always dispatches bucket / ROWS groups and sizes the graph-owned buffers by
+    // `bucket`, so `row` is in bounds for them; rows at or past this chunk's count only zero-fill.
+    bool padding = row >= pc.rows;
+    uint wordsPerRow = pc.padK >> 2;
+    uint fullK4 = pc.K >> 2;
+    uint tailK = pc.K & 3u;
+    uint m = pc.rowBase + row;
+    bool useCache = !padding && tailK == 0u && fullK4 <= MAX_CACHE * SLICES;
+    FLOAT4 cache[MAX_CACHE];
+
+    float minValue = 3.402823466e38;
+    float maxValue = -3.402823466e38;
+    if (useCache) {
+        vec4 vMin = vec4(3.402823466e38);
+        vec4 vMax = vec4(-3.402823466e38);
+        for (uint i = 0u; i < MAX_CACHE; ++i) {
+            uint k4 = slice + i * SLICES;
+            if (k4 < fullK4) {
+                FLOAT4 h = A4[k4 * pc.M + m];
+                cache[i] = h;
+                vec4 values = vec4(h);
+                vMin = min(vMin, values);
+                vMax = max(vMax, values);
+            }
+        }
+        minValue = min(min(vMin.x, vMin.y), min(vMin.z, vMin.w));
+        maxValue = max(max(vMax.x, vMax.y), max(vMax.z, vMax.w));
+    } else if (!padding) {
+        vec4 vMin = vec4(3.402823466e38);
+        vec4 vMax = vec4(-3.402823466e38);
+        for (uint k4 = slice; k4 < fullK4; k4 += SLICES) {
+            vec4 values = vec4(A4[k4 * pc.M + m]);
+            vMin = min(vMin, values);
+            vMax = max(vMax, values);
+        }
+        minValue = min(min(vMin.x, vMin.y), min(vMin.z, vMin.w));
+        maxValue = max(max(vMax.x, vMax.y), max(vMax.z, vMax.w));
+        if (tailK != 0u && slice == (fullK4 & (SLICES - 1u))) {
+            vec4 values = vec4(A4[fullK4 * pc.M + m]);
+            for (uint i = 0u; i < tailK; ++i) {
+                minValue = min(minValue, values[i]);
+                maxValue = max(maxValue, values[i]);
+            }
+        }
+    }
+    sMin[slice][lane] = minValue;
+    sMax[slice][lane] = maxValue;
+    barrier();
+
+    // Parallel halving tree across the SLICES reduction lanes; writers (slice < step) never alias
+    // readers (slice + step >= step).
+    for (uint step = SLICES >> 1; step > 0u; step >>= 1) {
+        if (slice < step) {
+            sMin[slice][lane] = min(sMin[slice][lane], sMin[slice + step][lane]);
+            sMax[slice][lane] = max(sMax[slice][lane], sMax[slice + step][lane]);
+        }
+        barrier();
+    }
+
+    if (slice == 0u) {
+        float rowScale = 0.0;
+        float rowOffset = 0.0;
+        if (!padding && pc.K > 0u) {
+            float minRow = sMin[0][lane];
+            float maxRow = sMax[0][lane];
+            float range = maxRow - minRow;
+            rowScale = range > 0.0 ? range * (1.0 / 255.0) : 0.0;
+            rowOffset = minRow + 128.0 * rowScale;
+        }
+        // Padding rows of a bucketed shape must stay deterministic for the discarded graph rows.
+        Params[2u * row] = rowScale;
+        Params[2u * row + 1u] = rowOffset;
+        sScale[lane] = rowScale;
+        sOffset[lane] = rowOffset;
+    }
+    barrier();
+
+    float scale = sScale[lane];
+    float offset = sOffset[lane];
+    float invScale = scale > 0.0 ? (1.0 / scale) : 0.0;
+    uint rowOut = row * wordsPerRow;
+    int sum = 0;
+    if (useCache && scale > 0.0) {
+        for (uint i = 0u; i < MAX_CACHE; ++i) {
+            uint k4 = slice + i * SLICES;
+            if (k4 < fullK4) {
+                ivec4 q = ivec4(clamp(roundEven((vec4(cache[i]) - offset) * invScale), vec4(-128.0), vec4(127.0)));
+                uvec4 u = uvec4(q) & 0xFFu;
+                AqPacked[rowOut + k4] = u.x | (u.y << 8u) | (u.z << 16u) | (u.w << 24u);
+                sum += (q.x + q.y) + (q.z + q.w);
+            }
+        }
+        if (fullK4 < wordsPerRow) {
+            for (uint k4 = slice; k4 < wordsPerRow; k4 += SLICES) {
+                if (k4 >= fullK4) {
+                    AqPacked[rowOut + k4] = 0u;
+                }
+            }
+        }
+    } else {
+        uint k4 = slice;
+        if (!padding && scale > 0.0) {
+            for (; k4 < fullK4; k4 += SLICES) {
+                vec4 values = vec4(A4[k4 * pc.M + m]);
+                ivec4 q = ivec4(clamp(roundEven((values - offset) * invScale), vec4(-128.0), vec4(127.0)));
+                uvec4 u = uvec4(q) & 0xFFu;
+                AqPacked[rowOut + k4] = u.x | (u.y << 8u) | (u.z << 16u) | (u.w << 24u);
+                sum += (q.x + q.y) + (q.z + q.w);
+            }
+            if (tailK != 0u && k4 == fullK4) {
+                vec4 values = vec4(A4[fullK4 * pc.M + m]);
+                uint packed = 0u;
+                for (uint i = 0u; i < tailK; ++i) {
+                    int q = int(clamp(roundEven((values[i] - offset) * invScale), -128.0, 127.0));
+                    packed |= (uint(q) & 0xFFu) << (i * 8u);
+                    sum += q;
+                }
+                AqPacked[rowOut + fullK4] = packed;
+                k4 += SLICES;
+            }
+        }
+        for (; k4 < wordsPerRow; k4 += SLICES) {
+            AqPacked[rowOut + k4] = 0u;
+        }
+    }
+
+    sSum[slice][lane] = sum;
+    barrier();
+    for (uint step = SLICES >> 1; step > 0u; step >>= 1) {
+        if (slice < step) {
+            sSum[slice][lane] += sSum[slice + step][lane];
+        }
+        barrier();
+    }
+    if (slice == 0u) {
+        SumAq[row] = sSum[0][lane];
+    }
+}

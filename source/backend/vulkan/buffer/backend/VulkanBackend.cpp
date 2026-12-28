@@ -157,15 +157,46 @@ void VulkanBackend::onResizeBegin() {
     }
 #endif
     mPendingOps.clear();
+    invalidateNxQuantCache();
 }
 void VulkanBackend::onReallocResizeBegin() {
     mPendingOps.clear();
+    invalidateNxQuantCache();
 }
 ErrorCode VulkanBackend::onResizeEnd() {
     mPendingOps.clear();
     mHostBuffer.reset();
+    invalidateNxQuantCache();
     return NO_ERROR;
 }
+
+#ifdef MNN_VULKAN_NX
+void VulkanBackend::invalidateNxQuantIfWritten(const std::vector<Tensor*>& outputs) {
+    if (!mNxQuantCache.valid) {
+        return;
+    }
+    for (auto* out : outputs) {
+        if (nullptr == out || out->deviceId() == 0) {
+            invalidateNxQuantCache();
+            return;
+        }
+        const auto buf = getTensorBuffer(out);
+        if (nullptr == buf.first || !buf.first->valid()) {
+            invalidateNxQuantCache();
+            return;
+        }
+        if (buf.first->buffer() != mNxQuantCache.inputBuffer) {
+            continue;
+        }
+        const VkDeviceSize outSize = getTensorSize(out);
+        if (outSize == 0 || (buf.second < mNxQuantCache.inputOffset + mNxQuantCache.inputBytes &&
+                             mNxQuantCache.inputOffset < buf.second + outSize)) {
+            invalidateNxQuantCache();
+            return;
+        }
+    }
+}
+#endif
 
 ErrorCode VulkanBackend::onResizeEnd(const std::vector<Command*>& commands) {
     if (mPendingOps.empty()) {
@@ -186,6 +217,7 @@ ErrorCode VulkanBackend::onResizeEnd(const std::vector<Command*>& commands) {
 }
 
 ErrorCode VulkanBackend::_recordSegments(const std::vector<Command*>& commands) {
+    invalidateNxQuantCache();
     std::shared_ptr<VulkanCommandPool::Buffer> segment;
     VulkanBasicExecutionInDirect* last = nullptr;
     int count = 0;
@@ -202,6 +234,7 @@ ErrorCode VulkanBackend::_recordSegments(const std::vector<Command*>& commands) 
         // Copy wrappers can have this backend too. Only merge consecutive registered executions.
         if (next == mPendingOps.size() || cmd->execution.get() != mPendingOps[next]) {
             seal();
+            invalidateNxQuantCache();
             previous.reset();
             continue;
         }
@@ -211,6 +244,7 @@ ErrorCode VulkanBackend::_recordSegments(const std::vector<Command*>& commands) 
             op->mPrevious = previous;
         } else if (op->mPrevious.lock() != previous) {
             seal();
+            invalidateNxQuantCache();
         }
         const bool separate = op->mEncoder->needsSeparateSegment(cmd->workInputs);
         if (separate) {
@@ -237,12 +271,30 @@ ErrorCode VulkanBackend::_recordSegments(const std::vector<Command*>& commands) 
 
 class VulkanMemRelease : public Backend::MemObj {
 public:
-    VulkanMemRelease(BufferAllocator* allocator, MemChunk points, int size) {
+    VulkanMemRelease(VulkanBackend* backend, BufferAllocator* allocator, MemChunk points, int size) {
+#ifdef MNN_VULKAN_NX
+        mBackend = backend;
+#else
+        (void)backend;
+#endif
         mPoint = std::move(points);
         mAllocator = allocator;
         mSize = size;
     }
     virtual ~ VulkanMemRelease() {
+#ifdef MNN_VULKAN_NX
+        if (nullptr != mBackend) {
+            const auto& cache = mBackend->nxQuantCache();
+            auto vkBuf = reinterpret_cast<const VulkanBuffer*>(mPoint.first);
+            if (cache.valid && nullptr != vkBuf && vkBuf->buffer() == cache.inputBuffer) {
+                const VkDeviceSize off = static_cast<VkDeviceSize>(mPoint.second);
+                const VkDeviceSize sz = static_cast<VkDeviceSize>(mSize > 0 ? mSize : 0);
+                if (sz == 0 || (off < cache.inputOffset + cache.inputBytes && cache.inputOffset < off + sz)) {
+                    mBackend->invalidateNxQuantCache();
+                }
+            }
+        }
+#endif
         mAllocator->free(mPoint);
     }
     inline int getSize() const {
@@ -252,6 +304,9 @@ public:
         return mPoint;
     }
 private:
+#ifdef MNN_VULKAN_NX
+    VulkanBackend* mBackend;
+#endif
     BufferAllocator* mAllocator;
     MemChunk mPoint;
     int mSize;
@@ -286,9 +341,10 @@ Backend::MemObj* VulkanBackend::onAcquire(const Tensor* tensor, StorageType stor
             MNN_ERROR("Vulkan alloc static buffer failed, size=%zu\n", alignSize);
             return nullptr;
         }
-        auto mem = new VulkanMemRelease(mRuntime->mBufferPool.get(), newBuffer, alignSize);
+        auto mem = new VulkanMemRelease(nullptr, mRuntime->mBufferPool.get(), newBuffer, alignSize);
         MTensor->buffer().device = (uint64_t)(newBuffer.first);
         des->offset = newBuffer.second;
+        invalidateNxQuantIfWritten({MTensor});
         return mem;
     }
     bool seperate  = storageType == Backend::DYNAMIC_SEPERATE;
@@ -297,9 +353,10 @@ Backend::MemObj* VulkanBackend::onAcquire(const Tensor* tensor, StorageType stor
         MNN_ERROR("Vulkan alloc dynamic buffer failed, size=%zu\n", alignSize);
         return nullptr;
     }
-    auto mem = new VulkanMemRelease(mCurrentDynamicBufferPool, newBuffer, alignSize);
+    auto mem = new VulkanMemRelease(this, mCurrentDynamicBufferPool, newBuffer, alignSize);
     MTensor->buffer().device = (uint64_t)(newBuffer.first);
     des->offset = newBuffer.second;
+    invalidateNxQuantIfWritten({MTensor});
     return mem;
 }
 bool VulkanBackend::onSelectDynamicAllocator(int index, int maxIndex) {
@@ -326,6 +383,7 @@ void VulkanBackend::recycleUniform(std::shared_ptr<VulkanBuffer> buffer) {
 bool VulkanBackend::onClearBuffer() {
     mCurrentDynamicBufferPool->release(false);
     mPendingOps.clear();
+    invalidateNxQuantCache();
     if (mWorkspace[0]) {
         mWorkspace[0]->release(false);
     }
@@ -365,6 +423,7 @@ Execution* VulkanBackend::onCreate(const std::vector<Tensor*>& inputs, const std
 }
 
 void VulkanBackend::onExecuteBegin() const {
+    invalidateNxQuantCache();
 }
 
 void VulkanBackend::onExecuteEnd() const {
@@ -520,6 +579,7 @@ void VulkanBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTenso
         };
 
     std::shared_ptr<Tensor> tempTensor;
+    invalidateNxQuantCache();
     if (srcTensor->host<float>() != nullptr) {
         _finish();
         auto format = TensorUtils::getDescribe(dstTensor)->dimensionFormat;

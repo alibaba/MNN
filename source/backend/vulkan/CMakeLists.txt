@@ -14,6 +14,18 @@ if(MNN_GPU_TIME_PROFILE)
     ENDIF()
 ENDIF()
 
+if(NOT DEFINED MNN_VULKAN_NX)
+    set(MNN_VULKAN_NX OFF)
+endif()
+if(MNN_VULKAN_NX AND NOT MNN_VULKAN_IMAGE)
+    add_definitions(-DMNN_VULKAN_NX)
+else()
+    list(REMOVE_ITEM MNN_Vulkan_SRC
+        "${CMAKE_CURRENT_LIST_DIR}/buffer/execution/VulkanConv1x1NX.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/buffer/execution/VulkanNXMatMul.cpp"
+    )
+endif()
+
 
 include_directories("./")
 if(MNN_USE_SYSTEM_LIB)

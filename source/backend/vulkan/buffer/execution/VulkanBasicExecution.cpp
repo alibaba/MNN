@@ -40,13 +40,14 @@ ErrorCode VulkanBasicExecutionDirect::onExecute(const std::vector<Tensor *> &inp
 
 
 ErrorCode VulkanBasicExecutionDirect::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
+    auto vkBn = static_cast<VulkanBackend*>(backend());
+    vkBn->invalidateNxQuantCache();
     mCmdBuffer->begin(0);
 
     mEncoder->barrierInputs(inputs, mCmdBuffer.get());
 #ifdef ENABLE_VULKAN_TIME_PROFILE
     ErrorCode code = NO_ERROR;
     {
-        auto vkBn = static_cast<VulkanBackend*>(backend());
         VulkanTimeProfileScope scope(vkBn->timeProfiler(), mCmdBuffer->get(), mEncoder->getName().c_str(),
                                      VulkanTimeProfiler::Kind::Execution);
         code = mEncoder->onEncode(inputs, outputs, mCmdBuffer.get());
@@ -54,6 +55,8 @@ ErrorCode VulkanBasicExecutionDirect::onResize(const std::vector<Tensor *> &inpu
 #else
     auto code = mEncoder->onEncode(inputs, outputs, mCmdBuffer.get());
 #endif
+    // Direct mode does not observe non-Vulkan ops between top-level resizes; bound cache lifetime to one op.
+    vkBn->invalidateNxQuantCache();
 
     mCmdBuffer->end();
     return code;
@@ -92,13 +95,14 @@ ErrorCode VulkanBasicExecutionInDirect::onResize(const std::vector<Tensor*>&, co
 
 ErrorCode VulkanBasicExecutionInDirect::record(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                              const VulkanCommandPool::Buffer* buffer) {
+    auto vk = static_cast<VulkanBackend*>(backend());
     mEncoder->barrierInputs(inputs, buffer);
 #ifdef ENABLE_VULKAN_TIME_PROFILE
-    auto vk = static_cast<VulkanBackend*>(backend());
     VulkanTimeProfileScope scope(vk->timeProfiler(), buffer->get(), mEncoder->getName().c_str(),
                                  VulkanTimeProfiler::Kind::Execution);
 #endif
     auto code = mEncoder->onEncode(inputs, outputs, buffer);
+    vk->invalidateNxQuantIfWritten(outputs);
     mPending = code != NO_ERROR;
     return code;
 }

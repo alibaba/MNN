@@ -104,8 +104,32 @@ public:
     // through the regular per-op creators.
     static Creator* getCreator(OpType t);
 
+#ifdef MNN_VULKAN_NX
+    struct NxQuantCache {
+        bool valid = false;
+        VkBuffer inputBuffer = VK_NULL_HANDLE;
+        VkDeviceSize inputOffset = 0;
+        VkDeviceSize inputBytes = 0;
+        VkBuffer quantBuffer = VK_NULL_HANDLE;
+        VkBuffer paramsBuffer = VK_NULL_HANDLE;
+        VkBuffer sumBuffer = VK_NULL_HANDLE;
+        uint32_t rows = 0;
+        uint32_t K = 0;
+        uint32_t padK = 0;
+    };
+#endif
+
     void pushCommand(VkCommandBuffer buffer) const;
     void deferRecording(VulkanBasicExecutionInDirect* op) { mPendingOps.push_back(op); }
+#ifdef MNN_VULKAN_NX
+    const NxQuantCache& nxQuantCache() const { return mNxQuantCache; }
+    void setNxQuantCache(const NxQuantCache& cache) { mNxQuantCache = cache; }
+    void invalidateNxQuantCache() const { mNxQuantCache.valid = false; }
+    void invalidateNxQuantIfWritten(const std::vector<Tensor*>& outputs);
+#else
+    void invalidateNxQuantCache() const {}
+    void invalidateNxQuantIfWritten(const std::vector<Tensor*>&) {}
+#endif
 
     inline VulkanRuntime::GPUType gpuType() const {
         return mRuntime->mGpuType;
@@ -164,6 +188,9 @@ private:
     static constexpr int kIndirectSegmentOpLimit = 10;
 
     bool mUseFP16{false};
+#ifdef MNN_VULKAN_NX
+    mutable NxQuantCache mNxQuantCache;
+#endif
 
 #ifdef ENABLE_VULKAN_TIME_PROFILE
     std::shared_ptr<VulkanTimeProfiler> mTimeProfiler;
