@@ -245,45 +245,68 @@ std::shared_ptr<ConvolutionCommon::Int8Common> IndexedLinearCommon::loadLinear(c
         }
         if (!result->weight.get() || (halfAlpha ? !result->alphaHalf.get() : !result->alpha.get()))
             return nullptr;
-        ::memset(result->weight.get(), 0, result->weight.size());
+        if (bits == 4 && (inputChannels % 2) != 0) {
+            ::memset(result->weight.get(), 0, result->weight.size());
+        }
     }
     // Pair the merged gate/up output rows after decoding the serialized linear.
     // This is a lossless reorder of quantized integers and their original scales,
     // not a new quantization. Pairs stay inside every backend's output tile.
+    const bool byteAlignedRows = !floating && (bits == 8 || (bits == 4 && (inputChannels % 2) == 0));
+    const size_t weightRowBytes = bits == 4 ? (size_t)inputChannels / 2 : (size_t)inputChannels;
     for (int channel = 0; channel < channels; ++channel) {
         for (int projection = 0; projection < 2; ++projection) {
             const auto& source = projection == 0 ? gate : up;
             const int sourceChannel = dense ? channel : channel + projection * channels;
             const int targetChannel = channel * 2 + projection;
             if (floating) {
-                ::memcpy(result->weightFloat.get() + targetChannel * inputChannels,
-                         source->weightFloat.get() + sourceChannel * inputChannels, inputChannels * sizeof(float));
+                ::memcpy(result->weightFloat.get() + (size_t)targetChannel * inputChannels,
+                         source->weightFloat.get() + (size_t)sourceChannel * inputChannels,
+                         (size_t)inputChannels * sizeof(float));
                 continue;
             }
-            for (int input = 0; input < inputChannels; ++input) {
-                const int src = sourceChannel * inputChannels + input, dst = targetChannel * inputChannels + input;
-                if (bits == 4) {
-                    const auto packed = reinterpret_cast<const uint8_t*>(source->weight.get());
+            if (byteAlignedRows) {
+                ::memcpy(reinterpret_cast<uint8_t*>(result->weight.get()) + (size_t)targetChannel * weightRowBytes,
+                         reinterpret_cast<const uint8_t*>(source->weight.get()) +
+                             (size_t)sourceChannel * weightRowBytes,
+                         weightRowBytes);
+            } else {
+                const auto packed = reinterpret_cast<const uint8_t*>(source->weight.get());
+                auto target = reinterpret_cast<uint8_t*>(result->weight.get());
+                for (int input = 0; input < inputChannels; ++input) {
+                    const int src = sourceChannel * inputChannels + input, dst = targetChannel * inputChannels + input;
                     const int value = src % 2 ? packed[src / 2] & 15 : packed[src / 2] >> 4;
-                    auto target = reinterpret_cast<uint8_t*>(result->weight.get());
                     target[dst / 2] |= dst % 2 ? value : value << 4;
-                } else {
-                    result->weight.get()[dst] = source->weight.get()[src];
                 }
             }
             const int sourceComponents = source->asymmetric ? 2 : 1;
             const auto alpha = halfAlpha ? nullptr : source->getAlphaFloat();
-            for (int block = 0; block < groups; ++block) {
-                const int src = (sourceChannel * groups + block) * sourceComponents;
-                const int dst = (targetChannel * groups + block) * components;
+            if (sourceComponents == components) {
+                const size_t rowAlphaCount = (size_t)groups * components;
                 if (halfAlpha) {
-                    result->alphaHalf.get()[dst + components - 1] = source->alphaHalf.get()[src + sourceComponents - 1];
-                    if (components == 2)
-                        result->alphaHalf.get()[dst] = source->asymmetric ? source->alphaHalf.get()[src] : 0;
+                    ::memcpy(result->alphaHalf.get() + (size_t)targetChannel * rowAlphaCount,
+                             source->alphaHalf.get() + (size_t)sourceChannel * rowAlphaCount,
+                             rowAlphaCount * sizeof(int16_t));
                 } else {
-                    result->alpha.get()[dst + components - 1] = alpha[src + sourceComponents - 1];
-                    if (components == 2)
-                        result->alpha.get()[dst] = source->asymmetric ? alpha[src] : 0.0f;
+                    ::memcpy(result->alpha.get() + (size_t)targetChannel * rowAlphaCount,
+                             alpha + (size_t)sourceChannel * rowAlphaCount, rowAlphaCount * sizeof(float));
+                }
+            } else {
+                for (int block = 0; block < groups; ++block) {
+                    const int src = (sourceChannel * groups + block) * sourceComponents;
+                    const int dst = (targetChannel * groups + block) * components;
+                    if (halfAlpha) {
+                        result->alphaHalf.get()[dst + components - 1] =
+                            source->alphaHalf.get()[src + sourceComponents - 1];
+                        if (components == 2) {
+                            result->alphaHalf.get()[dst] = source->asymmetric ? source->alphaHalf.get()[src] : 0;
+                        }
+                    } else {
+                        result->alpha.get()[dst + components - 1] = alpha[src + sourceComponents - 1];
+                        if (components == 2) {
+                            result->alpha.get()[dst] = source->asymmetric ? alpha[src] : 0.0f;
+                        }
+                    }
                 }
             }
         }

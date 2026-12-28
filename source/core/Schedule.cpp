@@ -321,6 +321,11 @@ bool Schedule::schedule(ScheduleInfo& scheduleInfo, const Net* net, const std::v
                 compute.numThread = 16;
             }
         }
+        if (runtimeInfo.first.find(compute.type) == runtimeInfo.first.end() && compute.type != config.backupType &&
+            runtimeInfo.first.find(config.backupType) != runtimeInfo.first.end()) {
+            compute.type = config.backupType;
+            compute.numThread = config.numThread;
+        }
         compute.user      = config.backendConfig;
         auto oplists      = _scheduleUnit(net, config, allTensors);
         Schedule::BackendCache cache;

@@ -78,6 +78,8 @@ public:
 
         std::map<const Op*, std::shared_ptr<Execution>> executionCache;
         OpResizeCache computeCache;
+        /** True when preRearrangeWeights stripped inline parameters from op. */
+        bool strippedInlineParams = false;
 
         /** For CONSTANT info, can release indexes after resize*/
         std::vector<int> releaseAbleInputs;

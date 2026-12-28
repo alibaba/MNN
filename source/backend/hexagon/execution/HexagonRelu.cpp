@@ -73,6 +73,9 @@ bool HexagonRelu::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (dst == nullptr) {
         return true;
     }
+    if (!canCloneTo(bn)) {
+        return false;
+    }
     *dst = new HexagonRelu(bn, mSlope);
     return true;
 }

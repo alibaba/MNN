@@ -44,6 +44,7 @@ private:
 
     HexagonFusedLinear(Backend* backend, std::shared_ptr<Shared> shared);
     bool fusedDecodeOk(int rows) const;
+    bool fusedPrefillGateUpOk(int rows) const;
 
     std::shared_ptr<Shared> mShared;
     std::vector<Tensor*> mConvInput{nullptr}, mConvOutput{nullptr};
@@ -55,7 +56,7 @@ private:
     std::shared_ptr<Tensor> mGate;
     std::shared_ptr<Tensor> mUp;
     bool mUseFused = false;
-    HexagonCommand mFusedCmd;
+    std::vector<HexagonCommand> mFusedCmds;
 };
 
 } // namespace MNN

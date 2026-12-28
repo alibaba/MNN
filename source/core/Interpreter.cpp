@@ -670,8 +670,21 @@ RuntimeInfo Interpreter::createRuntime(const std::vector<ScheduleConfig>& config
         compute.user = config.backendConfig;
         if (mRuntimes.find(compute.type) == mRuntimes.end()) {
             auto newBn = RuntimeFactory::create(compute);
+            if (nullptr == newBn && compute.type != config.backupType) {
+                MNN_PRINT("Can't create Runtime: type=%d (%s), use type=%d (%s) instead\n", (int)compute.type,
+                          EnumNameForwardType((ForwardType)compute.type), (int)config.backupType,
+                          EnumNameForwardType((ForwardType)config.backupType));
+                compute.type = config.backupType;
+                compute.numThread = config.numThread;
+                if (mRuntimes.find(compute.type) == mRuntimes.end()) {
+                    newBn = RuntimeFactory::create(compute);
+                } else {
+                    continue;
+                }
+            }
             if (nullptr == newBn) {
-                MNN_ERROR("Can't create Runtime: %s\n", EnumNameForwardType((ForwardType)compute.type));
+                MNN_ERROR("Can't create Runtime: type=%d (%s)\n", (int)compute.type,
+                          EnumNameForwardType((ForwardType)compute.type));
                 continue;
             }
             mRuntimes[compute.type].reset(newBn);

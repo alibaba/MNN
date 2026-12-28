@@ -126,6 +126,9 @@ bool HexagonLinearAttention::onClone(Backend* bn, const Op* op, Execution** dst)
     if (dst == nullptr) {
         return true;
     }
+    if (!canCloneTo(bn)) {
+        return false;
+    }
     *dst = new HexagonLinearAttention(bn, mParam, mGateConstHost);
     return true;
 }

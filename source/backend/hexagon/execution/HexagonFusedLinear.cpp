@@ -118,6 +118,9 @@ bool HexagonFusedLinear::onClone(Backend* bn, const Op* op, Execution** dst) {
         }
         return true;
     }
+    if (bn == nullptr || bn->type() != MNN_FORWARD_HEXAGON || bn->getRuntime() != backend()->getRuntime()) {
+        return false;
+    }
     auto param = op->main_as_FusedLinearParam();
     if (param == nullptr || param->convs() == nullptr || (int)param->convs()->size() != (int)mConvs.size()) {
         return false;
@@ -212,6 +215,36 @@ bool HexagonFusedLinear::fusedDecodeOk(int rows) const {
     return info.vtcmSize > 0 && need <= (size_t)info.vtcmSize;
 }
 
+bool HexagonFusedLinear::fusedPrefillGateUpOk(int rows) const {
+    const auto& res = mShared->convResources;
+    if (!mShared->gateUp || rows <= 32 || res.size() != 2 || mConvs.size() != 2) {
+        return false;
+    }
+    const auto& info = static_cast<const HexagonRuntime*>(backend()->getRuntime())->info();
+    if ((info.capabilities & DSP_CAP_Q4_BLOCK_GATEUP) == 0 || info.vtcmSize <= 64 * 1024) {
+        return false;
+    }
+    const int K = mShared->inputCount;
+    if (K <= 0 || (K % 64) != 0) {
+        return false;
+    }
+    auto c0 = FusedProjCommon::opOf(mShared->convOps[0])->main_as_Convolution2D()->common();
+    auto c1 = FusedProjCommon::opOf(mShared->convOps[1])->main_as_Convolution2D()->common();
+    const int oc = c0->outputCount();
+    if (oc <= 0 || (oc % 64) != 0 || c1->outputCount() != oc || c0->inputCount() != K || c1->inputCount() != K ||
+        c0->relu() || c0->relu6() || c1->relu() || c1->relu6()) {
+        return false;
+    }
+    const auto& r0 = res[0];
+    const auto& r1 = res[1];
+    if (!r0->useInt4W4A16 || !r1->useInt4W4A16 || r0->int4ScaleBlockNum <= 1 ||
+        r0->int4ScaleBlockNum != r1->int4ScaleBlockNum || r0->int4ScaleAsymmetric != r1->int4ScaleAsymmetric ||
+        !r0->useGemvI8 || !r1->useGemvI8 || r0->gemvI8Weight.first == nullptr || r1->gemvI8Weight.first == nullptr) {
+        return false;
+    }
+    return true;
+}
+
 ErrorCode HexagonFusedLinear::onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
     auto bn = backend();
     const bool gateUp = mShared->gateUp;
@@ -260,9 +293,19 @@ ErrorCode HexagonFusedLinear::onResize(const std::vector<Tensor*>& inputs, const
     }
 
     const int rows = mShared->inputCount > 0 ? (int)(hidden->elementSize() / mShared->inputCount) : 0;
-    mUseFused = numConvs > 1 && fusedDecodeOk(rows);
+    bool fusedTensorsOk = projInput != nullptr &&
+                          TensorUtils::getDescribe(projInput)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 &&
+                          HexagonBackend::getBytes(projInput) == 2;
+    for (int i = 0; i < numProjOut && fusedTensorsOk; ++i) {
+        fusedTensorsOk = outputs[i] != nullptr &&
+                         TensorUtils::getDescribe(outputs[i])->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 &&
+                         HexagonBackend::getBytes(outputs[i]) == 2;
+    }
+    mFusedCmds.clear();
+    mUseFused = false;
     ErrorCode code = NO_ERROR;
-    if (mUseFused) {
+    if (fusedTensorsOk && numConvs > 1 && fusedDecodeOk(rows)) {
+        mUseFused = true;
         const auto& res = mShared->convResources;
         const int nmem = (int)res.size();
         int params[12 + DSP_GEMV_I8_MAX_SEGMENTS] = {0};
@@ -292,9 +335,92 @@ ErrorCode HexagonFusedLinear::onResize(const std::vector<Tensor*>& inputs, const
         for (auto t : outs) {
             outputFds.emplace_back(HexagonBackend::getDevicePtr(t));
         }
-        mFusedCmd.build(static_cast<HexagonBackend*>(bn), DSP_OP_MATMUL_Q4A16_GEMV_I8_FUSED, params, sizeof(params),
-                        inputFds, outputFds, {projInput}, outs);
-    } else if (!gateUp) {
+        mFusedCmds.emplace_back();
+        mFusedCmds.back().build(static_cast<HexagonBackend*>(bn), DSP_OP_MATMUL_Q4A16_GEMV_I8_FUSED, params,
+                                sizeof(params), inputFds, outputFds, {projInput}, outs);
+    } else if (fusedTensorsOk && fusedPrefillGateUpOk(rows)) {
+        const auto& res = mShared->convResources;
+        const auto& info = static_cast<const HexagonRuntime*>(bn->getRuntime())->info();
+        const int K = mShared->inputCount;
+        const int oc = FusedProjCommon::opOf(mShared->convOps[0])->main_as_Convolution2D()->common()->outputCount();
+        const int totalMp = UP_DIV(rows, 32);
+        const int totalNp = oc / 32;
+        const int kp = K / 32;
+        const size_t safeVtcm = std::min<size_t>(info.vtcmSize > 64 * 1024 ? (size_t)info.vtcmSize - 64 * 1024 : 0,
+                                                 8u * 1024u * 1024u - 64u * 1024u);
+        auto chooseGateUpNp = [&](int mpw) -> int {
+            const size_t actBytes = (size_t)mpw * 64 * (size_t)K;
+            if (actBytes >= safeVtcm) {
+                return 0;
+            }
+            const int wantSlots = std::min(mpw, 8);
+            // Each logical oy needs 2*(64*K + 16*K) = 160*K bytes for gate+up weights across two panels
+            // (since hmx_matmulq4fp16_moe halves np_max into np_chunk per panel), plus output slots.
+            const size_t perNp = (size_t)160 * (size_t)K + (size_t)wantSlots * 2048 + 512;
+            int maxNp = (int)((safeVtcm - actBytes) / perNp);
+            maxNp = std::min(totalNp, maxNp) & ~3;
+            return maxNp;
+        };
+        int windows = 1;
+        int windowMp = totalMp;
+        int windowNp = chooseGateUpNp(totalMp);
+        // On v81+ (higher HMX throughput), narrow double-buffered gate+up panels (e.g. Qwen3 pp3072
+        // with M=3072, K=1024 -> 6 MB act, windowNp=8 -> np_chunk=4, 24 panels) starve async output
+        // slots and expose MM_OUTBUF_WAIT. Windowing into 2 row slices restores wide panels and DMA
+        // staging; on v79, keeping minimal windows avoids extra weight dequant overhead.
+        const int targetWindowNp = (info.hvxArch >= 81 ? std::min(totalNp, std::max(DSP_Q4_MIN_DOUBLE_BUFFER_NP, 16))
+                                                       : DSP_Q4_MIN_DOUBLE_BUFFER_NP) &
+                                   ~3;
+        if (windowNp < targetWindowNp && (info.capabilities & DSP_CAP_Q4_ROW_WINDOW) != 0) {
+            int bestW = windows;
+            int bestMp = windowMp;
+            int bestNp = windowNp;
+            for (int w = 2; w <= totalMp; ++w) {
+                const int mpw = UP_DIV(totalMp, w);
+                if (rows - (w - 1) * mpw * 32 <= 32) {
+                    continue;
+                }
+                const int candNp = chooseGateUpNp(mpw);
+                if (candNp >= targetWindowNp) {
+                    bestW = w;
+                    bestMp = mpw;
+                    bestNp = candNp;
+                    break;
+                }
+                if (bestNp < DSP_Q4_MIN_DOUBLE_BUFFER_NP && candNp >= DSP_Q4_MIN_DOUBLE_BUFFER_NP) {
+                    bestW = w;
+                    bestMp = mpw;
+                    bestNp = candNp;
+                    break;
+                }
+            }
+            windows = bestW;
+            windowMp = bestMp;
+            windowNp = bestNp;
+        }
+        if (windowNp >= DSP_Q4_MIN_DOUBLE_BUFFER_NP) {
+            mUseFused = true;
+            std::vector<std::pair<int, int>> inputFds = {
+                HexagonBackend::getDevicePtr(projInput),
+                HexagonBackend::getDevicePtr(res[0]->gemvI8Weight),
+                res[0]->hasBias ? HexagonBackend::getDevicePtr(res[0]->bias) : std::make_pair(-1, 0),
+                HexagonBackend::getDevicePtr(res[1]->gemvI8Weight),
+                res[1]->hasBias ? HexagonBackend::getDevicePtr(res[1]->bias) : std::make_pair(-1, 0),
+            };
+            std::vector<std::pair<int, int>> outputFds = {HexagonBackend::getDevicePtr(outputs[0])};
+            for (int w = 0; w < windows; ++w) {
+                const int m0 = w * windowMp * 32;
+                const int wRows = std::min(rows - m0, windowMp * 32);
+                int params[] = {wRows,    K,        oc, res[0]->int4WeightType,    res[0]->int4LayoutType,
+                                windowMp, windowNp, kp, res[0]->int4ScaleBlockNum, res[0]->int4ScaleAsymmetric ? 1 : 0,
+                                1,        rows,     m0};
+                mFusedCmds.emplace_back();
+                mFusedCmds.back().build(static_cast<HexagonBackend*>(bn), DSP_OP_MATMUL_Q4A16_BLOCK_GATEUP_FP16, params,
+                                        sizeof(params), inputFds, outputFds, {projInput}, {outputs[0]});
+            }
+        }
+    }
+    if (!mUseFused && !gateUp) {
         mConvInput[0] = projInput;
         for (int i = 0; i < numConvs && code == NO_ERROR; ++i) {
             mConvOutput[0] = outputs[i];
@@ -303,7 +429,7 @@ ErrorCode HexagonFusedLinear::onResize(const std::vector<Tensor*>& inputs, const
         if (code == NO_ERROR && mMul) {
             code = mMul->onResize({outputs[0], inputs[1]}, {outputs[0]});
         }
-    } else {
+    } else if (!mUseFused) {
         // act_silu_mul: gate = convs[0](x), up = convs[1](x), out = up * silu(gate).
         mGate = _makeLike(projInput, outputs[0]->length(1));
         mUp = _makeLike(projInput, outputs[0]->length(1));
@@ -345,7 +471,12 @@ ErrorCode HexagonFusedLinear::onExecute(const std::vector<Tensor*>& inputs, cons
         }
     }
     if (mUseFused) {
-        return mFusedCmd.execute() == 0 ? NO_ERROR : OUT_OF_MEMORY;
+        for (auto& cmd : mFusedCmds) {
+            if (cmd.execute() != 0) {
+                return OUT_OF_MEMORY;
+            }
+        }
+        return NO_ERROR;
     }
     if (!gateUp) {
         mConvInput[0] = projInput;

@@ -1,5 +1,6 @@
 // HexagonBackend.cpp
 #include "core/Execution.hpp"
+#include "core/Macro.h"
 #include "core/TensorUtils.hpp"
 #include "HexagonBackend.hpp"
 #include "HexagonRuntime.hpp"
@@ -13,7 +14,7 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#ifdef MNN_USE_NEON
 #include <arm_neon.h>
 #endif
 
@@ -200,6 +201,7 @@ void HexagonBackend::onResizeBegin() {
     ++(*mDynamicGeneration);
     mPreFlushedHostWrites.clear(); // buffers may move; re-flush before the next upload into them
     mRuntime->clearZeroedHostWrites(); // buffers may move; re-zero their pack-padding on the next upload
+    mRuntime->clearTrackedHostUploadRanges();
     for (auto& entry : mUploadStaging) {
         entry.second->cmd.reset();
         if (entry.second->raw.first != nullptr) {
@@ -322,91 +324,30 @@ void HexagonBackend::fp32ToFp16(const float* src, int16_t* dst, size_t size) {
     }
     size_t i = 0;
     auto dstU16 = reinterpret_cast<uint16_t*>(dst);
-#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-    const float minMax[2] = {-65504.0f, 65504.0f};
-    auto srcPtr = src;
-    auto dstPtr = dstU16;
-    size_t block16 = size / 16;
-    if (block16 > 0) {
-        asm volatile(
-            "ldr w10, [%[minMax]]\n"
-            "ldr w11, [%[minMax], #4]\n"
-            "dup v30.4s, w10\n"
-            "dup v31.4s, w11\n"
-            "1:\n"
-            "ld1 {v0.4s, v1.4s, v2.4s, v3.4s}, [%[src]], #64\n"
-            "fmax v0.4s, v0.4s, v30.4s\n"
-            "fmax v1.4s, v1.4s, v30.4s\n"
-            "fmax v2.4s, v2.4s, v30.4s\n"
-            "fmax v3.4s, v3.4s, v30.4s\n"
-            "fmin v0.4s, v0.4s, v31.4s\n"
-            "fmin v1.4s, v1.4s, v31.4s\n"
-            "fmin v2.4s, v2.4s, v31.4s\n"
-            "fmin v3.4s, v3.4s, v31.4s\n"
-            "fcvtn v0.4h, v0.4s\n"
-            "fcvtn v1.4h, v1.4s\n"
-            "fcvtn v2.4h, v2.4s\n"
-            "st1 {v0.4h, v1.4h}, [%[dst]], #16\n"
-            "fcvtn v3.4h, v3.4s\n"
-            "st1 {v2.4h, v3.4h}, [%[dst]], #16\n"
-            "subs %x[block], %x[block], #1\n"
-            "b.ne 1b\n"
-            : [src] "+r"(srcPtr), [dst] "+r"(dstPtr), [block] "+r"(block16)
-            : [minMax] "r"(minMax)
-            : "cc", "memory", "x10", "x11", "v0", "v1", "v2", "v3", "v30", "v31");
-    }
-    i = (size / 16) * 16;
-    srcPtr = src + i;
-    dstPtr = dstU16 + i;
-    size_t block4 = (size - i) / 4;
-    if (block4 > 0) {
-        asm volatile(
-            "ldr w10, [%[minMax]]\n"
-            "ldr w11, [%[minMax], #4]\n"
-            "dup v30.4s, w10\n"
-            "dup v31.4s, w11\n"
-            "1:\n"
-            "ld1 {v0.4s}, [%[src]], #16\n"
-            "fmax v0.4s, v0.4s, v30.4s\n"
-            "fmin v0.4s, v0.4s, v31.4s\n"
-            "fcvtn v0.4h, v0.4s\n"
-            "st1 {v0.4h}, [%[dst]], #8\n"
-            "subs %x[block], %x[block], #1\n"
-            "b.ne 1b\n"
-            : [src] "+r"(srcPtr), [dst] "+r"(dstPtr), [block] "+r"(block4)
-            : [minMax] "r"(minMax)
-            : "cc", "memory", "x10", "x11", "v0", "v30", "v31");
-    }
-    i += ((size - i) / 4) * 4;
-#else
+#if defined(MNN_USE_NEON) && defined(__aarch64__) && !defined(__AARCH64EB__)
     const float32x4_t minValue = vdupq_n_f32(-65504.0f);
     const float32x4_t maxValue = vdupq_n_f32(65504.0f);
     for (; i + 16 <= size; i += 16) {
-        const float32x4_t v0 = vmaxq_f32(minValue, vminq_f32(maxValue, vld1q_f32(src + i)));
-        const float32x4_t v1 = vmaxq_f32(minValue, vminq_f32(maxValue, vld1q_f32(src + i + 4)));
-        const float32x4_t v2 = vmaxq_f32(minValue, vminq_f32(maxValue, vld1q_f32(src + i + 8)));
-        const float32x4_t v3 = vmaxq_f32(minValue, vminq_f32(maxValue, vld1q_f32(src + i + 12)));
-        const float16x4_t h0 = vcvt_f16_f32(v0);
-        const float16x4_t h1 = vcvt_f16_f32(v1);
-        const float16x4_t h2 = vcvt_f16_f32(v2);
-        const float16x4_t h3 = vcvt_f16_f32(v3);
-        vst1_u16(dstU16 + i, vreinterpret_u16_f16(h0));
-        vst1_u16(dstU16 + i + 4, vreinterpret_u16_f16(h1));
-        vst1_u16(dstU16 + i + 8, vreinterpret_u16_f16(h2));
-        vst1_u16(dstU16 + i + 12, vreinterpret_u16_f16(h3));
-    }
-    for (; i + 8 <= size; i += 8) {
-        const float32x4_t v0 = vmaxq_f32(minValue, vminq_f32(maxValue, vld1q_f32(src + i)));
-        const float32x4_t v1 = vmaxq_f32(minValue, vminq_f32(maxValue, vld1q_f32(src + i + 4)));
-        const float16x4_t h0 = vcvt_f16_f32(v0);
-        const float16x4_t h1 = vcvt_f16_f32(v1);
-        vst1_u16(dstU16 + i, vreinterpret_u16_f16(h0));
-        vst1_u16(dstU16 + i + 4, vreinterpret_u16_f16(h1));
+        const float32x4_t v0 = vminq_f32(vmaxq_f32(vld1q_f32(src + i), minValue), maxValue);
+        const float32x4_t v1 = vminq_f32(vmaxq_f32(vld1q_f32(src + i + 4), minValue), maxValue);
+        const float32x4_t v2 = vminq_f32(vmaxq_f32(vld1q_f32(src + i + 8), minValue), maxValue);
+        const float32x4_t v3 = vminq_f32(vmaxq_f32(vld1q_f32(src + i + 12), minValue), maxValue);
+        const float16x8_t h01 = vcvt_high_f16_f32(vcvt_f16_f32(v0), v1);
+        const float16x8_t h23 = vcvt_high_f16_f32(vcvt_f16_f32(v2), v3);
+        vst1q_u16(dstU16 + i, vreinterpretq_u16_f16(h01));
+        vst1q_u16(dstU16 + i + 8, vreinterpretq_u16_f16(h23));
     }
     for (; i + 4 <= size; i += 4) {
-        const float32x4_t v = vmaxq_f32(minValue, vminq_f32(maxValue, vld1q_f32(src + i)));
-        const float16x4_t h = vcvt_f16_f32(v);
-        vst1_u16(dstU16 + i, vreinterpret_u16_f16(h));
+        const float32x4_t v = vminq_f32(vmaxq_f32(vld1q_f32(src + i), minValue), maxValue);
+        vst1_u16(dstU16 + i, vreinterpret_u16_f16(vcvt_f16_f32(v)));
+    }
+#elif defined(MNN_USE_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(__AARCH64EB__) && \
+    !defined(__ARMEB__)
+    const float32x4_t minValue = vdupq_n_f32(-65504.0f);
+    const float32x4_t maxValue = vdupq_n_f32(65504.0f);
+    for (; i + 4 <= size; i += 4) {
+        const float32x4_t v = vminq_f32(vmaxq_f32(vld1q_f32(src + i), minValue), maxValue);
+        vst1_u16(dstU16 + i, vreinterpret_u16_f16(vcvt_f16_f32(v)));
     }
 #endif
     for (; i < size; ++i) {
@@ -420,59 +361,47 @@ void HexagonBackend::fp16ToFp32(const int16_t* src, float* dst, size_t size) {
     }
     size_t i = 0;
     const auto srcU16 = reinterpret_cast<const uint16_t*>(src);
-#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-    auto srcPtr = srcU16;
-    auto dstPtr = dst;
-    size_t block16 = size / 16;
-    if (block16 > 0) {
-        asm volatile(
-            "1:\n"
-            "ld1 {v0.4h, v1.4h, v2.4h, v3.4h}, [%[src]], #32\n"
-            "fcvtl v4.4s, v0.4h\n"
-            "fcvtl v5.4s, v1.4h\n"
-            "fcvtl v6.4s, v2.4h\n"
-            "fcvtl v7.4s, v3.4h\n"
-            "st1 {v4.4s, v5.4s, v6.4s, v7.4s}, [%[dst]], #64\n"
-            "subs %x[block], %x[block], #1\n"
-            "b.ne 1b\n"
-            : [src] "+r"(srcPtr), [dst] "+r"(dstPtr), [block] "+r"(block16)
-            :
-            : "cc", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7");
+#if defined(MNN_USE_NEON) && defined(__aarch64__) && !defined(__AARCH64EB__)
+    for (; i + 64 <= size; i += 64) {
+        const float16x8_t h0 = vreinterpretq_f16_u16(vld1q_u16(srcU16 + i));
+        const float16x8_t h1 = vreinterpretq_f16_u16(vld1q_u16(srcU16 + i + 8));
+        const float16x8_t h2 = vreinterpretq_f16_u16(vld1q_u16(srcU16 + i + 16));
+        const float16x8_t h3 = vreinterpretq_f16_u16(vld1q_u16(srcU16 + i + 24));
+        const float16x8_t h4 = vreinterpretq_f16_u16(vld1q_u16(srcU16 + i + 32));
+        const float16x8_t h5 = vreinterpretq_f16_u16(vld1q_u16(srcU16 + i + 40));
+        const float16x8_t h6 = vreinterpretq_f16_u16(vld1q_u16(srcU16 + i + 48));
+        const float16x8_t h7 = vreinterpretq_f16_u16(vld1q_u16(srcU16 + i + 56));
+        vst1q_f32(dst + i, vcvt_f32_f16(vget_low_f16(h0)));
+        vst1q_f32(dst + i + 4, vcvt_high_f32_f16(h0));
+        vst1q_f32(dst + i + 8, vcvt_f32_f16(vget_low_f16(h1)));
+        vst1q_f32(dst + i + 12, vcvt_high_f32_f16(h1));
+        vst1q_f32(dst + i + 16, vcvt_f32_f16(vget_low_f16(h2)));
+        vst1q_f32(dst + i + 20, vcvt_high_f32_f16(h2));
+        vst1q_f32(dst + i + 24, vcvt_f32_f16(vget_low_f16(h3)));
+        vst1q_f32(dst + i + 28, vcvt_high_f32_f16(h3));
+        vst1q_f32(dst + i + 32, vcvt_f32_f16(vget_low_f16(h4)));
+        vst1q_f32(dst + i + 36, vcvt_high_f32_f16(h4));
+        vst1q_f32(dst + i + 40, vcvt_f32_f16(vget_low_f16(h5)));
+        vst1q_f32(dst + i + 44, vcvt_high_f32_f16(h5));
+        vst1q_f32(dst + i + 48, vcvt_f32_f16(vget_low_f16(h6)));
+        vst1q_f32(dst + i + 52, vcvt_high_f32_f16(h6));
+        vst1q_f32(dst + i + 56, vcvt_f32_f16(vget_low_f16(h7)));
+        vst1q_f32(dst + i + 60, vcvt_high_f32_f16(h7));
     }
-    i = (size / 16) * 16;
-    srcPtr = srcU16 + i;
-    dstPtr = dst + i;
-    size_t block4 = (size - i) / 4;
-    if (block4 > 0) {
-        asm volatile(
-            "1:\n"
-            "ld1 {v0.4h}, [%[src]], #8\n"
-            "fcvtl v4.4s, v0.4h\n"
-            "st1 {v4.4s}, [%[dst]], #16\n"
-            "subs %x[block], %x[block], #1\n"
-            "b.ne 1b\n"
-            : [src] "+r"(srcPtr), [dst] "+r"(dstPtr), [block] "+r"(block4)
-            :
-            : "cc", "memory", "v0", "v4");
-    }
-    i += ((size - i) / 4) * 4;
-#else
     for (; i + 16 <= size; i += 16) {
-        const float16x4_t h0 = vreinterpret_f16_u16(vld1_u16(srcU16 + i));
-        const float16x4_t h1 = vreinterpret_f16_u16(vld1_u16(srcU16 + i + 4));
-        const float16x4_t h2 = vreinterpret_f16_u16(vld1_u16(srcU16 + i + 8));
-        const float16x4_t h3 = vreinterpret_f16_u16(vld1_u16(srcU16 + i + 12));
-        vst1q_f32(dst + i, vcvt_f32_f16(h0));
-        vst1q_f32(dst + i + 4, vcvt_f32_f16(h1));
-        vst1q_f32(dst + i + 8, vcvt_f32_f16(h2));
-        vst1q_f32(dst + i + 12, vcvt_f32_f16(h3));
+        const float16x8_t h0 = vreinterpretq_f16_u16(vld1q_u16(srcU16 + i));
+        const float16x8_t h1 = vreinterpretq_f16_u16(vld1q_u16(srcU16 + i + 8));
+        vst1q_f32(dst + i, vcvt_f32_f16(vget_low_f16(h0)));
+        vst1q_f32(dst + i + 4, vcvt_high_f32_f16(h0));
+        vst1q_f32(dst + i + 8, vcvt_f32_f16(vget_low_f16(h1)));
+        vst1q_f32(dst + i + 12, vcvt_high_f32_f16(h1));
     }
-    for (; i + 8 <= size; i += 8) {
-        const float16x4_t h0 = vreinterpret_f16_u16(vld1_u16(srcU16 + i));
-        const float16x4_t h1 = vreinterpret_f16_u16(vld1_u16(srcU16 + i + 4));
-        vst1q_f32(dst + i, vcvt_f32_f16(h0));
-        vst1q_f32(dst + i + 4, vcvt_f32_f16(h1));
+    for (; i + 4 <= size; i += 4) {
+        const float16x4_t h = vreinterpret_f16_u16(vld1_u16(srcU16 + i));
+        vst1q_f32(dst + i, vcvt_f32_f16(h));
     }
+#elif defined(MNN_USE_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(__AARCH64EB__) && \
+    !defined(__ARMEB__)
     for (; i + 4 <= size; i += 4) {
         const float16x4_t h = vreinterpret_f16_u16(vld1_u16(srcU16 + i));
         vst1q_f32(dst + i, vcvt_f32_f16(h));
@@ -615,6 +544,16 @@ bool HexagonBackend::onClearBuffer() {
     asanClearDynamicTensorGuards();
 #endif
     ++(*mDynamicGeneration);
+    mPreFlushedHostWrites.clear();
+    mRuntime->clearZeroedHostWrites();
+    mRuntime->clearTrackedHostUploadRanges();
+    for (auto& entry : mUploadStaging) {
+        entry.second->cmd.reset();
+        if (entry.second->raw.first != nullptr) {
+            mRuntime->mStaticAlloc->free(entry.second->raw);
+        }
+    }
+    mUploadStaging.clear();
     mDynamicAlloc->release(true);
     ++(*mSeparateGeneration);
     mSeparateAlloc->release(true);
@@ -663,7 +602,7 @@ static void nc4hw4HostToDevice(const float* src, int16_t* dst, const Tensor* ten
         ::memset(dst, 0, (size_t)cPack * plane * pack * sizeof(int16_t));
     }
 
-#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+#if defined(MNN_USE_NEON) && defined(__aarch64__) && !defined(__AARCH64EB__)
     const float32x4_t minValue = vdupq_n_f32(-65504.0f);
     const float32x4_t maxValue = vdupq_n_f32(65504.0f);
     for (int cb = 0; cb < c4; ++cb) {
@@ -723,6 +662,11 @@ static void nc4hw4DeviceToHost(const int16_t* src, float* dst, const Tensor* ten
     int c4 = UP_DIV(c, 4);
     int cPack = UP_DIV(c, pack);
 
+    if (n == 1 && h == 1 && w == 1 && (c & 3) == 0) {
+        fp16tofp32(src, dst, (size_t)c);
+        return;
+    }
+
     size_t hostElementCount = (size_t)n * c4 * 4 * h * w;
     std::vector<int16_t> srcFp16(hostElementCount, 0);
 
@@ -749,6 +693,17 @@ static void nchwHostToDevice(const float* src, int16_t* dst, const Tensor* tenso
     int h = tensor->dimensions() > 2 ? tensor->length(2) : 1;
     int w = tensor->dimensions() > 3 ? tensor->length(3) : 1;
     const int hw = h * w;
+
+    if (tensor->dimensions() >= 2 && n == 1 && hw == 1) {
+        fp32tofp16(src, dst, (size_t)c);
+        if (zeroPad) {
+            const size_t alignedC = (size_t)UP_DIV(c, pack) * pack;
+            if (alignedC > (size_t)c) {
+                ::memset(dst + c, 0, (alignedC - (size_t)c) * sizeof(int16_t));
+            }
+        }
+        return;
+    }
 
     if (zeroPad) {
         const size_t deviceElementCount = getNc4hw4DeviceElementCount(tensor, pack);
@@ -778,6 +733,11 @@ static void deviceToNchwHost(const int16_t* src, float* dst, const Tensor* tenso
     int c = tensor->dimensions() > 1 ? tensor->length(1) : 1;
     int h = tensor->dimensions() > 2 ? tensor->length(2) : 1;
     int w = tensor->dimensions() > 3 ? tensor->length(3) : 1;
+
+    if (n == 1 && h == 1 && w == 1) {
+        fp16tofp32(src, dst, (size_t)c);
+        return;
+    }
 
     size_t hostElementCount = tensor->elementSize();
     std::vector<int16_t> srcFp16(hostElementCount, 0);
@@ -1006,6 +966,8 @@ void HexagonBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTens
     if (dstType == MNN_FORWARD_HEXAGON) {
         const auto dev = getDevicePtr(dstTensor);
         const int dstSize = (int)getSize(dstTensor);
+        mRuntime->trackHostUploadRange(dev.first, dev.second, dstSize);
+        const auto key = std::make_tuple(dev.first, dev.second, dstSize);
         // Flush pending WAR readers or dirty DSP lines in dst before host upload.
         if (hasPendingHexagonWrite(dstTensor) ||
             (mRuntime->hasPendingCommand() &&
@@ -1014,13 +976,13 @@ void HexagonBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTens
             mRuntime->markHostOutput(dev.first, dev.second, dstSize);
             if (MNN_HEXAGON_PROFILE_FLUSH_COMMAND()) {
                 mRuntime->clearPendingHexagonWrite(dev.first, dev.second, dstSize);
+                mPreFlushedHostWrites.insert(key);
             } else {
                 MNN_ERROR("[Hexagon] upload aborted: pending-write flush failed\n");
                 MNN_HEXAGON_RECORD_COPY_BUFFER();
                 return;
             }
         }
-        const auto key = std::make_tuple(dev.first, dev.second, dstSize);
         if (!mPreFlushedHostWrites.count(key)) {
             mRuntime->markHostOutput(dev.first, dev.second, dstSize);
             if (MNN_HEXAGON_PROFILE_FLUSH_COMMAND()) {
@@ -1225,6 +1187,10 @@ void HexagonBackend::markHexagonOutput(const Tensor* tensor) const {
     mRuntime->markHexagonOutput(dev.first, dev.second, (int)getSize(tensor));
 }
 
+void HexagonBackend::markHexagonOutput(int fd, int offset, int size) const {
+    mRuntime->markHexagonOutput(fd, offset, size);
+}
+
 bool HexagonBackend::hasPendingHexagonWrite(const Tensor* tensor) const {
     if (tensor == nullptr) {
         return false;
@@ -1250,6 +1216,10 @@ void HexagonBackend::freeCommandSlot(const MemChunk& chunk) const {
 
 bool HexagonBackend::pushCommand(const MemChunk& cmdChunk, int cmdSize, bool needCopy, bool dirty) const {
     return mRuntime->pushCommand(cmdChunk, cmdSize, needCopy, dirty);
+}
+
+bool HexagonBackend::hasPendingCommand() const {
+    return mRuntime->hasPendingCommand();
 }
 
 int HexagonBackend::commandSerial() const {

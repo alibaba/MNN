@@ -15,12 +15,29 @@ public:
                                  const std::vector<Tensor*>& outputs);
 
 private:
-    explicit HexagonTopKV2(Backend* backend, int k);
+    HexagonTopKV2(Backend* backend, int k, bool routeSigmoid);
 
     ErrorCode onBuildCmd(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                          std::vector<HexagonCommand>& dst) override;
 
     int mK = 1;
+    bool mRouteSigmoid = false;
+};
+
+class HexagonArgMax : public HexagonExecution {
+public:
+    HexagonArgMax(Backend* backend, int axis);
+    ~HexagonArgMax() override = default;
+
+    static HexagonArgMax* create(Backend* backend, const Op* op, const std::vector<Tensor*>& inputs,
+                                 const std::vector<Tensor*>& outputs);
+
+protected:
+    ErrorCode onBuildCmd(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                         std::vector<HexagonCommand>& dst) override;
+
+private:
+    int mAxis = -1;
 };
 
 } // namespace MNN

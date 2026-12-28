@@ -27,6 +27,11 @@ public:
     // stable across prefill/decode switches (see resizePageCount).
     int pageCount() const { return mLogicalPages; }
     uint64_t pageGeneration() const { return mPageGeneration; }
+    void setQuantMode(bool quantKey, bool quantValue, int quantStartPage = 0);
+    bool quantKey() const { return mQuantKey; }
+    bool quantValue() const { return mQuantValue; }
+    int quantStartPage() const { return mQuantStartPage; }
+    int packedKvQuantMode() const;
     const std::vector<std::shared_ptr<Tensor>>& keyPages() const { return mPastKeyPages; }
     const std::vector<std::shared_ptr<Tensor>>& valuePages() const { return mPastValuePages; }
     bool valid() const { return mValid; }
@@ -35,6 +40,7 @@ private:
     Backend* mBackend;
     int mMaxLength = 0;
     int mKvNumHead = 0;
+    int mHeadDim = 0;
     // KVCache overrides
     KVBackendTraits traits() const override;
     bool isAllocated() const override;
@@ -45,12 +51,16 @@ private:
     void clear(void* ctx) override;
 
     bool resizePageCount(int pageCount);
-    size_t pageKeyBytes() const;
-    size_t pageValueBytes() const;
+    void releasePhysicalPages();
+    size_t pageKeyBytes(int pageIdx) const;
+    size_t pageValueBytes(int pageIdx) const;
     int k_icP, k_ocP, v_icP, v_ocP;
     int mPageSize = 256;
     int mLogicalPages = 0;
     uint64_t mPageGeneration = 0;
+    bool mQuantKey = false;
+    bool mQuantValue = false;
+    int mQuantStartPage = 0;
     bool mValid = true;
     std::vector<std::shared_ptr<Tensor>> mPastKeyPages;
     std::vector<std::shared_ptr<Tensor>> mPastValuePages;
