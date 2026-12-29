@@ -8,6 +8,7 @@
 
 #define FLATBUFFERS_PREFER_PRINTF
 #include <stack>
+#include <unordered_set>
 #include "core/OpCommonUtils.hpp"
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/Executor.hpp>
@@ -1285,6 +1286,9 @@ void Variable::save(const std::vector<VARP>& vars, NetT* dest) {
     }
     bool staticModel = ExecutorScope::Current()->getLazyMode() == Executor::LAZY_CONTENT;
 
+    // Reserve explicit names first: an unnamed intermediate can share its op's
+    // name with a named graph output (e.g. Conv followed by Squeeze).
+    std::unordered_set<std::string> tensorNames(dest->tensorName.begin(), dest->tensorName.end());
     // Fill Empty Tensor Name With Default Op Name
     for (int index = 0; index < executeOrder.size(); ++index) {
         auto expr = executeOrder[index];
@@ -1293,11 +1297,13 @@ void Variable::save(const std::vector<VARP>& vars, NetT* dest) {
         for (int v=0; v<expr->outputSize(); ++v) {
             auto subindex = tensorIndexOffset + v;
             if (dest->tensorName[subindex].empty()) {
-                if (v == 0) {
-                    dest->tensorName[subindex] = op->name;
-                } else {
-                    dest->tensorName[subindex] = op->name + numberToString(v);
+                auto baseName = v == 0 ? op->name : op->name + numberToString(v);
+                auto name = baseName;
+                int suffix = 1;
+                while (!tensorNames.insert(name).second) {
+                    name = baseName + "__mnn_internal_" + numberToString(suffix++);
                 }
+                dest->tensorName[subindex] = name;
             }
             auto tensor = expr->inside()->mOutputTensors[v];
 

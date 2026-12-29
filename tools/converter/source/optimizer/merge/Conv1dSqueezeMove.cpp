@@ -211,13 +211,13 @@ static auto gRegister = []() {
             auto newBiasAddExpr = Expr::create(expr->extra(), std::move(newBiasAddInputs));
             newBiasAddExpr->setName(expr->name());
             auto newBiasAddVar = Variable::create(newBiasAddExpr, 0);
-            newBiasAddVar->setName(expr->outputName(0));
             auto squeezeExprInputs = squeezeExpr->inputs();
             squeezeExprInputs[0] = newBiasAddVar;
             auto newSqueezeExpr = Expr::create(squeezeExpr->extra(), std::move(squeezeExprInputs));
             newSqueezeExpr->setName(squeezeExpr->name());
             auto newSqueezeVar = Variable::create(newSqueezeExpr, 0);
-            newSqueezeVar->setName(squeezeExpr->outputName(0));
+            // The moved squeeze produces the original Add output, not its input.
+            newSqueezeVar->setName(expr->outputName(0));
 
             Expr::replace(expr, newSqueezeExpr);
             return true;
@@ -241,13 +241,13 @@ static auto gRegister = []() {
             auto newReluExpr = Expr::create(expr->extra(), {squeezeInput});
             newReluExpr->setName(expr->name());
             auto newReluVar = Variable::create(newReluExpr, 0);
-            newReluVar->setName(expr->outputName(0));
             auto squeezeExprInputs = squeezeExpr->inputs();
             squeezeExprInputs[0] = newReluVar;
             auto newSqueezeExpr = Expr::create(squeezeExpr->extra(), std::move(squeezeExprInputs));
             newSqueezeExpr->setName(squeezeExpr->name());
             auto newSqueezeVar = Variable::create(newSqueezeExpr, 0);
-            newSqueezeVar->setName(squeezeExpr->outputName(0));
+            // The moved squeeze produces the original ReLU output, not its input.
+            newSqueezeVar->setName(expr->outputName(0));
 
             Expr::replace(expr, newSqueezeExpr);
             return true;
