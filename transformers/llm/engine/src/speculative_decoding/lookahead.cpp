@@ -4,6 +4,7 @@
 //  Created by MNN on 2025/04/09.
 //
 
+#include <algorithm>
 #include "ngram.hpp"
 #include "lookahead.hpp"
 #include "generate.hpp"
@@ -12,8 +13,10 @@ namespace Transformer {
 
 LookaheadGeneration::LookaheadGeneration(Llm* llm, std::shared_ptr<LlmContext> context, std::shared_ptr<LlmConfig> config) : Generation(llm, context) {
     mNgramKeyMaxLen = config->ngram_match_maxlen();
-    if (mNgramKeyMaxLen > MNN_NGRAM_KEY_MAX) {
-        mNgramKeyMaxLen = MNN_NGRAM_KEY_MAX;
+    // 0 keeps meaning "no n-gram drafting"; negative values are treated the same way.
+    if (mNgramKeyMaxLen < 0 || mNgramKeyMaxLen > MNN_NGRAM_KEY_MAX) {
+        MNN_PRINT("Warning: clamping ngram_match_maxlen %d to [0, %d]\n", mNgramKeyMaxLen, MNN_NGRAM_KEY_MAX);
+        mNgramKeyMaxLen = std::max(0, std::min(mNgramKeyMaxLen, MNN_NGRAM_KEY_MAX));
     }
     auto strictness = config->draft_match_strictness();
     mStrictLevel = MatchStrictLevel::LOW_LEVEL;
@@ -50,10 +53,16 @@ void LookaheadGeneration::generate(GenerationParams& param) {
             ngram_cache_update(prompt_ngram_ordered_cache, 1, mNgramKeyMaxLen, tokens, count);
         }
     };
-    update(mContext->history_tokens, mContext->history_tokens.size());
+    // Same bound as generateDrafts(): when no step can carry a draft (e.g. generate(1),
+    // draft_predict_length 0 or ngram_match_maxlen 0), skip rebuilding the prompt n-gram index.
+    int width = std::min(param.max_new_tokens, mLlm->mDraftLength + 1);
+    if (mLlm->mBlockSize > 0) {
+        width = std::min(width, mLlm->mBlockSize);
+    }
+    if (width > 1 && mNgramKeyMaxLen > 0) {
+        update(mContext->history_tokens, mContext->history_tokens.size());
 
-    // user provided info to create ngram
-    {
+        // user provided info to create ngram
         auto prior_prompt_file = mLlm->mConfig->lookup_file();
         std::ifstream file(prior_prompt_file);
 
