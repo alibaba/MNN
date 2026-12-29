@@ -512,8 +512,7 @@ bool Llm::load() {
         return false;
 #else
         const auto spec = mConfig->speculative_type();
-        if (!mConfig->diskCacheEnabled() || mBaseModule || mConfig->has_ple() || mConfig->config_.contains("ple_ngram") ||
-            (!spec.empty() && spec != "lookahead")) {
+        if (!mConfig->diskCacheEnabled() || mBaseModule || (!spec.empty() && spec != "lookahead")) {
             MNN_ERROR("Unsupported expert offload configuration.\n");
             return false;
         }

@@ -120,6 +120,8 @@
 
 对于使用 4 位或 8 位量化 `IndexedLinear` 的 MoE 模型，专家卸载可以只在内存中缓存部分专家，按路由结果从磁盘读入缺失的权重。首次加载需要独立的原始权重文件、可写的模型目录和足够的磁盘空间。引擎会在模型旁生成带有 `.expert-offload` 的后端专用文件，后续加载时复用兼容的文件。请保留原始权重，以便模型、后端或权重布局变化后重新生成。
 
+卸载只作用于语言主图中的专家权重。模型可以同时使用逐层嵌入（PLE）、n-gram PLE 或独立的多模态模块。以 Qwen4 MoE 为例，复用专家缓存时仍需保留 `llm_config.json` 中 `ple_ngram` 指定的权重和量化参数文件，这些文件不计入专家缓存预算。
+
 编译 LLM 时添加 `-DMNN_EXPERT_STREAMING=ON`，并选择 `-DMNN_METAL=ON` 或 `-DMNN_OPENCL=ON -DMNN_OPENCL_SIZE_CUT=OFF`。该功能依赖 POSIX 文件 I/O 和磁盘缓存。显式开启后，如果构建、后端或模型不支持卸载，加载会失败。
 
 将以下字段合入模型的 `config.json`。使用 OpenCL Buffer 时将 `backend_type` 改为 `"opencl"`。
