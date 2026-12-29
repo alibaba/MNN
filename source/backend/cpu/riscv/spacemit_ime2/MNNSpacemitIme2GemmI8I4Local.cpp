@@ -441,7 +441,7 @@ static void MNNSpacemitIme2GemmI8I4M1(size_t blk_len, const uint8_t* quant_a_ptr
 
                 :
                 : [BCK] "r"(cnt), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(QuantBDataPtr), [pC] "r"(CPtr)
-                : "cc", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
+                : "cc", "memory", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
 #else
             __asm__ volatile(
 
@@ -531,7 +531,7 @@ static void MNNSpacemitIme2GemmI8I4M1(size_t blk_len, const uint8_t* quant_a_ptr
 
                 :
                 : [BCK] "r"(cnt), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(QuantBDataPtr), [pC] "r"(CPtr)
-                : "cc", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
+                : "cc", "memory", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
 
 #endif
         }
@@ -660,7 +660,7 @@ static void MNNSpacemitIme2GemmI8I4M1(size_t blk_len, const uint8_t* quant_a_ptr
 
                 :
                 : [BCK] "r"(cnt), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(QuantBDataPtr), [pC] "r"(CPtr)
-                : "cc", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
+                : "cc", "memory", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
 #else
             __asm__ volatile(
 
@@ -761,7 +761,7 @@ static void MNNSpacemitIme2GemmI8I4M1(size_t blk_len, const uint8_t* quant_a_ptr
 
                 :
                 : [BCK] "r"(cnt), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(QuantBDataPtr), [pC] "r"(CPtr)
-                : "cc", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
+                : "cc", "memory", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
 #endif
         }
     }
@@ -883,7 +883,7 @@ static void MNNSpacemitIme2GemmI8I4M4(size_t blk_len, const uint8_t* quant_a_ptr
                 "vse32.v        v31, (t2)           \n\t"
                 : [A] "+r"(a_data), [B] "+r"(b_data)
                 : [DST] "r"(dst_c), [LDC] "r"(ldc*4), [BK] "r"(k_blks)
-                : "t0", "t1", "t2", "t3", "t4", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11",
+                : "memory", "t0", "t1", "t2", "t3", "t4", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11",
                   "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
                   "v26", "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "fa3");
 #else
@@ -981,7 +981,7 @@ static void MNNSpacemitIme2GemmI8I4M4(size_t blk_len, const uint8_t* quant_a_ptr
                 "vse32.v        v31, (t2)               \n\t"
                 : [A] "+r"(a_data), [B] "+r"(b_data)
                 : [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [BK] "r"(k_blks)
-                : "t0", "t1", "t2", "t3", "t4", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",
+                : "memory", "t0", "t1", "t2", "t3", "t4", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",
                   "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24",
                   "v25", "v26", "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "fa3");
 #endif
@@ -1107,7 +1107,7 @@ static void MNNSpacemitIme2GemmI8I4M4(size_t blk_len, const uint8_t* quant_a_ptr
                 "vse32.v        v31, (t2)       \n\t"
                 : [A] "+r"(a_data), [B] "+r"(b_data)
                 : [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [BK] "r"(k_blks)
-                : "t0", "t1", "t2", "t3", "t4", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",
+                : "memory", "t0", "t1", "t2", "t3", "t4", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10",
                   "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24",
                   "v25", "v26", "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "fa3", "s1", "s2", "s3", "s4");
         }
