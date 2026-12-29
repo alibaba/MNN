@@ -49,7 +49,16 @@ void UnaryOnnx::run(MNN::OpT *dstOp, const onnx::NodeProto *onnxNode,
     TO_UNARY_OP("HardSwish", MNN::UnaryOpOperation_HARDSWISH);
     TO_UNARY_OP("Log", MNN::UnaryOpOperation_LOG);
     TO_UNARY_OP("Log1p", MNN::UnaryOpOperation_LOG1P);
-    TO_UNARY_OP("Gelu", MNN::UnaryOpOperation_GELU);
+    if (originalType == "Gelu") {
+        bool approximate = scope->mUseGeluApproximation || scope->mOpsetVersion < 20 ||
+                           (!onnxNode->domain().empty() && onnxNode->domain() != "ai.onnx");
+        for (const auto& attr : onnxNode->attribute()) {
+            if (attr.name() == "approximate" && attr.s() == "tanh") {
+                approximate = true;
+            }
+        }
+        unaryOpParam->opType = approximate ? MNN::UnaryOpOperation_GELU : MNN::UnaryOpOperation_GELU_STANDARD;
+    }
     TO_UNARY_OP("Neg", MNN::UnaryOpOperation_NEG);
     TO_UNARY_OP("Sin", MNN::UnaryOpOperation_SIN);
     TO_UNARY_OP("Sinh", MNN::UnaryOpOperation_SINH);

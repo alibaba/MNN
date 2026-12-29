@@ -35,6 +35,7 @@ public:
     std::map<std::string, const onnx::ValueInfoProto*> mInputs;
     std::map<std::string, const onnx::ValueInfoProto*> mOutputs;
     int mOpsetVersion;
+    bool mUseGeluApproximation = true;
     std::string mModelDir;
 private:
     // onnx graph and infos

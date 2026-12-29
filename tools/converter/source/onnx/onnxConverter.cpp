@@ -88,7 +88,8 @@ static void nameOmittedRecurrentOutputs(onnx::GraphProto* graph) {
 }
 
 int onnx2MNNNet(const std::string inputModel, const std::string bizCode,
-                std::unique_ptr<MNN::NetT>& netT, MNN::OpT* meta, std::vector<std::string>& inputNames) {
+                std::unique_ptr<MNN::NetT>& netT, MNN::OpT* meta, std::vector<std::string>& inputNames,
+                bool useGeluApproximation) {
     std::string modelDir;
     size_t pos = inputModel.find_last_of("\\/");
     if (pos != std::string::npos) {
@@ -138,6 +139,7 @@ int onnx2MNNNet(const std::string inputModel, const std::string bizCode,
     }
     std::unique_ptr<OnnxScope> scope(new OnnxScope(&onnxGraph, netT.get(), modelDir));
     scope->mOpsetVersion = opsetVersion;
+    scope->mUseGeluApproximation = useGeluApproximation;
     // find the inputs which do not have initializer
     const auto& initializers         = scope->mInitializers;
     const auto& inputs               = scope->mInputs;

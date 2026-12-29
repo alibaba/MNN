@@ -564,6 +564,7 @@ std::vector<std::string> OnnxScope::buildSubGraph(const onnx::GraphProto* graph,
     subgraph->name = name;
     std::unique_ptr<OnnxScope> scope(new OnnxScope(graph, subgraph.get(), mNet, this));
     scope->mOpsetVersion = mOpsetVersion;
+    scope->mUseGeluApproximation = mUseGeluApproximation;
     const auto& initializers         = scope->mInitializers;
     const auto& inputs               = scope->mInputs;
     const auto& outputs              = scope->mOutputs;
