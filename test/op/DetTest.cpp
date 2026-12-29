@@ -40,6 +40,11 @@ public:
         if (!check({0, 1, 1, 0, -2, 0, 0, 3, 1, 2, 2, 4}, {3, 2, 2}, {-1, -6, 0})) {
             return false;
         }
+        // Small nonzero pivots in the first and last columns, including a dense row swap.
+        if (!check({5e-7f, 0, 0, 1000, 1000, 0, 0, 5e-7f, 2e-7f, 700, 8e-7f, 300},
+                   {3, 2, 2}, {5e-4f, 5e-4f, -5e-4f})) {
+            return false;
+        }
         // Two swaps preserve the sign; a swap after the first pivot must still reverse it.
         return check({0, 1, 0, 0, 0, 1, 1, 0, 0}, {3, 3}, {1}) &&
                check({1, 0, 0, 0, 0, 1, 0, 1, 0}, {3, 3}, {-1});
