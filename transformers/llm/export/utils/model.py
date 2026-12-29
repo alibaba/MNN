@@ -479,7 +479,8 @@ class LlmModel(PreTrainedModel):
         origin_config = config.origin_config
         text_config = origin_config.text_config if hasattr(origin_config, 'text_config') else origin_config
         final_logit_softcapping = getattr(text_config, 'final_logit_softcapping', None)
-        model.lm = Lm(model.lm, final_logit_softcapping=final_logit_softcapping)
+        model.lm = Lm(model.lm, final_logit_softcapping=final_logit_softcapping,
+                      logits_scaling=getattr(config, 'logits_scaling', None))
 
         embed_scale = getattr(model.embed, 'embed_scale', None)
         if embed_scale is not None:
