@@ -1050,6 +1050,45 @@ struct FilterExpr : Expr {
                  }
                  return res;
              }
+        } else if (name == "selectattr" || name == "rejectattr") {
+            // selectattr('role', 'equalto', 'user') keeps the items whose attribute passes the test;
+            // with only an attribute the test is its truthiness. rejectattr keeps the others.
+            if (val.is_array() && !args.empty()) {
+                json attr = args[0].second->evaluate(context);
+                std::string test = args.size() > 1 ? to_python_string(args[1].second->evaluate(context)) : "";
+                bool has_operand = args.size() > 2;
+                json operand = has_operand ? args[2].second->evaluate(context) : undefined_init();
+                bool select = name == "selectattr";
+                json res = json::array();
+                for (const auto& item : val) {
+                    json field = undefined_init();
+                    if (attr.is_string() && item.is_object() && item.contains(attr.get<std::string>())) {
+                        field = item.at(attr.get<std::string>());
+                    }
+                    bool passed;
+                    if (test.empty()) {
+                        passed = is_truthy(field);
+                    } else if (test == "equalto" || test == "==" || test == "eq" || test == "sameas") {
+                        passed = !is_undefined(field) && field == operand;
+                    } else if (test == "ne" || test == "!=") {
+                        passed = is_undefined(field) || !(field == operand);
+                    } else if (test == "defined") {
+                        passed = !is_undefined(field);
+                    } else if (test == "undefined") {
+                        passed = is_undefined(field);
+                    } else if (test == "none") {
+                        passed = field.is_null() && !is_undefined(field);
+                    } else if (test == "string") {
+                        passed = field.is_string();
+                    } else if (test == "true" || test == "false") {
+                        passed = field.is_boolean() && field.get<bool>() == (test == "true");
+                    } else {
+                        passed = is_truthy(field);
+                    }
+                    if (passed == select) res.push_back(item);
+                }
+                return res;
+            }
         } else if (name == "join") {
             if (val.is_array()) {
                 std::string sep;
