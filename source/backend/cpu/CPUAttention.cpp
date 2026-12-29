@@ -418,13 +418,19 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
     // so QK products are already final logits and _maskQK needs no extra scaling.
     float packScale = q_scale * mScale;
     if (!mIsKVShared) {
-        ErrorCode kvCode = mKVStorage->update(mKVCache ? SequenceStatePolicy::fromBackend(backend()) : nullptr, key, value, seqLen);
+        // A stateless draft queries just the block, but K/V also include the prompt.
+        const int kvRows = mKVCache ? seqLen : key->length(1);
+        if (!mKVCache && (kvRows <= 0 || value->length(1) != kvRows)) {
+            return INPUT_DATA_ERROR;
+        }
+        auto* sequence = mKVCache ? SequenceStatePolicy::fromBackend(backend()) : nullptr;
+        ErrorCode kvCode = mKVStorage->update(sequence, key, value, kvRows);
         if (NO_ERROR != kvCode) {
             return kvCode;
         }
     }
 
-    const int appendLen = static_cast<int>(mKVStorage->appendLength());
+    const int appendLen = mKVCache ? static_cast<int>(mKVStorage->appendLength()) : seqLen;
     int blockCap = MNN_FLASH_ATTENTION_BLOCK_SIZE;
     if (mUseFlashAttention) {
         // Decode (1 new token) has no causal-mask waste, so a wider kv block amortizes
