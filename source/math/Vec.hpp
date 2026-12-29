@@ -556,7 +556,12 @@ struct Vec<int32_t, 4> {
         return *this;
     }
     VecType operator*(const VecType& lr) const {
-        VecType dst = {_mm_cvtps_epi32(_mm_mul_ps(_mm_cvtepi32_ps(value), _mm_cvtepi32_ps(lr.value)))};
+        // Preserve all integer bits without requiring SSE4.1. Unsigned 64-bit
+        // products have the same low 32 bits as signed products in every lane.
+        const auto even = _mm_mul_epu32(value, lr.value);
+        const auto odd = _mm_mul_epu32(_mm_srli_si128(value, 4), _mm_srli_si128(lr.value, 4));
+        VecType dst = {_mm_unpacklo_epi32(_mm_shuffle_epi32(even, _MM_SHUFFLE(0, 0, 2, 0)),
+                                         _mm_shuffle_epi32(odd, _MM_SHUFFLE(0, 0, 2, 0)))};
         return dst;
     }
 

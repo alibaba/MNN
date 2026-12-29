@@ -9,6 +9,8 @@
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include "MNNTestSuite.h"
 #include "TestUtils.h"
 #include "MNN_generated.h"
@@ -193,6 +195,75 @@ public:
                     {4}, {4}, {4});
     }
 };
+class MultiplyInt32ExactTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        const int32_t largest = std::numeric_limits<int32_t>::max();
+        const int32_t smallest = std::numeric_limits<int32_t>::min();
+        // All products are representable int32 values. Distinct lanes and odd
+        // lengths exercise both SIMD lane packing and the tail handling.
+        const std::vector<int32_t> left = {
+            5611, -5611, 5613, -5613, 16777215, 16777216, 16777217, -16777217,
+            largest, smallest, 46340, -46340, 0, 1, -1, 1073741823, -1073741824};
+        const std::vector<int32_t> right = {
+            2991, 2991, -2991, -2991, 1, 1, 1, 1,
+            1, 1, 46340, 46340, largest, -1, -1, 2, 2};
+        const auto check = [](VARP result, const std::vector<int32_t>& expected) {
+            const auto info = result->getInfo();
+            if (!info || info->type != halide_type_of<int32_t>() || info->size != expected.size()) {
+                return false;
+            }
+            const auto actual = result->readMap<int32_t>();
+            if (!actual) {
+                return false;
+            }
+            for (size_t i = 0; i < expected.size(); ++i) {
+                if (actual[i] != expected[i]) {
+                    MNN_ERROR("int32 multiply lane %d: got %d, expected %d\n", (int)i, actual[i], expected[i]);
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (int count : {1, 2, 3, 4, 5, 7, 8, 15, 16, 17}) {
+            auto x = _Input({count}, NCHW, halide_type_of<int32_t>());
+            auto y = _Input({count}, NCHW, halide_type_of<int32_t>());
+            std::copy_n(left.data(), count, x->writeMap<int32_t>());
+            std::copy_n(right.data(), count, y->writeMap<int32_t>());
+            std::vector<int32_t> expected(count);
+            for (int i = 0; i < count; ++i) {
+                const int64_t product = int64_t(left[i]) * right[i];
+                if (product < smallest || product > largest) {
+                    return false;
+                }
+                expected[i] = static_cast<int32_t>(product);
+            }
+            if (!check(_Multiply(x, y), expected)) {
+                return false;
+            }
+            auto one = _Input({1}, NCHW, halide_type_of<int32_t>());
+            one->writeMap<int32_t>()[0] = 1;
+            const std::vector<int32_t> identity(left.begin(), left.begin() + count);
+            if (!check(_Multiply(x, one), identity) || !check(_Multiply(one, x), identity)) {
+                return false;
+            }
+        }
+        // Gather's broadcast row * stride calculation, without allocating a
+        // multi-million-element attention matrix.
+        auto indices = _Input({5, 2}, NCHW, halide_type_of<int32_t>());
+        auto strides = _Input({2}, NCHW, halide_type_of<int32_t>());
+        const int32_t rows[] = {5609, 1495, 5610, 1495, 5611, 1495, 5613, 0, 5983, 1495};
+        std::copy_n(rows, 10, indices->writeMap<int32_t>());
+        strides->writeMap<int32_t>()[0] = 2991;
+        strides->writeMap<int32_t>()[1] = 1;
+        std::vector<int32_t> expected(10);
+        for (int i = 0; i < 10; ++i) {
+            expected[i] = int64_t(rows[i]) * (i % 2 ? 1 : 2991);
+        }
+        return check(_Multiply(indices, strides), expected) && check(_Multiply(strides, indices), expected);
+    }
+};
+
 class MultiplyInt8Test : public BinaryTestCommon {
 public:
     virtual ~MultiplyInt8Test() = default;
@@ -780,6 +851,7 @@ MNNTestSuiteRegister(BinaryBroadcastShapeTest, "op/binary/broadcastShapeTest");
 MNNTestSuiteRegister(AddTest, "op/binary/add");
 MNNTestSuiteRegister(SubtractTest, "op/binary/subtract");
 MNNTestSuiteRegister(MultiplyTest, "op/binary/multiply");
+MNNTestSuiteRegister(MultiplyInt32ExactTest, "op/binary/multiplyInt32Exact");
 MNNTestSuiteRegister(MultiplySiluTest, "op/binary/mulsilu");
 MNNTestSuiteRegister(DivideTest, "op/binary/divide");
 MNNTestSuiteRegister(PowTest, "op/binary/pow");
