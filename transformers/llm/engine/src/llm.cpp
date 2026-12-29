@@ -1819,6 +1819,15 @@ std::vector<int> Llm::generateTokens(const std::vector<int>& tokens, int max_tok
                 return {};
             }
             LlmAttentionState::endPrefix(*this);
+        } else if (mPrefixSaveMode == PrefixSaveMode::AfterPrefill) {
+            // The exported graph includes the live prefix as well as this append.
+            // Keep the full-length check in completePrefixWrite for partial prefills.
+            const int kept = mContext->all_seq_len;
+            if (kept < 0 || kept > std::numeric_limits<int>::max() - mPrefixLength) {
+                LlmAttentionState::endPrefix(*this);
+            } else {
+                mPrefixLength += kept;
+            }
         } else if (mPrefixSaveMode == PrefixSaveMode::Backend) {
             sequence.prefixFileName = mPrefixCacheFileName;
             sequence.prefixWriteFailed = false;
