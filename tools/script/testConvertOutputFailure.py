@@ -5,8 +5,8 @@ Requires the onnx Python package and a converter built with
 MNN_BUILD_CONVERTER=ON. Run:
     python tools/script/testConvertOutputFailure.py /path/to/MNNConvert
 
-The writable-output controls reload regular/static Relu and external-weight Conv
-models and check their CPU inference results. Linux /dev/full covers errors
+The writable-output controls reload regular/static Relu, QDQ Conv and external-weight
+Conv models and check their CPU inference results. Linux /dev/full covers errors
 deferred until the small model or weight file is flushed/closed.
 """
 
@@ -85,6 +85,9 @@ class ConvertOutputFailureTest(unittest.TestCase):
         }))
         (self.workdir / "input.txt").write_text("-2 -0.5 0 3\n")
         (self.workdir / "output.txt").write_text("0 0 0 3\n")
+        return self.assert_cpu_inference(output, *extra_args)
+
+    def assert_cpu_inference(self, output, *extra_args):
         backend = self.workdir / "cpu.json"
         backend.write_text(json.dumps({"backend": 0, "precision": 1}))
         result = self.convert(output, "--testdir", str(self.workdir),
@@ -99,6 +102,35 @@ class ConvertOutputFailureTest(unittest.TestCase):
 
     def test_writable_output_and_cpu_inference(self):
         self.assert_writable_output_and_cpu_inference()
+
+    def test_uint8_qdq_conv_and_cpu_inference(self):
+        shape = [1, 4, 4, 4]
+        identity = [int(i == j) for i in range(4) for j in range(4)]
+        graph = helper.make_graph(
+            [helper.make_node("QuantizeLinear", ["input", "scale", "zero"], ["q"]),
+             helper.make_node("DequantizeLinear", ["q", "scale", "zero"], ["dq"]),
+             helper.make_node("Conv", ["dq", "weight"], ["output"], kernel_shape=[1, 1])],
+            "uint8_qdq_conv",
+            [helper.make_tensor_value_info("input", TensorProto.FLOAT, shape)],
+            [helper.make_tensor_value_info("output", TensorProto.FLOAT, shape)],
+            [helper.make_tensor("scale", TensorProto.FLOAT, [], [0.125]),
+             helper.make_tensor("zero", TensorProto.UINT8, [], [128]),
+             helper.make_tensor("weight", TensorProto.FLOAT, [4, 4, 1, 1], identity)],
+        )
+        model = helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=8
+        )
+        onnx.checker.check_model(model)
+        self.model = self.workdir / "qdq.onnx"
+        onnx.save(model, str(self.model))
+        (self.workdir / "input.json").write_text(json.dumps({
+            "inputs": [{"name": "input", "shape": shape}], "outputs": ["output"],
+        }))
+        # The inputs lie exactly on the quantization grid and the Conv is identity.
+        values = " ".join(str(i * 0.125) for i in range(64))
+        (self.workdir / "input.txt").write_text(values)
+        (self.workdir / "output.txt").write_text(values)
+        self.assert_cpu_inference(self.workdir / "qdq.mnn")
 
     def test_static_writable_output_and_cpu_inference(self):
         result = self.assert_writable_output_and_cpu_inference("--saveStaticModel")

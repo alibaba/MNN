@@ -81,11 +81,15 @@ public:
                 return output->expr().first;
             }
         }
-        // Non-constant 8-bit input: Int8ToFloat expects NC4HW4-packed data, but
-        // graph inputs and outputs of Gather/Concat/Reshape are row-major, so the
-        // kernel reads the right values in the wrong positions. Compute the
-        // dequantization element-wise instead, as the constant path does. (#5212)
+        // Int8ToFloat expects packed data, but graph inputs and Gather outputs can be row-major.
         if (input->getInfo() && input->getInfo()->type.bits == 8 && input->readMap<int8_t>() == nullptr) {
+            // FloatToInt8 stores uint8 values as signed bytes. Shift the DQ zero point into the same range.
+            auto producer = input->expr().first->get();
+            auto zeroInfo = inputs.size() > 2 ? inputs[2]->getInfo() : nullptr;
+            if (producer && producer->type() == OpType_FloatToInt8 && zeroInfo &&
+                zeroInfo->type == halide_type_of<uint8_t>()) {
+                zeropoint = zeropoint - _Const(128.f);
+            }
             auto scaleInfo = scale->getInfo();
             if (scaleInfo && scaleInfo->dim.size() == 1 && scaleInfo->size != 1) {
                 int64_t axis = 1; // ONNX defaults to axis 1.
