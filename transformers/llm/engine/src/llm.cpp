@@ -1451,8 +1451,8 @@ void Llm::generate_init(std::ostream* os, const char* end_with) {
         } else if (!hasPendingHistoryErase() && mContext->all_seq_len >= 0 &&
                    mContext->history_tokens.size() > size_t(mContext->all_seq_len) &&
                    !(mContext->status == LlmStatus::MAX_TOKENS_FINISHED && mInSpec &&
-                     mConfig->speculative_type() == "dflash")) {
-            // Drop an unevaluated stop token, but keep DFlash's last budget-limited prediction.
+                     (mConfig->speculative_type() == "dflash" || mConfig->speculative_type() == "eagle"))) {
+            // Drop an unevaluated stop token, but keep the last budget-limited prediction.
             mContext->history_tokens.resize(mContext->all_seq_len);
         }
     }
@@ -1847,9 +1847,10 @@ std::vector<int> Llm::generateTokens(const std::vector<int>& tokens, int max_tok
             } else if (kept != history.size()) {
                 if (mHistoryTokensAligned && step.keptLen == mContext->all_seq_len && history.size() == kept + 1 &&
                     (step.removedLen == 0 || (!mModuleContext->get<RecurrentStatePolicy>()->verifyLength &&
-                                             sequence.hasVerifiedSpeculativeTail(step.keptLen))) &&
+                                              sequence.hasVerifiedSpeculativeTail(step.keptLen))) &&
                     (mContext->status == LlmStatus::NORMAL_FINISHED ||
-                     (mInSpec && mConfig->speculative_type() == "dflash"))) {
+                     (mInSpec &&
+                      (mConfig->speculative_type() == "dflash" || mConfig->speculative_type() == "eagle")))) {
                     // Direct generate(tokens) bypasses generate_init. Only a budget-limited
                     // prediction, never EOS, belongs in the next prefill.
                     if (mContext->status == LlmStatus::NORMAL_FINISHED) {
@@ -2151,8 +2152,8 @@ void Llm::updateCachedPromptText(const ChatMessages& chat_prompts, size_t histor
     // Re-render the template with the assistant response included.
     // Response tokens = history_tokens[history_before:] — the entries added
     // during generate(). Using history_before (snapshot before generate) rather
-    // than gen_seq_len because Eagle's gen_seq_len can be stale on the final
-    // accepted batch (updateDraft is not called on the terminal iteration).
+    // than gen_seq_len also handles speculative paths that leave a final budget
+    // token unevaluated and Eagle's step counter in output_tokens.
     // history_tokens is correct for ALL decode paths:
     // - ArGeneration, Lookahead, MTP, Eagle all write to it
     // - Eagle's step counter is only in output_tokens, not history_tokens
