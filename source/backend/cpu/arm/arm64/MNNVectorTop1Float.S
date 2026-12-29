@@ -57,11 +57,14 @@ Loop:
 
     bne Loop
 
-// reduce result to single value and index
+// Break ties by source index, since lane order need not match input order.
 mov v20.d[0], v30.d[1]
 mov v21.d[0], v29.d[1]
 
 fcmgt v25.2s, v20.2s, v30.2s
+fcmeq v24.2s, v20.2s, v30.2s
+cmhi v23.2s, v29.2s, v21.2s
+bit v25.8b, v23.8b, v24.8b
 bit v30.8b, v20.8b, v25.8b
 bit v29.8b, v21.8b, v25.8b
 
@@ -69,6 +72,9 @@ mov v20.s[0], v30.s[1]
 mov v21.s[0], v29.s[1]
 
 fcmgt v25.2s, v20.2s, v30.2s
+fcmeq v24.2s, v20.2s, v30.2s
+cmhi v23.2s, v29.2s, v21.2s
+bit v25.8b, v23.8b, v24.8b
 bit v30.8b, v20.8b, v25.8b
 bit v29.8b, v21.8b, v25.8b
 

@@ -60,8 +60,11 @@ Loop:
 
     bne Loop
 
-// reduce result to single value and index
+// Break ties by source index, since lane order need not match input order.
 vcgt.f32 d24, d31, d30
+vceq.f32 d25, d31, d30
+vcgt.u32 d26, d28, d29
+vbit.8 d24, d26, d25
 vbit.f32 d30, d31, d24
 vbit.s32 d28, d29, d24
 
@@ -69,6 +72,9 @@ vtrn.f32 d30, d31
 vtrn.s32 d28, d29
 
 vcgt.f32 d24, d31, d30
+vceq.f32 d25, d31, d30
+vcgt.u32 d26, d28, d29
+vbit.8 d24, d26, d25
 vbit.f32 d30, d31, d24
 vbit.s32 d28, d29, d24
 
