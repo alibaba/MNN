@@ -431,6 +431,7 @@ void Llm::setSpeculativeConfig(const ModuleContext& context) {
             return;
         }
         const bool taggedVerify = specultive_type == "dflash" ||
+                                  (specultive_type == "mtp" && mConfig->config_.value("qwen35_mtp", false)) ||
                                   (specultive_type == "lookahead" && mConfig->expert_offload());
         if (!inspectCacheLayout() || !mAttentionStates->canVerify(context, taggedVerify)) {
             MNN_PRINT("State rollback unavailable for speculative verification, using autoregressive decode.\n");

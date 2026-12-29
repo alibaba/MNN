@@ -109,6 +109,7 @@ public:
     virtual ~MtpGeneration() = default;
     virtual bool load(Express::Module::Config module_config) override;
     virtual void generate(GenerationParams& param) override;
+    bool marksSpecBlock() const override { return mQwen35; }
     // Draft row i depends on token i+1, including at the edit boundary.
     bool requiresFullReplay() const override { return true; }
     bool beforeForward(const GenerationParams* previous, Express::VARP next, int kept) override;
@@ -118,6 +119,7 @@ private:
     std::shared_ptr<Express::Module> mMtpModule;
     std::vector<std::shared_ptr<Express::Module>> mDecodeModules;
     std::vector<float> mPendingEmbeds, mPendingHidden;
+    bool mQwen35 = false;
     bool mTargetOnly = false;
     int mHiddenStateIndex = -1;
 };
