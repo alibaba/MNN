@@ -27,7 +27,7 @@ public:
         kSingle,
     };
 
-    MtokTokenizer(Style style, int bosId = -1, int eosId = -1);
+    MtokTokenizer(Style style, int bosId = -1, int eosId = -1, int padId = 0);
     virtual ~MtokTokenizer();
     virtual bool load(const std::string& filePath) override;
     virtual std::vector<int> encode(const std::string& sentence, int maxlen = 0) override;
@@ -39,6 +39,7 @@ private:
     Style mStyle;
     int mBosId;
     int mEosId;
+    int mPadId;
     MNN::Transformer::Tokenizer* mTokenizer = nullptr;
 };
 }

@@ -15,7 +15,8 @@ static std::string BuildMtokPath(const std::string& filePath) {
     return filePath + "/tokenizer.mtok";
 }
 
-MtokTokenizer::MtokTokenizer(Style style, int bosId, int eosId) : mStyle(style), mBosId(bosId), mEosId(eosId) {}
+MtokTokenizer::MtokTokenizer(Style style, int bosId, int eosId, int padId)
+    : mStyle(style), mBosId(bosId), mEosId(eosId), mPadId(padId) {}
 
 MtokTokenizer::~MtokTokenizer() {
 #if defined(MNN_DIFFUSION_WITH_LLM_TOKENIZER)
@@ -59,9 +60,7 @@ std::vector<int> MtokTokenizer::encodeSingle(const std::string& sentence, int ma
                 ids[maxlen - 1] = mEosId;
             }
         } else {
-            while ((int)ids.size() < maxlen) {
-                ids.push_back(0);
-            }
+            ids.resize(maxlen, mPadId);
         }
     }
     return ids;
