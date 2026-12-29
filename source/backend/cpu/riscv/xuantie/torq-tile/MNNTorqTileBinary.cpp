@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include "MNNTorqTileOps.hpp"
 #include "backend/cpu/CPUBinary.hpp"
 #include "src/elementwise/add_f32_f32/addvs_f32_f32_f32/tqt_addvs_f32_f32_f32_8vl_rvv.h"
 #include "src/elementwise/add_f32_f32/addvv_f32_f32_f32/tqt_addvv_f32_f32_f32_8vl_rvv.h"

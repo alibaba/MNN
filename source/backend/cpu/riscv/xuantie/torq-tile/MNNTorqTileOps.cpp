@@ -13,13 +13,24 @@
 #include <cstring>
 #include <limits>
 
+void MNNConvRunForLineDepthwise_RVV(float* dst, const float* src, const float* weight, size_t width, size_t srcWStep,
+                                    size_t fw, size_t fh, size_t dxStep, size_t dyStep, size_t height, size_t srcHStep,
+                                    size_t dstHStep, const float* bias, const float* parameters);
+
 namespace MNN {
 
-bool MNNTorqTileTryDepthwise(float* dst, const float* src, const float* weight, size_t width, size_t srcWStep,
-                             size_t fw, size_t fh, size_t dxStep, size_t dyStep, size_t height, size_t srcHStep,
-                             size_t dstHStep, const float* bias, const float* parameters) {
+void MNNTorqTileInitializeFunctions(CoreFunctions* core) {
+    core->MNNPackForMatMul_B = MNNTorqTilePackForMatMulB;
+    core->MNNSelectBinaryFunctionForFloat = MNNTorqTileSelectBinaryFunctionForFloat;
+    core->MNNConvRunForLineDepthwise = MNNTorqTileDepthwise;
+    core->MNNReduceColumns = MNNTorqTileReduceColumns;
+}
+
+void MNNTorqTileDepthwise(float* dst, const float* src, const float* weight, size_t width, size_t srcWStep, size_t fw,
+                          size_t fh, size_t dxStep, size_t dyStep, size_t height, size_t srcHStep, size_t dstHStep,
+                          const float* bias, const float* parameters) {
     if (width == 0 || height == 0) {
-        return true;
+        return;
     }
     const size_t inputWidth = dyStep / 4;
     const size_t stride = srcWStep / 4;
@@ -31,7 +42,9 @@ bool MNNTorqTileTryDepthwise(float* dst, const float* src, const float* weight, 
         width - 1 > (inputWidth - 1) / stride || fw - 1 > (inputWidth - 1 - (width - 1) * stride) / dilation ||
         (parameters[0] == -inf && parameters[1] == inf)) {
         // TORQ skips clamping for [-Inf, +Inf], changing the RVV result for NaNs.
-        return false;
+        MNNConvRunForLineDepthwise_RVV(dst, src, weight, width, srcWStep, fw, fh, dxStep, dyStep, height, srcHStep,
+                                       dstHStep, bias, parameters);
+        return;
     }
     const tqt_conv_params p = {
         {1, fh, inputWidth}, {1, 1, width}, {1, fh, fw}, {1, 1, stride}, {1, 1, dilation}, {0, 0, 0}, 4, 4, 4};
@@ -39,7 +52,6 @@ bool MNNTorqTileTryDepthwise(float* dst, const float* src, const float* weight, 
         tqt_run_dwconv_dwconvcl_1xnbias_clamp_f32_f32_f32t_1x1vl_rvv(
             src + y * srcHStep, weight, bias, dst + y * dstHStep, &p, parameters[0], parameters[1]);
     }
-    return true;
 }
 
 void MNNTorqTileReduceColumns(const float* src, float* dst, size_t inside, size_t axis, bool mean) {

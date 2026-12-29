@@ -1,6 +1,6 @@
 // Copyright © 2026, Alibaba Group Holding Limited
 
-#include <stddef.h>
+#include "MNNTorqTileOps.hpp"
 
 #include "src/gemm/gemm_f32_f32/gemm_1xnbias_clamp_f32_f32_f32p/tqt_gemm_1xnbias_clamp_f32_f32_f32p_8x3vl_rvv.h"
 

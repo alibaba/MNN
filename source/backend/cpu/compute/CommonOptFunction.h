@@ -566,6 +566,8 @@ struct CoreFunctions {
     void (*MNN2BitcopyFast)(uint8_t* dstO, const uint8_t* srcO, int size, int stride, int ds);
     void (*MNN1BitcopyFast)(uint8_t* dstO, const uint8_t* srcO, int size, int stride, int ds);
     void (*MNNAccumulateSequenceNumber)(float* dst, const float* src, int size);
+    // Reduce a contiguous [rows, columns] FP32 matrix into a separate row of sums or means.
+    void (*MNNReduceColumns)(const float* src, float* dst, size_t columns, size_t rows, bool mean) = nullptr;
 
     // Attention
     // Attention-only matmul. B uses the [H/64, L/2, 64, 2] layout produced by the SME2 KV cache packer.

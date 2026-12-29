@@ -22,7 +22,8 @@ platform resources in `spacemit_ime2/` so that standard RVV remains independentl
 `MNN_RVV_SPACEMIT_IME2` selects the IME2
 registration source instead of `rvv/MNNRvvFastPathRegistration.cpp`; both sources define the same
 registration entry points and must remain mutually exclusive. Standard RVV kernels remain available
-as fallbacks in the IME2 build.
+as fallbacks in the IME2 build. Both registration paths call `MNNRvvInitializeCommonFunctions`
+after runtime RVV detection. It registers packed normalization and, when enabled, the TORQ-Tile adapters.
 
 Add vendor sources to the explicit runtime or kernel source list according to their ISA requirements.
 The vendor low-memory convolution executor is built only when `MNN_LOW_MEMORY` is enabled.

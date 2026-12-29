@@ -10,7 +10,10 @@
 #include <MNN/expr/ExprCreator.hpp>
 #include "MNNTestSuite.h"
 #include "TestUtils.h"
+#ifdef MNN_TEST_TORQ_TILE_ENABLED
+#include "backend/cpu/compute/CommonOptFunction.h"
 #include <algorithm>
+#endif
 #include <random>
 using namespace MNN::Express;
 class ReduceSumTest : public MNNTestCase {
@@ -141,22 +144,22 @@ public:
             MNN_ERROR("ReduceMeanTest test failed!\n");
             return false;
         }
-#if defined(__riscv)
-        if (MNNTestSuite::get()->pStaus.forwardType == MNN_FORWARD_CPU &&
-            precision <= MNN::BackendConfig::Precision_High) {
+#ifdef MNN_TEST_TORQ_TILE_ENABLED
+        // Check the adapter's fast-math rounding only when it is actually registered.
+        const auto core = MNN::MNNGetCoreFunctions();
+        if (core && core->supportRVV && MNNTestSuite::get()->pStaus.forwardType == MNN_FORWARD_CPU) {
+            if (!core->MNNReduceColumns) {
+                MNN_ERROR("Missing FP32 column reduction on RVV\n");
+                return false;
+            }
             for (int columns : {32, 33}) {
-                auto rows = _Input({3, columns}, NCHW);
-                auto data = rows->writeMap<float>();
-                std::fill_n(data, columns * 2, 2.0f);
-                std::fill_n(data + columns * 2, columns, 1.0f);
-                rows->unMap();
-                auto means = _ReduceMean(rows, {0});
-                auto values = means->readMap<float>();
-                // The CPU's C4 path multiplies by the rounded reciprocal. The
-                // other path divides directly, which rounds 5/3 one ULP lower.
+                std::vector<float> rows(3 * columns, 1.0f), means(columns);
+                std::fill_n(rows.data(), columns * 2, 2.0f);
+                core->MNNReduceColumns(rows.data(), means.data(), columns, 3, true);
+                // C4 uses a rounded reciprocal. Other widths use direct division.
                 const float expected = columns == 32 ? 5.0f * (1.0f / 3.0f) : 5.0f / 3.0f;
                 for (int j = 0; j < columns; ++j) {
-                    if (!values || values[j] != expected) {
+                    if (means[j] != expected) {
                         MNN_ERROR("ReduceMeanTest: incorrect FP32 rounding with %d columns at %d\n", columns, j);
                         return false;
                     }

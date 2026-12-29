@@ -99,9 +99,9 @@ function(mnn_add_torq_tile adapter_dir)
     target_sources(MNNRVV PRIVATE "${adapter_dir}/MNNTorqTileBinary.cpp" "${adapter_dir}/MNNTorqTileOps.cpp"
                           "${adapter_dir}/MNNTorqTileMatMul.cpp")
     target_include_directories(MNNRVV PRIVATE "${src_dir}")
-    target_compile_definitions(MNNCPU PRIVATE MNN_USE_TORQ_TILE)
-    if (MNN_BUILD_SHARED_LIBS)
-        # Link the archive so unused microkernels stay out of the shipped DSO.
+    get_target_property(torq_type torq_tile TYPE)
+    if (MNN_BUILD_SHARED_LIBS OR torq_type STREQUAL "SHARED_LIBRARY")
+        # Keep a parent's shared library as a link dependency even for static MNN.
         set(MNN_LINK_TORQ_TILE ON PARENT_SCOPE)
     else()
         # Standalone libMNN.a must remain usable without a second archive.

@@ -2,10 +2,10 @@
 //
 // Two things are checked, and the second is the one that matters:
 //
-//  1. MNNConvRunForLineDepthwise_RVV reproduces the scalar reference in
+//  1. The registered line kernel reproduces the scalar reference in
 //     compute/ConvOpt.cpp over a sweep of widths, filter sizes, strides and
 //     dilations, including widths either side of the LMUL=8 vector length.
-//  2. CoreFunctions::MNNConvRunForLineDepthwise really points at the RVV kernel
+//  2. CoreFunctions::MNNConvRunForLineDepthwise points at the selected RVV implementation
 //     at runtime. A correct kernel that is never registered changes nothing, and
 //     a same-named definition would have C++ linkage while ConvOpt.h declares the
 //     generic entry point extern "C" -- both copies end up in the library and
@@ -31,6 +31,9 @@
 #include "MNNTestSuite.h"
 #include "backend/cpu/compute/CommonOptFunction.h"
 #include "backend/cpu/compute/ConvOpt.h"
+#ifdef MNN_TEST_TORQ_TILE_ENABLED
+#include "backend/cpu/riscv/xuantie/torq-tile/MNNTorqTileOps.hpp"
+#endif
 
 #if MNN_TEST_RVV_ENABLED
 void MNNConvRunForLineDepthwise_RVV(float* dst, const float* src, const float* weight, size_t width,
@@ -70,8 +73,9 @@ static bool checkShape(size_t width, size_t fw, size_t fh, size_t dilateX, size_
 
     MNNConvRunForLineDepthwise(expected.data(), src.data(), weight.data(), width, srcWSetup, fw, fh, dilateX, dilateY,
                                height, srcHStep, dstHStep, bias.data(), params.data());
-    MNNConvRunForLineDepthwise_RVV(actual.data(), src.data(), weight.data(), width, srcWSetup, fw, fh, dilateX,
-                                   dilateY, height, srcHStep, dstHStep, bias.data(), params.data());
+    MNN::MNNGetCoreFunctions()->MNNConvRunForLineDepthwise(actual.data(), src.data(), weight.data(), width, srcWSetup,
+                                                           fw, fh, dilateX, dilateY, height, srcHStep, dstHStep,
+                                                           bias.data(), params.data());
 
     // The RVV kernel accumulates with a fused multiply-add, the scalar reference
     // rounds after every multiply, so the two agree only to a relative tolerance.
@@ -99,7 +103,8 @@ static bool checkClampWithNaN() {
         float actual[4] = {};
         // RVV vfmax maps a NaN accumulator to the lower bound even for [-Inf, +Inf].
         const float expected[] = {clamp[0], clamp[0], clamp[1], 1.0f};
-        MNNConvRunForLineDepthwise_RVV(actual, src, weight, 1, 4, 1, 1, 4, 4, 1, 4, 4, bias, clamp);
+        MNN::MNNGetCoreFunctions()->MNNConvRunForLineDepthwise(actual, src, weight, 1, 4, 1, 1, 4, 4, 1, 4, 4, bias,
+                                                               clamp);
         for (size_t c = 0; c < 4; ++c) {
             if (std::memcmp(&actual[c], &expected[c], sizeof(float)) != 0) {
                 MNN_ERROR("RVV depthwise clamp [%g, %g] channel %zu: expected %g, got %g\n", clamp[0], clamp[1], c,
@@ -144,7 +149,12 @@ bool MNNTestRVVLineDepthwiseFunctions() {
     }
 #if MNN_TEST_RVV_ENABLED
     if (core->supportRVV) {
-        if (core->MNNConvRunForLineDepthwise != MNNConvRunForLineDepthwise_RVV) {
+#ifdef MNN_TEST_TORQ_TILE_ENABLED
+        const auto expectedKernel = MNN::MNNTorqTileDepthwise;
+#else
+        const auto expectedKernel = MNNConvRunForLineDepthwise_RVV;
+#endif
+        if (core->MNNConvRunForLineDepthwise != expectedKernel) {
             MNN_ERROR("RVV depthwise kernel is not registered on CoreFunctions\n");
             return false;
         }

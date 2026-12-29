@@ -45,7 +45,7 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64" OR ARCHS STREQUAL "riscv64")
         )
     endif()
 
-    add_library(MNNRVV OBJECT ${MNN_RVV_SRC})
+    add_library(MNNRVV OBJECT ${MNN_RVV_SRC} ${CMAKE_CURRENT_LIST_DIR}/common/MNNRiscvFastPathRegistration.cpp)
     if (MNN_RVV_TORQ_TILE)
         include(${CMAKE_CURRENT_LIST_DIR}/xuantie/torq-tile/TorqTile.cmake)
         mnn_add_torq_tile(${CMAKE_CURRENT_LIST_DIR}/xuantie/torq-tile)

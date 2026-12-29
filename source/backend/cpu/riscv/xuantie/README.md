@@ -43,7 +43,7 @@ TORQ-Tile 的测试和基准程序无需参与 MNN 构建。上游 CMake 根据 
 
 `MNN_RVV_TORQ_TILE` 默认关闭。开启时 CMake 获取并校验固定版本的源码。离线构建可预先检出[对应提交](https://github.com/XUANTIE-RV/torq-tile/tree/e3fccdf5464c91ba0e2a59bc29b6b912247a81f2)，并在开启配置时传入 `-DTORQ_TILE_SRC_DIR=/绝对路径/torq-tile`。
 
-父项目已用 `add_subdirectory` 编译同一版本时，MNN 会复用现有的 `torq_tile` 目标。父项目须启用基础 RVV 内核，并选择与目标 CPU、ABI 兼容的编译参数。将静态 TORQ 库链接进共享 MNN 时，父项目需要启用位置无关代码（PIC）。如果两者都构建为共享库，部署时还需提供父项目的 `libtorq_tile.so` 及其版本链接。
+父项目已用 `add_subdirectory` 编译同一版本时，MNN 会复用现有的 `torq_tile` 目标。父项目须启用基础 RVV 内核，并选择与目标 CPU、ABI 兼容的编译参数。将静态 TORQ 库链接进共享 MNN 时，父项目需要启用位置无关代码（PIC）。父项目提供共享 TORQ 库时，MNN 通过 CMake 链接该库。即使 MNN 构建为静态库，部署时也需提供 `libtorq_tile.so` 及其版本链接。
 
 ## 运行模型
 
@@ -83,7 +83,7 @@ gdb -q -batch \
 
 ## 回归验证
 
-在 RVV 1.0 Linux 目标机上运行 MNN 的归约和深度卷积测试。启用 fast-math 后，列均值用例检查 32 列与 33 列的 FP32 舍入，深度卷积用例检查含 NaN 的输入在有限、无限两种裁剪范围下的结果。
+在 RVV 1.0 Linux 目标机上运行 MNN 的归约和深度卷积测试。以下静态构建启用了 fast-math。列均值用例只在启用 TORQ-Tile 且运行时支持 RVV 时检查注册内核在 32 列与 33 列上的 FP32 舍入。深度卷积用例通过函数表验证含 NaN 的输入在有限、无限两种裁剪范围下的结果。
 
 ```sh
 cmake -S . -B build-torq-tests -DMNN_BUILD_TEST=ON -DMNN_USE_RVV=ON \
@@ -102,7 +102,7 @@ cmake -S test/backend/riscv/torq_release -B build-torq-release -DCMAKE_BUILD_TYP
 cmake --build build-torq-release --config Release --target torq_tile -j2
 ```
 
-[父工程集成回归](../../../../../test/backend/riscv/torq_parent/CMakeLists.txt) 先创建上游目标，再引入 MNN，检查内核适配是否启用以及父目标的编译选项是否保留。在 ELF 共享库构建中，父工程使用自己的 version script 给 MNN 的公开接口加上版本标记。测试检查该标记，并确认动态符号表中没有导出 `tqt_*`。
+[父工程集成回归](../../../../../test/backend/riscv/torq_parent/CMakeLists.txt) 先创建上游目标，再引入 MNN，检查内核适配是否启用以及父目标的编译选项是否保留。在 ELF 共享库构建中，父工程使用自己的 version script 给 MNN 的公开接口加上版本标记。测试检查该标记，并确认动态符号表中没有导出 `tqt_*`。将下方选项改为 `-DMNN_BUILD_SHARED_LIBS=OFF -DTORQ_TILE_BUILD_SHARED=ON` 可检查静态 MNN 仅链接父工程的共享 TORQ 库，不重复打包内核对象。
 
 ```sh
 cmake -S test/backend/riscv/torq_parent -B build-torq-parent -DMNN_BUILD_SHARED_LIBS=ON \
