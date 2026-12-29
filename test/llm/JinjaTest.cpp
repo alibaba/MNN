@@ -46,6 +46,24 @@ class JinjaDefaultTest : public MNNTestCase {
 
 MNNTestSuiteRegister(JinjaDefaultTest, "llm/jinja_default");
 
+class JinjaAddGenerationPromptTest : public MNNTestCase {
+    bool run(int precision) override {
+        jinja::Template tpl(
+            "{% if not add_generation_prompt is defined %}DEF{% elif add_generation_prompt %}TRUE{% else %}FALSE{% endif %}");
+        auto msgs = jinja::json::array();
+        auto m = jinja::json::object();
+        m["role"] = "user";
+        m["content"] = "hi";
+        msgs.push_back(m);
+        MNNTEST_ASSERT(tpl.apply_chat_template(msgs, false, jinja::json::array(), jinja::json::object()) == "FALSE");
+        MNNTEST_ASSERT(tpl.apply_chat_template(msgs, true, jinja::json::array(), jinja::json::object()) == "TRUE");
+        return true;
+    }
+};
+
+MNNTestSuiteRegister(JinjaAddGenerationPromptTest, "llm/jinja_add_generation_prompt");
+
+
 class JinjaTupleTest : public MNNTestCase {
     bool run(int precision) override {
         auto context = jinja::json::parse("{\"role\":\"user\",\"content\":\"hello\"}");
