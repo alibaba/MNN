@@ -1392,6 +1392,23 @@ struct SetNode : Node {
     }
 };
 
+// {% set x %}...{% endset %} block capture: render the body into a string, assign
+// it to the variable, and emit nothing at the definition site (jinja2 semantics).
+struct SetBlockNode : Node {
+    std::unique_ptr<Expr> target;
+    std::vector<std::unique_ptr<Node>> body;
+    SetBlockNode(std::unique_ptr<Expr> t, std::vector<std::unique_ptr<Node>> b)
+        : target(std::move(t)), body(std::move(b)) {}
+    void render(Context& context, std::string& out) override {
+        std::string captured;
+        for (const auto& node : body) node->render(context, captured);
+        if (target->kind_ == Expr::EXPR_VAR) {
+            auto* var = static_cast<VarExpr*>(target.get());
+            context.set(var->name, captured);
+        }
+    }
+};
+
 struct ForStmt : Node {
     std::vector<std::string> loop_vars;
     std::unique_ptr<Expr> iterable;
@@ -1611,15 +1628,30 @@ private:
 
         if (check(Token::Operator) && peek().value == "=") {
             advance();
-        } else {
-            // Error expect =
+            std::unique_ptr<Expr> value = parse_expression();
+            if (check(Token::BlockEnd)) advance(); // eat %}
+            return mnn_make_unique<SetNode>(std::move(target), std::move(value));
         }
 
-        std::unique_ptr<Expr> value = parse_expression();
-
+        // Block capture form: {% set x %}...{% endset %} (no "=").
         if (check(Token::BlockEnd)) advance(); // eat %}
-
-        return mnn_make_unique<SetNode>(std::move(target), std::move(value));
+        std::vector<std::unique_ptr<Node>> body;
+        while (!is_at_end()) {
+            if (check(Token::BlockStart)) {
+                size_t look = m_cursor + 1;
+                if (look < m_tokens.size() && m_tokens[look].value == "endset") {
+                    advance(); // {%
+                    advance(); // endset
+                    if (check(Token::BlockEnd)) advance(); // %}
+                    break;
+                }
+            }
+            if (check(Token::Text)) body.push_back(mnn_make_unique<TextNode>(advance().value));
+            else if (check(Token::ExpressionStart)) body.push_back(parse_print());
+            else if (check(Token::BlockStart)) body.push_back(parse_block());
+            else advance();
+        }
+        return mnn_make_unique<SetBlockNode>(std::move(target), std::move(body));
     }
 
     std::unique_ptr<Node> parse_if() {

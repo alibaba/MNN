@@ -64,3 +64,16 @@ class JinjaTupleTest : public MNNTestCase {
 };
 
 MNNTestSuiteRegister(JinjaTupleTest, "llm/jinja_tuple");
+
+
+class JinjaSetBlockTest : public MNNTestCase {
+    bool run(int precision) override {
+        auto context = jinja::json::object();
+        MNNTEST_ASSERT(jinja::Template("{% set x %}hello{% endset %}[{{ x }}]").render(context) == "[hello]");
+        MNNTEST_ASSERT(jinja::Template("{% set x %}{% for i in [1, 2] %}{{ i }}{% endfor %}{% endset %}{{ x }}")
+                           .render(context) == "12");
+        return true;
+    }
+};
+
+MNNTestSuiteRegister(JinjaSetBlockTest, "llm/jinja_set_block");
