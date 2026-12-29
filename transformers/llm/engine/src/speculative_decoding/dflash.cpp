@@ -297,15 +297,16 @@ bool DFlashGeneration::rowArgmax(VARP logits, int rows, std::vector<int>& out) {
 DFlashGeneration::VerifyResult DFlashGeneration::verifyAcceptCommit(
         const std::vector<int>& block_ids, int remaining) {
     VerifyResult vr;
+    const int rows = static_cast<int>(block_ids.size());
     // Phase 4: Verify entire block with target model
 #ifdef DUMP_PROFILE_INFO
     MNN::Timer _t_verify;
 #endif
     // Defer the recurrent state update: part of this block may be rejected.
-    auto verify_outputs = verifyDraft(block_ids, mBlockSize);
+    auto verify_outputs = verifyDraft(block_ids, rows > 1 ? rows : 0);
     if (size_t(mHiddenStateIndex) >= verify_outputs.size()) {
         if (!verify_outputs.empty()) {
-            commitDraft(mBlockSize, 0);
+            commitDraft(rows, 0);
         }
         mContext->status = LlmStatus::INTERNAL_ERROR;
         return vr;
@@ -319,9 +320,9 @@ DFlashGeneration::VerifyResult DFlashGeneration::verifyAcceptCommit(
     vr.newHiddenStates = verify_outputs[mHiddenStateIndex];
 
     std::vector<int> targetArgmax;
-    if (!rowArgmax(verify_logits, mBlockSize, targetArgmax)) {
+    if (!rowArgmax(verify_logits, rows, targetArgmax)) {
         // The block's rows already entered the target KV cache; drop them all.
-        commitDraft(mBlockSize, 0);
+        commitDraft(rows, 0);
         return vr;
     }
 
@@ -331,7 +332,7 @@ DFlashGeneration::VerifyResult DFlashGeneration::verifyAcceptCommit(
 
     // Each verified row predicts one token. The first mismatch is the next
     // block's seed, as is the last prediction when the caller's budget runs out.
-    const int limit = std::min(mBlockSize, remaining);
+    const int limit = std::min(rows, remaining);
     for (int i = 0; i < limit; ++i) {
         const int token = targetArgmax[i];
         ++vr.totalAccepted;
@@ -347,11 +348,10 @@ DFlashGeneration::VerifyResult DFlashGeneration::verifyAcceptCommit(
 #endif
 
     // Phase 7: Update KV cache - remove unaccepted tokens.
-    // We fed mBlockSize tokens but only accepted vr.totalAccepted
-    commitDraft(mBlockSize, vr.totalAccepted, SequenceStatePolicy::EraseReason::VerifiedSpeculativeTail);
+    commitDraft(rows, vr.totalAccepted, SequenceStatePolicy::EraseReason::VerifiedSpeculativeTail);
     mLlm->updateContext(vr.totalAccepted, 0);
 #ifdef DUMP_PROFILE_INFO
-    spl_decode += mBlockSize;
+    spl_decode += rows;
     spl_accept += vr.totalAccepted;
     spl_count++;
 #endif
@@ -364,6 +364,13 @@ void DFlashGeneration::generate(GenerationParams& param) {
         return;
     }
     if (mContext->status != LlmStatus::RUNNING) {
+        return;
+    }
+    const auto timedOut = [&]() {
+        return param.timeout_ms > 0 && (mContext->prefill_us + mContext->decode_us) / 1000 >= param.timeout_ms;
+    };
+    if (timedOut()) {
+        mContext->status = LlmStatus::TIMEOUT;
         return;
     }
     int len = 0;
@@ -392,43 +399,54 @@ void DFlashGeneration::generate(GenerationParams& param) {
 #endif
 
     while (len < max_token && mContext->status == LlmStatus::RUNNING) {
+        if (timedOut()) {
+            mContext->status = LlmStatus::TIMEOUT;
+            return;
+        }
         MNN::Timer _t;
 
-        // Phase 1: Build block [last_accepted_token, mask, mask, ..., mask]
-        auto block_ids = buildBlock(mContext->current_token);
+        // No candidate can fit in the last slot. Advance the target and draft history by one row.
+        std::vector<int> block_ids;
+        if (max_token - len == 1) {
+            block_ids.push_back(mContext->current_token);
+        } else {
+            // Phase 1: Build block [last_accepted_token, mask, mask, ..., mask]
+            block_ids = buildBlock(mContext->current_token);
 
-        // Phase 2: DFlash forward - get draft logits
+            // Phase 2: DFlash forward - get draft logits
 #ifdef DUMP_PROFILE_INFO
-        MNN::Timer _t_draft;
+            MNN::Timer _t_draft;
 #endif
-        VARP draft_logits = dflashForward(block_ids);
-        if (draft_logits == nullptr) {
-            break;
-        }
-#ifdef DUMP_PROFILE_INFO
-        phase_draft_us += _t_draft.durationInUs();
-#endif
-
-        // Phase 3: Fast argmax for draft tokens (bypass expensive sampler)
-        // draft_logits shape: [1, block_size, vocab_size]
-#ifdef DUMP_PROFILE_INFO
-        MNN::Timer _t_sample;
-#endif
-        {
-            std::vector<int> draftArgmax;
-            if (!rowArgmax(draft_logits, mBlockSize, draftArgmax)) {
+            VARP draft_logits = dflashForward(block_ids);
+            if (draft_logits == nullptr) {
                 break;
             }
-            // Slot 0 is the accepted token; with shift_label row i-1 predicts slot i, else row i.
-            for (int i = 1; i < mBlockSize; i++) {
-                block_ids[i] = draftArgmax[i - mShiftLabel];
+#ifdef DUMP_PROFILE_INFO
+            phase_draft_us += _t_draft.durationInUs();
+#endif
+
+            // Phase 3: Fast argmax for draft tokens (bypass expensive sampler)
+            // draft_logits shape: [1, block_size, vocab_size]
+#ifdef DUMP_PROFILE_INFO
+            MNN::Timer _t_sample;
+#endif
+            {
+                std::vector<int> draftArgmax;
+                if (!rowArgmax(draft_logits, mBlockSize, draftArgmax)) {
+                    break;
+                }
+                // Slot 0 is the accepted token; with shift_label row i-1 predicts slot i, else row i.
+                for (int i = 1; i < mBlockSize; i++) {
+                    block_ids[i] = draftArgmax[i - mShiftLabel];
+                }
             }
+
+#ifdef DUMP_PROFILE_INFO
+            phase_sample_us += _t_sample.durationInUs();
+#endif
         }
 
         // Phase 4-7: target verify + greedy accept + emit + KV rollback
-#ifdef DUMP_PROFILE_INFO
-        phase_sample_us += _t_sample.durationInUs();
-#endif
         auto vr = verifyAcceptCommit(block_ids, max_token - len);
         len += vr.totalAccepted;
         mContext->decode_us += _t.durationInUs();
@@ -442,7 +460,7 @@ void DFlashGeneration::generate(GenerationParams& param) {
 #endif
         int contextLen = mDraftKv[0]->getInfo()->dim[1];
         auto new_hidden_states = vr.newHiddenStates;
-        if (vr.totalAccepted < mBlockSize) {
+        if (vr.totalAccepted < static_cast<int>(block_ids.size())) {
             auto hsInfo = new_hidden_states->getInfo();
             int hiddenDim = hsInfo->dim[2];
             std::vector<int> starts = {0, 0, 0};
