@@ -287,9 +287,9 @@ bool convertImageToNCHWBuffer(const Tensor *input, Tensor *output,
 
 bool convertNC4HW4BufferToImage(const Tensor *input, Tensor *output,
                                 OpenCLRuntime *runtime, int precision, bool needWait, bool svmFlag) {
-
-    uint32_t outputGlobalWorkSize[2] = {static_cast<uint32_t>(UP_DIV(input->channel(), 4) * input->width()),
-                                        static_cast<uint32_t>(input->batch() * input->height())};
+    auto inputShape = tensorShapeFormat(input);
+    uint32_t outputGlobalWorkSize[2] = {static_cast<uint32_t>(UP_DIV(inputShape.at(3), 4) * inputShape.at(2)),
+                                        static_cast<uint32_t>(inputShape.at(0) * inputShape.at(1))};
     std::set<std::string> buildOptions;
     AddBuildOptionOfDataTypeForImage(input, output, buildOptions, precision, precision, true, false);
     auto bufferToImageKernelW = runtime->buildKernelWithCache("buffer_to_image", "nc4hw4_buffer_to_image", buildOptions, precision);
@@ -301,7 +301,7 @@ bool convertNC4HW4BufferToImage(const Tensor *input, Tensor *output,
     
     uint32_t idx   = 0;
     cl_int ret = CL_SUCCESS;
-    int outputImageShape[2] = {input->height(), input->width()};
+    int outputImageShape[2] = {inputShape.at(1), inputShape.at(2)};
     ret |= bufferToImageKernel.setArg(idx++, outputGlobalWorkSize[0]);
     ret |= bufferToImageKernel.setArg(idx++, outputGlobalWorkSize[1]);
 #ifdef MNN_OPENCL_SVM_ENABLE
@@ -315,7 +315,7 @@ bool convertNC4HW4BufferToImage(const Tensor *input, Tensor *output,
         ret |= bufferToImageKernel.setArg(idx++, openCLBuffer(input));
     }
     ret |= bufferToImageKernel.setArg(idx++, sizeof(outputImageShape), outputImageShape);
-    ret |= bufferToImageKernel.setArg(idx++, input->batch());
+    ret |= bufferToImageKernel.setArg(idx++, inputShape.at(0));
     ret |= bufferToImageKernel.setArg(idx++, openCLImage(output));
     MNN_CHECK_CL_SUCCESS(ret, "setArg convertNC4HW4BufferToImage");
 
