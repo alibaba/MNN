@@ -40,6 +40,7 @@ using Vec = MNN::Math::Vec<float, 4>;
 #ifdef MNN_USE_RVV
 #include "backend/cpu/riscv/rvv/MNNRvvC4Functions.hpp"
 #include "../riscv/rvv/MNNRvvMatMulFunctions.hpp"
+extern void MNNTranspose16Bit_RVV(int16_t* dst, const int16_t* src, int32_t* dim);
 extern void MNNAbsMaxFP32_RVV(const float* source, float* absmax, size_t src_depth_quad, size_t realSize, int pack);
 extern void MNNAccumulateSequenceNumber_RVV(float* dst, const float* src, int size);
 extern void MNNAsyQuantFunc_RVV(int8_t* dst, const float* src, float* qscale, float* qbias, const size_t* info);
@@ -2976,6 +2977,13 @@ void MNNTranspose32Bit(int32_t* dstO, const int32_t* srcO, int32_t* dim) {
     }
 }
 void MNNTranspose16Bit(int16_t* dstO, const int16_t* srcO, int32_t* dim) {
+#if defined(__riscv) && defined(MNN_USE_RVV)
+    auto core = MNN::MNNGetCoreFunctions();
+    if (core && core->supportRVV && dim[0] >= 8) {
+        MNNTranspose16Bit_RVV(dstO, srcO, dim);
+        return;
+    }
+#endif
     int w = dim[0];
     int h = dim[1];
     int srcStride = dim[2];
