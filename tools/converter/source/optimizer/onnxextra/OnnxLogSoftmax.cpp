@@ -94,7 +94,9 @@ public:
         auto temp = log_prob;
         VARP weight(nullptr);
         if (inputs.size() == 3) {
-            auto weightShape = _Concat({_Unsqueeze(classes, {0}), _Fill(_Size(shape) - _Scalar<int>(2), oneV)}, 0);
+            // classes is already [C]. Append one singleton per spatial axis for broadcasting.
+            auto spatialRank = _Shape(shape) - _Scalar<int>(2);
+            auto weightShape = _Concat({classes, _Fill(spatialRank, _Scalar<int>(1))}, 0);
             weight = _Reshape(inputs[2], weightShape);
             temp = temp * weight;
         }
