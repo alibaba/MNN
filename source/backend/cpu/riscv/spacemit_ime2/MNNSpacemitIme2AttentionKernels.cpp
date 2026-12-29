@@ -530,6 +530,9 @@ extern "C" int MNNSpacemitIme2FlashAttentionFp32C4(float* dst, const float* quer
         scoreScratch == nullptr || outputScratch == nullptr) {
         return -1;
     }
+    if (__riscv_vlenb() != 128) {
+        return -2;
+    }
     if (seqLen != 128 || headDim != 128) {
         return -3;
     }
@@ -590,6 +593,10 @@ MNNSpacemitIme2FlashAttentionFp32C4PairBaseline(float* dst, const float* query, 
                                  (queryTile * kvTile + pairCount * queryTile * headDim) * sizeof(float);
     if (dst == nullptr || query == nullptr || key == nullptr || value == nullptr || scratch == nullptr) {
         return -1;
+    }
+    // Both the IME2 and RVV paths here require vectors wide enough for a full 64-token tile.
+    if (__riscv_vlenb() != 128) {
+        return -2;
     }
     if (seqLen < queryTile || seqLen > kMaxSequenceLength || (seqLen % queryTile) != 0 || headDim != kHeadDim ||
         scratchBytes < requiredBytes) {
