@@ -22,36 +22,25 @@ MNN::OpParameter BinaryOpOnnx::type() {
 
 void BinaryOpOnnx::run(MNN::OpT* dstOp, const onnx::NodeProto* onnxNode, OnnxScope* scope) {
     const auto &originalType = onnxNode->op_type();
-    int inputSize = onnxNode->input_size();
-    if (inputSize == 1) {
-        DLOG(FATAL) << "Not support 1 input for " << originalType << " op";
+    const int inputSize = static_cast<int>(dstOp->inputIndexes.size());
+    const bool variadic = originalType == "Max" || originalType == "Min" || originalType == "Sum";
+    if (variadic && inputSize == 1) {
+        dstOp->type = MNN::OpType_Identity;
+        dstOp->main.type = MNN::OpParameter_NONE;
         return;
     }
-    std::vector<std::string> moreOps = {"Max", "Min", "Sum"};
-    if (inputSize > 2 && std::find(moreOps.begin(), moreOps.end(), originalType) == moreOps.end()) {
-        DLOG(FATAL) << "Not support more than 2 input for " << originalType << " op";
+    if (inputSize < 2 || (inputSize > 2 && !variadic)) {
+        DLOG(FATAL) << "Unsupported input count " << inputSize << " for " << originalType;
         return;
     }
 
-    void* param;
-    if (inputSize == 2) {
-        param = new MNN::BinaryOpT;
-    } else {
-        param = new MNN::ReductionParamT;
-    }
-#define TO_BINARY_OP(src, dst)       \
-    if (originalType == src) {      \
-        ((MNN::BinaryOpT*)param)->opType = dst; \
-    }
-#define TO_BINARY_OR_REDUCE_OP(src, dst0, dst1) \
+    auto param = new MNN::BinaryOpT;
+    dstOp->main.value = param;
+#define TO_BINARY_OP(src, dst) \
     if (originalType == src) { \
-        if (inputSize == 2) { \
-            ((MNN::BinaryOpT*)param)->opType = dst0; \
-        } else { \
-            ((MNN::ReductionParamT*)param)->operation = dst1; \
-        } \
+        param->opType = dst;   \
     }
-    
+
     TO_BINARY_OP("Add", MNN::BinaryOpOperation_ADD);
     TO_BINARY_OP("And", MNN::BinaryOpOperation_MUL);
     TO_BINARY_OP("Div", MNN::BinaryOpOperation_REALDIV);
@@ -61,8 +50,8 @@ void BinaryOpOnnx::run(MNN::OpT* dstOp, const onnx::NodeProto* onnxNode, OnnxSco
     TO_BINARY_OP("LessOrEqual", MNN::BinaryOpOperation_LESS_EQUAL);
     TO_BINARY_OP("Greater", MNN::BinaryOpOperation_GREATER);
     TO_BINARY_OP("GreaterOrEqual", MNN::BinaryOpOperation_GREATER_EQUAL);
-    TO_BINARY_OR_REDUCE_OP("Max", MNN::BinaryOpOperation_MAXIMUM, MNN::ReductionType_MAXIMUM);
-    TO_BINARY_OR_REDUCE_OP("Min", MNN::BinaryOpOperation_MINIMUM, MNN::ReductionType_MINIMUM);
+    TO_BINARY_OP("Max", MNN::BinaryOpOperation_MAXIMUM);
+    TO_BINARY_OP("Min", MNN::BinaryOpOperation_MINIMUM);
     if (originalType == "Mod") {
         int fmod = 0;
         for (const auto& attrProto : onnxNode->attribute()) {
@@ -70,54 +59,49 @@ void BinaryOpOnnx::run(MNN::OpT* dstOp, const onnx::NodeProto* onnxNode, OnnxSco
                 fmod = attrProto.i();
             }
         }
-        ((MNN::BinaryOpT*)param)->opType = (fmod == 0 ? MNN::BinaryOpOperation_MOD : MNN::BinaryOpOperation_FLOORMOD);
+        param->opType = (fmod == 0 ? MNN::BinaryOpOperation_MOD : MNN::BinaryOpOperation_FLOORMOD);
     }
     TO_BINARY_OP("Pow", MNN::BinaryOpOperation_POW);
     TO_BINARY_OP("Sub", MNN::BinaryOpOperation_SUB);
-    TO_BINARY_OR_REDUCE_OP("Sum", MNN::BinaryOpOperation_ADD, MNN::ReductionType_SUM);
+    TO_BINARY_OP("Sum", MNN::BinaryOpOperation_ADD);
     TO_BINARY_OP("Or", MNN::BinaryOpOperation_LOGICALOR);
     TO_BINARY_OP("Xor", MNN::BinaryOpOperation_LOGICALXOR);
-    
+#undef TO_BINARY_OP
+
     if (originalType == "BitShift") {
         for (int i = 0; i < onnxNode->attribute_size(); ++i) {
             const auto& attributeProto = onnxNode->attribute(i);
             const auto& attributeName  = attributeProto.name();
             if (attributeName == "direction") {
                 if (attributeProto.s() == "LEFT") {
-                    ((MNN::BinaryOpT*)param)->opType = MNN::BinaryOpOperation_LEFTSHIFT;
+                    param->opType = MNN::BinaryOpOperation_LEFTSHIFT;
                 } else {
-                    ((MNN::BinaryOpT*)param)->opType = MNN::BinaryOpOperation_RIGHTSHIFT;
+                    param->opType = MNN::BinaryOpOperation_RIGHTSHIFT;
                 }
             }
         }
     }
-    
-    if (inputSize == 2) {
-        dstOp->main.value = param;
-        return;
+
+    // Pack requires identical shapes. Fold variadic inputs in order so that
+    // each binary operation can broadcast its operands independently.
+    if (inputSize > 2) {
+        int lhs = dstOp->inputIndexes[0];
+        for (int i = 1; i < inputSize - 1; ++i) {
+            std::unique_ptr<MNN::OpT> step(new MNN::OpT);
+            step->name = dstOp->name + "/binary_" + std::to_string(i);
+            while (scope->lookupTensor(step->name) >= 0 || scope->mInitializers.count(step->name)) {
+                step->name += "_";
+            }
+            step->type = MNN::OpType_BinaryOp;
+            step->main.type = MNN::OpParameter_BinaryOp;
+            step->main.value = new MNN::BinaryOpT(*param);
+            step->inputIndexes = {lhs, dstOp->inputIndexes[i]};
+            lhs = scope->declareTensor(step->name);
+            step->outputIndexes = {lhs};
+            scope->oplists().emplace_back(std::move(step));
+        }
+        dstOp->inputIndexes = {lhs, dstOp->inputIndexes.back()};
     }
-    
-    // N input (i0, i1, ...) => 1 input (N, i0, i1, ...)
-    std::unique_ptr<MNN::OpT> pack(new MNN::OpT);
-    auto packName = dstOp->name + "/packed_input";
-    pack->name = packName;
-    pack->type = MNN::OpType_Pack;
-    pack->main.type = MNN::OpParameter_PackParam;
-    pack->main.value = new MNN::PackParamT;
-    pack->main.AsPackParam()->axis = 0;
-    pack->inputIndexes = dstOp->inputIndexes;
-    int packedInput = scope->declareTensor(packName);
-    pack->outputIndexes.assign({packedInput});
-    scope->oplists().emplace_back(std::move(pack));
-    
-    // Reduce(Max/Min/Sum) along axis 0
-    dstOp->type = MNN::OpType_Reduction;
-    dstOp->main.type = MNN::OpParameter_ReductionParam;
-    ((MNN::ReductionParamT*)param)->dim.assign({0});
-    dstOp->main.value = param;
-    dstOp->main.AsReductionParam()->keepDims = false;
-    dstOp->main.AsReductionParam()->dim.assign({0});
-    dstOp->inputIndexes.assign({packedInput});
 }
 
 REGISTER_CONVERTER(BinaryOpOnnx, Add);
