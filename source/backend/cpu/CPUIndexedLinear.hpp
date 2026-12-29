@@ -34,6 +34,9 @@ private:
     };
     CPUIndexedLinear(Backend* backend, std::shared_ptr<Resource> resource, int inputMode, bool fuseSwiGLU,
                      int routeWeight, float routeEps, float routeScale);
+    bool sharesDecodeInput() const {
+        return mTokens == 1 && mInputMode == 0;
+    }
     std::shared_ptr<Resource> mResource;
     int mInputMode = 0;
     bool mFuseSwiGLU = false;
