@@ -229,6 +229,16 @@ void LlmSession::load(const std::string& configPath, const std::string& runtimeC
         return;
     }
 
+    // Release the previous model (and its CANN ION banks / GPU buffers) before loading the new
+    // one, otherwise two models coexist in device memory and can hit the OS ION quota.
+    if (mLlm) {
+        mLlm.reset();
+        mLoadIdentity.clear();
+        mLoadMs = 0.0;
+        std::lock_guard<std::mutex> configLock(mConfigMutex);
+        mConfigDump.clear();
+    }
+
     const auto start = std::chrono::steady_clock::now();
     std::unique_ptr<Llm> llm(Llm::createLLM(configPath));
     if (!llm) {
