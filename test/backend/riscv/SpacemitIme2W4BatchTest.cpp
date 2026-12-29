@@ -27,8 +27,9 @@ bool check(size_t rows, size_t depth, size_t blocks) {
     std::vector<float> scales(blocks * rows), sums(blocks * rows), bias(groups * 4), scratch(rows * 4);
     std::vector<float> expected(groups * stride + 2, -9999.0f), ime(expected);
     float clamp[] = {-2400.0f, 2400.0f};
+    const bool wideDot = rows == 1 && depth == 128;
     for (size_t i = 0; i < src.size(); ++i) {
-        src[i] = int(i * 7 % 256) - 128;
+        src[i] = wideDot ? 127 : int(i * 7 % 256) - 128;
     }
     for (size_t i = 0; i < scales.size(); ++i) {
         scales[i] = float(i % 3 + 1) / 8;
@@ -40,7 +41,7 @@ bool check(size_t rows, size_t depth, size_t blocks) {
     for (size_t i = 0; i < groups * blocks; ++i) {
         auto w = weight.data() + i * (weightBytes + 32);
         for (size_t j = 0; j < weightBytes; ++j) {
-            w[j] = int((i * 3 + j * 17) % 256) - 128;
+            w[j] = wideDot ? -1 : int((i * 3 + j * 17) % 256) - 128;
         }
         float metadata[] = {0.125f, -0.25f, 0.5f, -0.125f, 0.5f, 0.25f, -0.5f, -0.25f};
         std::memcpy(w + weightBytes, metadata, sizeof(metadata));
@@ -98,7 +99,8 @@ public:
         MNNTEST_CPU_ONLY();
         bool matched = false;
         auto run = [](size_t, void*, size_t, void* context) { *static_cast<bool*>(context) = checkCases(); };
-        return MNNSpacemitIme2RunTcmTasks(1, run, &matched) == 1 && matched;
+        // The calling thread can have a different vector length from the A100 worker.
+        return MNNSpacemitIme2RunTcmTasks(1, run, &matched) == 1 && matched && check(8, 4, 3) && check(1, 128, 1);
     }
 };
 } // namespace

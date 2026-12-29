@@ -604,6 +604,10 @@ ErrorCode SpacemitIme2ConvInt8Executor::onExecute(const std::vector<Tensor*>& in
     if (tryExecuteFast(inputs, outputs)) {
         return NO_ERROR;
     }
+    if (mUseBatchQuan && mGemmKernel == MNNSpacemitIme2GemmInt8AddBiasScaleW4 &&
+        (mTempSrcSum.invalid() || mTempSrcSum.ptr() == nullptr)) {
+        return INVALID_VALUE;
+    }
     return DenseConvInt8TiledExecutor::onExecute(inputs, outputs);
 }
 

@@ -5659,7 +5659,7 @@ static bool MNNGemmInt8AddBiasScale_16x4_w4_DecodeS4FastPost_RVV(int8_t* dst, co
     if ((srcDepthQuad != 4 && srcDepthQuad != 8 && srcDepthQuad != 16 && srcDepthQuad != 32 && srcDepthQuad != 64 &&
          srcDepthQuad != 128) ||
         post->inputScale == nullptr || post->inputBias != nullptr || biasPtr == nullptr ||
-        post->fp32minmax == nullptr) {
+        post->fp32minmax == nullptr || __riscv_vlenb() < 2 * GEMM_INT8_SRC_UNIT) {
         return false;
     }
     if (MNNRvvW4DecodePrepackEnabled() && MNNGemmInt8AddBiasScale_16x4_w4_DecodeS4FastPostPrepack_RVV(
@@ -5943,7 +5943,7 @@ static bool MNNGemmInt8AddBiasScale_16x4_w4_BatchS4FastPost_RVV(int8_t* dst, con
     if ((srcDepthQuad != 2 && srcDepthQuad != 4 && srcDepthQuad != 8 && srcDepthQuad != 16 && srcDepthQuad != 32 &&
          srcDepthQuad != 64 && srcDepthQuad != 128) ||
         realCount <= 1 || post->inputScale == nullptr || post->inputBias != nullptr || biasPtr == nullptr ||
-        post->fp32minmax == nullptr) {
+        post->fp32minmax == nullptr || __riscv_vlenb() < 2 * GEMM_INT8_SRC_UNIT) {
         return false;
     }
     if (MNNRvvW4BatchDz2Enabled() && MNNGemmInt8AddBiasScale_16x4_w4_BatchS4FastPostDz2_RVV(
@@ -6110,7 +6110,8 @@ static bool MNNGemmInt8AddBiasScale_16x4_w4_BatchS4FastPost_RVV(int8_t* dst, con
 static bool MNNGemmInt8AddBiasScale_16x4_w4_Decode_RVV(int8_t* dst, const int8_t* src, const int8_t* weight,
                                                        size_t src_depth_quad, size_t dst_step, size_t dst_depth_quad,
                                                        const QuanPostTreatParameters* post) {
-    if (src_depth_quad > 129) {
+    // On 16-byte vectors, use the generic loop's INT32 sum rather than accumulating a full block in INT16.
+    if (src_depth_quad > 129 || __riscv_vlenb() < 2 * GEMM_INT8_SRC_UNIT) {
         return false;
     }
     if ((src_depth_quad == 4 || src_depth_quad == 8 || src_depth_quad == 16 || src_depth_quad == 32 ||
@@ -6278,15 +6279,16 @@ void MNNSpacemitIme2GemmInt8AddBiasScaleW4(int8_t* dst, const int8_t* src, const
             const auto weight_dz = weight + dz * blockNum * weight_step_Z + bk * weight_step_Z;
             const float* scale_dz = reinterpret_cast<const float*>(weight_dz + src_depth_quad * weight_step_Y);
             const auto weightBias_dz = scale_dz + GEMM_INT8_UNIT;
-            const auto bias_dz = biasPtr + dz * GEMM_INT8_UNIT;
+            const auto bias_dz = biasPtr ? biasPtr + dz * GEMM_INT8_UNIT : nullptr;
             const auto srcSumPtr = post->srcKernelSum + bk * realCount;
             const auto inputScalePtr = post->inputBias ? post->inputScale + bk * realCount : post->inputScale;
-            const auto weightKernelSum = post->weightKernelSum + dz * (blockNum * GEMM_INT8_UNIT) + bk * GEMM_INT8_UNIT;
+            const auto weightKernelSum =
+                post->inputBias ? post->weightKernelSum + (dz * blockNum + bk) * GEMM_INT8_UNIT : nullptr;
 
             for (int w = 0; w < realCount; ++w) {
                 const auto src_x = src + bk * src_depth_quad * GEMM_INT8_SRC_UNIT * realCount + w * GEMM_INT8_SRC_UNIT;
                 auto dst_x = dst_z + w * GEMM_INT8_UNIT * bytes;
-                auto accum_x = accum_z + w * GEMM_INT8_UNIT;
+                auto accum_x = blockNum > 1 ? accum_z + w * GEMM_INT8_UNIT : nullptr;
                 int32_t acc[4] = {0, 0, 0, 0};
 
                 for (int sz = 0; sz < src_depth_quad; ++sz) {
@@ -6365,10 +6367,11 @@ static inline void dotW4Batch(const int8_t* src, const int8_t* weight, int32_t* 
 void MNNSpacemitIme2GemmInt8AddBiasScaleW4OnWorker(int8_t* dst, const int8_t* src, const int8_t* weight,
                                                   size_t depthQuads, size_t dstStep, size_t dstDepthQuad,
                                                   const QuanPostTreatParameters* post, size_t rows) {
+    MNN_ASSERT(post != nullptr && post->srcKernelSum != nullptr);
     if (rows < 4 || rows > 8 || depthQuads < 2 || depthQuads > kW4BatchMaxDepthQuads ||
         (depthQuads & (depthQuads - 1)) != 0 || post->useInt8 != 0 || post->weightQuantInfoMode != 0 ||
         post->inputScale == nullptr || post->inputBias != nullptr || post->biasFloat == nullptr ||
-        post->fp32minmax == nullptr || MNNSpacemitIme2UseDecodeBiasPost(post)) {
+        post->fp32minmax == nullptr || MNNSpacemitIme2UseDecodeBiasPost(post) || __riscv_vlenb() != 128) {
         MNNSpacemitIme2GemmInt8AddBiasScaleW4(dst, src, weight, depthQuads, dstStep, dstDepthQuad, post, rows);
         return;
     }
