@@ -18,6 +18,12 @@
 #include <string>
 #include <vector>
 #include "MNNTestSuite.h"
+#if MNN_METAL_ENABLED
+#include "backend/metal/MetalEnv.hpp"
+#endif
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+#include "MetalFp8Reference.hpp"
+#endif
 #include "TestUtils.h"
 #include "core/MNNFileUtils.h"
 #include "core/Backend.hpp"
@@ -502,9 +508,19 @@ protected:
             return false;
         }
         auto pStatus = MNNTestSuite::get()->pStaus;
-        std::string prefix = (metal || openCL) ? "1_0_0_0_" : "0_0_0_0_";
+        std::string prefix = openCL ? "1_0_0_0_" : "0_0_0_0_";
         const std::string postfix = metal ? "metal.weight" : openCL ? "opencl.weight" : "static";
-        if (!openCL && !metal) {
+        if (metal) {
+#if MNN_METAL_ENABLED
+            bool rawFp8 = false;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+            rawFp8 = MetalFp8::deviceSupported();
+#endif
+            prefix = metalWeightCachePrefix(precision != BackendConfig::Precision_High, pStatus.memory, rawFp8);
+#else
+            return false;
+#endif
+        } else if (!openCL) {
             prefix[2] += precision;
             prefix[4] += pStatus.memory;
             prefix[6] += pStatus.power;
@@ -1066,8 +1082,8 @@ static bool checkOutLoose(VARP out, const std::vector<float>& expectedPlain, int
 // reaches the prefill M64 tile and its gate/up dual epilogue.
 // bitsPerConv.size() selects the flavour: 2 = gate/up (act_silu_mul), else qkv.
 static bool runQuantLNCase(const std::vector<int>& bitsPerConv, const std::vector<int>& ocs, const char* tag,
-                           int seq = 1, int ic = 128, int blocksize = 32, float gammaStep = 0.002f,
-                           bool hasLn = true, float relTol = -1.0f) {
+                           int seq = 1, int ic = 128, int blocksize = 32, float gammaStep = 0.002f, bool hasLn = true,
+                           float relTol = -1.0f, bool useFp8Compute = false, int inferredInputMask = 0) {
     const float eps = 1e-5f;
     const bool gateUp = bitsPerConv.size() == 2;
 
@@ -1078,6 +1094,17 @@ static bool runQuantLNCase(const std::vector<int>& bitsPerConv, const std::vecto
     const int threads = gateUp && status.forwardType == MNN_FORWARD_CPU ? std::max(1, status.thread) : 1;
     auto exe = Executor::newExecutor((MNNForwardType)status.forwardType, config, threads);
     ExecutorScope scope(exe);
+    std::shared_ptr<Executor::RuntimeManager> manager;
+    if (useFp8Compute) {
+        ScheduleConfig schedule;
+        schedule.type = (MNNForwardType)status.forwardType;
+        schedule.numThread = 1;
+        schedule.backendConfig = &config;
+        manager.reset(Executor::RuntimeManager::createRuntimeManager(schedule));
+        if (!manager)
+            return false;
+        manager->setHint(Interpreter::FLOAT_COMPUTE_FORMAT, int(FloatFormat::FP8_E4M3));
+    }
 
     std::vector<float> resData(seq * ic), hidData(seq * ic), gamma(ic);
     for (int i = 0; i < seq * ic; ++i) {
@@ -1114,12 +1141,36 @@ static bool runQuantLNCase(const std::vector<int>& bitsPerConv, const std::vecto
     }
     std::vector<std::vector<float>> recon(bitsPerConv.size()), bias(bitsPerConv.size());
     for (size_t m = 0; m < bitsPerConv.size(); ++m) {
-        param->convs.push_back(makeQuantConv(ic, ocs[m], bitsPerConv[m], blocksize, (int)m + 1,
-                                             recon[m], bias[m]));
+        param->convs.push_back(makeQuantConv(ic, ocs[m], bitsPerConv[m], blocksize, (int)m + 1, recon[m], bias[m]));
+        if (inferredInputMask & (1 << m)) {
+            param->convs.back()->common->inputCount = 0;
+        }
     }
     const int numProjOut = gateUp ? 1 : (int)bitsPerConv.size();
     const std::vector<VARP> inputs = hasLn ? std::vector<VARP>{residual, hidden} : std::vector<VARP>{hidden};
     auto expr = Expr::create(std::move(op), inputs, numProjOut + (hasLn ? 1 : 0));
+    std::vector<VARP> actual;
+    for (int i = 0; i < numProjOut + (hasLn ? 1 : 0); ++i) {
+        actual.push_back(Variable::create(expr, i));
+    }
+    std::shared_ptr<Module> module;
+    if (manager) {
+        std::vector<std::string> inputNames, outputNames;
+        for (int i = 0; i < (int)inputs.size(); ++i) {
+            inputNames.push_back("input_" + std::to_string(i));
+            inputs[i]->setName(inputNames.back());
+        }
+        for (int i = 0; i < (int)actual.size(); ++i) {
+            outputNames.push_back("output_" + std::to_string(i));
+            actual[i]->setName(outputNames.back());
+        }
+        auto buffer = Variable::save(actual);
+        module.reset(Module::load(inputNames, outputNames, (uint8_t*)buffer.data(), buffer.size(), manager));
+        if (!module) {
+            return false;
+        }
+        actual = module->onForward(inputs);
+    }
 
     std::vector<float> d(seq * ic), norm(seq * ic);
     for (int t = 0; t < seq; ++t) {
@@ -1135,8 +1186,7 @@ static bool runQuantLNCase(const std::vector<int>& bitsPerConv, const std::vecto
     }
     bool ok = true;
     if (hasLn) {
-        ok = checkOutLoose(Variable::create(expr, numProjOut), d, seq, ic,
-                           (std::string(tag) + "_residual").c_str(), relTol);
+        ok = checkOutLoose(actual[numProjOut], d, seq, ic, (std::string(tag) + "_residual").c_str(), relTol);
     } else {
         norm = hidData;
     }
@@ -1147,12 +1197,12 @@ static bool runQuantLNCase(const std::vector<int>& bitsPerConv, const std::vecto
         for (int i = 0; i < seq * ocs[0]; ++i) {
             expected[i] = up[i] * (gate[i] / (1.0f + expf(-gate[i])));
         }
-        ok = ok && checkOutLoose(Variable::create(expr, 0), expected, seq, ocs[0], tag, relTol);
+        ok = ok && checkOutLoose(actual[0], expected, seq, ocs[0], tag, relTol);
     } else {
         for (size_t m = 0; m < bitsPerConv.size(); ++m) {
             std::vector<float> expected;
             convRef(norm, recon[m], bias[m], expected, seq, ic, ocs[m]);
-            ok = ok && checkOutLoose(Variable::create(expr, (int)m), expected, seq, ocs[m], tag, relTol);
+            ok = ok && checkOutLoose(actual[m], expected, seq, ocs[m], tag, relTol);
         }
     }
     if (!ok) {
@@ -1160,6 +1210,47 @@ static bool runQuantLNCase(const std::vector<int>& bitsPerConv, const std::vecto
     }
     return ok;
 }
+
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+bool testFusedProjMixedWeightLayouts() {
+    const std::vector<std::vector<int>> shapes = {
+        {128, 64, 32},     {32, 128, 64},     {64, 32, 128},     {128, 64, 32, 32},
+        {32, 128, 64, 32}, {32, 32, 128, 64}, {64, 32, 32, 128},
+    };
+    bool success = true;
+    for (int bits : {4, 8}) {
+        for (bool hasLn : {false, true}) {
+            for (const auto& ocs : shapes) {
+                int layoutMask = 0;
+                for (size_t p = 0; p < ocs.size(); ++p) {
+                    if (ocs[p] >= 64)
+                        layoutMask |= 1 << p;
+                }
+                const auto tag = "mixed_weight_layout_q" + std::to_string(bits) + "_p" + std::to_string(ocs.size()) +
+                                 "_mask" + std::to_string(layoutMask) + (hasLn ? "_ln" : "");
+                MNN_PRINT("FusedProj %s\n", tag.c_str());
+                if (!runQuantLNCase(std::vector<int>(ocs.size(), bits), ocs, tag.c_str(), 1, 512, 64, 0.25f / 512,
+                                    hasLn, 0.005f, true)) {
+                    success = false;
+                }
+            }
+            // Q8 permits K inference from byte weights; inferred K keeps that lane in the old layout.
+            if (bits == 8) {
+                for (int inferredInputMask : {1, 2}) {
+                    const auto tag = "mixed_weight_layout_gateup_q8_mask" + std::to_string(3 ^ inferredInputMask) +
+                                     (hasLn ? "_ln" : "");
+                    MNN_PRINT("FusedProj %s\n", tag.c_str());
+                    if (!runQuantLNCase({8, 8}, {128, 128}, tag.c_str(), 1, 512, 64, 0.25f / 512, hasLn, 0.005f, true,
+                                        inferredInputMask)) {
+                        success = false;
+                    }
+                }
+            }
+        }
+    }
+    return success;
+}
+#endif
 
 // Uniform 4-bit q/k/v + LN: projection fusion succeeds, the LN folds into the
 // leader — the actual fused dispatch.
@@ -1474,5 +1565,211 @@ public:
     }
 };
 MNNTestSuiteRegister(FusedDecodeWQuantBitsMetalTest, "op/fused_decode_wquant_bits_metal");
+
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+// Compare against independent projections with the same FP8 arithmetic, including
+// resize round trips and repeated forwards that can replay recorded encodes.
+static bool runFp8InputPackCase(const std::vector<int>& bits, const std::vector<int>& ocs, bool hasLn, int ic = 192,
+                                int blockSize = 64, bool variedAffine = false, bool fp8 = true) {
+    const bool gateUp = bits.size() == 2;
+    auto status = MNNTestSuite::get()->pStaus;
+    BackendConfig backendConfig;
+    backendConfig.precision = (BackendConfig::PrecisionMode)status.precision;
+    backendConfig.memory = BackendConfig::Memory_Low;
+    auto executor = Executor::newExecutor((MNNForwardType)status.forwardType, backendConfig, 1);
+    ExecutorScope scope(executor);
+    ScheduleConfig config;
+    config.type = (MNNForwardType)status.forwardType;
+    config.backendConfig = &backendConfig;
+    config.numThread = 1;
+    auto makeRuntime = [&]() {
+        std::shared_ptr<Executor::RuntimeManager> rt(Executor::RuntimeManager::createRuntimeManager(config));
+        rt->setHint(Interpreter::FLOAT_COMPUTE_FORMAT,
+            int(fp8 ? FloatFormat::FP8_E4M3 : FloatFormat::Auto));
+        return rt;
+    };
+    auto x = _Input({1, ic, 1, 1}, NC4HW4);
+    auto residual = _Input({1, ic, 1, 1}, NC4HW4);
+    std::vector<VARP> inputs = hasLn ? std::vector<VARP>{residual, x} : std::vector<VARP>{x};
+    std::unique_ptr<OpT> op(new OpT);
+    op->type = OpType_FusedLinear;
+    op->main.type = OpParameter_FusedLinearParam;
+    op->main.value = new FusedLinearParamT;
+    op->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
+    auto param = op->main.AsFusedLinearParam();
+    param->act_silu_mul = gateUp;
+    param->has_ln = hasLn;
+    VARP projInput = x, sum;
+    if (hasLn) {
+        param->ln.reset(new LayerNormT);
+        param->ln->epsilon = 1e-5f;
+        param->ln->gamma = std::vector<float>(ic, 0.9f);
+        param->ln->beta = std::vector<float>(ic, 0.0f);
+        if (variedAffine) {
+            for (int c = 0; c < ic; ++c) {
+                param->ln->gamma[c] += (c % 7 - 3) * 0.03125f;
+                param->ln->beta[c] = (c % 5 - 2) * 0.015625f;
+            }
+        }
+        param->ln->axis = {-1};
+        param->ln->useRMSNorm = true;
+        std::unique_ptr<OpT> ln(new OpT);
+        ln->type = OpType_LayerNorm;
+        ln->main.type = OpParameter_LayerNorm;
+        ln->main.value = new LayerNormT(*param->ln);
+        ln->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
+        auto expr = Expr::create(std::move(ln), inputs, 2);
+        sum = Variable::create(expr, 0);
+        projInput = Variable::create(expr, 1);
+    }
+    std::vector<VARP> references;
+    for (int i = 0; i < (int)bits.size(); ++i) {
+        std::vector<float> recon, bias;
+        param->convs.push_back(makeQuantConv(ic, ocs[i], bits[i], blockSize, i + 1, recon, bias));
+        std::unique_ptr<OpT> conv(new OpT);
+        conv->type = OpType_Convolution;
+        conv->main.type = OpParameter_Convolution2D;
+        conv->main.value = makeQuantConv(ic, ocs[i], bits[i], blockSize, i + 1, recon, bias).release();
+        conv->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
+        references.push_back(Variable::create(Expr::create(std::move(conv), {projInput})));
+    }
+    if (gateUp) {
+        std::unique_ptr<OpT> mul(new OpT);
+        mul->type = OpType_BinaryOp;
+        mul->main.type = OpParameter_BinaryOp;
+        mul->main.value = new BinaryOpT;
+        mul->main.AsBinaryOp()->opType = BinaryOpOperation_MUL_SILU;
+        mul->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
+        references = {Variable::create(Expr::create(std::move(mul), {references[1], references[0]}))};
+    }
+    if (hasLn) {
+        references.push_back(sum);
+    }
+    auto expr = Expr::create(std::move(op), inputs, (int)references.size());
+    std::vector<VARP> fused;
+    for (int i = 0; i < (int)references.size(); ++i) {
+        fused.push_back(Variable::create(expr, i));
+    }
+    std::vector<std::string> inputNames;
+    for (int i = 0; i < (int)inputs.size(); ++i) {
+        inputNames.push_back("input_" + std::to_string(i));
+        inputs[i]->setName(inputNames.back());
+    }
+    std::vector<std::string> outputNames;
+    for (int i = 0; i < (int)fused.size(); ++i) {
+        outputNames.push_back("output_" + std::to_string(i));
+        fused[i]->setName(outputNames.back());
+        references[i]->setName(outputNames.back());
+    }
+    auto fusedBuffer = Variable::save(fused);
+    auto referenceBuffer = Variable::save(references);
+    std::shared_ptr<Module> module(
+        Module::load(inputNames, outputNames, (uint8_t*)fusedBuffer.data(), fusedBuffer.size(), makeRuntime()));
+    std::shared_ptr<Module> reference(
+        Module::load(inputNames, outputNames, (uint8_t*)referenceBuffer.data(), referenceBuffer.size(), makeRuntime()));
+    if (!module || !reference) {
+        MNN_ERROR("FP8 pack test failed at %d (LN=%d, bits=%d/%d)\n", __LINE__, hasLn, bits[0], bits[1]);
+        return false;
+    }
+    // Keep varied-affine coverage on the prefill producer; decode LN folding is a separate path.
+    const std::vector<int> sequences = variedAffine ? std::vector<int>{65, 64, 512, 2048, 65}
+        : std::vector<int>{65, 1, 8, 32, 63, 64, 65, 512, 2048, 1, 65};
+    for (int seq : sequences) {
+        for (int iteration = 0; iteration < 5; ++iteration) {
+            std::vector<VARP> values;
+            for (int i = 0; i < (int)inputs.size(); ++i) {
+                auto v = _Input({seq, ic, 1, 1}, NC4HW4);
+                auto ptr = v->writeMap<float>();
+                for (int j = 0; j < seq * ic; ++j) {
+                    ptr[j] = ((j * 7 + iteration * 11 + i * 3) % 29 - 14) * 0.03125f;
+                }
+                v->unMap();
+                values.push_back(v);
+            }
+            auto actual = module->onForward(values);
+            std::vector<std::vector<float>> saved;
+            for (auto out : actual) {
+                auto ptr = out->readMap<float>();
+                if (!ptr) {
+                    MNN_ERROR("FP8 pack test failed at %d (LN=%d, bits=%d/%d)\n", __LINE__, hasLn, bits[0], bits[1]);
+                    return false;
+                }
+                saved.emplace_back(ptr, ptr + out->getInfo()->size);
+            }
+            auto expected = reference->onForward(values);
+            if (actual.size() != fused.size() || expected.size() != fused.size()) {
+                return false;
+            }
+            for (int i = 0; i < (int)expected.size(); ++i) {
+                auto ptr = expected[i]->readMap<float>();
+                if (!ptr || saved[i].size() != expected[i]->getInfo()->size) {
+                    MNN_ERROR("FP8 pack test failed at %d (LN=%d, bits=%d/%d)\n", __LINE__, hasLn, bits[0], bits[1]);
+                    return false;
+                }
+                float maxVal = 1e-3f;
+                for (int j = 0; j < (int)saved[i].size(); ++j) {
+                    maxVal = std::max(maxVal, fabsf(ptr[j]));
+                }
+                for (int j = 0; j < (int)saved[i].size(); ++j) {
+                    // Also runs on devices without FP8, where FP16 fusion can change the reduction order.
+                    const float tol = 0.005f * maxVal;
+                    if (!std::isfinite(saved[i][j]) || !std::isfinite(ptr[j]) || fabsf(saved[i][j] - ptr[j]) > tol) {
+                        MNN_ERROR("FP8 pack seq=%d iter=%d out=%d at=%d got=%g ref=%g\n", seq, iteration, i, j,
+                                  saved[i][j], ptr[j]);
+                        MNN_ERROR("FP8 pack test failed at %d (LN=%d, bits=%d/%d)\n", __LINE__, hasLn, bits[0],
+                                  bits[1]);
+                        return false;
+                    }
+                }
+            }
+        }
+        if (seq == 512) {
+            module.reset(Module::clone(module.get(), true));
+            if (!module) {
+                MNN_ERROR("FP8 pack test failed at %d (LN=%d, bits=%d/%d)\n", __LINE__, hasLn, bits[0], bits[1]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+class FusedProjFp8InputPackTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL ||
+            MNNTestSuite::get()->pStaus.precision != BackendConfig::Precision_Low) {
+            MNNTestSuite::get()->skipped++;
+            return true;
+        }
+        for (bool hasLn : {false, true}) {
+            for (const auto& bits : std::vector<std::vector<int>>{{4, 4}, {8, 8}, {4, 8}, {2, 4}, {4, 2}}) {
+                if (!runFp8InputPackCase(bits, {128, 128}, hasLn)) {
+                    return false;
+                }
+            }
+            if (!runFp8InputPackCase({4, 4, 4}, {128, 64, 32}, hasLn) ||
+                !runFp8InputPackCase({4, 4}, {68, 68}, hasLn, 192, 32) ||
+                !runFp8InputPackCase({8, 8}, {68, 68}, hasLn, 192, 32) ||
+                !runFp8InputPackCase({4, 4}, {128, 128}, hasLn, 128, 16)) {
+                return false;
+            }
+            for (const auto& bits : std::vector<std::vector<int>>{{4, 4, 4, 4}, {8, 4, 2, 4}, {2, 4, 4, 8}}) {
+                if (!runFp8InputPackCase(bits, {128, 64, 32, 65}, hasLn)) {
+                    return false;
+                }
+            }
+        }
+        // The 2048-token iteration fills the paired Gate/Up grid; compare every channel with separate projections.
+        if (!runFp8InputPackCase({4, 4}, {512, 512}, true, 256, 64, true) ||
+            !runFp8InputPackCase({4, 4}, {128, 128}, true, 192, 64, true) ||
+            !runFp8InputPackCase({4, 4, 4, 4}, {128, 64, 32, 65}, true, 192, 64, true)) {
+            return false;
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(FusedProjFp8InputPackTest, "metal/fp8/fused_proj_pack");
+#endif
 
 #endif

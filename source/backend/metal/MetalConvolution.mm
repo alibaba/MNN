@@ -21,23 +21,29 @@
 namespace MNN {
 
 MetalConvolution::MetalConvolution(Backend *backend, const MNN::Op *op) : MetalConvolutionCommon(backend, op, nullptr) {
-    loadWeight(op);
+    loadWeight(op, false, true);
 }
-MetalConvolution::MetalConvolution(Backend *backend, const MNN::Op *op, std::shared_ptr<MNN::Tensor> weight, std::shared_ptr<MNN::Tensor> bias) : MetalConvolutionCommon(backend, op, bias) {
-    mWeight = weight;
-}
+MetalConvolution::MetalConvolution(Backend* backend, const Op* op, const MetalConvolutionCommon& src)
+    : MetalConvolutionCommon(backend, op, src) {}
 bool MetalConvolution::onClone(Backend* bn, const Op* op, Execution** dst) {
-    if (!mValid) {
+    if (!canCloneWeight(bn, op)) {
         return false;
     }
     if (nullptr == dst) {
         return true;
     }
-    *dst = new MetalConvolution(bn, op, mWeight, mBias);
+    auto clone = new MetalConvolution(bn, op, *this);
+    *dst = clone;
     MNN_METAL_PROFILE_REGISTER_CLONE(bn, op, *dst);
     return true;
 }
 ErrorCode MetalConvolution::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
+    MetalConvolutionCommon::onResize(inputs, outputs);
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    if (usesIm2ColGemm()) {
+        return onResizeGemm(inputs, outputs);
+    }
+#endif
 
     // prepare
     auto backend = static_cast<MetalBackend *>(this->backend());
@@ -80,7 +86,9 @@ ErrorCode MetalConvolution::onResize(const std::vector<Tensor *> &inputs, const 
                        mDilateX,
                        mDilateY,
                        mActivationType};
-    mConstBuffer = backend->getConstBuffer(sizeof(constants));
+    if (mConstBuffer == nil) {
+        mConstBuffer = backend->getConstBuffer(sizeof(constants));
+    }
     ::memcpy(mConstBuffer.contents, constants, sizeof(constants));
 
     mParam = "_ic" + std::to_string(ic_4) + "oc" + std::to_string(oc_4) +
@@ -181,6 +189,12 @@ ErrorCode MetalConvolution::onResize(const std::vector<Tensor *> &inputs, const 
 }
 
 void MetalConvolution::onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, id<MTLComputeCommandEncoder> encoder) {
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    if (usesIm2ColGemm()) {
+        onEncodeGemm(inputs, outputs, encoder);
+        return;
+    }
+#endif
     auto input = inputs[0];
     auto output = outputs[0];
 
@@ -216,19 +230,25 @@ public:
                     return execution;
                 }
             }
-            if (MetalConvolutionWinograd::isValid(backend, conv, inputs[0], outputs[0])) {
-                std::unique_ptr<MetalConvolutionWinograd> execution(new MetalConvolutionWinograd(backend, op));
-                return execution->valid() ? execution.release() : nullptr;
-            }
             if (MetalConvolutionCommon::isUnpadded1x1(conv->common())) {
 #ifdef MNN_LOW_MEMORY
                 const auto* q = conv->quanParameter();
                 if (static_cast<MetalBackend*>(backend)->getMemoryMode() == BackendConfig::Memory_Low &&
-                    q && (conv->external() || q->buffer()) && q->type() != 3 && q->type() != 8) {
+                    q && (conv->external() || q->buffer()) && q->type() != 3 && q->type() != 8 &&
+                    q->type() != ConvolutionCommon::QUANT_FP8_E4M3) {
                     return new MetalConv1x1WQuant(backend, op);
                 }
 #endif
                 return new MetalConvolution1x1(backend, op);
+            }
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+            if (MetalConvolutionCommon::canUseRawFp8Weight(backend, op)) {
+                return new MetalConvolution(backend, op);
+            }
+#endif
+            if (MetalConvolutionWinograd::isValid(backend, conv, inputs[0], outputs[0])) {
+                std::unique_ptr<MetalConvolutionWinograd> execution(new MetalConvolutionWinograd(backend, op));
+                return execution->valid() ? execution.release() : nullptr;
             }
         }
         return new MetalConvolution(backend, op);

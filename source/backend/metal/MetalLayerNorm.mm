@@ -125,6 +125,10 @@ int MetalLayerNorm::rmsTokensPerGroup() const {
 }
 
 ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    mCanOutputFp8 = false;
+    mFp8Output = nullptr;
+#endif
     auto backend = static_cast<MetalBackend *>(this->backend());
     auto context = (__bridge MNNMetalContext *)backend->context();
 
@@ -185,6 +189,9 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
                 };
                 std::vector<std::string> baseKeys = {"layernorm_sg_reduce", ftype};
                 if(mResource->mRMSNorm) {
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+                    mCanOutputFp8 = backend->useFp16InsteadFp32() && rt->supportFp8Compute();
+#endif
                     const int tokensPerTg = rmsTokensPerGroup();
                     const bool rowParallel = tokensPerTg > 1;
                     const int simds = rowParallel ? tokensPerTg : rmsSimdGroups(2);
@@ -445,6 +452,66 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
     return NO_ERROR;
 }
 
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+bool MetalLayerNorm::useFp8Output(const Tensor* output, int area, int packedK) {
+#ifndef MNN_METAL_FP8_SDK_AVAILABLE
+    return false;
+#else
+    if (!mCanOutputFp8 || output == nullptr || area < 64 || area != mOutside ||
+        mInside % 4 != 0 || packedK != ROUND_UP(mInside, 128) ||
+        output->elementSize() < (int64_t)area * packedK) {
+        return false;
+    }
+    if (@available(macOS 27.0, iOS 27.0, *)) {
+        auto backend = static_cast<MetalBackend*>(this->backend());
+        auto rt = backend->runtime();
+        const bool rowParallel = rmsTokensPerGroup() > 1;
+        auto context = (__bridge MNNMetalContext*)backend->context();
+        const int quads = mInside / 4;
+        const int quadsPerLane = UP_DIV(quads, 32);
+        // Eight half4 residuals occupy at most sixteen 32-bit registers per lane.
+        constexpr int maxSavedQuadsPerLane = 8;
+        const bool retainResidual = rowParallel && quads % 32 == 0 && quadsPerLane <= maxSavedQuadsPerLane;
+        // A full group can transpose partial sums without masking lanes at either barrier.
+        const bool transpose = rowParallel && MetalEnv::get().lnAutoRows &&
+                               area % 16 == 0 && quadsPerLane >= 2 * maxSavedQuadsPerLane &&
+                               context.device.maxThreadgroupMemoryLength >= 16 * (32 * 16 + 4);
+        const int simds = transpose ? 16 : (rowParallel ? rmsTokensPerGroup() : rmsSimdGroups(2));
+        const char* name = rowParallel ? "binary_layernorm_c4_rms_row_fp8_sg" : "binary_layernorm_c4_rms_fp8_sg";
+        std::vector<std::string> keys = {"layernorm_sg_reduce", "half", name, std::to_string(simds),
+                                         transpose ? "LN_FP8_TRANSPOSE" : "LN_FP8_OUTPUT"};
+        const int residualQuads = retainResidual ? quads : 0;
+        if (residualQuads) {
+            keys.emplace_back("LN_FP8_RESIDUAL_QUADS_" + std::to_string(residualQuads));
+        }
+        auto pipeline = rt->findPipeline(keys);
+        if (nil == pipeline && !rt->pipelineCompileFailed(keys)) {
+            auto option = [[MTLCompileOptions alloc] init];
+            option.languageVersion = MTLLanguageVersion4_1;
+            option.preprocessorMacros = @{
+                @"ftype" : @"half", @"ftype4" : @"half4", @"LN_SIMDS" : @(simds), @"LN_FP8_OUTPUT" : @1,
+                @"LN_FP8_TRANSPOSE" : @(transpose ? 1 : 0),
+                @"LN_FP8_RESIDUAL_QUADS" : @(residualQuads),
+            };
+            pipeline = backend->makeComputePipelineWithSourceOption(gLayerNormSgReduce(), name, option, true);
+            rt->insertPipeline(keys, pipeline);
+        }
+        if (nil == pipeline || pipeline.maxTotalThreadsPerThreadgroup < simds * 32 ||
+            pipeline.staticThreadgroupMemoryLength > context.device.maxThreadgroupMemoryLength) {
+            return false;
+        }
+        mPipeline = pipeline;
+        mFp8Output = output;
+        if (transpose) {
+            mThreads = std::make_pair(MTLSizeMake(1, area / simds, 1), MTLSizeMake(simds * 32, 1, 1));
+        }
+        return true;
+    }
+    return false;
+#endif
+}
+
+#endif
 void MetalLayerNorm::onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, id<MTLComputeCommandEncoder> encoder) {
 
     auto backend = static_cast<MetalBackend *>(this->backend());
@@ -461,7 +528,11 @@ void MetalLayerNorm::onEncode(const std::vector<Tensor *> &inputs, const std::ve
         MetalBackend::setTensor(inputs[0], encoder, 0);
         MetalBackend::setTensor(inputs[1], encoder, 1);
         MetalBackend::setTensor(outputs[0], encoder, 2);
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+        MetalBackend::setTensor(mFp8Output ? mFp8Output : outputs[1], encoder, 3);
+#else
         MetalBackend::setTensor(outputs[1], encoder, 3);
+#endif
         [encoder setBuffer:mShapeBuffer offset:0 atIndex:4];
         if (!mResource->mHasGammaBeta) {
             MetalBackend::setTensor(inputs[0], encoder, 5);
@@ -484,6 +555,11 @@ void MetalLayerNorm::onEncode(const std::vector<Tensor *> &inputs, const std::ve
         }
     }
     [encoder dispatchThreadgroups:mThreads.first threadsPerThreadgroup:mThreads.second];
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    if (mFp8Output) {
+        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+#endif
     MNN_PRINT_ENCODER(context, encoder);
 }
 

@@ -74,6 +74,9 @@ thread_local __unsafe_unretained MetalReplayProxy* gMetalReplayProxy = nil;
     [_target setBufferOffset:offset atIndex:index];
     for (auto& cur : _pending.bindings) {
         if (cur.index == (int)index) {
+            if (cur.tensor != nullptr) {
+                cur.tensorByteOffset += offset - cur.offset;
+            }
             cur.offset = offset;
             return;
         }
@@ -153,6 +156,7 @@ thread_local __unsafe_unretained MetalReplayProxy* gMetalReplayProxy = nil;
     for (auto& cur : _pending.bindings) {
         if (cur.index == index && cur.tensor == nullptr) {
             cur.tensor = tensor;
+            cur.tensorByteOffset = cur.offset - MNN::MetalBackend::getBuffer(tensor).second;
             return;
         }
     }
@@ -175,7 +179,7 @@ bool metalReplayValidate(const std::vector<MetalReplayEvent>& events) {
                     return false;
                 }
                 auto cur = MetalBackend::getBuffer(b.tensor);
-                if (cur.first != b.buffer || (NSUInteger)cur.second != b.offset) {
+                if (cur.first != b.buffer || (NSUInteger)cur.second + b.tensorByteOffset != b.offset) {
                     return false;
                 }
             }

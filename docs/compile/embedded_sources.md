@@ -35,6 +35,8 @@ kernel void myKernel(uint tid [[thread_position_in_grid]]) { /* ... */ }
 
 调用处用 `myKernelSource()`。CMake 默认自动提取、压缩，目标文件不保留该明文；显式关闭压缩时，同一调用直接返回原字符串。不用登记名字或写两份条件分支。CMake 3.12+ 会发现新增文件，旧版新增文件后需重跑 CMake。普通 C++ 字符串不会自动改写调用。
 
+FP8 专用的整段 shader 用 `MNN_METAL_FP8_SHADER` 声明，并和调用处一起放在 `#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)` 内。普通 shader 中的 FP8 片段用 `MNN_METAL_FP8_SOURCE(source, fallback)`。打包脚本按声明和片段筛选，同一文件可以包含两类 shader，无需在 CMake 登记文件名。
+
 独立的 `shader/*.metal` 仍按原流程运行 `makeshader.py` 更新 `AllShader.*`，生成器使用同一套 `MNN_METAL_SHADER` 声明。只有启用 `MNN_SUPPORT_RENDER` 才会打包 `render/` 的 shader。源码 Pod 不执行 CMake 生成步骤，仍走明文。
 
 ## 运行时解压

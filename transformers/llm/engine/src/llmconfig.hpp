@@ -376,6 +376,11 @@ public:
         if (mllm) return mllm_config_.value("memory", "low");
         return config_.value("memory", "low");
     }
+
+    bool use_fp8_compute(bool mllm = false) const {
+        if (mllm) return mllm_config_.value("use_fp8_compute", false);
+        return config_.value("use_fp8_compute", false);
+    }
     // backend config end >
 
     // talker config start

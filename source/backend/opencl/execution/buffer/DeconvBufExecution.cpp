@@ -40,6 +40,7 @@ DeconvBufExecution::DeconvBufExecution(const std::vector<Tensor *> &inputs, cons
     int weightSize = 0;
     std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon;
     ConvolutionCommon::getConvParameters(&quanCommon, backend, op, &filterDataPtr, &weightSize);
+    OPENCL_CHECK_ALLOC_CTOR(quanCommon || !op->main_as_Convolution2D()->quanParameter());
 
     int inputChannel  = weightSize / (kernelWidth * kernelHeight * outputChannel);
     mResource->mFilter.reset(Tensor::createDevice<float>({1, UP_DIV(outputChannel, 4) * kernelWidth * kernelHeight, 1, 4 * inputChannel}));

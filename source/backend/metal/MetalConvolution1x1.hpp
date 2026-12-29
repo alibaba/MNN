@@ -40,8 +40,7 @@ public:
 private:
     ErrorCode resizeImpl(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
     ErrorCode prepareFloatConv(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
-    MetalConvolution1x1(Backend* backend, const MNN::Op* op, std::shared_ptr<MNN::Tensor> weight,
-                        std::shared_ptr<MNN::Tensor> bias);
+    MetalConvolution1x1(Backend* backend, const MNN::Op* op, const MetalConvolutionCommon& src);
     bool mPrepared = false;
     const Tensor* mRowScaleOffer = nullptr;
     const Tensor* mFusedRowScale = nullptr;

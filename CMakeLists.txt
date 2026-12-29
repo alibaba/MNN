@@ -320,6 +320,10 @@ endif()
 
 # backend options
 option(MNN_METAL "Enable Metal" OFF)
+option(MNN_METAL_FP8 "Build Metal FP8 kernels and E4M3 weight support" ON)
+if(MNN_METAL AND APPLE AND MNN_METAL_FP8)
+    add_definitions(-DMNN_METAL_FP8)
+endif()
 option(MNN_METAL_OP_PROFILE "Enable per-op GPU time profiling for the Metal backend." OFF)
 option(MNN_METAL_COMPRESS_SHADER_SOURCE "Compress embedded Metal shader source and decode it on first use." ON)
 option(MNN_OPENCL "Enable OpenCL" OFF)

@@ -44,6 +44,9 @@ ErrorCode TRTCommonExecution::onResize(const std::vector<Tensor *> &inputs, cons
     // }
     
     auto outputsTRT = this->onEncode(nvTensors);
+    if (outputsTRT.size() != outputs.size()) {
+        return INPUT_DATA_ERROR;
+    }
     // printf("output : \n");
     // auto out_dims = outputsTRT[0]->getDimensions();
     // for(int i = 0; i < out_dims.nbDims; i++){

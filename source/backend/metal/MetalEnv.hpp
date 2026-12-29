@@ -15,8 +15,23 @@
 #include <cstring>
 #include <cerrno>
 #include <climits>
+#include <string>
 
 namespace MNN {
+
+// The mmap pool replays static allocations by offset. Distinguish builds that
+// store the same quantized model as floats, INT4/8 or packed sub-4-bit weights.
+inline std::string metalWeightCachePrefix(bool fp16, int memory, bool rawFp8) {
+#if defined(MNN_LOW_MEMORY) && defined(MNN_SUPPORT_SUB4BIT_WEIGHT)
+    const char* layout = "sub4_";
+#elif defined(MNN_LOW_MEMORY)
+    const char* layout = "quant_";
+#else
+    const char* layout = "float_";
+#endif
+    return std::string(fp16 ? "1_v3_16_" : "1_v3_32_") + std::to_string(memory) +
+           (rawFp8 ? "_1_" : "_0_") + layout;
+}
 
 // Single registry for every MNN Metal env switch; parsed once on first use.
 // To add a switch, extend this struct (no scattered getenv), document it in
@@ -35,6 +50,7 @@ struct MetalEnv {
     // MNN_METAL_LN_TOKENS_PER_TG: tokens per threadgroup in the C4 RMSNorm at
     // prefill. Default 8, auto-on at outside>=256.
     int lnRowParallel;
+    bool lnAutoRows;
     // Set MNN_METAL_ENABLE_TIED_BIT=1 to opt into candidate-filtered logits.
     bool tiedBit;
     // Global Top-M (inclusive FP16 threshold); default 512. Read once at startup.
@@ -48,7 +64,7 @@ struct MetalEnv {
     // split; block count stands in for how parallelism-starved the dispatch is.
     int qkvSplitKMaxBlocks;
     // MNN_METAL_FUSED_Q4_GATEUP_DUAL_MIN_AREA: minimum prefill area that
-    // enables the gate/up dual accumulator. Default 2.
+    // enables the gate/up dual accumulator. Default 5.
     int fusedQ4GateUpDualMinArea;
     // MNN_METAL_H2D_QUEUED=0: restore the legacy drain+direct-write upload path.
     bool h2dQueued;
@@ -95,6 +111,7 @@ struct MetalEnv {
             }
             {
                 const char* v = getenv("MNN_METAL_LN_TOKENS_PER_TG");
+                e.lnAutoRows = v == nullptr;
                 e.lnRowParallel = (v == nullptr) ? 8 : atoi(v);
             }
             {

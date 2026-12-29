@@ -79,6 +79,9 @@ std::shared_ptr<DeconvolutionResource> CPUDeconvolution::makeResource(int srcCou
     int tempWeightSize = 0;
     std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon;
     ConvolutionCommon::getConvParameters(&quanCommon, backend, convOp, &tempWeight, &tempWeightSize);
+    if (!tempWeight) {
+        return nullptr;
+    }
     AutoStorage<uint8_t> lowpWeight;
     if (core->bytes < 4) {
         lowpWeight.reset(outputCount * srcCount * fh * fw * core->bytes);

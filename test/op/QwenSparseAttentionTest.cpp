@@ -43,14 +43,16 @@ static std::shared_ptr<Executor::RuntimeManager> qsaRuntime() {
 struct QsaBackendCheck {
     QsaBackendCheck() {
         const auto status = MNNTestSuite::get()->pStaus;
-        if (status.forwardType == MNN_FORWARD_OPENCL) {
+        if (status.forwardType == MNN_FORWARD_OPENCL || status.forwardType == MNN_FORWARD_METAL) {
             BackendConfig bnConfig;
             bnConfig.memory = static_cast<BackendConfig::MemoryMode>(status.memory);
             bnConfig.precision = static_cast<BackendConfig::PrecisionMode>(status.precision);
             bnConfig.power = static_cast<BackendConfig::PowerMode>(status.power);
-            auto executor =
-                Executor::newExecutor(MNN_FORWARD_OPENCL, bnConfig, MNN_GPU_MEMORY_BUFFER | MNN_GPU_TUNING_NONE);
-            mOpenCLScope.reset(new ExecutorScope(executor));
+            const int threads = status.forwardType == MNN_FORWARD_OPENCL
+                                    ? MNN_GPU_MEMORY_BUFFER | MNN_GPU_TUNING_NONE
+                                    : std::max(status.thread, 1);
+            auto executor = Executor::newExecutor((MNNForwardType)status.forwardType, bnConfig, threads);
+            mScope.reset(new ExecutorScope(executor));
         }
         ExecutorScope::Current()->setCallBack(
             [this](const std::vector<Tensor*>&, const OperatorInfo* info) {
@@ -76,7 +78,7 @@ struct QsaBackendCheck {
     bool skipAttention = false;
     bool stopAfterIndexer = false;
     bool allowSinkFallback = false;
-    std::unique_ptr<ExecutorScope> mOpenCLScope;
+    std::unique_ptr<ExecutorScope> mScope;
 };
 
 enum class IndexSource { QSA, Window, Explicit };
@@ -294,6 +296,7 @@ class SparseAttentionStateTest : public MNNTestCase {
 MNNTestSuiteRegister(SparseAttentionStateTest, "op/qwen_sparse_attention/state");
 
 class QwenSparseAttentionTest : public IndexedAttentionTest {
+protected:
     enum class Mask { Float, Causal, Bidirectional, Integer };
 
     bool test(QsaBackendCheck& check) override {
@@ -307,13 +310,14 @@ class QwenSparseAttentionTest : public IndexedAttentionTest {
         return runCase(check, Mask::Causal, true, true);
     }
 
-    bool runCase(QsaBackendCheck& check, Mask mask, bool cache, bool scoped = false) {
+    bool runCase(QsaBackendCheck& check, Mask mask, bool cache, bool scoped = false,
+                 std::shared_ptr<Executor::RuntimeManager> runtime = nullptr) {
         const bool bidirectional = mask == Mask::Bidirectional;
         const bool sentinel = bidirectional || mask == Mask::Causal;
         const bool integerMask = mask == Mask::Integer;
         auto context = makeSequenceContext();
         auto& meta = *context->get<MNN::SequenceStatePolicy>();
-        auto module = qsaModule(context, cache, cache);
+        auto module = qsaModule(context, cache, cache, 4, IndexSource::QSA, false, runtime);
         MNNTEST_ASSERT(module != nullptr);
         std::vector<int> history;
         int serial = 0;
@@ -476,6 +480,17 @@ class QwenSparseAttentionTest : public IndexedAttentionTest {
     }
 };
 MNNTestSuiteRegister(QwenSparseAttentionTest, "op/qwen_sparse_attention/cache");
+
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+class SparseAttentionFp8FallbackTest : public QwenSparseAttentionTest {
+    bool test(QsaBackendCheck& check) override {
+        auto runtime = qsaRuntime();
+        runtime->setHint(Interpreter::ATTENTION_OPTION, 15);
+        return runCase(check, Mask::Causal, true, false, runtime);
+    }
+};
+MNNTestSuiteRegister(SparseAttentionFp8FallbackTest, "metal/fp8/sparse_attention");
+#endif
 
 // With zero Q/K, each output is the mean of the selected complete blocks and the partial tail.
 enum class Scores { Tied, Increasing, Rollback };

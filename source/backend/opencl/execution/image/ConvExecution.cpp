@@ -159,9 +159,7 @@ ConvExecution::ConvExecution(const std::vector<Tensor *> &inputs, const std::vec
     std::shared_ptr<MNN::ConvolutionCommon::Int8Common> quanCommon;
     if (nullptr != conv2dParams->quanParameter()) {
         quanCommon = ConvolutionCommon::load(op, backend, true);
-        if (nullptr == quanCommon) {
-            MNN_ERROR("Memory not Enough, can't extract IDST Convolution: %s \n", op->name()->c_str());
-        }
+        OPENCL_CHECK_PTR_CTOR(quanCommon);
         if (quanCommon->weightFloat.get() == nullptr) {
             MNN_PRINT("quanCommon->weightFloat.get() == nullptr \n");
         }

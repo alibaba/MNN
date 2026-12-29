@@ -138,6 +138,9 @@ void Session::ModeGroup::setHint(Interpreter::HintMode hint, int value) {
         case Interpreter::CPU_SME2_NEON_DIVISION_RATIO:
             runtimeHint.divisionRatio = value;
             break;
+        case Interpreter::FLOAT_COMPUTE_FORMAT:
+            runtimeHint.floatComputeFormat = value == int(FloatFormat::FP8_E4M3) ? FloatFormat::FP8_E4M3 : FloatFormat::Auto;
+            break;
         default:
             break;
     }

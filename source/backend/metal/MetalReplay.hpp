@@ -50,6 +50,7 @@ struct MetalReplayBinding {
     // Non-null when the binding came from MetalBackend::setTensor: replay
     // validates the tensor's current buffer+offset against the recorded one.
     const Tensor* tensor = nullptr;
+    NSUInteger tensorByteOffset = 0;
 };
 
 struct MetalReplayEvent {

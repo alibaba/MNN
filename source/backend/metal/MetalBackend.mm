@@ -17,6 +17,8 @@
 // overload of MTLGPUFamilyMetal3/MTLGPUFamilyMetal4 (not available in some environments)
 #define MTLGPUFamilyMetal3_MNN 5001
 #define MTLGPUFamilyMetal4_MNN 5002
+// overload of MTLGPUFamilyApple11 (not in SDKs older than 27)
+#define MTLGPUFamilyApple11_MNN 1011
 
 #define CHECK_IOS_UI_STATUS
 #if MNN_METAL_ENABLED
@@ -1101,7 +1103,7 @@ void MetalBackend::markUploadStagingUse(id<MTLBuffer> staging, id<MTLCommandBuff
 }
 
 id<MTLBuffer> MetalBackend::getConstBuffer(size_t size) const {
-    if (size < METAL_CONST_BUFFER_LIMIT) {
+    if (size <= METAL_CONST_BUFFER_LIMIT) {
         if (!mHoldBuffers.empty()) {
             auto res = mHoldBuffers.front();
             mHoldBuffers.pop();
@@ -1116,7 +1118,10 @@ id<MTLBuffer> MetalBackend::getConstBuffer(size_t size) const {
 // No in-flight tracking: a returned buffer may be reused immediately, so only
 // return when our GPU work is drained (op dtor, or onResizeBegin's fence).
 void MetalBackend::returnConstBuffer(id<MTLBuffer> buffer) const {
-    mHoldBuffers.push(buffer);
+    // getConstBuffer only recycles the fixed-size small buffers.
+    if (buffer.length == METAL_CONST_BUFFER_LIMIT) {
+        mHoldBuffers.push(buffer);
+    }
 }
 static inline void _getNCPlane(const Tensor* tensor, int& s, int& c, int& b) {
     auto format = TensorUtils::getDescribe(tensor)->dimensionFormat;
@@ -1418,6 +1423,7 @@ ErrorCode MetalBackend::onResizeEnd() {
     for (auto* host : mFusedProjs) {
         host->setupFusion();
     }
+    clearConv1x1Map();
     return NO_ERROR;
     }
 }
@@ -1862,7 +1868,12 @@ id<MTLCommandBuffer> MetalBackend::getCommandBufferForNet() const {
 }
 
 void MetalBackend::setTensor(const MNN::Tensor* tensor, id<MTLComputeCommandEncoder> encoder, int index) {
-    [encoder setBuffer:((MetalRuntimeAllocator::MetalBufferAlloc *)tensor->deviceId())->getBuffer() offset:TensorUtils::getDescribeOrigin(tensor)->offset atIndex:index];
+    setTensor(tensor, encoder, index, 0);
+}
+void MetalBackend::setTensor(const MNN::Tensor* tensor, id<MTLComputeCommandEncoder> encoder, int index,
+                             size_t byteOffset) {
+    const auto buffer = getBuffer(tensor);
+    [encoder setBuffer:buffer.first offset:buffer.second + byteOffset atIndex:index];
     // Encode-replay annotation: while a recording proxy is active, tag the
     // binding just recorded with its source tensor for replay-time validation.
     if (nil != gMetalReplayProxy) {
@@ -2386,6 +2397,13 @@ MetalRuntime::MetalRuntime(void* context) {
         // An OS-side term: true on any chip the Metal 4 stack serves, whether or not it
         // has tensor hardware.
         mMetal4TensorApi = [[ctx device] supportsFamily:(MTLGPUFamily)MTLGPUFamilyMetal4_MNN];
+#ifdef MNN_METAL_FP8_SDK_AVAILABLE
+        // MTLGPUFamilyApple11 = M6/A20 Pro and later. FP8 compute is spelled entirely
+        // with Metal 4 shader features, so it stays under the MNN_METAL_TENSOR build.
+        if (@available(macOS 27.0, iOS 27.0, *)) {
+            mSupportNativeFp8 = [[ctx device] supportsFamily:(MTLGPUFamily)MTLGPUFamilyApple11_MNN];
+        }
+#endif
     }
 
     // ---- Layer 2: hardware identity ----
@@ -2640,11 +2658,17 @@ public:
 };
 
 Backend* MetalRuntime::onCreate(const BackendConfig* config, Backend* origin) const {
+    const auto& settings = config ? *config : mDefaultConfig;
+    const bool useFp16AsFp32 = settings.precision != BackendConfig::Precision_High;
+    const auto memory = settings.memory;
     if (hint().weightMemoryPath.size() > 0 && mStaticAllocatorMMap.get() == nullptr) {
         // Only support set weightmap dir once
         mStaticAllocatorRaw = mStaticAllocator;
-        // forward_type, precision_type, memory_type, power_type
-        std::string prefix = "1_0_0_0_";
+        bool rawFp8 = false;
+#ifdef MNN_METAL_FP8_SDK_AVAILABLE
+        rawFp8 = supportFp8Compute();
+#endif
+        const auto prefix = metalWeightCachePrefix(useFp16AsFp32, memory, rawFp8);
         std::string posfix = "metal.weight";
         bool autoRemove = true;
         bool syncValid = false;
@@ -2659,13 +2683,6 @@ Backend* MetalRuntime::onCreate(const BackendConfig* config, Backend* origin) co
         mStaticAllocator.reset(new EagerBufferAllocator(mmapMem, 64, 1024 * 1024 * 1024));
         mStaticAllocatorMMap = mStaticAllocator;
     }
-    BackendConfig::PrecisionMode precision = mDefaultConfig.precision;
-    BackendConfig::MemoryMode memory = mDefaultConfig.memory;
-    if (nullptr != config) {
-        precision = config->precision;
-        memory = config->memory;
-    }
-    bool useFp16AsFp32 = precision != BackendConfig::Precision_High;
     return new MetalBackend(this, useFp16AsFp32, memory);
 }
 

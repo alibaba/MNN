@@ -241,6 +241,9 @@ function(generate_mnn_podspec_from_targets)
     convert_to_relative_paths("${ALL_SOURCE_FILES}" "${MNN_ROOT}" ALL_SOURCE_FILES_REL)
     convert_to_relative_paths("${ARM82_SOURCE_FILES}" "${MNN_ROOT}" ARM82_SOURCE_FILES_REL)
 
+    # The iOS pod disables FP8.
+    list(REMOVE_ITEM ALL_SOURCE_FILES_REL "source/backend/metal/MetalFp8ConvolutionShader.hpp")
+
     # Match the compile definition to the sources included in this podspec.
     set(LLM_PACKAGE_EXT_DEFINE "")
     set(MNN_OPTIONAL_DEFINES "")

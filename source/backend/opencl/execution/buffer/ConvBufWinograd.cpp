@@ -138,6 +138,7 @@ ConvBufWinograd::ConvBufWinograd(const MNN::Op* op, Backend* backend) : CommonEx
     const float* filterDataPtr = nullptr;
     std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon;
     ConvolutionCommon::getConvParameters(&quanCommon, backend, op, &filterDataPtr, &weightSize);
+    OPENCL_CHECK_ALLOC_CTOR(quanCommon || !op->main_as_Convolution2D()->quanParameter());
 
     mCo     = mResource->mCommon->outputCount();
     mCi     = weightSize / mCo / mResource->mCommon->kernelX() / mResource->mCommon->kernelY();

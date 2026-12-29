@@ -65,7 +65,18 @@ typedef simdgroup_float8x8 simdgroup_T8x8;
 #endif
 
 #define SIMD_GROUP_WIDTH 32
-#ifdef QUANT_K
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(FP8_KV)
+// The int8 load path supplies signed chars; reinterpret their bits before E4M3 decoding.
+#include <metal_numeric>
+static inline float4 kv_e4m3x4(char4 v) {
+    return unpack<float>(packed_numeric_type<metal_fp8_e4m3_format, 4>(as_type<packed_vec<uchar, 4>>(v)));
+}
+static inline float kv_e4m3(char v) {
+    return kv_e4m3x4(char4(v, 0, 0, 0)).x;
+}
+#define GETK(v, token_idx) ftype(kv_e4m3(v))
+#define GETK4(v, token_idx) kv_e4m3x4(v))metal", "#if 0") R"metal(
+#elif defined(QUANT_K)
 #ifdef DYNAMIC_QUANT_K
 #define GETK(v, token_idx) ftype((float(v) * k_scales[(token_idx) * 2] + k_scales[(token_idx) * 2 + 1]))
 #define GETK4(v, token_idx) (float4(v) * k_scales[(token_idx) * 2] + k_scales[(token_idx) * 2 + 1])
@@ -781,7 +792,7 @@ kernel void prefill_qk(const device ftype* input0 [[buffer(0)]],
     int hn = y % head_num;
 
     const int offset = head_num * head_dim;
-    const int offset_head = y * head_dim;
+    const int offset_head = hn * head_dim;
     const int offset_head_kv = (hn / group) * head_dim;
     // [mBatch, mSeqLen, mNumHead, mHeadDim]
     const device ftype* A_offset = input0 + (b * query_seq_len + q_idx) * offset + offset_head;
@@ -796,24 +807,31 @@ kernel void prefill_qk(const device ftype* input0 [[buffer(0)]],
     const int output_offset = y * param.q_seq_piece_len * output_k_len;
     float out0 = 0.0;
 
-    int itN = head_dim / 8; // head_dim is 16-aligned, so /8 is exact
-    const device ftype4* A4p = (const device ftype4*)A_offset;
+    if ((head_dim & 7) != 0) {
+        // Odd head strides cannot be loaded through aligned vector pointers.
+        for (int i = 0; i < head_dim; ++i) {
+            out0 += float(A_offset[i]) * float(GETK(B_offset[i], z_global * param.batch + b));
+        }
+    } else {
+        int itN = head_dim / 8;
+        const device ftype4* A4p = (const device ftype4*)A_offset;
 #ifdef QUANT_K
-    const device char4* B4p_c = (const device char4*)B_offset;
+        const device char4* B4p_c = (const device char4*)B_offset;
 #else
-    const device ftype4* B4p = (const device ftype4*)B_offset;
+        const device ftype4* B4p = (const device ftype4*)B_offset;
 #endif
-    for (int i = 0; i < itN; ++i) {
+        for (int i = 0; i < itN; ++i) {
 #ifdef QUANT_K
-        float4 B0 = GETK4(B4p_c[i * 2 + 0], z_global * param.batch + b);
-        float4 B1 = GETK4(B4p_c[i * 2 + 1], z_global * param.batch + b);
+            float4 B0 = GETK4(B4p_c[i * 2 + 0], z_global * param.batch + b);
+            float4 B1 = GETK4(B4p_c[i * 2 + 1], z_global * param.batch + b);
 #else
-        float4 B0 = float4(B4p[i * 2 + 0]);
-        float4 B1 = float4(B4p[i * 2 + 1]);
+            float4 B0 = float4(B4p[i * 2 + 0]);
+            float4 B1 = float4(B4p[i * 2 + 1]);
 #endif
-        float4 A0 = float4(A4p[i * 2 + 0]);
-        float4 A1 = float4(A4p[i * 2 + 1]);
-        out0 += dot(A0, B0) + dot(A1, B1);
+            float4 A0 = float4(A4p[i * 2 + 0]);
+            float4 A1 = float4(A4p[i * 2 + 1]);
+            out0 += dot(A0, B0) + dot(A1, B1);
+        }
     }
 
     out0 *= Vscale;
@@ -957,6 +975,8 @@ kernel void decode_qk(const device ftype* input0 [[buffer(0)]],
 #ifdef QUANT_K
 #ifdef DYNAMIC_QUANT_K
             float B0 = float(Pastkey_offset[i]) * k_scale + k_bias;
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#elif defined(FP8_KV)
+            float B0 = kv_e4m3(Pastkey_offset[i]);)metal", "") R"metal(
 #else
             float B0 = float(Pastkey_offset[i]) * param.k_scale;
 #endif
@@ -1018,6 +1038,8 @@ kernel void decode_qk(const device ftype* input0 [[buffer(0)]],
 #ifdef QUANT_K
 #ifdef DYNAMIC_QUANT_K
             float B0 = float(Pastkey_offset[i]) * k_scale + k_bias;
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#elif defined(FP8_KV)
+            float B0 = kv_e4m3(Pastkey_offset[i]);)metal", "") R"metal(
 #else
             float B0 = float(Pastkey_offset[i]) * param.k_scale;
 #endif
@@ -1067,13 +1089,16 @@ kernel void decode_qk(const device ftype* input0 [[buffer(0)]],
 
 static inline MNN_METAL_SHADER(gCopyPastKV, R"metal(
 #include <metal_stdlib>
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+#include <metal_numeric>
+#endif)metal", "") R"metal(
 using namespace metal;
 struct Param {
     int head_count;
     int kv_seq_len;
     int max_kv_len;
     int past_kv_len;
-    int reserved;
+    int key_in_cache;
     int batch;
     int value_c4;
     float v_scale;
@@ -1082,17 +1107,28 @@ struct Param {
 // Key:   [batch, kv_seq_len, head_num / group * head_dim] -> [max_kv_len, batch, head_num / group * head_dim]
 // Value: [batch, kv_seq_len, head_num / group * head_dim] -> [max_kv_len, batch, head_num / group * head_dim]
 
-#ifdef KV_QUANT_K
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(FP8_KV)
+#define KOUT_TYPE uchar)metal", "#if 0") R"metal(
+#elif defined(KV_QUANT_K)
 #define KOUT_TYPE char
 #else
 #define KOUT_TYPE ftype
 #endif
 
-#ifdef KV_QUANT_V
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(FP8_KV)
+#define VOUT_TYPE uchar)metal", "#if 0") R"metal(
+#elif defined(KV_QUANT_V)
 #define VOUT_TYPE char
 #else
 #define VOUT_TYPE ftype
 #endif
+
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+// Native E4M3 packing saturates finite outliers instead of producing NaNs.
+static inline uchar to_e4m3(float v) {
+    return pack<metal_fp8_e4m3_format>(float4(v, 0.0f, 0.0f, 0.0f)).as_storage_type()[0];
+}
+#endif)metal", "") R"metal(
 
 static inline long value_c4_offset(int token, int channel, int seq_len) {
     return (long)(channel / 4) * seq_len * 4 + (long)token * 4 + (channel % 4);
@@ -1345,6 +1381,19 @@ kernel void copy(const device ftype* input0 [[buffer(0)]],
         output1[out_idx_v] = value;
 #endif
     }
+#elif defined(KV_COPY_VEC4)
+    const int x = gid.x * 4;
+    const int y = gid.y;
+    const int b = gid.z;
+    if (x >= param.head_count || y >= param.kv_seq_len || b >= param.batch) {
+        return;
+    }
+    const long src = ((long)b * param.kv_seq_len + y) * param.head_count + x;
+    const long dst = ((long)(param.past_kv_len + y) * param.batch + b) * param.head_count + x;
+    if (!param.key_in_cache) {
+        *(device ftype4*)(output0 + dst) = *(const device ftype4*)(input0 + src);
+    }
+    *(device ftype4*)(output1 + dst) = load_value4(input1, param, b, y, x);
 #else
     const int x = gid.x; // head_num / group * head_dim
     const int y = gid.y; // kv_seq_len
@@ -1355,7 +1404,9 @@ kernel void copy(const device ftype* input0 [[buffer(0)]],
     const long in_idx  = ((long)b * param.kv_seq_len + y) * param.head_count + x;
 
     long out_idx_k = ((long)(param.past_kv_len + y) * param.batch + b) * param.head_count + x;
-#ifdef KV_QUANT_K
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(FP8_KV)
+    output0[out_idx_k] = to_e4m3((float)input0[in_idx]);)metal", "#if 0") R"metal(
+#elif defined(KV_QUANT_K)
     float k = (float)input0[in_idx];
     if (param.k_scale == 0.0f) {
         output0[out_idx_k] = (char)0;
@@ -1366,12 +1417,16 @@ kernel void copy(const device ftype* input0 [[buffer(0)]],
         output0[out_idx_k] = (char)qi;
     }
 #else
-    output0[out_idx_k] = input0[in_idx];
+    if (!param.key_in_cache) {
+        output0[out_idx_k] = input0[in_idx];
+    }
 #endif
 
     long out_idx_v = out_idx_k;
     ftype value = load_value(input1, param, b, y, x);
-#ifdef KV_QUANT_V
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(FP8_KV)
+    output1[out_idx_v] = to_e4m3((float)value);)metal", "#if 0") R"metal(
+#elif defined(KV_QUANT_V)
     float v = (float)value;
     if (param.v_scale == 0.0f) {
         output1[out_idx_v] = (char)0;
@@ -1422,7 +1477,17 @@ typedef simdgroup_half8x8 simdgroup_T8x8;
 #else
 typedef simdgroup_float8x8 simdgroup_T8x8;
 #endif
-#ifdef QUANT_V
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(FP8_KV)
+// The int8 load path supplies signed chars; reinterpret their bits before E4M3 decoding.
+#include <metal_numeric>
+static inline float4 kv_e4m3x4(char4 v) {
+    return unpack<float>(packed_numeric_type<metal_fp8_e4m3_format, 4>(as_type<packed_vec<uchar, 4>>(v)));
+}
+static inline float kv_e4m3(char v) {
+    return kv_e4m3x4(char4(v, 0, 0, 0)).x;
+}
+#define GETV(v, tok_idx) ftype(kv_e4m3(v)))metal", "#if 0") R"metal(
+#elif defined(QUANT_V)
 #ifdef DYNAMIC_QUANT_V
 #define GETV(v, tok_idx) ftype((float(v) * v_scales[(tok_idx) * 2] + v_scales[(tok_idx) * 2 + 1]))
 #else
@@ -1770,16 +1835,16 @@ kernel void prefill_qkv(const device ftype* input0 [[buffer(0)]],
             xy_out[3] =  ((threadgroup float*)sdata)[sindex_base + 3];
         }
         if(hm * 16 + kl * 8 + 4 < head_dim) {
-            xy_out[q_seq_len * 4 + 0] =  ((threadgroup float*)sdata)[sindex_base + 4];
+            xy_out[param.batch * q_seq_len * 4 + 0] =  ((threadgroup float*)sdata)[sindex_base + 4];
         }
         if(hm * 16 + kl * 8 + 5 < head_dim) {
-            xy_out[q_seq_len * 4 + 1] =  ((threadgroup float*)sdata)[sindex_base + 5];
+            xy_out[param.batch * q_seq_len * 4 + 1] =  ((threadgroup float*)sdata)[sindex_base + 5];
         }
         if(hm * 16 + kl * 8 + 6 < head_dim) {
-            xy_out[q_seq_len * 4 + 2] =  ((threadgroup float*)sdata)[sindex_base + 6];
+            xy_out[param.batch * q_seq_len * 4 + 2] =  ((threadgroup float*)sdata)[sindex_base + 6];
         }
         if(hm * 16 + kl * 8 + 7 < head_dim) {
-            xy_out[q_seq_len * 4 + 3] =  ((threadgroup float*)sdata)[sindex_base + 7];
+            xy_out[param.batch * q_seq_len * 4 + 3] =  ((threadgroup float*)sdata)[sindex_base + 7];
         }
     }
 #else
@@ -2000,8 +2065,13 @@ kernel void decode_qkv_c2(const device ftype* input0 [[buffer(0)]],
         out0 += A * (v0 * vs + vb);
         if (has_z1) out1 += A * (v1 * vs + vb);
 #else
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(FP8_KV)
+        out0 += A * kv_e4m3(vp[0]);
+        if (has_z1) out1 += A * kv_e4m3(vp[1]);)metal", "#if 0") R"metal(
+#else
         out0 += A * (v0 * param.v_scale);
         if (has_z1) out1 += A * (v1 * param.v_scale);
+#endif
 #endif
 #else
         out0 += A * float(past_value[v_off]);
@@ -2031,6 +2101,9 @@ kernel void decode_qkv_c2(const device ftype* input0 [[buffer(0)]],
 static inline MNN_METAL_SHADER(gDecodeQkSoftmax, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+#include <metal_numeric>
+#endif)metal", "") R"metal(
 using namespace metal;
 struct Param {
     int query_seq_len;
@@ -2051,6 +2124,12 @@ struct Param {
     float k_scale;
 };
 #define SIMD_GROUP_WIDTH 32
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+// Scale-free E4M3 K decode for the char4 loads the int8 path already issues.
+static inline float4 kv_e4m3x4(char4 v) {
+    return unpack<float>(packed_numeric_type<metal_fp8_e4m3_format, 4>(as_type<packed_vec<uchar, 4>>(v)));
+}
+#endif)metal", "") R"metal(
 
 // Determine max KV length based on GROUP_SIZE to stay within 32KB threadgroup memory
 // Logical storage upper bound: GROUP_SIZE * (MAX_KV + 33) * sizeof(float)
@@ -2140,6 +2219,9 @@ kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
 #ifdef DYNAMIC_QUANT_K
             float4 k0 = float4(k4[d * 2 + 0]) * k_scale + k_bias;
             float4 k1 = float4(k4[d * 2 + 1]) * k_scale + k_bias;
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#elif defined(FP8_KV)
+            float4 k0 = kv_e4m3x4(k4[d * 2 + 0]);
+            float4 k1 = kv_e4m3x4(k4[d * 2 + 1]);)metal", "") R"metal(
 #else
             float4 k0 = float4(k4[d * 2 + 0]) * param.k_scale;
             float4 k1 = float4(k4[d * 2 + 1]) * param.k_scale;
@@ -2280,6 +2362,9 @@ kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
 #ifdef DYNAMIC_QUANT_K
             float4 k0 = float4(k4[d * 2 + 0]) * k_scale + k_bias;
             float4 k1 = float4(k4[d * 2 + 1]) * k_scale + k_bias;
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#elif defined(FP8_KV)
+            float4 k0 = kv_e4m3x4(k4[d * 2 + 0]);
+            float4 k1 = kv_e4m3x4(k4[d * 2 + 1]);)metal", "") R"metal(
 #else
             float4 k0 = float4(k4[d * 2 + 0]) * param.k_scale;
             float4 k1 = float4(k4[d * 2 + 1]) * param.k_scale;
@@ -2447,6 +2532,9 @@ kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
 #ifdef DYNAMIC_QUANT_K
             float4 kv0 = float4(k4[d * 2 + 0]) * k_scale + k_bias;
             float4 kv1 = float4(k4[d * 2 + 1]) * k_scale + k_bias;
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#elif defined(FP8_KV)
+            float4 kv0 = kv_e4m3x4(k4[d * 2 + 0]);
+            float4 kv1 = kv_e4m3x4(k4[d * 2 + 1]);)metal", "") R"metal(
 #else
             float4 kv0 = float4(k4[d * 2 + 0]) * param.k_scale;
             float4 kv1 = float4(k4[d * 2 + 1]) * param.k_scale;
@@ -2547,7 +2635,34 @@ kernel void decode_qk_softmax(const device ftype* input0 [[buffer(0)]],
 static inline MNN_METAL_SHADER(gDecodeSplitKV, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+#include <metal_numeric>
+#endif)metal", "") R"metal(
 using namespace metal;
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+static inline float4 kv_e4m3x4(char4 v) {
+    return unpack<float>(packed_numeric_type<metal_fp8_e4m3_format, 4>(as_type<packed_vec<uchar, 4>>(v)));
+}
+static inline float kv_e4m3(char v) {
+    return kv_e4m3x4(char4(v, 0, 0, 0)).x;
+}
+
+template<int N>
+static inline void load_kv_e4m3(const device char* src, thread float* dst) {
+    if (N % 4 == 0) {
+        for (int d = 0; d < N; d += 4) {
+            const float4 values = kv_e4m3x4(*(const device char4*)(src + d));
+            for (int j = 0; j < 4; ++j) {
+                dst[d + j] = values[j];
+            }
+        }
+    } else {
+        for (int d = 0; d < N; ++d) {
+            dst[d] = kv_e4m3(src[d]);
+        }
+    }
+}
+#endif)metal", "") R"metal(
 struct Param {
     int query_seq_len;
     int q_seq_piece_len;
@@ -2684,7 +2799,9 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
     // their dot/shuffle chains overlap and their scores share one softmax
     // update. Tail tokens fall through to the single-token loop.
     for (; i + (SDPA_KV_TOKENS_PER_ITER - 1) * SPLITKV_NSG < kv_end; i += step * SDPA_KV_TOKENS_PER_ITER) {
-#ifdef QUANT_K
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(FP8_KV)
+        float k_raw[SDPA_KV_TOKENS_PER_ITER][DPT];)metal", "#if 0") R"metal(
+#elif defined(QUANT_K)
         char k_raw[SDPA_KV_TOKENS_PER_ITER][DPT];
         float k_scale[SDPA_KV_TOKENS_PER_ITER];
 #ifdef DYNAMIC_QUANT_K
@@ -2693,7 +2810,9 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
 #else
         ftype k_raw[SDPA_KV_TOKENS_PER_ITER][DPT];
 #endif
-#ifdef QUANT_V
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(FP8_KV)
+        float v_raw[SDPA_KV_TOKENS_PER_ITER][DPT];)metal", "#if 0") R"metal(
+#elif defined(QUANT_V)
         char v_raw[SDPA_KV_TOKENS_PER_ITER][DPT];
         float v_sc[SDPA_KV_TOKENS_PER_ITER];
 #ifdef DYNAMIC_QUANT_V
@@ -2707,6 +2826,9 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
             const int it = i + kk * SPLITKV_NSG;
 #ifdef QUANT_K
             const device char* kp = k_cache + ((long)it * param.batch + b) * key_stride + kv_hn * HEAD_DIM + int(tiisg) * DPT;
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+            load_kv_e4m3<DPT>(kp, k_raw[kk]);)metal", "#if 0") R"metal(
+#else
 #ifdef DYNAMIC_QUANT_K
             const long ks_off = ((long)it * param.batch + b) * 2;
             k_scale[kk] = float(k_scales[ks_off + 0]);
@@ -2730,6 +2852,7 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
                     k_raw[kk][d] = kp[d];
                 }
             }
+#endif
 #else
             const device ftype* kp = k_cache + ((long)it * param.batch + b) * key_stride + kv_hn * HEAD_DIM + int(tiisg) * DPT;
             if constexpr ((DPT % 4) == 0) {
@@ -2765,6 +2888,9 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
             const int it = i + kk * SPLITKV_NSG;
 #ifdef QUANT_V
             const device char* vp = v_cache + (long)it * v_seq_stride + (b * kv_head_num + kv_hn) * HEAD_DIM + int(tiisg) * DPT;
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+            load_kv_e4m3<DPT>(vp, v_raw[kk]);)metal", "#if 0") R"metal(
+#else
 #ifdef DYNAMIC_QUANT_V
             const long vs_off = ((long)b * param.max_kv_len + it) * 2;
             v_sc[kk] = float(v_scales[vs_off + 0]);
@@ -2788,6 +2914,7 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
                     v_raw[kk][d] = vp[d];
                 }
             }
+#endif
 #else
             const device ftype* vp = v_cache + (long)it * v_seq_stride + (b * kv_head_num + kv_hn) * HEAD_DIM + int(tiisg) * DPT;
             if constexpr ((DPT % 4) == 0) {
@@ -2811,7 +2938,7 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
         for (int kk = 0; kk < SDPA_KV_TOKENS_PER_ITER; ++kk) {
             for (int g = 0; g < SDPA_QHEADS_PER_TG; ++g) {
                 float s = simd_sum(score[kk][g]);
-#ifdef QUANT_K
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(QUANT_K) && !defined(FP8_KV))metal", "#if defined(QUANT_K)") R"metal(
 #ifdef DYNAMIC_QUANT_K
                 s = s * k_scale[kk] + q_sum[g] * k_bias[kk];
 #else
@@ -2836,7 +2963,7 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
             }
             M[g] = m_new;
             S[g] = S[g] * ms + s_add;
-#ifdef QUANT_V
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(QUANT_V) && !defined(FP8_KV))metal", "#if defined(QUANT_V)") R"metal(
 #ifdef DYNAMIC_QUANT_V
             float vb_add = 0.0f;
             for (int kk = 0; kk < SDPA_KV_TOKENS_PER_ITER; ++kk) {
@@ -2860,7 +2987,11 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
 #endif
     for (; i < kv_end; i += step) {
         // ---- QK: lane <-> head_dim slice of kv token i ----
-#ifdef QUANT_K
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(FP8_KV)
+        const device char* kp = k_cache + ((long)i * param.batch + b) * key_stride + kv_hn * HEAD_DIM + int(tiisg) * DPT;
+        float k_raw[DPT];
+        load_kv_e4m3<DPT>(kp, k_raw);)metal", "#if 0") R"metal(
+#elif defined(QUANT_K)
         const device char* kp = k_cache + ((long)i * param.batch + b) * key_stride + kv_hn * HEAD_DIM + int(tiisg) * DPT;
 #ifdef DYNAMIC_QUANT_K
         const long ks_off = ((long)i * param.batch + b) * 2;
@@ -2915,7 +3046,11 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
             score[g] = acc;
         }
         // V row load issued early: independent of score, overlaps the reduce.
-#ifdef QUANT_V
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(FP8_KV)
+        const device char* vp = v_cache + (long)i * v_seq_stride + (b * kv_head_num + kv_hn) * HEAD_DIM + int(tiisg) * DPT;
+        float v_raw[DPT];
+        load_kv_e4m3<DPT>(vp, v_raw);)metal", "#if 0") R"metal(
+#elif defined(QUANT_V)
         const device char* vp = v_cache + (long)i * v_seq_stride + (b * kv_head_num + kv_hn) * HEAD_DIM + int(tiisg) * DPT;
 #ifdef DYNAMIC_QUANT_V
         const long vs_off = ((long)b * param.max_kv_len + i) * 2;
@@ -2963,7 +3098,7 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
 #endif
         for (int g = 0; g < SDPA_QHEADS_PER_TG; ++g) {
             float s = simd_sum(score[g]);
-#ifdef QUANT_K
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(QUANT_K) && !defined(FP8_KV))metal", "#if defined(QUANT_K)") R"metal(
 #ifdef DYNAMIC_QUANT_K
             s = s * k_scale + q_sum[g] * k_bias;
 #else
@@ -2979,7 +3114,7 @@ kernel void decode_splitkv(const device ftype* input0 [[buffer(0)]],
             const float ms = fast::exp2(m_prev - M[g]);
             const float vs = fast::exp2(score[g] - M[g]);
             S[g] = S[g] * ms + vs;
-#ifdef QUANT_V
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(QUANT_V) && !defined(FP8_KV))metal", "#if defined(QUANT_V)") R"metal(
 #ifdef DYNAMIC_QUANT_V
             O_bias[g] = O_bias[g] * ms + vs * v_bi;
 #endif

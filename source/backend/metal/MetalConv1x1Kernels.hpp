@@ -6,13 +6,27 @@
 
 namespace MNN {
 
-enum class PrefillSource { None, WfpMatrix, WqMatrix, WqReduce, Precompiled };
+enum class PrefillSource {
+    None, WfpMatrix, WqMatrix, WqReduce, Precompiled,
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    Fp8Matrix,
+#endif
+};
 
 // Entry points used by quantized Conv1x1. Rows own fixed launch geometry; a zero
 // denotes a dimension decided by the plan or the backend. Shape-dependent macros
 // (quantization, fusion, tails, etc.) still belong to the pipeline description.
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+#define MNN_CONV1X1_FP8_KERNELS(X) \
+    X(Fp8DequantGemm,            "conv1x1_fp8_dequant_gemm",                Fp8Matrix,  64, 64, 128) \
+    X(Fp8PackInput,              "conv1x1_fp8_pack_input",                  Fp8Matrix,   0,  0, 128)
+#else
+#define MNN_CONV1X1_FP8_KERNELS(X)
+#endif
+
 #define MNN_CONV1X1_KERNELS(X) \
     X(FusedQuantStageGemm,       "conv1x1_fused_q4_gemm_stage_m64",         WfpMatrix,  64, 64, 128) \
+    MNN_CONV1X1_FP8_KERNELS(X) \
     X(DirectDeviceTensorGemm, "conv1x1_gemm_device_tensor",             WfpMatrix,  64, 64, 128) \
     X(Gemm32x64SplitKSg,     "conv1x1_gemm_32x64_split_k_sg",           WfpMatrix,  32, 64, 128) \
     X(Gemm64x64SplitKSg,     "conv1x1_gemm_64x64_split_k_sg",           WfpMatrix,  64, 64, 128) \
@@ -58,6 +72,7 @@ inline const Conv1x1KernelRecord& conv1x1Kernel(Conv1x1Kernel kernel) {
 }
 
 #undef MNN_CONV1X1_KERNELS
+#undef MNN_CONV1X1_FP8_KERNELS
 
 // G4mN publishes N=2..16 under host_name aliases. Decode's one-row body
 // (GemvG4m1_2sg) is separate and uses a different launch layout.

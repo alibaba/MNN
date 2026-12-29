@@ -344,6 +344,10 @@ void Llm::setRuntimeHint(std::shared_ptr<Express::Executor::RuntimeManager> &rtg
         rtg->setCache(cacheFilePath + cacheFileName);
     }
     rtg->setHint(MNN::Interpreter::CPU_SME2_NEON_DIVISION_RATIO, mConfig->config_.value("cpu_sme2_neon_division_ratio", 41));
+#ifdef MNN_METAL_FP8
+    rtg->setHint(MNN::Interpreter::FLOAT_COMPUTE_FORMAT,
+        int(mConfig->use_fp8_compute(mllm) ? FloatFormat::FP8_E4M3 : FloatFormat::Auto));
+#endif
     rtg->setHint(MNN::Interpreter::MMAP_FILE_SIZE, mConfig->mmap_size());
 }
 

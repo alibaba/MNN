@@ -54,6 +54,16 @@
 5. **第一轮必须是不计时 warmup**,输出打成 `r-1` / `r0` / `r1` 每轮一行 + `BEST` 汇总行,
    便于脚本 `awk` 取 min。
 
+**Match resource reuse, not just shapes.** Holding a Module's previous outputs across `onForward` can alternate
+output allocations; a shape sweep can make otherwise independent outputs share an `MTLBuffer` at disjoint offsets.
+Resource-level write hazards can then limit overlap across submissions. Before attributing a discontinuity to a
+kernel, swap identical arms, run each shape in a fresh process, and compare buffer identities across consecutive
+forwards. Confirm causality by replaying captured bindings and splitting only shared output resources, retaining
+offsets, dispatch order, and command-buffer boundaries; check output equality before timing. This does not justify
+disabling hazard tracking or assuming the same effect occurs in the model's actual resource schedule.
+Match temporary-buffer lifetimes too: per-layer private scratch can enlarge the working set compared with
+a backend-reused workspace. Isolated component timings may change cache residency and are not additive cost buckets.
+
 > ⚠️ **`./run_test.out <name> <backend> <precision>`,末位 precision 必须是 `2`(Low=fp16)。**
 > `1` 是 fp32,会让所有 fp16-only kernel **静默**退回慢路径——不报错、不打 banner,
 > 只是数字掉一大档。跑之前先 grep 一眼 kernel active banner。
@@ -347,6 +357,7 @@ per-op 同步的 profiler 有三个叠加缺陷,**直接读它的绝对值或百
 ## 5. 第五步:验证
 
 1. **先过正确性 oracle,再信任何数字。** 错误 kernel 一样能变快。
+   For mixed-precision GEMM, the oracle must round each operand at its actual staging boundary before accumulation; FP32 accumulation does not imply FP32 dequantized weights.
    本次:5 个 attention op 用例(`op/attention` / `_c4` / `_c4_tail` / `_hd256` / `_prefill`)。
 2. **⚠️ 改归约顺序的旋钮不能用 byte-compare 当判据。** nsg 改变跨 simdgroup 求和顺序 ⇒
    输出是另一个合法求和序,**不与旧版逐字节一致**。此时 oracle 只能是带容差的用例。
@@ -385,6 +396,8 @@ host/GPU 探针不可用、对手 append 建模不可用)。
   **测不出**,不是**证伪**——据此回退会丢掉真收益(同一改动在安静窗口重测可以变成逐轮同向)。
   做法:查 load 与后台进程,等窗口安静后重测,或加大 rep 与配对轮数直到区间不重叠。
   **只有噪声底小于预期效应时,中性/负结论才可用来回退**;否则先补测量,别下结论。
+- **多因子实验要平衡每个比较维度的顺序**：只反转修复前/后、始终先跑一种精度，并不能消除精度对比的顺序偏置。
+  与历史结果差异明显时，先核验产物 hash，再把同一旧产物插入当前轮次；旧产物也漂移时，不能把跨轮绝对差归因于代码。
 - **串行 sweep 会被顺序/热度污染**:同一条臂串行扫下来,绝对值几分钟内就能单向漂出
   一个明显台阶。固定"先跑某一档"的扫描 ⇒ 系统性偏向那一档。
 - **先证明开关真的传进去了**:`#ifdef` 里塞 `#error` 确认只有开开关时 pipeline 编译失败,

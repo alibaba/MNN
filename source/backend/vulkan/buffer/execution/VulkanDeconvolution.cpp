@@ -51,7 +51,10 @@ VulkanDeconvolution* VulkanDeconvolution::create(Backend* bn, const Op* op, OpTy
     std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon;
     if (!multiInputs) {
         ConvolutionCommon::getConvParameters(&quanCommon, bn, op, &tempWeight, &tempWeightSize);
-        MNN_ASSERT(nullptr != tempWeight);
+        if (!tempWeight) {
+            delete exeRes;
+            return nullptr;
+        }
         if (0 >= ci) {
             ci = tempWeightSize / co / kw / kh;
         }

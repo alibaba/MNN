@@ -17,6 +17,7 @@ namespace MNN {
 class MNN_PUBLIC ConvolutionCommon : public Execution {
 public:
     using WeightAllocator = std::function<void*(size_t bytes, int bits)>;
+    static constexpr int QUANT_FP8_E4M3 = 5;
     struct Int8Common {
         AutoStorage<int8_t> weight;
         // When present, alpha takes precedence over alphaHalf because it may include fp32 corrections.

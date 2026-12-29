@@ -21,7 +21,7 @@ NPUDeconvolution::NPUDeconvolution(Backend *b, const Op *op, const std::vector<T
 
 ErrorCode NPUDeconvolution::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
     mNpuBackend->setNetworkInput(inputs, mOp);
-    auto opName = mOp->name()->str();
+    auto opName = mOp->name() ? mOp->name()->str() : "";
 
     auto conv2D       = mOp->main_as_Convolution2D();
     auto conv2DCommon = conv2D->common();
@@ -55,6 +55,9 @@ ErrorCode NPUDeconvolution::onResize(const std::vector<Tensor *> &inputs, const 
     std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon;
 
     if (!explicitHiAISession) {
+        if (!conv2D->weight() || !conv2D->bias()) {
+            return NOT_SUPPORT;
+        }
         weightSize = conv2D->weight()->size();
         filterDataPtr = conv2D->weight()->data();
         biasDataPtr = conv2D->bias()->data();

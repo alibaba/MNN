@@ -13,6 +13,14 @@
 static inline MNN_METAL_SHADER(gLayerNormSgReduce, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef LN_FP8_OUTPUT
+#include <metal_tensor>
+#define LN_RMS_OUT4 uchar4
+#define binary_layernorm_c4_rms_sg binary_layernorm_c4_rms_fp8_sg
+#define binary_layernorm_c4_rms_row_sg binary_layernorm_c4_rms_row_fp8_sg)metal", "#if 0") R"metal(
+#else
+#define LN_RMS_OUT4 ftype4
+#endif
 using namespace metal;
 struct layernorm_constants {
     int inside;
@@ -627,7 +635,7 @@ kernel void layernorm_c4_rms_sg(const device ftype4 *in       [[buffer(0)]],
 kernel void binary_layernorm_c4_rms_sg(const device ftype4 *in0       [[buffer(0)]],
                             const device ftype4 *in1            [[buffer(1)]],
                             device ftype4 *out0            [[buffer(2)]],
-                            device ftype4 *out1            [[buffer(3)]],
+                            device LN_RMS_OUT4 *out1            [[buffer(3)]],
                             constant layernorm_constants& cst  [[buffer(4)]],
                             const device float4 *gamma    [[buffer(5)]],
                             const device float4 *beta     [[buffer(6)]],
@@ -675,12 +683,21 @@ kernel void binary_layernorm_c4_rms_sg(const device ftype4 *in0       [[buffer(0
         int idx = c * batch + gid.y;
         float4 my_data = float4(out0[idx]);
         float4 norm = var4 * my_data;
-        if(cst.has_gamma_beta) {
-            out1[idx] = (ftype4)(norm * gamma[c] + beta[c]);
-        } else {
-            out1[idx] = (ftype4)(norm);
-        }
+        ftype4 result = cst.has_gamma_beta ? ftype4(norm * gamma[c] + beta[c]) : ftype4(norm);
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef LN_FP8_OUTPUT
+        // Keep the FP16 rounding of the materialized norm before E4M3 conversion.
+        const int packedK4 = (channelUnit + 31) / 32 * 32;
+        out1[gid.y * packedK4 + c] = pack<metal_fp8_e4m3_format>(float4(result)).as_storage_type();)metal", "#if 0") R"metal(
+#else
+        out1[idx] = result;
+#endif
     }
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef LN_FP8_OUTPUT
+    const int packedK4 = (channelUnit + 31) / 32 * 32;
+    for (int c = channelUnit + sgitg * SIMD_GROUP_WIDTH + tiisg; c < packedK4; c += LN_SIMDS * SIMD_GROUP_WIDTH) {
+        out1[gid.y * packedK4 + c] = uchar4(0);
+    }
+#endif)metal", "") R"metal(
 }
 
 // Multi-token RMSNorm, for prefill where `outside` is the token count. Same per-lane
@@ -728,7 +745,7 @@ kernel void layernorm_c4_rms_row_sg(const device ftype4 *in      [[buffer(0)]],
 kernel void binary_layernorm_c4_rms_row_sg(const device ftype4 *in0  [[buffer(0)]],
                                            const device ftype4 *in1  [[buffer(1)]],
                                            device ftype4 *out0       [[buffer(2)]],
-                                           device ftype4 *out1       [[buffer(3)]],
+                                           device LN_RMS_OUT4 *out1       [[buffer(3)]],
                                            constant layernorm_constants& cst  [[buffer(4)]],
                                            const device float4 *gamma    [[buffer(5)]],
                                            const device float4 *beta     [[buffer(6)]],
@@ -736,37 +753,78 @@ kernel void binary_layernorm_c4_rms_row_sg(const device ftype4 *in0  [[buffer(0)
                                            uint   tiisg[[thread_index_in_simdgroup]],
                                            uint   sgitg[[simdgroup_index_in_threadgroup]]) {
     const int batch = cst.outside;
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if LN_FP8_RESIDUAL_QUADS
+    constexpr int channelUnit = LN_FP8_RESIDUAL_QUADS;
+    ftype4 residual[channelUnit / SIMD_GROUP_WIDTH];)metal", "#if 0") R"metal(
+#else
     const int channelUnit = cst.inside / 4;
+#endif
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if LN_FP8_TRANSPOSE
+    // Adjacent lanes access consecutive tokens of the same C4 plane.
+    const int tid = sgitg * SIMD_GROUP_WIDTH + tiisg;
+    const int token = tid % LN_SIMDS;
+    const int lane = tid / LN_SIMDS;
+    const int row = int(gid.y) * LN_SIMDS + token;)metal", "#if 0") R"metal(
+#else
+    const int lane = tiisg;
     const int row = int(gid.y) * LN_SIMDS + int(sgitg);
 
     if (row >= batch) {
         return;
     }
+#endif
 
     float4 square_sum4 = 0.0f;
-    for(int c = tiisg; c < channelUnit; c += SIMD_GROUP_WIDTH) {
+    for(int c = lane; c < channelUnit; c += SIMD_GROUP_WIDTH) {
         int idx = c * batch + row;
         float4 data = float4(in0[idx]) + float4(in1[idx]);
-        // Written once here and read back below, so the normalize pass costs one
-        // DRAM read instead of re-adding both inputs.
         out0[idx] = (ftype4)data;
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if LN_FP8_RESIDUAL_QUADS
+        residual[c / SIMD_GROUP_WIDTH] = (ftype4)data;
+#endif)metal", "") R"metal(
         square_sum4 += data * data;
     }
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if LN_FP8_TRANSPOSE
+    // Restore the original channel order for simd_sum, then broadcast one scalar per row.
+    threadgroup float4 partials[LN_SIMDS * SIMD_GROUP_WIDTH];
+    threadgroup float norms[LN_SIMDS];
+    partials[token * SIMD_GROUP_WIDTH + lane] = square_sum4;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    square_sum4 = partials[tid];
+#endif)metal", "") R"metal(
     square_sum4 = simd_sum(square_sum4);
 
     float square_sum = square_sum4[0] + square_sum4[1] + square_sum4[2] + square_sum4[3];
     float4 var4 = 1.0f / sqrt(square_sum / (channelUnit * 4) + cst.eps);
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if LN_FP8_TRANSPOSE
+    if (tiisg == 0) norms[sgitg] = var4.x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    var4 = norms[token];
+#endif)metal", "") R"metal(
 
-    for(int c = tiisg; c < channelUnit; c += SIMD_GROUP_WIDTH) {
+    for(int c = lane; c < channelUnit; c += SIMD_GROUP_WIDTH) {
         int idx = c * batch + row;
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if LN_FP8_RESIDUAL_QUADS
+        float4 my_data = float4(residual[c / SIMD_GROUP_WIDTH]);)metal", "#if 0") R"metal(
+#else
         float4 my_data = float4(out0[idx]);
+#endif
         float4 norm = var4 * my_data;
-        if(cst.has_gamma_beta) {
-            out1[idx] = (ftype4)(norm * gamma[c] + beta[c]);
-        } else {
-            out1[idx] = (ftype4)(norm);
-        }
+        ftype4 result = cst.has_gamma_beta ? ftype4(norm * gamma[c] + beta[c]) : ftype4(norm);
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef LN_FP8_OUTPUT
+        // Keep the FP16 rounding of the materialized norm before E4M3 conversion.
+        const int packedK4 = (channelUnit + 31) / 32 * 32;
+        out1[row * packedK4 + c] = pack<metal_fp8_e4m3_format>(float4(result)).as_storage_type();)metal", "#if 0") R"metal(
+#else
+        out1[idx] = result;
+#endif
     }
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef LN_FP8_OUTPUT
+    const int packedK4 = (channelUnit + 31) / 32 * 32;
+    for (int c = channelUnit + lane; c < packedK4; c += SIMD_GROUP_WIDTH) {
+        out1[row * packedK4 + c] = uchar4(0);
+    }
+#endif)metal", "") R"metal(
 }
 
 )metal");

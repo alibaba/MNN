@@ -64,18 +64,31 @@ static bool _mnn_test_should_skip(const std::string& name) {
     return false;
 }
 
+// These tests include exhaustive CPU references. Only an explicit Metal FP8
+// prefix should run them, even in Metal builds used for ordinary CPU CI.
+static bool isMetalFp8Test(const std::string& name) {
+    return name.find("metal/fp8") == 0 || name.find("speed/metal/fp8") == 0;
+}
+
 int MNNTestSuite::run(const char* key, int precision, const char* flag) {
     if (key == NULL || strlen(key) == 0)
         return 0;
     std::vector<std::pair<std::string, float>> runTimes;
     auto suite         = MNNTestSuite::get();
     std::string prefix = key;
+    const bool fp8 = isMetalFp8Test(prefix);
+    if (fp8 && suite->pStaus.forwardType != MNN_FORWARD_METAL) {
+        MNN_ERROR("Metal FP8 tests require backend 1. Use ./run_test.out metal/fp8 1 2 1\n");
+        return 1;
+    }
     std::vector<std::string> wrongs;
     size_t runUnit = 0;
+    bool matched = false;
     suite->skipped = 0;
     for (int i = 0; i < suite->mTests.size(); ++i) {
         MNNTestCase* test = suite->mTests[i];
-        if (test->name.find(prefix) == 0) {
+        if (test->name.find(prefix) == 0 && (fp8 || !isMetalFp8Test(test->name))) {
+            matched = true;
             if (_mnn_test_should_skip(test->name)) {
                 MNN_PRINT("\tskip %s (in MNN_TEST_SKIP)\n", test->name.c_str());
                 continue;
@@ -89,6 +102,10 @@ int MNNTestSuite::run(const char* key, int precision, const char* flag) {
                 wrongs.emplace_back(test->name);
             }
         }
+    }
+    if (fp8 && !matched) {
+        MNN_ERROR("No tests matched %s. Check the test name and MNN_METAL / MNN_METAL_FP8 build options.\n", key);
+        return 1;
     }
     std::sort(runTimes.begin(), runTimes.end(), [](const std::pair<std::string, float>& left, const std::pair<std::string, float>& right) {
         return left.second < right.second;
@@ -114,6 +131,9 @@ int MNNTestSuite::runAll(int precision, const char* flag) {
     suite->skipped = 0;
     for (int i = 0; i < suite->mTests.size(); ++i) {
         MNNTestCase* test = suite->mTests[i];
+        if (isMetalFp8Test(test->name)) {
+            continue;
+        }
         if (test->name.find("speed") != std::string::npos) {
             // Don't test for speed because cost
             continue;

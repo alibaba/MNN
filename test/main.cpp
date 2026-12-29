@@ -20,7 +20,10 @@
 int main(int argc, char* argv[]) {
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
         MNN_PRINT("./run_test.out [test_name] [backend] [precision] [thread/mode] [flag]\n");
-        MNN_PRINT("\t backend: 0 - CPU (default), 3 - OpenCL\n");
+        MNN_PRINT("\t backend: 0 - CPU (default), 1 - Metal, 3 - OpenCL\n");
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+        MNN_PRINT("\t Metal FP8 tests: ./run_test.out metal/fp8 1 2 1 (benchmarks: speed/metal/fp8)\n");
+#endif
         MNN_PRINT("\t precision: 0 - Normal, 1 - High (default), 2 - Low\n");
         return 0;
     }

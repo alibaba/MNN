@@ -183,7 +183,14 @@ std::shared_ptr<Executor::RuntimeManager> makeRuntime(int thread = 1) {
     bnConfig.power       = (BackendConfig::PowerMode)status.power;
     bnConfig.memory      = BackendConfig::Memory_Low;
     config.backendConfig = &bnConfig;
-    return std::shared_ptr<Executor::RuntimeManager>(Executor::RuntimeManager::createRuntimeManager(config));
+    std::shared_ptr<Executor::RuntimeManager> rtm(Executor::RuntimeManager::createRuntimeManager(config));
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    const char* fp8Env = getenv("MNN_USE_FP8_COMPUTE");
+    if (status.forwardType == MNN_FORWARD_METAL && rtm && fp8Env != nullptr && atoi(fp8Env) > 0) {
+        rtm->setHint(Interpreter::FLOAT_COMPUTE_FORMAT, int(FloatFormat::FP8_E4M3));
+    }
+#endif
+    return rtm;
 }
 
 // A host _Input var is re-uploaded (and fp32->fp16 converted) on every

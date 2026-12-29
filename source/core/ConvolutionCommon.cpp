@@ -737,6 +737,77 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
     auto quan = conv->quanParameter();
     std::shared_ptr<ConvolutionCommon::Int8Common> result(new Int8Common);
     result->quan = quan;
+    if (quan->type() == QUANT_FP8_E4M3) {
+#ifndef MNN_METAL_FP8
+        // Do not interpret raw E4M3 bytes as an integer codebook in stripped builds.
+        return nullptr;
+#else
+        const int8_t* data = quan->buffer() ? quan->buffer()->data() : nullptr;
+        size_t count = quan->buffer() ? quan->buffer()->size() : 0;
+        std::unique_ptr<int8_t[]> externalData;
+        if (data == nullptr && USE_EXTERNAL_DATA(conv) && op->externalPath()) {
+            auto info = conv->external();
+            int elements = 0;
+            if (info->size() < 2 || !externalElementCount(info->Get(1), 1, elements) || info->Get(0) < 0 ||
+                info->Get(0) > INT64_MAX - info->Get(1)) {
+                return nullptr;
+            }
+            count = elements;
+            externalData.reset(new int8_t[count]);
+            FileLoader loader(op->externalPath()->c_str(), true);
+            if (!loader.valid() || loader.offset(info->Get(0)) != 0 || !loader.read((char*)externalData.get(), count)) {
+                return nullptr;
+            }
+            data = externalData.get();
+        }
+        if (data == nullptr || count == 0 || count > INT_MAX) {
+            return nullptr;
+        }
+        auto common = conv->common();
+        if (common->outputCount() <= 0 || common->group() <= 0 || common->inputCount() < 0 ||
+            common->kernelX() <= 0 || common->kernelY() <= 0) {
+            return nullptr;
+        }
+        const size_t kernelArea = size_t(common->kernelX()) * common->kernelY();
+        const size_t channels = count / common->outputCount();
+        if (count % common->outputCount() != 0 || channels % kernelArea != 0 ||
+            (common->inputCount() > 0 &&
+             (common->inputCount() % common->group() != 0 ||
+              channels / kernelArea != size_t(common->inputCount() / common->group())))) {
+            return nullptr;
+        }
+        if (forceInt8 && backend && backend->type() == MNN_FORWARD_METAL) {
+            if (weightPtr != nullptr) {
+                result->weight.set((int8_t*)weightPtr, false);
+            } else {
+                result->weight.reset((int)count);
+            }
+            if (result->weight.get() == nullptr) {
+                return nullptr;
+            }
+            ::memcpy(result->weight.get(), data, count);
+        } else {
+            if (weightPtr != nullptr) {
+                result->weightFloat.set((float*)weightPtr, false);
+            } else {
+                result->weightFloat.reset((int)count);
+            }
+            if (result->weightFloat.get() == nullptr) {
+                return nullptr;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                const uint8_t bits = (uint8_t)data[i];
+                const unsigned magnitude = bits & 0x7f;
+                const unsigned exponent = magnitude >> 3;
+                const unsigned mantissa = magnitude & 7;
+                float value = magnitude == 0x7f ? NAN :
+                    (exponent == 0 ? ldexpf((float)mantissa, -9) : ldexpf((float)(8 + mantissa), (int)exponent - 10));
+                result->weightFloat.get()[i] = bits & 0x80 ? -value : value;
+            }
+        }
+        return result;
+#endif
+    }
     size_t buffer_size = 0, alpha_size = 0;
     const int8_t* buffer_ptr = nullptr;
     const float* alpha_ptr = nullptr;
@@ -790,7 +861,13 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
         if (useCachedMmap) {
             weightLength = conv->common()->inputCount() * conv->common()->outputCount() * conv->common()->kernelX() * conv->common()->kernelY();
             result->originBits = getQuantBitFromExternalFile(op);
-            result->canUseInt4 = result->originBits <= 4;
+            // Replay the layout selected by ReadQuanData_c. Without sub-4-bit packing,
+            // INT2 and INT3 weights are expanded to INT8 on the first load.
+            result->canUseInt4 = result->originBits == 4;
+#ifdef MNN_SUPPORT_SUB4BIT_WEIGHT
+            result->canUseInt2 = forceInt8 && result->originBits == 2;
+            result->canUseInt3 = forceInt8 && result->originBits == 3;
+#endif
         } else {
             // external data
             std::unique_ptr<FileLoader> external_file(new FileLoader(op->externalPath()->c_str()));
@@ -1059,6 +1136,9 @@ void ConvolutionCommon::getConvParameters(std::shared_ptr<Int8Common>* quanCommo
     if (nullptr != conv2d->quanParameter()) {
         bool forceFloat = conv2d->quanParameter()->index() != nullptr;
         *quanCommon = load(op, backend, forceFloat);
+        if (!*quanCommon) {
+            return;
+        }
         *originWeight     = (*quanCommon)->weightFloat.get();
         *originWeightSize = (*quanCommon)->weightFloat.size();
     }
@@ -1088,6 +1168,9 @@ bool ConvolutionCommon::getConvInt8Parameters(const MNN::Op* op, std::shared_ptr
         return false;
     }
     weightSize = 0;
+    if (conv2d->quanParameter() && conv2d->quanParameter()->type() == QUANT_FP8_E4M3) {
+        return false;
+    }
     if (conv2d->symmetricQuan() && conv2d->symmetricQuan()->weight() != nullptr) {
         weight = conv2d->symmetricQuan()->weight()->data();
         weightSize = conv2d->symmetricQuan()->weight()->size();

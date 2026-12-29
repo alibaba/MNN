@@ -85,6 +85,18 @@ mDequantScaleBias && !dequantInKernel
      tensor-API OuterTcM64 → conv1x1_gemm_device_tensor
 ```
 
+FP8 M64 的 `FQ8_M_MULT=2` 让两块 M 共用一次权重解包，同时减少独立线程组并增加累加器占用。
+Q4 双 M 的 K128 循环预先解包首块，发出两次矩阵乘后再向另一块共享内存写入下一窗口。单 M 和 K64 保留短循环，避免增加调度开销。
+Q4 预填充根据设备的线程组预算和分块后的并行度选择 N32 或 N64。双 M 块复用权重时，还要检查共享内存能否放下两个权重面板，以及每个线程的累加器占用。设备预算未知时保留单 M 路径。
+
+FP8 的 `FQ4_GATEUP_DUAL` 要求 Q4 B64、半精度存储和完整 M128 × N32 × K128 块。Gate 与 Up 共享输入和屏障，分别使用独立的 N32 累加器。只有 Up 消费打包输入，探测失败时必须留给 Gate 首次打包。测试 FusedLinear 要把 token 放在 batch 维，以覆盖融合路径。
+
+`FQ4_B64_K16` 的两个加载组各处理一个 B64，每个线程沿 K 处理 16 个元素。单 M64 × N64 × K128 用于长 K，尾块通过线程组一致条件回到共享内存转置。`FQ4_B64_SPLIT` 仅适用于完整 M128 × N64 × K128 网格，直接从寄存器写回。后半块必须同时偏移权重、scale 和 bias。
+
+`LN_FP8_TRANSPOSE` 在大输入上让相邻线程处理同一 C4 平面的连续 token，归约前通过共享内存恢复每行原始通道顺序。两个屏障要求整组 16 行均有效。用 `metal/fp8/rms_projection` 对照整组和多一行的输入，比较两路投影和残差的公共前缀。
+
+`FQ8_PACK_SILU` 仅在 Q4 FusedLinear 与下游 FP8 投影确认共用私有中间张量时启用。生产者 resize 时核验唯一消费者，消费端完成 pipeline 准备后再切换输出布局。保留半精度舍入点并同步更新 Replay，外部可见张量、共享存储和未对齐输入仍走独立打包。
+
 `w23NoMatrix` = W2/W3 且设备无 simdgroupMatrix：outer-dequant 与 g1z4 fallback 均不可用，g4mN/g8/g16 需覆盖全部 area——g4mN 实例只到 g4m16，超界 area 落 g8。
 
 新加 quant bit 时典型组合是 decode gemv path + prefill outer-dequant path，其他 gemv/gemm 实例 dispatcher 显式 fallback；一次性扩完所有 path 工作量太大。
@@ -234,6 +246,8 @@ void ___MetalGatedRMSNormCreator__OpType_GatedRMSNorm__() {}
 
 ## 1.6 通用陷阱
 
+Metal tensor API 的 shader validation 报错不能直接反推出对齐约束；先用前后保护区、无插桩数值对照和显式 buffer 访问交叉验证，区分真实越界与 tensor 访问插桩问题。
+
 ### 陷阱 A：宏 alias 让 `#ifdef` 多分支同时为真
 
 最严重的 Metal 坑。给"未扩展的 kernel"在新 quant bit 下编译过，常加 alias：
@@ -322,6 +336,12 @@ Metal 的 `v * M`（行向量×矩阵）语义是 `(v*M)[j] = dot(v, M[j])`，�
 
 **规矩**：测试或 host 代码手工 `createDevice` 喂给按 NCHW 语义读 `channel()/width()` 的 Execution 时，一律显式传 `Tensor::CAFFE`。快照/路由结果与源码逻辑矛盾时，先打印 Execution 实际读到的 ic/oc，再怀疑二进制新鲜度。
 
+### 陷阱 K：把 `decltype(coop_tensor)` 直接喂回 MPP 模板约束 = 编译静默失败
+
+MPP 的 `__is_cooperative_tensor_type_v` 只剥 cv/ref、**不剥地址空间**；而 `auto ct = mm.get_left_input_cooperative_tensor<...>()` 这类局部变量的 `decltype(ct)` 带 `thread` 限定符。直接把 `decltype(ct)` 传给 `get_destination_cooperative_tensor<...>` 时 enable_if 判假，报 `no matching member function for call to 'get_destination_cooperative_tensor'`。危害在于它以"设备能力探测"的形态出现：探测 pipeline 编译失败 → 记成"设备不支持 input cooperative tensor"→ **所有依赖它的 kernel（fused attention / linear attention）被静默禁用**，e2e 只是不快，不报错。
+
+**规矩**：把 coop tensor 的类型传回任何 MPP 模板约束前一律包 `metal::remove_addrspace_t<>`（现成写法见 `MetalFlashAttnShader.hpp` / `MetalLinearAttentionShader.hpp`）。新增依赖 input coop tensor 的 kernel 时必须单独编译验证；看到能力探测失败时，先从 `pipelineWithSource error` 的 NSLog 里拿真实编译错误定性，不要把"探测没过"直接当成"硬件不支持"。
+
 ## 1.7 Packed weight 设计
 
 新加 quant bit 时**先固定 5 个量**：
@@ -337,6 +357,17 @@ Metal 的 `v * M`（行向量×矩阵）语义是 `(v*M)[j] = dot(v, M[j])`，�
 **bit 不齐 32 位时的 split layout**（如 3bit）：低 2 bit 一段 + 高 1 bit 另一段，避免跨 word 边界。host packing 与 shader unpack 双向严格镜像。
 
 **示例（w3 = 6B/tile）**：bytes 0..3 装低 2 bit（与 w2 layout 一致），bytes 4..5 装高 1 bit（byte 4 = OC{0,1} 的 high bit、upper nibble = OC even / lower = OC odd，byte 5 = OC{2,3}）。每个 nibble 内 bit `3-k` 对应 IC k 的 high bit。比"32 weights = 12B 跨 word 边界"方案更友好，shader 用一次 `vload8 + vload4` 就能取到一个 (4 IC × 8 OC) tile。
+
+A persistent weight layout is shared by GEMM, decode GEMV, fused projections, clones and SharedGather; its
+storage block need not equal the compute tile. Before blaming decode memory access, compare fusion acceptance
+and dispatch counts: per-matrix packing eligibility can split a projection group into mixed layouts and also
+break its norm fold. Validate both prefill and decode. Persistent mmap caches have no weight-layout tag;
+callers must invalidate or isolate caches when device capabilities or packing settings change.
+Storage padding must not change logical K, quant-block indexing or activation strides: round up only the
+weight addressing stride and allocation. Zero-filled INT4 bytes are not necessarily dequantized zero, so
+padded coordinates must remain outside the reduction (or have masked-zero activations).
+For load-time hint A/B tests, force each arm's first execution before changing the hint: lazy module creation
+can otherwise pack both arms identically, so also verify the actual layout and fusion acceptance.
 
 ## 1.8 修改流程与检查清单
 
@@ -793,6 +824,23 @@ decode GEMV 的带宽兑现率**随单 dispatch 体量单调上升**：几 MB �
 
 ### 2.3.4 tensor-API 版 FlashAttention（`prefill_flash_attn_tc`）
 
+**FP8 边界**：下文的零 smem / cooperative-input 成本结论针对浮点 KV；FP8 的 Q/P 经 E4M3
+转换写入 simdgroup 独占 smem，再作为 tensor slice 输入。拆 KV 或改变 online-softmax 分块会改变
+P 量化前的运行最大值，因而改变舍入语义；FP32 log-sum-exp 合并不能恢复原分块的 FP8 分子。
+这类变体必须有对应分块的量化 oracle 和质量验证，不能只按浮点归约误差验收。
+FP8 tensor 的基址和行跨度须满足 128-byte 对齐，不能照搬 half 的 smem padding；先跑 Shader
+Validation，再标定 TG 大小，因为对齐会改变每 TG 的 scratch 预算。D64 的 head 起址可向下对齐后
+用 slice 偏移恢复；KV 行跨度不对齐时须 fallback，不能仅修基址。
+基址对齐须检查 `MTLBuffer.gpuAddress + tensorOffset`，不能只看 buffer 起点或 head 偏移；
+复用池可能返回更细粒度的子分配，FP8 KV 的首次分配和扩容都须保证 tensor 所需的对齐。
+新增 Backend 分配接口前先查公共 `BufferAllocator::alloc(..., align)` 和现有算子实现；需要保留
+STATIC Tensor 的生命周期及 mmap 回退时，可像 FP8 convolution 一样多分配 `alignment - 1`
+字节并对齐 view offset，MemObj 保留原始 chunk 用于释放，不要扩大整个静态池的对齐粒度。
+FP8 D256 使用全 head 的 QK K-width，并保留两路 D-split；每 TG 两个 SG 降低对齐 Q/P scratch，
+每 SG 仍是 16 query × 32 KV，D64/D128 和浮点 KV 保持四个 SG。
+FP8 D64/D128 的 PV 使用 N64，D256 和浮点 KV 保持 N32；扩大 PV 输出宽度可减少调用次数，
+总 O 逻辑容量不变。D64/D128 的 FP8 KV 长度达到 1024 时，P 的量化分块从 32 切换到 64。单个 cooperative tensor 的容量仍会增大，须独立验证布局与代码生成。
+
 - **机制**：用 Metal4 cooperative tensor 重写融合 attention（§1.10 的布局表就是为它测的）：`matmul2d` + input cooperative tensor + **零 threadgroup memory**，S/O 全寄存器、score 不落全局。
 - **门控**：`fusedPrefillOk`（causal && fp16 && 非量化 KV && KV 在内存 && `kvLen >= seqLen`）&& `isSupportTensorApi()` && head_dim 在支持集合 && seq 下限。输入形式不对应单独的设备能力标志。
 - **宽 head 选路**：`gpu.gen <= 16 && head_dim == 256` 使用分阶段 Tensor Attention；gen>=17 与窄头（64/128）保持 Tensor FA。宽头在 gen<=16 上分阶段明显更快、且差距随 seq 拉大；窄头方向相反。**不要改成无条件按 gen 选路**，窄头会大幅回退。
@@ -809,8 +857,16 @@ decode GEMV 的带宽兑现率**随单 dispatch 体量单调上升**：几 MB �
 | `FATC_Q_REG` | q tile 载入并预缩放一次后常驻寄存器，不再在每个 (kv tile, head_dim frag) 上重新 gather |
 | `FATC_O_CT` | O 累加器常驻 destination cooperative tensor，省掉每次迭代与标量数组之间的往返 |
 | `FATC_QK_K32` | QK 的 K 16→32，head_dim 累加调用数减半 ⇒ 打包次数减半 |
+| `FATC_QK_K128` | D128 的 FP8 输出打包路径使用浮点 KV，复用整头 Q，一次完成 QK。普通浮点路径使用 K32 |
+| `FATC_FP8_OUTPUT` | 单批 D128 全块 FA-TC、FP16 KV、唯一 Q4 投影消费私有 C4 时，按 half 舍入后直接打包，减少中间量读写。宏只代表可用，实际布局以本次执行协商和 Replay 签名为准 |
 | `FATC_PV_K32` | PV 的 K 16→32，一次吃整个 kv tile，PV 调用数减半 |
 | `FATC_KV_DEV_TENSOR` | K/V 以 device `tensor` handle 就地喂给 matmul2d，**彻底干掉每 lane 的 B-fill** |
+
+在线 Softmax 的行和只参与下一轮更新和最终归一化，能推迟到 PV 发出后再归约。调整调度时要验证原有乘加的舍入行为，在随机输入和非整块历史 KV 下检查完整输出。只验证 token 或单一长度可能漏掉差异。
+
+检查私有 Q/K/V 时，在 FusedLinear 生产者 resize 阶段检查三路 useCount、usage 和存储别名。到 Attention 消费时，前序读者可能已经使 useCount 减到 1。沿 FusedLinear、RoPE 和 Attention 核对具体张量身份。用 `metal/fp8/projection_value` 检查显式输出、额外读者、同形状的重置和追加。只有本次 V 成功直写时才能用连续 Q/K 输入，RoPE 应复用同一次 KV 分配。
+
+RoPE 的 K 输出仅在单消费者、单批新建内存 FP16 KV 时可直接写入缓存。每次执行重新取得目标，不能把它录为固定 Replay 绑定。用 `op/rope_key_metal` 在形状不变时交替执行重置与追加，另检查显式保存 K、额外消费者、尾块和 Decode 切换。注意相同优化同时影响 FP16 和 FP8 的整模耗时。
 
 **`FATC_KV_DEV_TENSOR` 是这一串里机制最干净的一项**，值得单独记：手填 `ct_b` 曾被当成不可约成本（每 lane 每 kv tile 的 B-fill = `BK * HEAD_DIM / 32` 次 half move，对 K 与 V 各一份，且对 `BK` 与 K 宽度都不变），实际上它是这个 kernel 最大的单项标量开销。`matmul2d::run()` 的操作数**既可以是 cooperative tensor，也可以是 `tensor` handle 的 slice**，改用 handle 后硬件自己发操作数 load，这些 move 直接归零：
 

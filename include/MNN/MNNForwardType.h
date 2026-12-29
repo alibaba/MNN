@@ -102,6 +102,12 @@ typedef enum {
 
 #ifdef __cplusplus
 namespace MNN {
+/** Preferred floating-point compute format for eligible operators. */
+enum class FloatFormat : int {
+    Auto = 0,      // Follow the model and backend precision policy.
+    FP8_E4M3 = 1,
+};
+
 struct BackendConfig {
     enum MemoryMode { Memory_Normal = 0, Memory_High, Memory_Low };
 

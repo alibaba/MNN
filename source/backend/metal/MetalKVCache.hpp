@@ -27,7 +27,8 @@ private:
     KVCacheFiles mFiles;
     std::shared_ptr<Tensor> mPastKey, mPastValue;
     int mMaxLength = 0;
-    int mBytes = 4;
+    int keyBytes() const;
+    int valueBytes() const;
     int mKvNumHead = 0, mHeadDim = 0;
 
     std::vector<MetalExecution*> mReplayUsers;
@@ -40,6 +41,12 @@ private:
     size_t mCurrentKeySize = 0;
     size_t mCurrentValueSize = 0;
 
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    bool mWantFp8KV = false;
+    bool mFp8KV = false;
+#else
+    static constexpr bool mFp8KV = false;
+#endif
     bool mWantQuantValue = false; // requested V int8 quant when cache stays in memory
     bool mWantQuantKey = false;   // requested K int8 quant when cache stays in memory
     bool mQuantValue = false;     // active V int8 quant (disabled on disk)
@@ -80,7 +87,7 @@ public:
         onClear();
     }
     bool prefixView(AttentionPrefixView& view) const {
-        if (!mFiles.mapped || mQuantKey || mQuantValue) {
+        if (!mFiles.mapped || mQuantKey || mQuantValue || mFp8KV) {
             return false;
         }
         view.key = mFiles.key;
@@ -118,7 +125,10 @@ public:
     void setKVQuantParameter(std::shared_ptr<KVQuantParameter> p) {
         mKVQuantParameter = p;
     }
-    void setAttenQuantKeyValue(bool quantKey, bool quantValue) {
+    void setAttenQuantKeyValue(bool quantKey, bool quantValue, bool fp8KV) {
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+        mWantFp8KV = fp8KV;
+#endif
         mWantQuantKey = quantKey;
         mWantQuantValue = quantValue;
         mQuantKey = !mFiles.mapped && quantKey;
@@ -126,6 +136,9 @@ public:
     }
     bool useDynamicScaleBuffer() const {
         return (mQuantKey || mQuantValue) && mKVQuantParameter == nullptr;
+    }
+    bool fp8KV() const {
+        return mFp8KV;
     }
     bool quantValue() const {
         return mQuantValue;
