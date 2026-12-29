@@ -256,7 +256,7 @@ static inline void tq3_dequantize_block_strided(T* dst, int dstStride, const uin
 }
 
 // Compute dot product of pre-rotated query with a TQ3 block (32 values)
-// q_rotated: WHT_forward(Q) for the corresponding 32-dim slice, already scaled by 1/sqrt(headDim)
+// q_rotated: WHT_forward(Q) for the corresponding 32-dim slice
 // src: 14-byte TQ3 block
 // Returns: scale * Σ(q_rotated[i] * codebook[idx[i]])
 // This avoids the full dequant (no inverse WHT, no temp buffer)
