@@ -57,6 +57,12 @@ set(MNN_VULKAN_IMAGE OFF CACHE BOOL "" FORCE)
 # add_definitions(-DMNN_VULKAN_DISABLE_INPUT_BARRIER)
 
 add_subdirectory(${MNN_ROOT} ${CMAKE_CURRENT_BINARY_DIR}/mnn)
+# OHOS NDK ships Clang 15, whose <arm_neon.h> guards vaeseq_u8 behind __ARM_FEATURE_CRYPTO
+# rather than function-level __attribute__((target("crypto"))). Enable +crypto for MNNARM64
+# on HarmonyOS arm64 devices (all Kirin ARMv8.2+ SoCs support ARMv8 crypto).
+if (TARGET MNNARM64)
+    target_compile_options(MNNARM64 PRIVATE -march=armv8-a+crypto)
+endif()
 
 include_directories(${NATIVERENDER_ROOT_PATH}
                     ${NATIVERENDER_ROOT_PATH}/include
