@@ -37,7 +37,6 @@ ErrorCode CPUDet::onExecute(const std::vector<Tensor*>& inputs, const std::vecto
     auto input  = inputs[0], output = outputs[0];
     auto batch = input->length(0), M = input->length(1), step = ROUND_UP(M, core->pack);
     auto computeDet = [&](int b, int tId) -> float {
-#define F_IS_ZERO(v) (fabs(v) < 1e-6)
 #define ADDR(row) (mTempRowPtrs->host<float*>()[tId * M + row])
 #define VAL(row, col) (*(ADDR(row) + col))
         auto elimRow = [&](int row1, int row2) {
@@ -61,19 +60,19 @@ ErrorCode CPUDet::onExecute(const std::vector<Tensor*>& inputs, const std::vecto
             mTempRowPtrs->host<float*>()[tId * M + i] = tempPtr;
         }
         for (int i = 0; i < M; ++i) {
-            if (F_IS_ZERO(VAL(i, i))) {
-                bool swapd = false;
-                for (int j = i + 1; j < M; ++j) {
-                    if (!F_IS_ZERO(VAL(j, i))) {
-                        std::swap(ADDR(i), ADDR(j));
-                        result = -result;
-                        swapd = true;
-                        break;
-                    }
+            // Partial pivoting bounds elimination multipliers without an absolute scale cutoff.
+            int pivot = i;
+            for (int j = i + 1; j < M; ++j) {
+                if (std::fabs(VAL(j, i)) > std::fabs(VAL(pivot, i))) {
+                    pivot = j;
                 }
-                if (!swapd) {
-                    return 0;
-                }
+            }
+            if (VAL(pivot, i) == 0.0f) {
+                return 0;
+            }
+            if (pivot != i) {
+                std::swap(ADDR(i), ADDR(pivot));
+                result = -result;
             }
             result *= VAL(i, i);
             for (int j = i + 1; j < M; ++j) {
