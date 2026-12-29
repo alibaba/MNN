@@ -188,6 +188,49 @@ public:
             MNN_ERROR("stridedslice negative stride, end > rank test failed!\n");
             return false;
         }
+        // 13. rank 4 with a leading dimension > 1, reverse the last axis
+        auto input13    = _Input({2, 2, 2, 3}, NCHW);
+        auto begin13    = _Input({4}, NCHW);
+        auto end13      = _Input({4}, NCHW);
+        auto strided13  = _Input({4}, NCHW);
+        auto inputPtr13 = input13->writeMap<float>();
+        for (int i = 0; i < 24; ++i) {
+            inputPtr13[i] = (float)i;
+        }
+        const int begin_data13[] = {0, 0, 0, 0};
+        memcpy(begin13->writeMap<int>(), begin_data13, 4 * sizeof(int));
+        const int end_data13[] = {0, 0, 0, 0};
+        memcpy(end13->writeMap<int>(), end_data13, 4 * sizeof(int));
+        const int stride_data13[] = {1, 1, 1, -1};
+        memcpy(strided13->writeMap<int>(), stride_data13, 4 * sizeof(int));
+        auto output_13 = _StridedSlice(input13, begin13, end13, strided13, 15, 15, 0, 0, 0);
+        const std::vector<int> expectedShape_13 = {2, 2, 2, 3};
+        const std::vector<float> expectedOutput_13 = {2,  1,  0,  5,  4,  3,  8,  7,  6,  11, 10, 9,
+                                                      14, 13, 12, 17, 16, 15, 20, 19, 18, 23, 22, 21};
+        if (!checkVector<int>(output_13->getInfo()->dim.data(), expectedShape_13.data(), expectedShape_13.size(), 0) ||
+            !checkVector<float>(output_13->readMap<float>(), expectedOutput_13.data(), expectedOutput_13.size(),
+                                0.01)) {
+            MNN_ERROR("stridedslice rank-4 reverse last axis test failed!\n");
+            return false;
+        }
+        // 14. rank 4 with a leading dimension > 1, reverse the first axis
+        auto begin14   = _Input({4}, NCHW);
+        auto end14     = _Input({4}, NCHW);
+        auto strided14 = _Input({4}, NCHW);
+        memcpy(begin14->writeMap<int>(), begin_data13, 4 * sizeof(int));
+        memcpy(end14->writeMap<int>(), end_data13, 4 * sizeof(int));
+        const int stride_data14[] = {-1, 1, 1, 1};
+        memcpy(strided14->writeMap<int>(), stride_data14, 4 * sizeof(int));
+        auto output_14 = _StridedSlice(input13, begin14, end14, strided14, 15, 15, 0, 0, 0);
+        const std::vector<int> expectedShape_14 = {2, 2, 2, 3};
+        const std::vector<float> expectedOutput_14 = {12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                                                      0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11};
+        if (!checkVector<int>(output_14->getInfo()->dim.data(), expectedShape_14.data(), expectedShape_14.size(), 0) ||
+            !checkVector<float>(output_14->readMap<float>(), expectedOutput_14.data(), expectedOutput_14.size(),
+                                0.01)) {
+            MNN_ERROR("stridedslice rank-4 reverse first axis test failed!\n");
+            return false;
+        }
         return true;
     }
 };
