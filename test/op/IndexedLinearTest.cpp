@@ -14,7 +14,16 @@
 #include "core/Backend.hpp"
 #include "core/IDSTEncoder.hpp"
 #include "core/IndexedLinearCommon.hpp"
+#include "core/ExpertOffload.hpp"
 #include "module/StaticModule.hpp"
+#ifdef MNN_EXPERT_STREAMING
+#include "RuntimeAttr.hpp"
+#include "core/ExpertScheduler.hpp"
+#include "core/MNNFileUtils.h"
+#include "core/ModuleContext.hpp"
+#include <MNN/expr/ExecutorScope.hpp>
+#include <thread>
+#endif
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 #include <MNN/expr/Module.hpp>
@@ -230,7 +239,8 @@ class IndexedLinearTest : public MNNTestCase {
     bool runCase(int tokens, int topK, int inputChannels, int outputChannels, int inputMode, int precision,
                  int weightBits = 0, int blockChannels = 0, bool moduleTest = false, bool external = false,
                  int dynamicQuantOption = 0, int scaleBits = 32, int experts = 5,
-                 const std::vector<int>& tokenSequence = {}, bool fuseSwiGLU = false, int routeWeight = 0) {
+                 const std::vector<int>& tokenSequence = {}, bool fuseSwiGLU = false, int routeWeight = 0,
+                 bool offload = false) {
         bool passed = false;
         struct CaseResult {
             const bool& passed;
@@ -275,7 +285,9 @@ class IndexedLinearTest : public MNNTestCase {
             if (!externalFile) {
                 return false;
             }
-            op->externalPath = externalPath;
+            if (!offload) {
+                op->externalPath = externalPath;
+            }
         }
         for (int expert = 0; expert < experts; ++expert) {
             std::unique_ptr<Convolution2DT> conv(new Convolution2DT);
@@ -367,8 +379,14 @@ class IndexedLinearTest : public MNNTestCase {
                                       static_cast<int64_t>(conv->bias.size() * sizeof(float))};
                     conv->weight.clear();
                 }
-                externalFile.write(reinterpret_cast<const char*>(conv->bias.data()), conv->bias.size() * sizeof(float));
-                conv->bias.clear();
+                if (offload && expert == 0) {
+                    // Mix inline and external bias, then run the clone after releasing the original graph.
+                    conv->external.back() = 0;
+                } else {
+                    externalFile.write(reinterpret_cast<const char*>(conv->bias.data()),
+                                       conv->bias.size() * sizeof(float));
+                    conv->bias.clear();
+                }
             }
             parameter->linears.emplace_back(std::move(conv));
         }
@@ -401,6 +419,9 @@ class IndexedLinearTest : public MNNTestCase {
         }
         result->setName("y");
         std::shared_ptr<Module> module, cloned;
+#ifdef MNN_EXPERT_STREAMING
+        std::weak_ptr<ModuleContext> readerContext;
+#endif
         if (moduleTest) {
             const auto status = MNNTestSuite::get()->pStaus;
             BackendConfig backendConfig;
@@ -424,8 +445,134 @@ class IndexedLinearTest : public MNNTestCase {
             auto buffer = Variable::save({result});
             const std::vector<std::string> inputNames =
                 routeWeight ? std::vector<std::string>{"x", "ids", "w"} : std::vector<std::string>{"x", "ids"};
-            module.reset(Module::load(inputNames, {"y"}, reinterpret_cast<const uint8_t*>(buffer.data()),
-                                      buffer.size(), runtime, &config));
+            auto load = [&]() {
+                return Module::load(inputNames, {"y"}, reinterpret_cast<const uint8_t*>(buffer.data()),
+                                    buffer.size(), runtime, &config);
+            };
+#ifdef MNN_EXPERT_STREAMING
+            if (offload) {
+                ExpertOffloadLoader loader;
+                ExpertOffloadLoader::OffloadSpec spec;
+                spec.graphBytes = reinterpret_cast<const uint8_t*>(buffer.data());
+                spec.graphSize = buffer.size();
+                spec.artifactPath = externalName + ".offload";
+                const bool opencl = schedule.type == MNN_FORWARD_OPENCL;
+                const auto artifact = spec.artifactPath + (opencl ? "." + std::to_string(schedule.type) + ".experts" : "");
+                RemoveExternal removeArtifact{artifact.c_str()};
+                spec.sourceFilePath = spec.sourcePath = externalName;
+                // Cover both single-wave GEMV and forced single-slot execution.
+                spec.config.budgetBytes = opencl ? (weightBits == 4 ? 28000 : 12000) : 3 << 20;
+                spec.extraRawSize = 1;
+                ErrorCode error = NO_ERROR;
+                const auto* inside = runtime->getInside();
+                auto loadOffload = [&](const std::shared_ptr<ModuleContext>& model, const std::string& file) {
+                    return inside->loadModule(inputNames, {"y"}, {reinterpret_cast<const uint8_t*>(buffer.data()),
+                                              buffer.size(), file.c_str()}, runtime, &config, model);
+                };
+                // Fail during packing and allocation, then retry on the same runtime and artifact path.
+                if (!resizeTest) {
+                    const auto copy = externalName + ".copy";
+                    RemoveExternal removeCopy{copy.c_str()};
+                    for (bool shortRead : {true, false}) {
+                        auto attempt = spec;
+                        if (shortRead) {
+                            std::ifstream original(externalName, std::ios::binary);
+                            std::ofstream duplicate(copy, std::ios::binary);
+                            if (!(duplicate << original.rdbuf())) {
+                                return false;
+                            }
+                            attempt.sourceFilePath = attempt.sourcePath = copy;
+                        } else {
+                            attempt.config.budgetBytes = 1;
+                        }
+                        ExpertOffloadLoader failed;
+                        auto model = std::make_shared<ModuleContext>();
+                        auto* bad = model->add<WeightStreamingPolicy>(failed.open(attempt, inside->mRuntime, backendConfig, error));
+                        if (!bad || !bad->weights->building()) {
+                            return false;
+                        }
+                        const auto temporary = bad->weights->path();
+                        if (shortRead) {
+                            // The loader already recorded the source length.
+                            std::ofstream truncated(copy, std::ios::binary | std::ios::trunc);
+                            if (!truncated) {
+                                return false;
+                            }
+                        }
+                        std::unique_ptr<Module> rejected(loadOffload(model, bad->externalLocator()));
+                        const auto failure = bad->failure();
+                        if (rejected || failure.code == NO_ERROR ||
+                            (shortRead ? failure.stage != "pack experts" : failure.code != OUT_OF_MEMORY) ||
+                            failed.publish(*bad) == NO_ERROR) {
+                            return false;
+                        }
+                        model.reset();
+                        if (MNNFileExist(temporary.c_str()) || MNNFileExist(artifact.c_str())) {
+                            return false;
+                        }
+                    }
+                }
+                auto context = std::make_shared<ModuleContext>();
+                readerContext = context;
+                auto* policy = context->add<WeightStreamingPolicy>(loader.open(spec, inside->mRuntime, backendConfig, error));
+                if (!policy || !policy->weights->building()) {
+                    return false;
+                }
+                FileLoader raw(policy->externalLocator().c_str(), true);
+                char first = 0;
+                if (!raw.read(&first, 1)) {
+                    return false;
+                }
+                module.reset(loadOffload(context, policy->externalLocator()));
+                if (!module || moduleContext(module) != context.get() || !policy->resource) {
+                    return false;
+                }
+                auto* resource = policy->resource.get();
+                // Sealing keeps the temporary file private until the rest of the model is ready.
+                if (loader.publish(*policy) != INVALID_VALUE || loader.finalize(*policy) != NO_ERROR ||
+                    policy->weights->building() || policy->weights->path() == artifact ||
+                    policy->resource.get() != resource || loader.publish(*policy) != NO_ERROR ||
+                    policy->weights->path() != artifact) {
+                    return false;
+                }
+                // A reader opened before sealing must see only retained raw bytes afterwards.
+                char retained = 0;
+                if (raw.offset(0) != 0 || !raw.read(&retained, 1) || retained != first || raw.read(&retained, 1)) {
+                    return false;
+                }
+                if (opencl) {
+                    if (!policy->weights->staticBlocks().empty() || resource->staticMapping()) {
+                        return false;
+                    }
+                    std::remove(externalPath);
+                    ExpertOffloadLoader reload;
+                    auto fresh = std::make_shared<ModuleContext>();
+                    auto* hit = fresh->add<WeightStreamingPolicy>(reload.open(spec, inside->mRuntime, backendConfig, error));
+                    if (!hit || hit->weights->building()) {
+                        return false;
+                    }
+                    module.reset(loadOffload(fresh, hit->externalLocator()));
+                    readerContext = fresh;
+                } else if (!resizeTest) {
+                    // A second load on this Runtime must fail locally. The first module and its clone run below.
+                    ExpertOffloadLoader second;
+                    auto otherContext = std::make_shared<ModuleContext>();
+                    auto* other = otherContext->add<WeightStreamingPolicy>(second.open(spec, inside->mRuntime, backendConfig, error));
+                    if (!other || other->weights->building()) {
+                        return false;
+                    }
+                    config.rearrange = false;
+                    std::shared_ptr<Module> rejected(loadOffload(otherContext, other->externalLocator()));
+                    config.rearrange = true;
+                    if (rejected || other->failure().code != NOT_SUPPORT || policy->failure().code != NO_ERROR) {
+                        return false;
+                    }
+                }
+            } else
+#endif
+            {
+                module.reset(load());
+            }
             if (!module) {
                 return false;
             }
@@ -456,6 +603,11 @@ class IndexedLinearTest : public MNNTestCase {
                 if (!cloned) {
                     return false;
                 }
+#ifdef MNN_EXPERT_STREAMING
+                if (offload && moduleContext(cloned) != moduleContext(module)) {
+                    return false;
+                }
+#endif
             }
             // Neither the caller's serialized buffer nor the original module is
             // needed by the cloned execution's packed immutable weight resources.
@@ -559,9 +711,19 @@ class IndexedLinearTest : public MNNTestCase {
             if (routeWeight) {
                 for (int token = 0; token < tokens; ++token) {
                     double denominator = 0.0;
+                    float peak = -INFINITY;
+                    if (routeWeight == 3) {
+                        for (int k = 0; k < topK; ++k) {
+                            peak = std::max(peak, routeWeights[token * experts + routes[token * topK + k]]);
+                        }
+                    }
+                    auto score = [&](int expert) -> double {
+                        const double value = routeWeights[token * experts + expert];
+                        return routeWeight == 3 ? std::exp(value - peak) : value;
+                    };
                     if (routeWeight >= 2) {
                         for (int k = 0; k < topK; ++k) {
-                            denominator += routeWeights[token * experts + routes[token * topK + k]];
+                            denominator += score(routes[token * topK + k]);
                         }
                         denominator += 0.125;
                     }
@@ -571,7 +733,7 @@ class IndexedLinearTest : public MNNTestCase {
                             const int expert = routes[token * topK + k];
                             const double weight =
                                 routeWeight == 1 ? routeWeights[token * topK + k]
-                                                 : routeWeights[token * experts + expert] / denominator * 2.5;
+                                                 : score(expert) / denominator * 2.5;
                             expected += linearValue(expert, token * topK + k, channel) * weight;
                         }
                         const float got = actual[token * outputChannels + channel];
@@ -607,6 +769,62 @@ class IndexedLinearTest : public MNNTestCase {
                 }
             }
         }
+#ifdef MNN_EXPERT_STREAMING
+        if (offload) {
+            // A clone must share the weight cache but keep its routing plan and GPU fences local.
+            if (resizeTest && routeWeight == 1) {
+                cloned.reset(Module::clone(module.get(), true));
+                if (!cloned || moduleContext(cloned) != moduleContext(module)) {
+                    return false;
+                }
+                auto otherIds = _Input({tokens, topK}, NCHW, halide_type_of<int32_t>());
+                auto data = otherIds->writeMap<int32_t>();
+                for (int i = 0; i < tokens * topK; ++i) {
+                    data[i] = i % topK;
+                }
+                std::vector<VARP> other = {_Const(values.data(), {tokens, topK, inputChannels}, NCHW), otherIds,
+                                          _Const(1.0f, {tokens, topK}, NCHW)};
+                auto run = [](Module* model, const std::vector<VARP>& inputs) -> std::vector<float> {
+                    auto out = model->onForward(inputs);
+                    if (out.size() == 1) {
+                        if (auto ptr = out[0]->readMap<float>()) {
+                            return {ptr, ptr + out[0]->getInfo()->size};
+                        }
+                    }
+                    return {};
+                };
+                const auto original = run(module.get(), args);
+                const auto reference = run(cloned.get(), other);
+                auto cloneExecution = indexedExecution(cloned.get());
+                if (original.empty() || reference.empty() || original == reference || !cloneExecution ||
+                    cloneExecution->backend() == previousExecution->backend() ||
+                    cloneExecution->backend()->type() != MNNTestSuite::get()->pStaus.forwardType) {
+                    return false;
+                }
+                auto executor = Executor::newExecutor(MNN_FORWARD_CPU, BackendConfig(), 1);
+                bool cloneOk = true;
+                std::thread worker([&] {
+                    ExecutorScope scope(executor);
+                    for (int i = 0; i < 4; ++i) {
+                        cloneOk = cloneOk && run(cloned.get(), other) == reference;
+                    }
+                });
+                bool originalOk = true;
+                for (int i = 0; i < 4; ++i) {
+                    originalOk = originalOk && run(module.get(), args) == original;
+                }
+                worker.join();
+                if (!cloneOk || !originalOk) {
+                    return false;
+                }
+            }
+            module.reset();
+            cloned.reset();
+            if (!readerContext.expired()) {
+                return false;
+            }
+        }
+#endif
         passed = true;
         return true;
     }
@@ -801,6 +1019,30 @@ class IndexedLinearTest : public MNNTestCase {
 public:
     bool run(int precision) override {
         const auto backend = MNNTestSuite::get()->pStaus.forwardType;
+        if (backend == MNN_FORWARD_OPENCL) {
+            const std::vector<int> lengths{1, 13, 1, 37};
+            if (!runCase(1, 4, 64, 64, 1, precision, 4, 32, true, true, 0, 16, 17, lengths, false, 3)) {
+                return false;
+            }
+#ifdef MNN_EXPERT_STREAMING
+            if (!runCase(1, 4, 64, 64, 1, precision, 4, 32, true, true, 0, 16, 17, lengths, false, 3, true) ||
+                !runCase(1, 4, 64, 64, 1, precision, 8, 32, true, true, 0, 16, 17, lengths, false, 1, true) ||
+                !runCase(1, 4, 64, 64, 0, precision, 4, 32, true, true, 0, 16, 17, lengths, true, 0, true)) {
+                return false;
+            }
+#endif
+        }
+#ifdef MNN_EXPERT_STREAMING
+        if (backend == MNN_FORWARD_METAL) {
+            // More experts than the 192 slots exercise pipelined reads, slot reuse and the final partial wave.
+            const std::vector<int> lengths{1, 128, 1, 128};
+            if (!runCase(1, 2, 64, 64, 0, precision, 4, 32, true, true, 0, 32, 5, {}, false, 0, true) ||
+                !runCase(1, 4, 64, 64, 0, precision, 4, 32, true, true, 0, 32, 211, lengths, true, 0, true) ||
+                !runCase(1, 4, 64, 64, 1, precision, 4, 32, true, true, 0, 32, 211, lengths, false, 1, true)) {
+                return false;
+            }
+        }
+#endif
         if (precision == 1 &&
             (backend == MNN_FORWARD_CPU || backend == MNN_FORWARD_METAL || backend == MNN_FORWARD_OPENCL)) {
             if (backend == MNN_FORWARD_CPU) {
@@ -871,7 +1113,8 @@ public:
             for (int routeWeight : {1, 2}) {
                 if (!runCase(1, 4, 128, 132, 1, precision, 4, 32, true, false, 0, 32, 5,
                              {1, 2, 5, 30, 60, 30, 5, 2, 1}, false, routeWeight) ||
-                    !runCase(1, 4, 128, 132, 1, precision, 8, 32, true, false, 0, 16, 5,
+                    // One channel quad spills into the second 128-thread reduction group.
+                    !runCase(1, 4, 128, 516, 1, precision, 8, 32, true, false, 0, 16, 5,
                              {1, 5, 30, 5, 1}, false, routeWeight)) {
                     return false;
                 }
@@ -945,7 +1188,9 @@ public:
                 return false;
             }
             for (int bits : {4, 8}) {
-                if (!runCase(1, 4, 128, 128, mode, precision, bits, 32, true, false) ||
+                if (!runCase(1, 4, 192, 128, mode, precision, bits, 48, true, false) ||
+                    !runCase(1, 4, 192, 128, mode, precision, bits, 96, true, false) ||
+                    !runCase(1, 4, 128, 128, mode, precision, bits, 32, true, false) ||
                     !runCase(7, 4, 128, 128, mode, precision, bits, 32, true, false) ||
                     !runCase(37, 4, 128, 128, mode, precision, bits, 32, true, false, 0, 32, 5, {}, true) ||
                     !runCase(1, 4, 128, 128, mode, precision, bits, 32, true, false, 0, 32, 5, {}, true)) {
@@ -991,5 +1236,110 @@ public:
     }
 };
 MNNTestSuiteRegister(IndexedLinearTest, "op/IndexedLinear");
+
+#ifdef MNN_EXPERT_STREAMING
+// Exercise the shared-library boundary without requiring a device or a static weight pool.
+class ExpertOnlyWeightsTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        const auto path = "expert_only_" + std::to_string(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        const auto source = path + ".weight";
+        std::ofstream(source, std::ios::binary) << "ABxy";
+        auto weights = OffloadWeights::create(path, 1, 1, 1, source);
+        std::remove(source.c_str());
+        std::vector<PackedBank> banks(1);
+        banks[0].name = "bank";
+        banks[0].experts = 2;
+        banks[0].recordStride = 1;
+        OffloadWeights::Range section;
+        if (!weights || appendExpertIndex(*weights, banks, section) != NO_ERROR ||
+            weights->append("AB", 2) != NO_ERROR || !weights->setExperts(section) ||
+            weights->addRaw({{0, 2}}, {}) != NO_ERROR || weights->seal() != NO_ERROR) {
+            return false;
+        }
+        char raw[2];
+        ExpertWeightReader reader;
+        if (!weights->staticBlocks().empty() || weights->hasRaw(0, 2) || !weights->readRaw(raw, 2, 2) ||
+            std::memcmp(raw, "xy", 2) || !reader.open(weights->path(), section.offset, section.size, weights->descriptor())) {
+            return false;
+        }
+        char slot = 0;
+        ExpertScheduler scheduler(reader, 1);
+        scheduler.configureSlots(1, 0, {{1, 0, 0}}, {});
+        scheduler.setSlotStorage(0, {{&slot, nullptr, nullptr}});
+        auto* bank = reader.find("bank");
+        if (!bank || !scheduler.addBankLocked(*bank, {{1, 0, 0}})) {
+            return false;
+        }
+        const auto lease = scheduler.acquireLeaseBlocked();
+        int id = 1;
+        std::vector<int> pinned;
+        const auto code = scheduler.fillExperts(lease, {0, &id, 1}, pinned);
+        scheduler.releaseLease(lease);
+        if (code != NO_ERROR || slot != 'B') {
+            return false;
+        }
+
+        // Shrinking must keep the first hit and invalidate the second, even after regrowth.
+        struct Pool : ExpertScheduler::SlotProvider {
+            char data[2] = {};
+            int live = 0;
+            int failedSlot = -1;
+            bool allocateSlot(int index, ExpertScheduler::SlotStorage& storage) override {
+                if (index == failedSlot) {
+                    return false;
+                }
+                storage[0] = &data[index];
+                ++live;
+                return true;
+            }
+            void releaseSlot(int index) override {
+                data[index] = 0;
+                --live;
+            }
+        } pool;
+        ExpertScheduler dynamic(reader, 1);
+        dynamic.configureSlots(2, 0, {{1, 0, 0}}, {}, &pool);
+        if (!dynamic.addBankLocked(*bank, {{1, 0, 0}})) {
+            return false;
+        }
+        const int ids[] = {0, 1};
+        const ExpertBatch both{0, ids, 2};
+        std::vector<int> entries, misses;
+        for (int round = 0; round < 2; ++round) {
+            pinned.clear();
+            auto token = dynamic.acquireLeaseBlocked();
+            dynamic.resolveWave(token, both, entries, misses, pinned);
+            if (pool.live != round || misses.size() != 2 - round || misses.back() != 1 ||
+                dynamic.fillWave(token, both, entries, misses, pinned, -1) != NO_ERROR ||
+                pool.live != 2 || std::memcmp(pool.data, "AB", 2)) {
+                return false;
+            }
+            dynamic.releaseLease(token);
+            token = dynamic.acquireLeaseBlocked(1, 0);
+            if (dynamic.slotCount(0) != 1 || dynamic.canHandoff(0, 0, 1) || pool.live != 1 ||
+                pool.data[0] != 'A' || pool.data[1] != 0) {
+                return false;
+            }
+            dynamic.releaseLease(token);
+        }
+        // Fail the first slot. The second slot is initially free, then reusable.
+        const auto empty = dynamic.acquireLeaseBlocked(0, 0);
+        dynamic.releaseLease(empty);
+        pool.failedSlot = 0;
+        for (int expert : ids) {
+            pinned.clear();
+            const auto token = dynamic.acquireLeaseBlocked();
+            const auto status = dynamic.fillExperts(token, {0, &expert, 1}, pinned);
+            dynamic.releaseLease(token);
+            if (status != NO_ERROR || pinned.size() != 1 || pinned[0] != 1 || pool.data[1] != 'A' + expert) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(ExpertOnlyWeightsTest, "op/ExpertOnlyWeights");
+#endif
 
 #endif // MNN_SUPPORT_TRANSFORMER_FUSE

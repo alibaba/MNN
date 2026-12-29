@@ -31,6 +31,9 @@ struct FileLoader::ReadSource {
     };
     std::shared_ptr<Registry> owner;
     std::string file, locator;
+#ifdef MNN_EXPERT_STREAMING
+    int64_t length = -1;
+#endif
     ReadFilter filter;
 
     static std::shared_ptr<Registry> registry() {
@@ -53,6 +56,22 @@ std::shared_ptr<const std::string> FileLoader::registerFile(const std::string& f
     auto source = std::make_shared<ReadSource>();
     source->file = file;
     source->filter = std::move(filter);
+    return registerSource(std::move(source));
+}
+
+#ifdef MNN_EXPERT_STREAMING
+std::shared_ptr<const std::string> FileLoader::registerReader(int64_t length, ReadFilter reader) {
+    if (length < 0 || !reader) {
+        return nullptr;
+    }
+    auto source = std::make_shared<ReadSource>();
+    source->length = length;
+    source->filter = std::move(reader);
+    return registerSource(std::move(source));
+}
+#endif
+
+std::shared_ptr<const std::string> FileLoader::registerSource(std::shared_ptr<ReadSource> source) {
     source->owner = ReadSource::registry();
     auto& state = *source->owner;
     std::lock_guard<std::mutex> lock(state.mutex);
@@ -203,7 +222,7 @@ bool FileLoader::read() {
     mBlocks.clear();
     mTotalSize = 0;
     _init();
-    if (nullptr == mFile) {
+    if (!valid()) {
         return false;
     }
     auto block = MNNMemoryAllocAlign(gCacheSize, MNN_MEMORY_ALIGN_DEFAULT);
@@ -216,10 +235,7 @@ bool FileLoader::read() {
         const size_t count = mRegionLength < 0
                                  ? gCacheSize
                                  : static_cast<size_t>(std::min<int64_t>(gCacheSize, mRegionLength - mPosition));
-        const size_t result = readFile(mFile, dst, count, error);
-        if (mSource && result && !mSource->filter(static_cast<uint8_t*>(dst), result, mRegionOffset + mPosition)) {
-            error = true;
-        }
+        const size_t result = readBytes(dst, count, error);
         mPosition += result;
         return result;
     };
@@ -313,6 +329,17 @@ void FileLoader::_init() {
         if (it == state->sources.end() || !(mSource = it->second.lock())) {
             return;
         }
+#ifdef MNN_EXPERT_STREAMING
+        if (mSource->length >= 0) {
+            const auto length = mSource->length;
+            mVirtual = mRegionOffset <= length && mRegionLength <= length - mRegionOffset;
+            if (mRegionLength < 0) {
+                mRegionLength = length;
+            }
+            return;
+        }
+#endif
+
         file = mSource->file.c_str();
     }
     if (*file != '\0') {
@@ -334,30 +361,59 @@ void FileLoader::_init() {
 }
 int FileLoader::offset(int64_t offset) {
     _init();
-    if (nullptr == mFile || offset < 0 || offset > INT64_MAX - mRegionOffset ||
+    if (!valid() || offset < 0 || offset > INT64_MAX - mRegionOffset ||
         (mRegionLength >= 0 && offset > mRegionLength)) {
         return -1;
     }
-    const int result = seekFile(mFile, mRegionOffset + offset, SEEK_SET);
+    const int result = mVirtual ? 0 : seekFile(mFile, mRegionOffset + offset, SEEK_SET);
     if (result == 0) {
         mPosition = offset;
     }
     return result;
 }
 
+size_t FileLoader::readBytes(void* buffer, size_t size, bool& error) {
+    if (mVirtual) {
+        error = size && !mSource->filter(static_cast<uint8_t*>(buffer), size, mRegionOffset + mPosition);
+        return error ? 0 : size;
+    }
+    const size_t count = readFile(mFile, buffer, size, error);
+    if (mSource && count && !mSource->filter(static_cast<uint8_t*>(buffer), count, mRegionOffset + mPosition)) {
+        error = true;
+    }
+    return count;
+}
+
 bool FileLoader::read(char* buffer, int64_t size) {
     _init();
-    if (nullptr == mFile || size < 0 || static_cast<uint64_t>(size) > SIZE_MAX ||
+    if (!valid() || size < 0 || static_cast<uint64_t>(size) > SIZE_MAX ||
         (mRegionLength >= 0 && size > mRegionLength - mPosition)) {
         return false;
     }
     bool error = false;
-    const size_t count = readFile(mFile, buffer, static_cast<size_t>(size), error);
-    if (mSource && count && !mSource->filter(reinterpret_cast<uint8_t*>(buffer), count, mRegionOffset + mPosition)) {
-        error = true;
-    }
+    const size_t count = readBytes(buffer, static_cast<size_t>(size), error);
     mPosition += count;
     return !error && count == static_cast<uint64_t>(size);
 }
+
+#ifdef MNN_EXPERT_STREAMING
+int64_t FileLoader::limit() {
+    _init();
+    if (!valid()) {
+        return -1;
+    }
+    if (mRegionLength >= 0) {
+        return mRegionLength;
+    }
+    if (seekFile(mFile, 0, SEEK_END) != 0) {
+        return -1;
+    }
+    const int64_t length = tellFile(mFile);
+    if (length < 0 || seekFile(mFile, mRegionOffset + mPosition, SEEK_SET) != 0) {
+        return -1;
+    }
+    return length;
+}
+#endif
 
 } // namespace MNN

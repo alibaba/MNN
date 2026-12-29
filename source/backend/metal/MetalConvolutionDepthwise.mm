@@ -78,13 +78,13 @@ kernel void depthwise_bias_zero(device OType4* dst [[buffer(0)]],
 
 MetalConvolutionDepthwise::MetalConvolutionDepthwise(Backend *backend, const MNN::Op *op)
     : MetalConvolutionCommon(backend, op, nullptr) {
-    loadWeight(op);
+    loadTransformedWeight();
 }
 MetalConvolutionDepthwise::MetalConvolutionDepthwise(Backend *backend, const MNN::Op *op, bool dynamicWeight)
-    : MetalConvolutionCommon(backend, op, nullptr) {
+    : MetalConvolutionCommon(backend, op, nullptr, dynamicWeight) {
     mDynamicWeight = dynamicWeight;
     if (!mDynamicWeight) {
-        loadWeight(op);
+        loadTransformedWeight();
     }
 }
 MetalConvolutionDepthwise::MetalConvolutionDepthwise(Backend *backend, const MNN::Op *op, std::shared_ptr<MNN::Tensor> weight,
@@ -308,6 +308,12 @@ std::shared_ptr<MNN::Tensor> MetalConvolutionDepthwise::weightTransform(int grou
         MNN_ERROR("Alloca gpu memory error in MetalConvolutionDepthwise\n");
         return nullptr;
     }
+    if (backend->isCachedStaticBuffer(t.get())) {
+        return t;
+    }
+    if (!src) {
+        return nullptr;
+    }
     auto buffer = MetalBackend::getBuffer(t.get());
     auto content = (uint8_t*)[buffer.first contents] + buffer.second;
     if (backend->useFp16InsteadFp32()) {
@@ -328,7 +334,8 @@ public:
             }
             return new MetalConvolutionDepthwise(backend, op, true);
         }
-        return new MetalConvolutionDepthwise(backend, op);
+        std::unique_ptr<MetalConvolutionDepthwise> execution(new MetalConvolutionDepthwise(backend, op));
+        return execution->valid() ? execution.release() : nullptr;
     }
 };
 REGISTER_METAL_OP_CREATOR(MetalConvolutionDepthwiseCreator, OpType_ConvolutionDepthwise);

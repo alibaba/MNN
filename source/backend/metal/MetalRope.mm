@@ -24,7 +24,7 @@
 
 namespace MNN {
 
-static std::shared_ptr<MetalLayerNorm::Resource> makeRopeNormResource(Backend* backend, const LayerNorm* layerNorm) {
+static std::shared_ptr<MetalLayerNorm::Resource> makeRopeNormResource(MetalBackend* backend, const LayerNorm* layerNorm) {
     if (nullptr == layerNorm) {
         return nullptr;
     }
@@ -44,9 +44,11 @@ static std::shared_ptr<MetalLayerNorm::Resource> makeRopeNormResource(Backend* b
         MNN_ERROR("MetalRope: alloc q/k norm gamma buffer error.\n");
         return nullptr;
     }
-    auto gammaPtr = MetalBackend::getBuffer(res->mGammaBuffer.get());
-    ::memcpy((uint8_t*)gammaPtr.first.contents + gammaPtr.second, layerNorm->gamma()->data(),
-             gammaSize * sizeof(float));
+    if (!backend->isCachedStaticBuffer(res->mGammaBuffer.get())) {
+        auto gammaPtr = MetalBackend::getBuffer(res->mGammaBuffer.get());
+        ::memcpy((uint8_t*)gammaPtr.first.contents + gammaPtr.second, layerNorm->gamma()->data(),
+                 gammaSize * sizeof(float));
+    }
     return res;
 }
 
@@ -921,8 +923,8 @@ public:
             headDim = param->head_dim();
             interleaved = param->interleaved();
             normAfter = param->norm_after();
-            qNorm = makeRopeNormResource(backend, param->q_norm());
-            kNorm = makeRopeNormResource(backend, param->k_norm());
+            qNorm = makeRopeNormResource(static_cast<MetalBackend*>(backend), param->q_norm());
+            kNorm = makeRopeNormResource(static_cast<MetalBackend*>(backend), param->k_norm());
         }
         return new MetalRopeExecution(backend, ropeCutHeadDim, qNorm, kNorm, numHead, kvNumHead, headDim,
                                       interleaved, normAfter);

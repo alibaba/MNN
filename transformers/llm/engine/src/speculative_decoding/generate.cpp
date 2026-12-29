@@ -315,13 +315,14 @@ void Generation::generateDrafts(GenerationParams& param, const Propose& propose)
             return;
         }
         writeToken(next, false);
-        auto outputs = verifyDraft(drafts);
+        const int count = static_cast<int>(drafts.size());
+        // Defer recurrent writes until the accepted prefix is known for marked blocks.
+        auto outputs = verifyDraft(drafts, marksSpecBlock() && count > 1 ? count : 0);
         if (outputs.empty()) {
             return;
         }
         auto logits = outputs[0];
         const auto* info = logits->getInfo();
-        const int count = static_cast<int>(drafts.size());
         const int vocab = info->dim.empty() ? 0 : info->dim.back();
         if (vocab <= 0 || info->size / vocab < count) {
             commitDraft(count, 0);

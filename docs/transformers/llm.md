@@ -116,6 +116,37 @@
 
 ---
 
+### MoE 专家卸载
+
+对于使用 4 位或 8 位量化 `IndexedLinear` 的 MoE 模型，专家卸载可以只在内存中缓存部分专家，按路由结果从磁盘读入缺失的权重。首次加载需要独立的原始权重文件、可写的模型目录和足够的磁盘空间。引擎会在模型旁生成带有 `.expert-offload` 的后端专用文件，后续加载时复用兼容的文件。请保留原始权重，以便模型、后端或权重布局变化后重新生成。
+
+编译 LLM 时添加 `-DMNN_EXPERT_STREAMING=ON`，并选择 `-DMNN_METAL=ON` 或 `-DMNN_OPENCL=ON -DMNN_OPENCL_SIZE_CUT=OFF`。该功能依赖 POSIX 文件 I/O 和磁盘缓存。显式开启后，如果构建、后端或模型不支持卸载，加载会失败。
+
+将以下字段合入模型的 `config.json`。使用 OpenCL Buffer 时将 `backend_type` 改为 `"opencl"`。
+
+```json
+{
+    "backend_type": "metal",
+    "expert_offload": true,
+    "expert_offload_budget_mb": 1024,
+    "expert_io_threads": 7
+}
+```
+
+| 配置 | 默认值 | 说明 |
+|---|---|---|
+| `expert_offload` | `false` | 开启专家权重卸载。 |
+| `expert_offload_budget_mb` | `0` | 专家槽位总预算，单位 MiB。省略或为 0 时通常为 1024 MiB，iOS 报告可用内存大于 0 且低于 4608 MiB 时为 768 MiB。负值无效。 |
+| `expert_io_threads` | `7` | 后台读盘线程数。非正数使用默认值，超过 64 时加载失败。 |
+| `expert_prefetch_top_k` | `4` | 仅 Metal。预测路由时最多预取的专家数，上限为模型的 TopK。非正数关闭预测预取。 |
+| `expert_prefetch_min_layer` | `3` | 仅 Metal。允许预测预取的最小层编号，从 0 开始。 |
+
+**Metal** 按单次执行的 token 数选择缓存容量。达到 128 tokens 时，Prefill 的槽位预算取 512 MiB 和配置总预算中的较小值。若一大一小两个槽位合计超出该值，Gate/Up 和 Down 轮流使用同一个大槽位池。若单个大槽位本身超过 512 MiB，允许保留一个完整大槽位。配置总预算连一个大槽位都放不下时，加载返回 `OUT_OF_MEMORY`。短于 128 tokens 的追问和 Decode 保留已有缓存，缺失时按需扩容到配置总预算。
+
+**OpenCL Buffer** 使用固定数量的槽位，按主机暂存和设备权重各一份计算容量。部分 Mali 设备可直接映射权重缓冲区。OpenCL 不支持 Image 模式的专家卸载、Metal 的静态权重映射和预测预取。
+
+槽位预算不包含 KV 缓存、其他模型权重和计算临时缓冲区，进程内存占用可能高于配置值。
+
 ### **Android Hexagon 后端**
 
 Hexagon 后端用于在支持 Qualcomm HTP/cDSP 的 Android 设备上运行 LLM。当前 LLM Hexagon 路径只支持

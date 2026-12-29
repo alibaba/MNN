@@ -7,6 +7,10 @@
 
 #import "core/Macro.h"
 #import "MetalBackend.hpp"
+#if defined(MNN_EXPERT_STREAMING)
+#import "MetalRoutePrefetch.hpp"
+#import "MetalExpertShader.hpp"
+#endif
 #import "MetalCast.hpp"
 #import "backend/metal/MNNMetalContext.h"
 #import "core/TensorUtils.hpp"
@@ -336,7 +340,6 @@ kernel void topkv2(device T* outValue [[buffer(0)]],
 }
 )metal");
 
-
 static inline MNN_METAL_SHADER(gTopKV2FastTemplate, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
@@ -633,6 +636,9 @@ private:
     int mGroupNumber = 0;
     int mTopK = 0;
     bool mLargest;
+#ifdef MNN_EXPERT_STREAMING
+    int mPrefetchLayer = -1;
+#endif
     int mLocalThreadNumber = 0;
     bool mUseFast = false;
     int mFastRowSize = 0;
@@ -697,7 +703,10 @@ private:
     }
 
 public:
-    MetalTopKV2(Backend* backend, bool largest) : MetalExecution(backend), mLargest(largest) {
+    MetalTopKV2(Backend* backend, bool largest, int prefetchLayer = -1) : MetalExecution(backend), mLargest(largest) {
+#ifdef MNN_EXPERT_STREAMING
+        mPrefetchLayer = prefetchLayer;
+#endif
         auto mtbn = static_cast<MetalBackend*>(backend);
         mParam = mtbn->getConstBuffer(sizeof(int) * 4);
         if (nil == mParam) {
@@ -812,11 +821,22 @@ public:
             largest ? "largest" : "smallest",
         };
         mLocalThreadNumber = kTopKThreadNumber;
+#ifdef MNN_EXPERT_STREAMING
+        const auto* streaming = WeightStreamingPolicy::fromBackend(mtbn);
+#endif
 
         const char* sourceTemplate = nullptr;
         if (k == 1) {
             keys.push_back("k1");
             sourceTemplate = gTopKV2K1Template();
+#ifdef MNN_EXPERT_STREAMING
+        } else if (streaming &&
+                   rowSize <= 256 && k <= kTopKLocalK &&
+                   ((MetalRuntime*)mtbn->runtime())->supportSimdGroupReduce()) {
+            keys.push_back("smallrow_simd");
+            sourceTemplate = gTopKV2SmallRowSimdTemplate();
+            mLocalThreadNumber = 32;
+#endif
         } else if (k <= kTopKLocalK) {
             keys.push_back("smallk");
             sourceTemplate = gTopKV2K32Template();
@@ -860,6 +880,19 @@ public:
 
         mGroupNumber = numRows;
         mTopK = k;
+#if defined(MNN_EXPERT_STREAMING)
+        if (streaming && mPrefetchLayer >= 0 &&
+            !mUseFast && numRows == 1 && mPipeline != nil) {
+            auto& hub = mtbn->routePrefetchHub();
+            if (auto* spec = hub.matchTopK(mPrefetchLayer, rowSize, k)) {
+                spec->topkPipe = mPipeline;
+                spec->topkParam = mParam;
+                spec->topkGrid = MTLSizeMake(mGroupNumber, 1, 1);
+                spec->topkThreads = MTLSizeMake(mLocalThreadNumber, 1, 1);
+                spec->topK = k;
+            }
+        }
+#endif
         return NO_ERROR;
     }
 
@@ -1079,7 +1112,12 @@ public:
         if (k > kTopKLocalK && !fastRange) {
             return nullptr;
         }
+#if defined(MNN_EXPERT_STREAMING)
+        const int layer = metalPrefetchParseLayer(op->name() ? op->name()->c_str() : nullptr);
+        return new MetalTopKV2(backend, largest, layer);
+#else
         return new MetalTopKV2(backend, largest);
+#endif
     }
 };
 

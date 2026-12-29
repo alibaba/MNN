@@ -15,6 +15,9 @@
 #include "core/OpCommonUtils.hpp"
 #include "backend/cpu/compute/CommonOptFunction.h"
 #include "MetalShaderSource.hpp"
+#ifdef MNN_EXPERT_STREAMING
+#include "core/IndexedLinearCommon.hpp"
+#endif
 
 #if MNN_METAL_ENABLED
 #include <climits>
@@ -103,7 +106,7 @@ kernel void weight_transform_common(const device IType* src [[buffer(0)]],
 }
 )metal");
     
-static std::shared_ptr<MNN::Tensor> biasForConv(Backend *bn, const Op* op, const Convolution2D *conv, bool fp16) {
+static std::shared_ptr<MNN::Tensor> biasForConv(MetalBackend* bn, const Op* op, const Convolution2D* conv, bool fp16) {
     auto bias   = conv->bias();
     auto oc     = conv->common()->outputCount();
     int bytes = fp16 ? 2 : 4;
@@ -115,9 +118,14 @@ static std::shared_ptr<MNN::Tensor> biasForConv(Backend *bn, const Op* op, const
         return nullptr;
     }
 
-    const bool useCachedMmap = (bn->getRuntime() && bn->getRuntime()->hint().useCachedMmap > 1);
-    if (useCachedMmap) {
+    if (bn->isCachedStaticBuffer(t.get())) {
         return t;
+    }
+    const unsigned biasIndex = conv->quanParameter() ? 3 : 2;
+    if (bn->isStaticWeightCached() && USE_EXTERNAL_DATA(conv) && (!bias || bias->size() < oc) &&
+        conv->external()->size() > biasIndex && conv->external()->Get(biasIndex) > 0) {
+        // Cached loads can omit both the external bias and its file locator.
+        return nullptr;
     }
 
     auto buffer = MetalBackend::getBuffer(t.get());
@@ -130,15 +138,17 @@ static std::shared_ptr<MNN::Tensor> biasForConv(Backend *bn, const Op* op, const
         src = bias->data();
     } else if (nullptr != op && nullptr != op->externalPath() && USE_EXTERNAL_DATA(conv) && nullptr != conv->external() && conv->external()->size() >= 3 && conv->external()->data()[2] > 0) {
         auto externalInfo = conv->external()->data();
-        size_t biasBytes = externalInfo[2];
-        size_t expectedBytes = (size_t)oc * sizeof(float);
-        if (biasBytes < expectedBytes) {
-            return t;
+        const size_t expectedBytes = (size_t)oc * sizeof(float);
+        if (externalInfo[0] < 0 || externalInfo[1] < 0 || externalInfo[0] > INT64_MAX - externalInfo[1] ||
+            uint64_t(externalInfo[2]) < expectedBytes) {
+            return nullptr;
         }
         externalBias.reset(new float[oc]);
-        std::unique_ptr<FileLoader> external(new FileLoader(op->externalPath()->c_str()));
-        external->offset(externalInfo[0] + externalInfo[1]);
-        external->read((char*)externalBias.get(), expectedBytes);
+        FileLoader external(op->externalPath()->c_str());
+        if (external.offset(externalInfo[0] + externalInfo[1]) != 0 ||
+            !external.read(reinterpret_cast<char*>(externalBias.get()), expectedBytes)) {
+            return nullptr;
+        }
         src = externalBias.get();
     }
 
@@ -159,7 +169,9 @@ static std::shared_ptr<MNN::Tensor> biasForConv(Backend *bn, const Op* op, const
     return t;
 }
 
-MetalConvolutionCommon::MetalConvolutionCommon(Backend *backend, const MNN::Op *op, std::shared_ptr<MNN::Tensor> bias) : MetalExecution(backend) {
+MetalConvolutionCommon::MetalConvolutionCommon(Backend *backend, const MNN::Op *op,
+                                               std::shared_ptr<MNN::Tensor> bias, bool dynamicBias)
+    : MetalExecution(backend) {
     auto mtbn = static_cast<MetalBackend*>(backend);
     auto conv       = op->main_as_Convolution2D();
     auto common     = conv->common();
@@ -170,12 +182,15 @@ MetalConvolutionCommon::MetalConvolutionCommon(Backend *backend, const MNN::Op *
     mStrideY        = common->strideY();
     mDilateX        = common->dilateX();
     mDilateY        = common->dilateY();
+    mActivationType = common->relu() ? 1 : (common->relu6() ? 2 : 0);
+    if (dynamicBias) {
+        return; // Depthwise resize supplies its mutable weight and bias buffers.
+    }
     if (nullptr != bias) {
         mBias = bias;
     } else {
-        mBias = biasForConv(backend, op, conv, mtbn->useFp16InsteadFp32());
+        mBias = biasForConv(mtbn, op, conv, mtbn->useFp16InsteadFp32());
     }
-    mActivationType = common->relu() ? 1 : (common->relu6() ? 2 : 0);
     if (nullptr == mBias) {
         mValid = false;
     }
@@ -228,8 +243,22 @@ template <typename FType, typename TType>
     }
     ::memcpy(constBuffer.contents, constants, sizeof(constants));
     
-    auto encoder = [backend->getCommandBufferForBufferCopy() computeCommandEncoder];
     auto pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans(), "weight_transform_common", option);
+    if (!pipeline) {
+        mValid = false;
+        return;
+    }
+    auto command = backend->getCommandBufferForBufferCopy();
+    auto encoder = [command computeCommandEncoder];
+    if (!encoder) {
+#ifdef MNN_EXPERT_STREAMING
+        if (backend->buildingStaticWeights()) {
+            backend->failStaticWeights(NO_EXECUTION, "encode GPU weight initialization");
+        }
+#endif
+        mValid = false;
+        return;
+    }
     [encoder setComputePipelineState:pipeline];
     [encoder setBuffer:srcGpuBuffer offset:0 atIndex:0];
     MetalBackend::setTensor(dstTensor, encoder, 1);
@@ -239,6 +268,11 @@ template <typename FType, typename TType>
     [encoder endEncoding];
     // just commit, don‘t wait for not block
     backend->commit();
+#ifdef MNN_EXPERT_STREAMING
+    if (backend->buildingStaticWeights() && !backend->finishStaticWeightCopy(command)) {
+        mValid = false;
+    }
+#endif
 }
 
 static inline float readDequantScale(float value) {
@@ -304,7 +338,7 @@ static std::pair<std::shared_ptr<MNN::Tensor>, float> getDequantScale(const STyp
     }
     DType* dst_scale = (DType*)((uint8_t*)[buffer0.first contents] + buffer0.second);
     auto coefPtr = (float*)((uint8_t*)dst_scale + alignOutputCount * blockCount * (int)(sizeof(DType) * 2));
-    if (backend->getRuntime()->hint().useCachedMmap > 1) {
+    if (backend->isStaticWeightCached()) {
         return std::make_pair(dequantScale, *coefPtr);
     }
     auto core = MNNGetCoreFunctions();
@@ -403,6 +437,25 @@ static std::pair<std::shared_ptr<MNN::Tensor>, float> getDequantScale(const STyp
     *coefPtr = coef;
     return std::make_pair(dequantScale, coef);
 }
+
+void MetalConvolutionCommon::loadTransformedWeight() {
+    auto metal = static_cast<MetalBackend*>(backend());
+    const auto conv = mOp->main_as_Convolution2D();
+    const auto common = conv->common();
+    if (!conv->quanParameter() || !metal->isStaticWeightCached() || metal->reusingStaticWeights() ||
+        common->inputCount() <= 0) {
+        loadWeight(mOp);
+        return;
+    }
+    if (!mValid) {
+        return;
+    }
+    // Cached quantized loads can return a float buffer without decoding it.
+    // Only a mapped destination can be used without source data.
+    mWeight = weightTransform(common->group(), common->outputCount(), common->inputCount(), mKernelY, mKernelX, nullptr);
+    mValid = mWeight != nullptr;
+}
+
 void MetalConvolutionCommon::loadWeight(const MNN::Op *op, bool loadWeightInt8) {
     auto conv = op->main_as_Convolution2D();
     auto common = conv->common();
@@ -411,7 +464,36 @@ void MetalConvolutionCommon::loadWeight(const MNN::Op *op, bool loadWeightInt8) 
     auto group  = common->group();
     auto oc     = common->outputCount();
     int ic     = common->inputCount();
-    
+
+    if (!mValid) {
+        return;
+    }
+#ifdef MNN_EXPERT_STREAMING
+    auto metal = static_cast<MetalBackend*>(backend());
+    if (metal->reusingStaticWeights()) {
+        const auto* layout = metal->weightLayout();
+        if (!layout || (ic > 0 && uint32_t(ic) != layout->inputChannels) || bool(layout->bits) != loadWeightInt8 ||
+            (layout->bits && (oc <= 0 || layout->alphaCount % (uint64_t(oc) * (layout->asymmetric ? 2 : 1))))) {
+            metal->failStaticWeights(INVALID_VALUE, "match static convolution layout");
+            mValid = false;
+            return;
+        }
+        mDequantBits = layout->bits;
+        const int subBits = mDequantBits == 2 || mDequantBits == 3 ? mDequantBits : 0;
+        mWeight = weightTransform(group, oc, layout->inputChannels, kh, kw, nullptr,
+                                  mDequantBits == 8, mDequantBits == 4, nil, subBits);
+        if (loadWeightInt8 && mWeight) {
+            const auto params = metal->useFp16InsteadFp32()
+                ? getDequantScale<__fp16>((const float*)nullptr, layout->alphaCount, metal, layout->asymmetric, oc)
+                : getDequantScale<float>((const float*)nullptr, layout->alphaCount, metal, layout->asymmetric, oc);
+            mDequantScaleBias = params.first;
+            mScaleCoef = params.second;
+        }
+        mValid = mWeight && (!loadWeightInt8 || mDequantScaleBias);
+        return;
+    }
+#endif
+
     std::shared_ptr<ConvolutionCommon::Int8Common> qnt;
     void* weightMemPtr = nullptr;
 #ifdef MNN_LOW_MEMORY
@@ -512,6 +594,10 @@ void MetalConvolutionCommon::loadWeight(const MNN::Op *op, bool loadWeightInt8) 
             return;
         }
     }
+    if ((loadWeightInt8 || conv->quanParameter()) && !qnt && !useOriginMmap) {
+        mValid = false;
+        return;
+    }
     // param
     size_t size = 0;
     if (ic > 0) {
@@ -580,9 +666,7 @@ void MetalConvolutionCommon::loadWeight(const MNN::Op *op, bool loadWeightInt8) 
         mScaleCoef = dequantParams.second;
 
         mDequantBits = useInt2 ? 2 : (useInt3 ? 3 : (int4Path ? 4 : 8));
-        return;
-    }
-    if (qnt && qnt->weightFloat.get()) {
+    } else if (qnt && qnt->weightFloat.get()) {
         mWeight = weightTransform(group, oc, ic, kh, kw, qnt->weightFloat.get(), false, false, srcGpuBuffer);
     } else {
         const float* src = nullptr;
@@ -600,17 +684,28 @@ void MetalConvolutionCommon::loadWeight(const MNN::Op *op, bool loadWeightInt8) 
                     return;
                 }
                 externalWeight.reset(new float[size]);
-                std::unique_ptr<FileLoader> external(new FileLoader(op->externalPath()->c_str()));
-                external->offset(externalInfo[0]);
-                external->read((char*)externalWeight.get(), expectedBytes);
+                FileLoader external(op->externalPath()->c_str(), true);
+                if (external.offset(externalInfo[0]) != 0 ||
+                    !external.read(reinterpret_cast<char*>(externalWeight.get()), expectedBytes)) {
+                    mValid = false;
+                    return;
+                }
                 src = externalWeight.get();
             }
         }
+        if (!src && !useOriginMmap) {
+            mValid = false;
+            return;
+        }
         mWeight = weightTransform(group, oc, ic, kh, kw, src, false, false, srcGpuBuffer);
     }
-    if (!mWeight) {
-        mValid = false;
+    mValid = mValid && mWeight && (!loadWeightInt8 || mDequantScaleBias);
+#ifdef MNN_EXPERT_STREAMING
+    if (mValid && metal->buildingStaticWeights()) {
+        mValid = metal->recordWeightLayout(op, ic, mDequantBits,
+                                         loadWeightInt8 ? qnt->alphaSize : 0, loadWeightInt8 && qnt->asymmetric);
     }
+#endif
 }
 
 std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, int oc, int ic, int kh, int kw, const float *src, bool int8Weight, bool int4Weight, id<MTLBuffer> srcGpuBuffer, int subBits) {
@@ -750,17 +845,29 @@ std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, 
                                kw};
             auto constBuffer = backend->getConstBuffer(sizeof(constants));
             if (!constBuffer.contents) {
+                mValid = false;
                 return nullptr;
             }
             ::memcpy(constBuffer.contents, constants, sizeof(constants));
             
-            auto encoder = [backend->getCommandBufferForBufferCopy() computeCommandEncoder];
             id<MTLComputePipelineState> pipeline;
             bool c4_fast = ic % 4 == 0;
             if(c4_fast) {
                 pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans(), "int4_weight_transform_c4_fast", option);
             } else {
                 pipeline = backend->makeComputePipelineWithSourceOption(gWeightTrans(), "int4_weight_transform_fast", option);
+            }
+            auto command = backend->getCommandBufferForBufferCopy();
+            auto encoder = [command computeCommandEncoder];
+            if (!pipeline || !encoder) {
+#ifdef MNN_EXPERT_STREAMING
+                if (backend->buildingStaticWeights()) {
+                    backend->failStaticWeights(NO_EXECUTION, "encode GPU int4 weight initialization");
+                }
+#endif
+                mValid = false;
+                if (encoder) { [encoder endEncoding]; }
+                return nullptr;
             }
             [encoder setComputePipelineState:pipeline];
             [encoder setBuffer:srcGpuBuffer offset:0 atIndex:0];
@@ -777,6 +884,12 @@ std::shared_ptr<MNN::Tensor> MetalConvolutionCommon::weightTransform(int group, 
             [encoder endEncoding];
             // just commit, don‘t wait for not block
             backend->commit();
+#ifdef MNN_EXPERT_STREAMING
+            if (backend->buildingStaticWeights() && !backend->finishStaticWeightCopy(command)) {
+                mValid = false;
+                return nullptr;
+            }
+#endif
         } else {
             auto srcPtr = (int8_t*)src;
             // slow int4 reorder

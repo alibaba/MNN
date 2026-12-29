@@ -24,6 +24,10 @@
 #include "core/Backend.hpp"
 
 namespace MNN {
+#ifdef MNN_EXPERT_STREAMING
+class ExpertOffloadLoader;
+class WeightStreamingPolicy;
+#endif
 namespace Transformer {
 
 static inline bool has_suffix(const std::string& str, const std::string& suffix) {
@@ -110,6 +114,10 @@ public:
                                 const std::shared_ptr<Express::Executor::RuntimeManager>& runtimeManager,
                                 const Express::Module::Config* config, const std::string& weight = "",
                                 std::shared_ptr<const ModuleContext> context = nullptr) const;
+#ifdef MNN_EXPERT_STREAMING
+    std::unique_ptr<WeightStreamingPolicy> openWeightStreaming(
+        ExpertOffloadLoader& loader, const Express::Executor::RuntimeManager& manager) const;
+#endif
     std::map<std::string, Express::VARP> loadVariables(const std::string& path) const;
 
     // Resolve virtual paths independently of the host filesystem.
@@ -555,6 +563,7 @@ public:
 
     std::string asr_language() const { return config_.value("asr_language", "Chinese"); }
 
+    bool expert_offload() const { return config_.value("expert_offload", false); }
     bool use_mmap() const { return diskCacheEnabled() && config_.value("use_mmap", false); }
     bool use_cached_mmap() const { return diskCacheEnabled() && config_.value("use_cached_mmap", true); }
     int mmap_size() const {

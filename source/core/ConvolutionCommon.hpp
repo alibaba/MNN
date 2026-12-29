@@ -11,6 +11,7 @@
 #include <functional>
 #include "AutoStorage.h"
 #include "Execution.hpp"
+#include "FileLoader.hpp"
 #include "MNN_generated.h"
 namespace MNN {
 class MNN_PUBLIC ConvolutionCommon : public Execution {
@@ -41,9 +42,27 @@ public:
     static std::shared_ptr<Int8Common> load(const Op* op, Backend* backend, bool forceFloat,
                                           bool forceInt8, void* weightPtr, bool allowFp16Alpha,
                                           const WeightAllocator& allocWeight);
+#ifdef MNN_EXPERT_STREAMING
+    // Decode one IDST weight blob for a caller that bounds what the loader may read. The returned buffer
+    // is aligned memory owned by the caller.
+    static int8_t* decodeQuantWeight(BaseLoader* loader, size_t* length, Int8Common* result, bool shapeInt32,
+                                     bool forceFloat, void* outputPtr, bool* outOfMemory);
+    // Sizes a blob from its leading bytes before anything is allocated from the header: the decoder then
+    // reads exactly headBytes + indexBytes for count elements. storageBits, when wanted, is the width the
+    // decoded indexes end up with; 0 marks the W2/W3 tables.
+    static bool measureQuantWeight(const uint8_t* head, size_t bytes, int64_t count, bool shapeInt32,
+                                   int64_t& headBytes, int64_t& indexBytes, int* storageBits = nullptr);
+    // Largest IDST blob header, including 32 dimensions and the sample table.
+    static const int kQuantHeadLimit = 1 + 32 * 4 + 1 + 256;
+#endif
+
+    // Folds the model's asymmetric range minimum and extra scale into freshly decoded alpha; the
+    // asymmetric flag must already be set on result.
+    static void applyQuantMetadata(Int8Common* result, float minimum, float quantScale, bool legacyInt8);
     // if can not get quant bits, return 0
     static int getQuantBitFromExternalFile(const Op* op);
-    static void getConvParameters(std::shared_ptr<ConvolutionCommon::Int8Common> *quanCommon, Backend* backend, const MNN::Op *op, const float** originWeight, int* originWeightSize);
+    static void getConvParameters(std::shared_ptr<ConvolutionCommon::Int8Common>* quanCommon, Backend* backend,
+                                  const MNN::Op* op, const float** originWeight, int* originWeightSize);
     static bool getConvInt8Parameters(const MNN::Op* op, std::shared_ptr<Int8Common>& quanCommon, Backend* backend,
                                       const int8_t*& weight, int& weightSize, float* scale, int32_t* bias, int ocUpHp);
 

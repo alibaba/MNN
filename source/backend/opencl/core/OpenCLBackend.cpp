@@ -7,6 +7,9 @@
 //
 
 #include "backend/opencl/core/OpenCLBackend.hpp"
+#if defined(MNN_EXPERT_STREAMING) && !defined(MNN_OPENCL_BUFFER_CLOSED)
+#include "backend/opencl/execution/buffer/CLExpertStreaming.hpp"
+#endif
 #include "MNN_generated.h"
 
 #include "core/BufferAllocator.hpp"
@@ -811,7 +814,25 @@ Execution* OpenCLBackend::onCreate(const std::vector<Tensor*>& inputs, const std
     return exe;
 }
 
+#if defined(MNN_EXPERT_STREAMING) && !defined(MNN_OPENCL_BUFFER_CLOSED)
+ErrorCode CLRuntime::onGetExpertWeightLayout(const BackendConfig&, ExpertWeightLayout& layout) const {
+    layout.id = 1;
+    return mCLRuntimeError || (mInfo.gpuMode & MNN_GPU_MEMORY_IMAGE) ? NOT_SUPPORT : NO_ERROR;
+}
+
+WeightStreamingResource* OpenCLBackend::onCreateWeightStreamingResource() {
+    auto policy = WeightStreamingPolicy::fromBackend(this);
+    return policy && getMemoryType() == BUFFER ? new CLStreamingResource(*policy) : nullptr;
+}
+#endif
+
 void OpenCLBackend::onResizeBegin() {
+#if defined(MNN_EXPERT_STREAMING) && !defined(MNN_OPENCL_BUFFER_CLOSED)
+    // Routing reads must observe all preceding kernels, including on cloned backends.
+    if (WeightStreamingPolicy::fromBackend(this)) {
+        mUseRecordQueue = false;
+    }
+#endif
     // A new resize round starts fresh: drop the previous round's transient execution error so
     // onResizeEnd only reports this round's failures; a dead device/queue stays latched.
     if (NO_EXECUTION != mCLRuntime->pCurrentStatus) {

@@ -38,6 +38,7 @@ Pod::Spec.new do |s|
     'source/backend/metal/MetalDeconvolution.mm',
     'source/backend/metal/MetalEltwise.mm',
     'source/backend/metal/MetalExecution.mm',
+    'source/backend/metal/MetalExpertWeightCache.mm',
     'source/backend/metal/MetalFuse.mm',
     'source/backend/metal/MetalFusedProj.mm',
     'source/backend/metal/MetalGatedRMSNorm.mm',
@@ -77,7 +78,7 @@ Pod::Spec.new do |s|
 
   # =============================================================================
   # Source files - Auto-extracted from CMake targets
-  # Total 712 files
+  # Total 724 files
   # =============================================================================
   s.source_files = [
     # Public headers
@@ -104,6 +105,9 @@ Pod::Spec.new do |s|
     'source/core/EmbeddedSourceLz4.hpp',
     'source/core/Execution.cpp',
     'source/core/Execution.hpp',
+    'source/core/ExpertOffload.hpp',
+    'source/core/ExpertScheduler.cpp',
+    'source/core/ExpertScheduler.hpp',
     'source/core/FileLoader.cpp',
     'source/core/FileLoader.hpp',
     'source/core/FusedProjCommon.hpp',
@@ -121,6 +125,8 @@ Pod::Spec.new do |s|
     'source/core/MemoryFormater.h',
     'source/core/ModuleContext.hpp',
     'source/core/NonCopyable.hpp',
+    'source/core/OffloadWeights.cpp',
+    'source/core/OffloadWeights.hpp',
     'source/core/OpCommonUtils.cpp',
     'source/core/OpCommonUtils.hpp',
     'source/core/OpStateRegister.cpp',
@@ -667,6 +673,9 @@ Pod::Spec.new do |s|
     'source/backend/metal/MetalEnv.hpp',
     'source/backend/metal/MetalExecution.hpp',
     'source/backend/metal/MetalExecution.mm',
+    'source/backend/metal/MetalExpertShader.hpp',
+    'source/backend/metal/MetalExpertWeightCache.hpp',
+    'source/backend/metal/MetalExpertWeightCache.mm',
     'source/backend/metal/MetalFlashAttnShader.hpp',
     'source/backend/metal/MetalFuse.hpp',
     'source/backend/metal/MetalFuse.mm',
@@ -709,6 +718,7 @@ Pod::Spec.new do |s|
     'source/backend/metal/MetalReplay.hpp',
     'source/backend/metal/MetalReplay.mm',
     'source/backend/metal/MetalRope.mm',
+    'source/backend/metal/MetalRoutePrefetch.hpp',
     'source/backend/metal/MetalScale.hpp',
     'source/backend/metal/MetalScale.mm',
     'source/backend/metal/MetalShaderSource.cpp',
@@ -774,10 +784,13 @@ Pod::Spec.new do |s|
     'transformers/llm/engine/src/embedding.cpp',
     'transformers/llm/engine/src/httplib.h',
     'transformers/llm/engine/src/llm.cpp',
+    'transformers/llm/engine/src/llm_attention_state.cpp',
     'transformers/llm/engine/src/llmconfig.cpp',
     'transformers/llm/engine/src/llmconfig.hpp',
     'transformers/llm/engine/src/omni.hpp',
     'transformers/llm/engine/src/pack_format.cpp',
+    'transformers/llm/engine/src/ple_state.cpp',
+    'transformers/llm/engine/src/ple_state.hpp',
     'transformers/llm/engine/src/prompt_cache_utils.hpp',
     'transformers/llm/engine/src/sampler.cpp',
     'transformers/llm/engine/src/sampler.hpp',

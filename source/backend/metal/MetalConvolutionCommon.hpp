@@ -18,12 +18,14 @@ namespace MNN {
 
 class MetalConvolutionCommon : public MetalExecution {
 public:
-    MetalConvolutionCommon(Backend *backend, const MNN::Op *op, std::shared_ptr<MNN::Tensor> bias);
+    MetalConvolutionCommon(Backend *backend, const MNN::Op *op, std::shared_ptr<MNN::Tensor> bias,
+                           bool dynamicBias = false);
     virtual ~MetalConvolutionCommon() = default;
     static bool isUnpadded1x1(const Convolution2DCommon* common);
 
 protected:
     void loadWeight(const MNN::Op *op, bool loadWeightInt8 = false);
+    void loadTransformedWeight();
 
     virtual std::shared_ptr<MNN::Tensor> weightTransform(int group, int oc, int ic, int kh, int kw, const float *src, bool int8Weight = false, bool int4Weight = false, id<MTLBuffer> srcGpuBuffer = nil, int subBits = 0);
 private:
@@ -57,8 +59,8 @@ protected:
     std::shared_ptr<MNN::Tensor> mWeight;
     std::shared_ptr<MNN::Tensor> mBias;
     std::shared_ptr<MNN::Tensor> mDequantScaleBias;
-    int mDequantBits;
-    float mScaleCoef;
+    int mDequantBits = 0;
+    float mScaleCoef = 1.0f;
     id<MTLBuffer> mConstBuffer = nil;
 };
 

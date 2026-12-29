@@ -62,7 +62,7 @@ MetalConvolutionWinograd::MetalConvolutionWinograd(Backend *backend, const MNN::
     auto conv = op->main_as_Convolution2D();
     mSrcUnit  = UNIT + conv->common()->kernelY() - 1;
     mDstUnit  = UNIT;
-    loadWeight(op);
+    loadTransformedWeight();
 }
 MetalConvolutionWinograd::MetalConvolutionWinograd(Backend *backend, const MNN::Op *op, std::shared_ptr<Tensor> weight, std::shared_ptr<Tensor> bias) : MetalConvolutionCommon(backend, op, bias) {
     auto conv = op->main_as_Convolution2D();
@@ -230,21 +230,26 @@ std::shared_ptr<MNN::Tensor> MetalConvolutionWinograd::weightTransform(int group
     auto backend = static_cast<MetalBackend *>(this->backend());
     auto context = (__bridge MNNMetalContext *)static_cast<MetalBackend *>(backend)->context();
 
-    std::shared_ptr<Tensor> srcWeight(Tensor::create<float>(std::vector<int>{oc, ic, kh, kh}, (void *)src, Tensor::CAFFE));
     Math::WinogradGenerater generater(mDstUnit, kh, 1.0f);
+    std::shared_ptr<Tensor> srcWeight(Tensor::createDevice<float>({oc, ic, kh, kh}, Tensor::CAFFE));
+    std::shared_ptr<Tensor> dstWeightGpu = generater.allocTransformWeight(srcWeight.get(), 4, 4, false);
+    if (!backend->onAcquireBuffer(dstWeightGpu.get(), Backend::STATIC)) {
+        MNN_ERROR("Alloca GPU memory error in MetalConvolutionWinograd.mm\n");
+        return nullptr;
+    }
+    if (backend->isCachedStaticBuffer(dstWeightGpu.get())) {
+        return dstWeightGpu;
+    }
+    if (!src) {
+        return nullptr;
+    }
+    srcWeight->buffer().host = reinterpret_cast<uint8_t*>(const_cast<float*>(src));
     std::shared_ptr<Tensor> dstWeight = generater.allocTransformWeight(srcWeight.get(), 4, 4);
-    if (nullptr == dstWeight->host<float>()) {
-        // Alloc cpu memory error
+    if (!dstWeight->host<float>()) {
         MNN_ERROR("Alloca cpu memory error in MetalConvolutionWinograd.mm\n");
         return nullptr;
     }
     generater.transformWeight(dstWeight.get(), srcWeight.get());
-    std::shared_ptr<Tensor> dstWeightGpu = generater.allocTransformWeight(srcWeight.get(), 4, 4, false);
-    auto res = backend->onAcquireBuffer(dstWeightGpu.get(), Backend::STATIC);
-    if (!res) {
-        MNN_ERROR("Alloca GPU memory error in MetalConvolutionWinograd.mm\n");
-        return nullptr;
-    }
 
     auto buffer = MetalBackend::getBuffer(dstWeightGpu.get());
     uint8_t* bytes = (uint8_t*)[buffer.first contents] + buffer.second;

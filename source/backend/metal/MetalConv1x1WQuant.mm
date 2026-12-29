@@ -22,9 +22,16 @@
 #define CONV1X1_SET_TAG(name) do {} while(0)
 #endif
 
+#if defined(MNN_EXPERT_STREAMING)
+#import "MetalRoutePrefetch.hpp"
+#endif
+
 namespace MNN {
 
 MetalConv1x1WQuant::MetalConv1x1WQuant(Backend *backend, const MNN::Op *op) : MetalConvolutionCommon(backend, op, nullptr) {
+#if defined(MNN_EXPERT_STREAMING)
+    mPrefetchLayer = metalPrefetchParseLayer(op && op->name() ? op->name()->c_str() : nullptr);
+#endif
     loadWeight(op, true);
 }
 
@@ -34,6 +41,9 @@ MetalConv1x1WQuant::MetalConv1x1WQuant(Backend *backend, const MNN::Op *op,
                                        std::shared_ptr<MNN::Tensor> dequantScale,
                                        int dequantBits, float scaleCoef)
     : MetalConvolutionCommon(backend, op, bias) {
+#if defined(MNN_EXPERT_STREAMING)
+    mPrefetchLayer = metalPrefetchParseLayer(op && op->name() ? op->name()->c_str() : nullptr);
+#endif
     mWeight = weight;
     mBias = bias;
     mDequantScaleBias = dequantScale;
@@ -720,7 +730,29 @@ ErrorCode MetalConv1x1WQuant::prepareDecodeConv(const std::vector<Tensor*>& inpu
             // FusedLinear can use this member in a group GEMV.
             mDecodeFusionEligible = true;
         }
-        return NO_ERROR;
+#if defined(MNN_EXPERT_STREAMING)
+    if (WeightStreamingPolicy::fromBackend(backend) != nullptr && mPrefetchLayer >= 0 &&
+        mPrefillPlan.kernel == PrefillKernel::Unsupported && mFusedRowScale == nullptr &&
+        outputs[0]->width() * outputs[0]->height() * outputs[0]->batch() == 1 && mMain.pipeline != nil) {
+        auto& hub = backend->routePrefetchHub();
+        if (auto* spec = hub.matchRouter(mPrefetchLayer, inputs[0]->channel(), outputs[0]->channel())) {
+            spec->routerPipe = mMain.pipeline;
+            spec->routerConst = mConstBuffer;
+            auto wBuf = MetalBackend::getBuffer(mWeight.get());
+            auto bBuf = MetalBackend::getBuffer(mBias.get());
+            auto sBuf = MetalBackend::getBuffer(getDequantScale().get());
+            spec->routerWeight = wBuf.first;
+            spec->routerWeightOff = (NSUInteger)wBuf.second;
+            spec->routerBias = bBuf.first;
+            spec->routerBiasOff = (NSUInteger)bBuf.second;
+            spec->routerScale = sBuf.first;
+            spec->routerScaleOff = (NSUInteger)sBuf.second;
+            spec->routerGrid = mMain.threads.first;
+            spec->routerThreads = mMain.threads.second;
+        }
+    }
+#endif
+    return NO_ERROR;
     }
     if (mDequantBits != 4 && mDequantBits != 8) {
         MNN_ERROR("metal W_QUANT_%d conv1x1 requires simdgroup reduce support!\n", mDequantBits);

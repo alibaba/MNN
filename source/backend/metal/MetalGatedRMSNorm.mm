@@ -151,7 +151,7 @@ public:
             return nullptr;
         }
         auto param = op->main_as_LayerNorm();
-        const bool useCachedMmap = mtbn->getRuntime()->hint().useCachedMmap > 1;
+        const bool useCachedMmap = mtbn->isStaticWeightCached();
         const int gammaSize = OpCommonUtils::layerNormWeightCount(param, useCachedMmap);
         if (gammaSize <= 0) {
             return nullptr;

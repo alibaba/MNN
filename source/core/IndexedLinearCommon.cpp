@@ -10,6 +10,9 @@
 
 #include "core/IndexedLinearCommon.hpp"
 #include "core/FileLoader.hpp"
+#include "core/OffloadWeights.hpp"
+#include <MNN/MNNDefine.h>
+#include <algorithm>
 #include <climits>
 #include <cstring>
 
@@ -96,8 +99,8 @@ bool IndexedLinearCommon::dimensions(const Op* op, int& experts, int& inputChann
 }
 
 namespace {
-std::shared_ptr<ConvolutionCommon::Int8Common> loadProjection(const Op* op, const Convolution2D* conv,
-                                                              Backend* backend, bool forceFloat) {
+std::shared_ptr<ConvolutionCommon::Int8Common> loadProjection(const Op* op, const Convolution2D* conv, Backend* backend,
+                                                              bool forceFloat) {
     const int inputChannels = conv->common()->inputCount(), outputChannels = conv->common()->outputCount();
     if ((int64_t)inputChannels * outputChannels > INT_MAX) {
         return nullptr;
@@ -138,8 +141,8 @@ std::shared_ptr<ConvolutionCommon::Int8Common> loadProjection(const Op* op, cons
                                           !forceFloat, nullptr, true);
     if (result && result->weightFloat.get() && result->weightFloat.size() != (int64_t)inputChannels * outputChannels) {
         if (backend != nullptr) {
-            MNN_ERROR("IndexedLinear: invalid floating weight length: %d, expected %d\n",
-                      result->weightFloat.size(), inputChannels * outputChannels);
+            MNN_ERROR("IndexedLinear: invalid floating weight length: %d, expected %d\n", result->weightFloat.size(),
+                      inputChannels * outputChannels);
         }
         return nullptr;
     }
@@ -179,33 +182,19 @@ bool loadProjectionBias(const Op* op, const Convolution2D* conv, std::vector<flo
     return offset >= 0 && loader.valid() && loader.offset(offset) == 0 &&
            loader.read(reinterpret_cast<char*>(bias.data()), outputChannels * sizeof(float));
 }
-} // namespace
 
-std::shared_ptr<ConvolutionCommon::Int8Common> IndexedLinearCommon::loadLinear(const Op* op, int expert,
-                                                                               Backend* backend, bool forceFloat) {
-    int count, inputChannels, outputChannels;
-    if (!dimensions(op, count, inputChannels, outputChannels) || expert < 0 || expert >= count ||
-        (int64_t)inputChannels * outputChannels > INT_MAX) {
-        return nullptr;
-    }
-    const bool dense = op->main_type() == OpParameter_FusedLinearParam;
-    auto param = dense ? nullptr : op->main_as_IndexedLinearParam();
-    auto gate = loadProjection(op, dense ? op->main_as_FusedLinearParam()->convs()->Get(0)
-                                        : param->linears()->Get(expert), backend, forceFloat);
-    if (!gate || (!dense && param->fusedActivation() == -1)) {
-        return gate;
-    }
-    if (gate->canUseInt2 || gate->canUseInt3) {
+// Fused banks serialize the gate and up rows apart; pair them as gate0, up0, gate1, up1, ... This is
+// a lossless reorder, not a new quantization, and pairs stay inside every backend's output tile.
+std::shared_ptr<ConvolutionCommon::Int8Common>
+pairProjection(const std::shared_ptr<ConvolutionCommon::Int8Common>& gate,
+               const std::shared_ptr<ConvolutionCommon::Int8Common>& up, bool dense, int inputChannels,
+               int outputChannels) {
+    if (!up || up->canUseInt2 || up->canUseInt3 || bool(up->weightFloat.get()) != bool(gate->weightFloat.get()) ||
+        (!gate->weightFloat.get() && (up->canUseInt4 != gate->canUseInt4 || up->asymmetric != gate->asymmetric ||
+                                      up->alphaSize != gate->alphaSize))) {
         return nullptr;
     }
     const int channels = outputChannels / 2;
-    auto up = dense ? loadProjection(op, op->main_as_FusedLinearParam()->convs()->Get(1), backend, forceFloat) : gate;
-    if (!up || up->canUseInt2 || up->canUseInt3 ||
-        bool(up->weightFloat.get()) != bool(gate->weightFloat.get()) ||
-        (!gate->weightFloat.get() && (up->canUseInt4 != gate->canUseInt4 ||
-         up->asymmetric != gate->asymmetric || up->alphaSize != gate->alphaSize))) {
-        return nullptr;
-    }
     const int sourceOutputs = dense ? channels : outputChannels;
     const bool floating = gate->weightFloat.get() != nullptr;
     const int components = !floating && gate->asymmetric ? 2 : 1;
@@ -233,8 +222,8 @@ std::shared_ptr<ConvolutionCommon::Int8Common> IndexedLinearCommon::loadLinear(c
             return nullptr;
     } else {
         const int64_t sourceBytes = ((int64_t)sourceOutputs * inputChannels * bits + 7) / 8;
-        if (!gate->weight.get() || gate->weight.size() < sourceBytes ||
-            !up->weight.get() || up->weight.size() < sourceBytes)
+        if (!gate->weight.get() || gate->weight.size() < sourceBytes || !up->weight.get() ||
+            up->weight.size() < sourceBytes)
             return nullptr;
         result->weight.reset(elements * (int64_t)bits / 8);
         result->alphaIsFp16 = halfAlpha;
@@ -249,9 +238,6 @@ std::shared_ptr<ConvolutionCommon::Int8Common> IndexedLinearCommon::loadLinear(c
             ::memset(result->weight.get(), 0, result->weight.size());
         }
     }
-    // Pair the merged gate/up output rows after decoding the serialized linear.
-    // This is a lossless reorder of quantized integers and their original scales,
-    // not a new quantization. Pairs stay inside every backend's output tile.
     const bool byteAlignedRows = !floating && (bits == 8 || (bits == 4 && (inputChannels % 2) == 0));
     const size_t weightRowBytes = bits == 4 ? (size_t)inputChannels / 2 : (size_t)inputChannels;
     for (int channel = 0; channel < channels; ++channel) {
@@ -314,6 +300,30 @@ std::shared_ptr<ConvolutionCommon::Int8Common> IndexedLinearCommon::loadLinear(c
     return result;
 }
 
+} // namespace
+
+std::shared_ptr<ConvolutionCommon::Int8Common> IndexedLinearCommon::loadLinear(const Op* op, int expert,
+                                                                               Backend* backend, bool forceFloat) {
+    int count, inputChannels, outputChannels;
+    if (!dimensions(op, count, inputChannels, outputChannels) || expert < 0 || expert >= count ||
+        (int64_t)inputChannels * outputChannels > INT_MAX) {
+        return nullptr;
+    }
+    const bool dense = op->main_type() == OpParameter_FusedLinearParam;
+    auto param = dense ? nullptr : op->main_as_IndexedLinearParam();
+    auto gate =
+        loadProjection(op, dense ? op->main_as_FusedLinearParam()->convs()->Get(0) : param->linears()->Get(expert),
+                       backend, forceFloat);
+    if (!gate || (!dense && param->fusedActivation() == -1)) {
+        return gate;
+    }
+    if (gate->canUseInt2 || gate->canUseInt3) {
+        return nullptr;
+    }
+    auto up = dense ? loadProjection(op, op->main_as_FusedLinearParam()->convs()->Get(1), backend, forceFloat) : gate;
+    return pairProjection(gate, up, dense, inputChannels, outputChannels);
+}
+
 bool IndexedLinearCommon::loadBias(const Op* op, int expert, std::vector<float>& bias) {
     int count, inputs, outputs;
     if (!dimensions(op, count, inputs, outputs) || expert < 0 || expert >= count)
@@ -321,8 +331,8 @@ bool IndexedLinearCommon::loadBias(const Op* op, int expert, std::vector<float>&
     const bool dense = op->main_type() == OpParameter_FusedLinearParam;
     auto param = dense ? nullptr : op->main_as_IndexedLinearParam();
     std::vector<float> gate;
-    if (!loadProjectionBias(op, dense ? op->main_as_FusedLinearParam()->convs()->Get(0)
-                                     : param->linears()->Get(expert), gate))
+    if (!loadProjectionBias(op, dense ? op->main_as_FusedLinearParam()->convs()->Get(0) : param->linears()->Get(expert),
+                            gate))
         return false;
     if (!dense && param->fusedActivation() == -1) {
         bias = std::move(gate);
@@ -338,6 +348,253 @@ bool IndexedLinearCommon::loadBias(const Op* op, int expert, std::vector<float>&
     }
     return true;
 }
+
+#ifdef MNN_EXPERT_STREAMING
+namespace {
+
+// Gives the decoder exactly the bytes a validated header accounted for, so a truncated or patched file
+// fails here instead of steering allocations sized from the file.
+class BoundedLoader : public BaseLoader {
+public:
+    BoundedLoader(FileLoader* file, int64_t bytes) : mFile(file), mRemaining(bytes) {}
+    bool read(char* buffer, int64_t size) override {
+        if (size < 0 || size > mRemaining) {
+            mFailed = true;
+            return false;
+        }
+        mRemaining -= size;
+        const bool ok = mFile->read(buffer, size);
+        mFailed = mFailed || !ok;
+        return ok;
+    }
+    bool failed() const { return mFailed; }
+
+private:
+    FileLoader* mFile;
+    int64_t mRemaining;
+    bool mFailed = false;
+};
+
+typedef IndexedLinearCommon::ExpertBankSource::Projection Projection;
+
+ErrorCode decodeProjection(FileLoader& file, const IndexedLinearCommon::ExpertBankSource& desc,
+                           const Projection& projection,
+                           std::shared_ptr<ConvolutionCommon::Int8Common>& result) {
+    if (!file.valid()) {
+        return INVALID_VALUE;
+    }
+    result.reset(new (std::nothrow) ConvolutionCommon::Int8Common);
+    if (!result) {
+        return OUT_OF_MEMORY;
+    }
+    const int64_t alphaBytes = projection.alphaBytes;
+    const int alphaCount = (int)(alphaBytes / (projection.alphaIsFp16 ? 2 : 4));
+    result->alphaSize = alphaCount;
+    char* alpha = nullptr;
+    if (alphaCount > 0) {
+        if (projection.alphaIsFp16) {
+            result->alphaIsFp16 = true;
+            result->alphaHalf.reset(alphaCount);
+            alpha = reinterpret_cast<char*>(result->alphaHalf.get());
+        } else {
+            result->alpha.reset(alphaCount);
+            alpha = reinterpret_cast<char*>(result->alpha.get());
+        }
+        if (!alpha) {
+            return OUT_OF_MEMORY;
+        }
+        if (file.offset(projection.offset + projection.weightBytes) != 0 || !file.read(alpha, alphaBytes)) {
+            return INVALID_VALUE;
+        }
+    }
+    const int64_t count = (int64_t)desc.inputChannels * desc.outputChannels;
+    const int64_t headLimit = std::min<int64_t>(projection.weightBytes, ConvolutionCommon::kQuantHeadLimit);
+    uint8_t head[ConvolutionCommon::kQuantHeadLimit];
+    if (file.offset(projection.offset) != 0 || !file.read(reinterpret_cast<char*>(head), headLimit)) {
+        return INVALID_VALUE;
+    }
+    int64_t headBytes = 0, indexBytes = 0;
+    if (!ConvolutionCommon::measureQuantWeight(head, headLimit, count, projection.shapeInt32, headBytes, indexBytes) ||
+        indexBytes > INT_MAX || projection.weightBytes - headBytes < indexBytes) {
+        return INVALID_VALUE;
+    }
+    BoundedLoader bounded(&file, headBytes + indexBytes);
+    if (file.offset(projection.offset) != 0) {
+        return INVALID_VALUE;
+    }
+    size_t weightLength = 0;
+    bool outOfMemory = false;
+    int8_t* buffer = ConvolutionCommon::decodeQuantWeight(&bounded, &weightLength, result.get(), projection.shapeInt32,
+                                                          false, nullptr, &outOfMemory);
+    std::unique_ptr<int8_t, decltype(&MNNMemoryFreeAlign)> decoded(buffer, MNNMemoryFreeAlign);
+    if (outOfMemory) {
+        return OUT_OF_MEMORY;
+    }
+    if (bounded.failed() || !buffer || weightLength == 0) {
+        return INVALID_VALUE;
+    }
+    result->asymmetric = projection.asymmetric;
+    ConvolutionCommon::applyQuantMetadata(result.get(), projection.minimum, projection.quantScale, false);
+    result->weight.set(buffer, (int)weightLength);
+    decoded.release();
+    return NO_ERROR;
+}
+} // namespace
+
+ErrorCode IndexedLinearCommon::buildExpertBankSource(const Op* op, ExpertBankSource& desc, int64_t sourceSize) {
+    if (!op || op->main_type() != OpParameter_IndexedLinearParam) {
+        return NOT_SUPPORT;
+    }
+    auto param = op->main_as_IndexedLinearParam();
+    if ((param->fusedActivation() != -1 && param->fusedActivation() != UnaryOpOperation_SILU) ||
+        (param->inputMode() != 0 && param->inputMode() != 1)) {
+        return NOT_SUPPORT;
+    }
+    int experts = 0, inputChannels = 0, outputChannels = 0;
+    if (!dimensions(op, experts, inputChannels, outputChannels) || (int64_t)inputChannels * outputChannels > INT_MAX) {
+        return INVALID_VALUE;
+    }
+    desc.name = op->name() ? op->name()->str() : "";
+    desc.inputChannels = inputChannels;
+    desc.outputChannels = outputChannels;
+    desc.fuseSwiGLU = param->fusedActivation() != -1;
+    desc.projections.resize(experts);
+    for (int expert = 0; expert < experts; ++expert) {
+        auto& projection = desc.projections[expert];
+        auto conv = param->linears()->Get(expert);
+        auto quan = conv->quanParameter();
+        auto external = conv->external();
+        if (conv->symmetricQuan() || !quan || quan->type() != 1 || quan->index() || quan->buffer() ||
+            quan->has_scaleInt() || !external || external->size() < 4) {
+            return NOT_SUPPORT;
+        }
+        int64_t length[4];
+        for (int i = 0; i < 4; ++i) {
+            length[i] = external->Get(i);
+        }
+        for (int i = 4; i < external->size(); ++i) {
+            if (external->Get(i) != 0) {
+                return NOT_SUPPORT;
+            }
+        }
+        if (length[0] < 0 || length[1] < 0 || length[2] < 0 || length[3] < 0 || length[0] > INT64_MAX - length[1] ||
+            length[0] + length[1] > INT64_MAX - length[2] ||
+            length[0] + length[1] + length[2] > INT64_MAX - length[3]) {
+            return INVALID_VALUE;
+        }
+        projection.alphaIsFp16 = quan->scaleStorage() == ScaleStorageType_FP16;
+        projection.asymmetric = quan->readType() != 0;
+        projection.shapeInt32 = quan->shapeInt32();
+        projection.minimum = quan->aMin();
+        projection.quantScale = quan->quantScale();
+        const int64_t alphaElement = projection.alphaIsFp16 ? 2 : 4;
+        if (length[2] % alphaElement || length[2] / alphaElement > INT_MAX) {
+            return INVALID_VALUE;
+        }
+        projection.offset = length[0];
+        projection.weightBytes = length[1];
+        projection.alphaBytes = length[2];
+        projection.biasBytes = length[3];
+        projection.inlineBias = nullptr;
+        // The three segments are contiguous and the sum was checked for overflow above.
+        if (sourceSize >= 0 && length[0] + length[1] + length[2] + length[3] > sourceSize) {
+            MNN_ERROR("IndexedLinear: %s expert %d exceeds its weight source\n", desc.name.c_str(), expert);
+            return INVALID_VALUE;
+        }
+        const bool inlineBias = conv->bias() && conv->bias()->size();
+        if (!inlineBias && length[3] && length[3] != int64_t(outputChannels) * sizeof(float)) {
+            return INVALID_VALUE;
+        }
+        if (sourceSize >= 0 && inlineBias) {
+            if (conv->bias()->size() != outputChannels) {
+                return INVALID_VALUE;
+            }
+            projection.inlineBias = conv->bias()->data();
+        }
+    }
+    return NO_ERROR;
+}
+
+ErrorCode IndexedLinearCommon::readOneProjection(FileLoader& file, const ExpertBankSource& desc, int expert,
+                                                  std::shared_ptr<ConvolutionCommon::Int8Common>& weight,
+                                                  std::vector<float>& bias) {
+    weight.reset();
+    if (expert < 0 || size_t(expert) >= desc.projections.size()) {
+        return INVALID_VALUE;
+    }
+    const auto& projection = desc.projections[expert];
+    const ErrorCode status = decodeProjection(file, desc, projection, weight);
+    if (status != NO_ERROR) {
+        MNN_ERROR("IndexedLinear: %s expert %d weight is unreadable (%d)\n", desc.name.c_str(), expert, (int)status);
+        return status;
+    }
+    if (weight->canUseInt2 || weight->canUseInt3) {
+        return NOT_SUPPORT;
+    }
+    if (desc.fuseSwiGLU) {
+        weight = pairProjection(weight, weight, false, desc.inputChannels, desc.outputChannels);
+        if (!weight) {
+            return INVALID_VALUE;
+        }
+    }
+    const int outputs = desc.outputChannels, pairs = outputs / 2;
+    bias.assign(outputs, 0.0f);
+    if (projection.inlineBias) {
+        ::memcpy(bias.data(), projection.inlineBias, outputs * sizeof(float));
+    } else if (projection.biasBytes) {
+        if (file.offset(projection.offset + projection.weightBytes + projection.alphaBytes) != 0 ||
+            !file.read(reinterpret_cast<char*>(bias.data()), outputs * sizeof(float))) {
+            return INVALID_VALUE;
+        }
+    }
+    if (desc.fuseSwiGLU) {
+        std::vector<float> rows = bias;
+        for (int channel = 0; channel < pairs; ++channel) {
+            bias[channel * 2] = rows[channel];
+            bias[channel * 2 + 1] = rows[channel + pairs];
+        }
+    }
+    return NO_ERROR;
+}
+
+ErrorCode IndexedLinearCommon::inspectExpertBankLayout(FileLoader& file, const ExpertBankSource& desc,
+                                                       BankLayout& layout) {
+    layout = BankLayout();
+    const int64_t count = (int64_t)desc.inputChannels * desc.outputChannels;
+    for (int expert = 0; expert < int(desc.projections.size()); ++expert) {
+        const auto& projection = desc.projections[expert];
+        const int64_t components = projection.asymmetric ? 2 : 1;
+        const int64_t alphaCount = projection.alphaBytes / (projection.alphaIsFp16 ? 2 : 4);
+        const int64_t blocks = alphaCount / ((int64_t)desc.outputChannels * components);
+        if (blocks <= 0 || blocks > INT_MAX || alphaCount != blocks * desc.outputChannels * components ||
+            desc.inputChannels % blocks || (desc.inputChannels / blocks) % 4) {
+            MNN_ERROR("IndexedLinear: %s expert %d has no block-aligned fp32 scale layout\n", desc.name.c_str(),
+                      expert);
+            return NOT_SUPPORT;
+        }
+        uint8_t head[ConvolutionCommon::kQuantHeadLimit];
+        const int64_t headLimit = std::min<int64_t>(projection.weightBytes, ConvolutionCommon::kQuantHeadLimit);
+        int64_t headBytes = 0, indexBytes = 0;
+        int bits = 0;
+        if (headLimit <= 0 || file.offset(projection.offset) != 0 ||
+            !file.read(reinterpret_cast<char*>(head), headLimit) ||
+            !ConvolutionCommon::measureQuantWeight(head, headLimit, count, projection.shapeInt32, headBytes, indexBytes,
+                                                   &bits) ||
+            projection.weightBytes - headBytes < indexBytes) {
+            MNN_ERROR("IndexedLinear: %s expert %d has an unreadable quant header\n", desc.name.c_str(), expert);
+            return INVALID_VALUE;
+        }
+        if (bits == 0) {
+            return NOT_SUPPORT;
+        }
+        layout.bits = std::max(layout.bits, bits);
+        layout.blockCount = std::max(layout.blockCount, (int)blocks);
+    }
+    layout.blockSize = desc.inputChannels / layout.blockCount;
+    return NO_ERROR;
+}
+
+#endif // MNN_EXPERT_STREAMING
 
 } // namespace MNN
 
