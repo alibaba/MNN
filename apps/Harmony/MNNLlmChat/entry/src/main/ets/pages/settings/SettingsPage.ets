@@ -7,6 +7,7 @@ import { ModelRepository } from '../../data/ModelRepository';
 import {
   ModelRuntimeSettings,
   RuntimeBackendType,
+  runtimeBackendLabel,
   RuntimeMemory,
   RuntimePrecision,
   RuntimeSamplerType
@@ -859,15 +860,18 @@ export struct SettingsPage {
 
           if (!this.isDiffusion) {
           Column({ space: 8 }) {
-            this.settingTitle({ title: tr('后端'), value: this.settings.backendType === RuntimeBackendType.OPENCL ? 'OpenCL' : 'CPU' })
+            this.settingTitle({ title: tr('后端'), value: runtimeBackendLabel(this.settings.backendType) })
             Select([
               { value: 'CPU' },
-              { value: 'OpenCL' }
+              { value: 'OpenCL' },
+              { value: 'CANN (NPU)' }
             ])
-              .selected(this.settings.backendType === RuntimeBackendType.OPENCL ? 1 : 0)
+              .selected(this.settings.backendType === RuntimeBackendType.CANN ? 2 :
+                (this.settings.backendType === RuntimeBackendType.OPENCL ? 1 : 0))
               .onSelect((index: number) => {
                 const next = this.copySettings();
-                next.backendType = index === 1 ? RuntimeBackendType.OPENCL : RuntimeBackendType.CPU;
+                next.backendType = index === 2 ? RuntimeBackendType.CANN :
+                  (index === 1 ? RuntimeBackendType.OPENCL : RuntimeBackendType.CPU);
                 this.settings = next;
               })
           }

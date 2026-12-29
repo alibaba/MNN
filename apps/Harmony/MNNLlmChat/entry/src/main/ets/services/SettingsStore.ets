@@ -253,8 +253,7 @@ export class SettingsStore {
 
   private hydrateSettings(document: RuntimeSettingsDocument): ModelRuntimeSettings {
     const settings = new ModelRuntimeSettings();
-    settings.backendType = document.backend_type === RuntimeBackendType.OPENCL ? RuntimeBackendType.OPENCL :
-      RuntimeBackendType.CPU;
+    settings.backendType = this.parseBackendType(document.backend_type);
     settings.threadNum = this.clamp(document.thread_num, 1, 16, settings.threadNum);
     settings.precision = this.parsePrecision(document.precision);
     settings.memory = this.parseMemory(document.memory);
@@ -316,6 +315,16 @@ export class SettingsStore {
       diffusion_memory_mode: this.clamp(settings.diffusionMemoryMode, 0, 2, 2)
     };
     return document;
+  }
+
+  private parseBackendType(value?: string): RuntimeBackendType {
+    if (value === RuntimeBackendType.OPENCL) {
+      return RuntimeBackendType.OPENCL;
+    }
+    if (value === RuntimeBackendType.CANN) {
+      return RuntimeBackendType.CANN;
+    }
+    return RuntimeBackendType.CPU;
   }
 
   private parsePrecision(value?: string): RuntimePrecision {

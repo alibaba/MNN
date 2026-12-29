@@ -12,6 +12,7 @@ set(MNN_BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
 set(MNN_SEP_BUILD OFF CACHE BOOL "" FORCE)
 set(MNN_OPENCL ON CACHE BOOL "" FORCE)
 set(MNN_VULKAN ON CACHE BOOL "" FORCE)
+set(MNN_CANN ON CACHE BOOL "" FORCE)
 # Compiles MNN CV and image codecs into libMNN and defines LLM_SUPPORT_VISION, so Omni-class
 # models can load images referenced by <img>path</img> tags in the prompt.
 set(MNN_BUILD_OPENCV ON CACHE BOOL "" FORCE)

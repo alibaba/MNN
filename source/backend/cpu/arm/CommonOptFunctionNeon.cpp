@@ -63,7 +63,7 @@ void MNNFp16ToFp32(const int16_t* srcint, float* dst, size_t size) {
 }
 
 using MNNAes128CtrFunc = decltype(MNN::CoreFunctions::MNNAes128CtrXor);
-#if !defined(__AARCH64EB__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__clang__))
+#if !defined(__AARCH64EB__) && (defined(__ARM_FEATURE_CRYPTO) || (defined(__clang__) && __clang_major__ >= 16))
 #ifndef __ARM_FEATURE_CRYPTO
 __attribute__((target("crypto")))
 #endif
