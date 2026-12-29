@@ -238,6 +238,7 @@ void Sampler::SamplerConfig::configTemperature(std::shared_ptr<LlmConfig> llmCon
 
 void Sampler::SamplerConfig::configTopK(std::shared_ptr<LlmConfig> llmConfig) {
     topK = llmConfig->topK();
+    temperature = llmConfig->temperature();
     select_type = "temperature";
 }
 
@@ -273,6 +274,8 @@ void Sampler::SamplerConfig::configPenalty(std::shared_ptr<LlmConfig> llmConfig)
     ngram = llmConfig->ngram();
     ngram_factor = llmConfig->ngram_factor();
     sampler = llmConfig->penalty_sampler();
+    // The final draw can be "temperature" here and in configMixed, which calls this.
+    temperature = llmConfig->temperature();
     select_type = sampler;
 }
 
