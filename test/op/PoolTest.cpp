@@ -305,3 +305,82 @@ public:
 };
 
 MNNTestSuiteRegister(AvgPoolAccumulationTest, "op/AvgPoolAccumulation");
+
+class AvgPoolCUDAExplicitPadsTest : public MNNTestCase {
+    bool runCase(int height, int width, const std::vector<int>& pads, bool ceilMode,
+                 AvgPoolCountType countType, int outputHeight, int outputWidth,
+                 const std::vector<float>& expected) {
+        const int channels = 3;
+        auto input = _Input({1, channels, height, width}, NCHW, halide_type_of<float>());
+        auto inputData = input->writeMap<float>();
+        std::fill(inputData, inputData + channels * height * width, 1.0f);
+        input->unMap();
+
+        std::unique_ptr<OpT> op(new OpT);
+        op->type = OpType_Pooling;
+        op->main.type = OpParameter_Pool;
+        op->main.value = new PoolT;
+        auto pool = op->main.AsPool();
+        pool->type = PoolType_AVEPOOL;
+        pool->kernelX = pool->kernelY = 2;
+        pool->strideX = pool->strideY = 2;
+        pool->padX = pool->padY = 0;
+        pool->padType = PoolPadType_CAFFE;
+        pool->countType = countType;
+        pool->ceilModel = ceilMode;
+        pool->pads = pads;
+
+        auto output = _Convert(Variable::create(Expr::create(op.get(), {_Convert(input, NC4HW4)})), NCHW);
+        auto info = output->getInfo();
+        auto actual = output->readMap<float>();
+        if (info == nullptr || actual == nullptr ||
+            info->dim != std::vector<int>({1, channels, outputHeight, outputWidth}) ||
+            expected.size() != static_cast<size_t>(outputHeight * outputWidth)) {
+            MNN_ERROR("AvgPoolCUDAExplicitPads: invalid output shape\n");
+            return false;
+        }
+        for (int channel = 0; channel < channels; ++channel) {
+            for (int y = 0; y < outputHeight; ++y) {
+                for (int x = 0; x < outputWidth; ++x) {
+                    int index = (channel * outputHeight + y) * outputWidth + x;
+                    float wanted = expected[y * outputWidth + x];
+                    if (!std::isfinite(actual[index]) || std::fabs(actual[index] - wanted) > 0.0001f) {
+                        MNN_ERROR("AvgPoolCUDAExplicitPads: countType=%d at %d: %f != %f\n",
+                                  countType, index, actual[index], wanted);
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+public:
+    bool run(int) override {
+        if (getCurrentType() != MNN_FORWARD_CUDA) {
+            ++MNNTestSuite::get()->skipped;
+            return true;
+        }
+        bool valid = runCase(2, 4, {0, 1, 0, 0}, true, AvgPoolCountType_DEFAULT, 1, 3,
+                             {1.0f, 1.0f, 1.0f});
+        valid = runCase(2, 4, {0, 1, 0, 0}, true, AvgPoolCountType_INCLUDE_PADDING, 1, 3,
+                        {0.5f, 1.0f, 1.0f}) && valid;
+        valid = runCase(2, 4, {0, 1, 0, 0}, true, AvgPoolCountType_EXCLUDE_PADDING, 1, 3,
+                        {1.0f, 1.0f, 1.0f}) && valid;
+        valid = runCase(2, 4, {0, 1, 0, 1}, true, AvgPoolCountType_INCLUDE_PADDING, 1, 3,
+                        {0.5f, 1.0f, 0.5f}) && valid;
+        valid = runCase(2, 4, {0, 1, 0, 0}, false, AvgPoolCountType_INCLUDE_PADDING, 1, 2,
+                        {0.5f, 1.0f}) && valid;
+        valid = runCase(4, 2, {1, 0, 0, 0}, true, AvgPoolCountType_INCLUDE_PADDING, 3, 1,
+                        {0.5f, 1.0f, 1.0f}) && valid;
+        valid = runCase(3, 2, {0, 0, 2, 0}, true, AvgPoolCountType_INCLUDE_PADDING, 3, 1,
+                        {1.0f, 0.5f, 0.0f}) && valid;
+        valid = runCase(2, 4, {0, 0, 0, 0}, false, AvgPoolCountType_DEFAULT, 1, 2,
+                        {1.0f, 1.0f}) && valid;
+        valid = runCase(2, 4, {0, 4, 0, 0}, false, AvgPoolCountType_EXCLUDE_PADDING, 1, 4,
+                        {0.0f, 0.0f, 1.0f, 1.0f}) && valid;
+        return valid;
+    }
+};
+
+MNNTestSuiteRegister(AvgPoolCUDAExplicitPadsTest, "op/AvgPoolCUDAExplicitPads");

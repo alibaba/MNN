@@ -70,7 +70,8 @@ __global__ void avgpool_C8(const T* uInput, T* uOutput,
     const int oh, const int ow,
     const int padX, const int padY,
     const int kernelX, const int kernelY,
-    const int strideX, const int strideY
+    const int strideX, const int strideY,
+    const int padRight, const int padBottom, const bool includePadding
     ) {
     int total = ib * oh * ow * ic_p;
     for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += blockDim.x * gridDim.x) {
@@ -87,7 +88,11 @@ __global__ void avgpool_C8(const T* uInput, T* uOutput,
         int sy = max(0, -ih_idx);
         int ex = min(kernelX, iw - iw_idx);
         int ey = min(kernelY, ih - ih_idx);
-        T div = (float)(ey-sy)* (float)(ex-sx);
+        // Count explicit padding, but not the extra overhang introduced by ceil mode.
+        const int countX = includePadding ? min(kernelX, iw + padRight - iw_idx) : ex - sx;
+        const int countY = includePadding ? min(kernelY, ih + padBottom - ih_idx) : ey - sy;
+        // Empty windows have a zero sum; avoid dividing it by zero.
+        T div = (float)max(1, countY) * (float)max(1, countX);
         T sumValue = (T)0.0f;
         for (int fy=sy; fy<ey; ++fy) {
             for (int fx=sx; fx<ex; ++fx) {
@@ -103,14 +108,7 @@ __global__ void avgpool_C8(const T* uInput, T* uOutput,
                 sumValue += val;
             }
         }
-        sumValue /= div; 
-        T* dst = (T*)(uOutput
-            + ib_idx * oh * ow * ic_p 
-            + oh_idx * ow * ic_p
-            + ow_idx * ic_p
-            + ic_idx
-        );
-        *dst = sumValue;
+        uOutput[i] = sumValue / div;
     }
 }
 
@@ -180,6 +178,8 @@ ErrorCode PoolExecution::onResize(const std::vector<Tensor *> &inputs, const std
     int strideHeight = layer->strideY();
     int padWidth     = layer->padX();
     int padHeight    = layer->padY();
+    int padRight     = padWidth;
+    int padBottom    = padHeight;
 
     // edit const if global
     auto input       = inputs[0];
@@ -193,14 +193,19 @@ ErrorCode PoolExecution::onResize(const std::vector<Tensor *> &inputs, const std
         strideHeight = input->height();
         padWidth     = 0;
         padHeight    = 0;
+        padRight     = 0;
+        padBottom    = 0;
     }
     if (layer->padType() == PoolPadType_SAME) {
         int padNeededWidth  = (output->width() - 1) * strideWidth + kernelWidth - input->width();
         int padNeededHeight = (output->height() - 1) * strideHeight + kernelHeight - input->height();
         padWidth            = padNeededWidth > 0 ? padNeededWidth / 2 : 0;
         padHeight           = padNeededHeight > 0 ? padNeededHeight / 2 : 0;
+        padRight            = padNeededWidth > 0 ? padNeededWidth - padWidth : 0;
+        padBottom           = padNeededHeight > 0 ? padNeededHeight - padHeight : 0;
     } else if (layer->padType() == PoolPadType_VALID) {
         padWidth = padHeight = 0;
+        padRight = padBottom = 0;
     }
     mPoolType      = layer->type();
     auto padType           = layer->padType();
@@ -208,11 +213,16 @@ ErrorCode PoolExecution::onResize(const std::vector<Tensor *> &inputs, const std
         if (layer->pads()->size() == 4) {
             padHeight = layer->pads()->data()[0];
             padWidth  = layer->pads()->data()[1];
+            padBottom = layer->pads()->data()[2];
+            padRight  = layer->pads()->data()[3];
         }
         padType = PoolPadType_VALID;
     }
     mPadType = padType;
     mPaddings = {padWidth, padHeight};
+    mPadRight = padRight;
+    mPadBottom = padBottom;
+    mIncludePadding = layer->countType() == AvgPoolCountType_INCLUDE_PADDING;
     mStrides = {strideWidth, strideHeight};
     mKernels = {kernelWidth, kernelHeight};
     return NO_ERROR;
@@ -245,7 +255,8 @@ ErrorCode PoolExecution::onExecute(const std::vector<Tensor *> &inputs, const st
                     oh, ow,
                     mPaddings[0], mPaddings[1],
                     mKernels[0], mKernels[1],
-                    mStrides[0], mStrides[1]
+                    mStrides[0], mStrides[1],
+                    mPadRight, mPadBottom, mIncludePadding
                 );
                 return NO_ERROR;
             case PoolType_MAXPOOL:
@@ -309,7 +320,8 @@ ErrorCode PoolExecution::onExecute(const std::vector<Tensor *> &inputs, const st
                     oh, ow,
                     mPaddings[0], mPaddings[1],
                     mKernels[0], mKernels[1],
-                    mStrides[0], mStrides[1]
+                    mStrides[0], mStrides[1],
+                    mPadRight, mPadBottom, mIncludePadding
                 );
                 return NO_ERROR;
             case PoolType_MAXPOOL:
@@ -338,7 +350,8 @@ ErrorCode PoolExecution::onExecute(const std::vector<Tensor *> &inputs, const st
                 oh, ow,
                 mPaddings[0], mPaddings[1],
                 mKernels[0], mKernels[1],
-                mStrides[0], mStrides[1]
+                mStrides[0], mStrides[1],
+                mPadRight, mPadBottom, mIncludePadding
             );
             return NO_ERROR;
         case PoolType_MAXPOOL:

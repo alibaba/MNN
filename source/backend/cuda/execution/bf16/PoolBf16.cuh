@@ -74,7 +74,8 @@ __global__ void avgpool_C8_BF16(const T* uInput, T* uOutput,
     const int oh, const int ow,
     const int padX, const int padY,
     const int kernelX, const int kernelY,
-    const int strideX, const int strideY
+    const int strideX, const int strideY,
+    const int padRight, const int padBottom, const bool includePadding
 ) {
     #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800))
     int total = ib * oh * ow * ic_p;
@@ -92,7 +93,11 @@ __global__ void avgpool_C8_BF16(const T* uInput, T* uOutput,
         int sy = max(0, -ih_idx);
         int ex = min(kernelX, iw - iw_idx);
         int ey = min(kernelY, ih - ih_idx);
-        T div = (float)(ey-sy)* (float)(ex-sx);
+        // Count explicit padding, but not the extra overhang introduced by ceil mode.
+        const int countX = includePadding ? min(kernelX, iw + padRight - iw_idx) : ex - sx;
+        const int countY = includePadding ? min(kernelY, ih + padBottom - ih_idx) : ey - sy;
+        // Empty windows have a zero sum; avoid dividing it by zero.
+        T div = (float)max(1, countY) * (float)max(1, countX);
         T sumValue = (T)0.0f;
         for (int fy=sy; fy<ey; ++fy) {
             for (int fx=sx; fx<ex; ++fx) {
@@ -108,14 +113,7 @@ __global__ void avgpool_C8_BF16(const T* uInput, T* uOutput,
                 sumValue += val;
             }
         }
-        sumValue /= div; 
-        T* dst = (T*)(uOutput
-            + ib_idx * oh * ow * ic_p 
-            + oh_idx * ow * ic_p
-            + ow_idx * ic_p
-            + ic_idx
-        );
-        *dst = sumValue;
+        uOutput[i] = sumValue / div;
     }
     #endif
 }
