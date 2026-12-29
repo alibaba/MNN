@@ -61,6 +61,10 @@ Prefill 和 Decode 都以 `threadNumber()` 为准。Apple 的 `hw.perflevel0.phy
 
 `computeDivideSizes()` 使用后端线程数。只有一个分组或 `0 < avgDiv < mComputeI` 时等分，否则按组加权。
 
+同机单线程接近、多线程差距大时，先核实后端实际线程数，再对照 `MNNGetCPUInfo()->groups` 和 `sched_getaffinity`。鸿蒙上若最高频组的 ID 全在允许列表外，直接取交集可能丢掉整组。用 `thread_siblings_list` 核对物理核数，再检查 `getOhosCoreCounts` 是否采用了物理核数。原始分组日志仍显示逻辑 CPU，不能据此推断实际分片。
+
+在创建会话前用 `CPU_LITTLECORE_DECREASE_RATE=100` 对照默认值，逐档测量。两线程落在同一组时默认已等分，该档无变化不能排除分组问题。
+
 ### 1.4 ThreadPool 的等待与唤醒：四条正确性要点
 
 修改 `ThreadPool.cpp` 的自旋和睡眠策略时，核对以下四项。

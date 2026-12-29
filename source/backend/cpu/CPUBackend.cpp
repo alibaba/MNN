@@ -7,6 +7,11 @@
 //
 
 #include "backend/cpu/CPUBackend.hpp"
+#ifdef __OHOS__
+#include <algorithm>
+#include <cstdio>
+#include <sched.h>
+#endif
 #include <cmath>
 #include <cstdint>
 #include <mutex>
@@ -462,6 +467,64 @@ BufferAllocator* CPURuntime::createDynamicBufferAlloctor(int index) const {
     }
     return new EagerBufferAllocator(BufferAllocator::Allocator::createRecurse(mStaticAllocator.get()));
 }
+
+#ifdef __OHOS__
+// cpufreq can list every SMT thread while the app sees one CPU per sibling set.
+// Keep the original IDs for affinity and only adjust unbound work distribution.
+static std::vector<int> readOhosCoreCounts(const std::vector<CPUGroup>& groups) {
+    std::vector<int> counts;
+    for (const auto& group : groups) {
+        int cores = 0;
+        for (int id : group.ids) {
+            char path[128];
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", id);
+            FILE* file = fopen(path, "r");
+            if (!file) {
+                return {};
+            }
+            // Both ranges and comma-separated lists begin with the lowest sibling ID.
+            int first = -1;
+            int parsed = fscanf(file, "%d", &first);
+            fclose(file);
+            if (parsed != 1 || first < 0 || first > id) {
+                return {};
+            }
+            if (first == id) {
+                ++cores;
+            } else if (std::find(group.ids.begin(), group.ids.end(), first) == group.ids.end()) {
+                return {};
+            }
+        }
+        counts.emplace_back(cores);
+    }
+    return counts;
+}
+
+static const int* getOhosCoreCounts(const MNNCPUInfo& info, int threads) {
+    // The topology has the same lifetime as MNNGetCPUInfo(). Affinity is per thread.
+    static const auto counts = readOhosCoreCounts(info.groups);
+    int cores = 0;
+    for (int count : counts) {
+        cores += count;
+    }
+    if (cores < threads || cores >= info.cpuNumber || cores > CPU_SETSIZE) {
+        return nullptr;
+    }
+    // Require a compact mask covering exactly one CPU per core. Do not infer
+    // this mapping from the size of a sparse or restricted affinity mask.
+    cpu_set_t mask = {};
+    if (sched_getaffinity(0, sizeof(mask), &mask) != 0 || CPU_COUNT(&mask) != cores) {
+        return nullptr;
+    }
+    for (int id = 0; id < cores; ++id) {
+        if (!CPU_ISSET(id, &mask)) {
+            return nullptr;
+        }
+    }
+    return counts.data();
+}
+#endif
+
 CPUBackend::CPUBackend(const CPURuntime* runtime, BackendConfig::PrecisionMode precision, BackendConfig::MemoryMode memory, MNNForwardType type, size_t flags) : Backend(type) {
 #ifdef LOG_VERBOSE
     MNN_PRINT("cpu backend create\n");
@@ -495,6 +558,15 @@ CPUBackend::CPUBackend(const CPURuntime* runtime, BackendConfig::PrecisionMode p
         mGroupWithComputeRate.clear();
         float decreaseRate = (float)(rate) / 100.0f;
         int validCpuSize = (int)(cpuInfo->groups[cpuInfo->groups.size()-1].ids.size());
+#ifdef __OHOS__
+        const int* coreCounts = nullptr;
+        if (mRuntime->mCpuIds.empty() && mRuntime->mPower == BackendConfig::Power_Normal) {
+            coreCounts = getOhosCoreCounts(*cpuInfo, mThreadNumber);
+            if (coreCounts) {
+                validCpuSize = coreCounts[cpuInfo->groups.size() - 1];
+            }
+        }
+#endif
         int groupIndex = (int)cpuInfo->groups.size()-2;
         validCpuSize = ALIMIN(validCpuSize, mThreadNumber);
         float totalComputeRate = 1.0f * validCpuSize;
@@ -502,8 +574,14 @@ CPUBackend::CPUBackend(const CPURuntime* runtime, BackendConfig::PrecisionMode p
         float currentRate = 1.0f;
         while (validCpuSize < mThreadNumber && groupIndex >= 0) {
             auto& group = cpuInfo->groups[groupIndex];
-            int selectSize = ALIMIN(mThreadNumber - validCpuSize, (int)group.ids.size());
-            validCpuSize += group.ids.size();
+            auto size = group.ids.size();
+#ifdef __OHOS__
+            if (coreCounts) {
+                size = coreCounts[groupIndex];
+            }
+#endif
+            int selectSize = ALIMIN(mThreadNumber - validCpuSize, (int)size);
+            validCpuSize += size;
             currentRate *= decreaseRate;
             totalComputeRate += currentRate * selectSize;
             mGroupWithComputeRate.emplace_back(std::make_pair(currentRate * selectSize, selectSize));
