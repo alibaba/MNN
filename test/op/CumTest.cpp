@@ -77,6 +77,19 @@ public:
             MNN_ERROR("CumSumTest axis=2 test failed!\n");
             return false;
         }
+        auto firstAxis = _CumSum(input, -3);
+        auto lastAxis = _CumSum(input, -1);
+        if (!checkVector<float>(firstAxis->readMap<float>(), expectedOutput0.data(), 8, 0.01) ||
+            !checkVector<float>(lastAxis->readMap<float>(), expectedOutput2.data(), 8, 0.01)) {
+            MNN_ERROR("CumSumTest negative axis failed!\n");
+            return false;
+        }
+        for (int axis : {-4, 3}) {
+            if (_CumSum(input, axis)->readMap<float>() != nullptr) {
+                MNN_ERROR("CumSumTest accepted invalid axis %d!\n", axis);
+                return false;
+            }
+        }
         return true;
     }
 };
