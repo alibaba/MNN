@@ -11,6 +11,11 @@ subgraph, then converts it twice. The flag-on run is the control: it must produc
 FusedLinear in both places, otherwise the fixture no longer matches the pattern
 and the flag-off assertion would pass vacuously.
 
+It also converts a two-block LFM3-style decoder (a short_conv block and a
+head-gated attention block, both with sandwich norms) and checks that the
+hidden-state C4 region takes both blocks, and a four-block short_conv decoder
+whose third block cannot match, where the other three blocks must still fuse.
+
 Usage: testTransformerC4Switches.py [path/to/MNNConvert]
 """
 
@@ -174,6 +179,130 @@ def build_model():
     }
 
 
+def _op(kind, name, inputs, outputs, main_type=None, main=None):
+    op = {"type": kind, "name": name, "inputIndexes": inputs, "outputIndexes": outputs,
+          "defaultDimentionFormat": "NCHW"}
+    if main_type is not None:
+        op["main_type"] = main_type
+        op["main"] = main
+    return op
+
+
+class _Graph:
+    def __init__(self):
+        self.ops = []
+        self.tensors = []
+
+    def tensor(self, name):
+        self.tensors.append(name)
+        return len(self.tensors) - 1
+
+    def emit(self, kind, name, inputs, main_type=None, main=None, outputs=1):
+        outs = [self.tensor(name if outputs == 1 else "%s:%d" % (name, i)) for i in range(outputs)]
+        self.ops.append(_op(kind, name, inputs, outs, main_type, main))
+        return outs[0] if outputs == 1 else outs
+
+    def input(self, name, dims):
+        return self.emit("Input", name, [], "Input", {"dims": dims, "dtype": "DT_FLOAT", "dformat": "NCHW"})
+
+    def add(self, op):
+        self.ops.append(op)
+        return op["outputIndexes"][0]
+
+    def norm(self, name, x):
+        return self.emit("LayerNorm", name, [x], "LayerNorm",
+                         {"axis": [-1], "epsilon": 1e-6, "gamma": [1.0] * HIDDEN, "useRMSNorm": True})
+
+    def binary(self, name, op, a, b):
+        return self.emit("BinaryOp", name, [a, b], "BinaryOp", {"opType": op, "T": "DT_FLOAT", "activationType": 0})
+
+    def to_c4(self, name, x, ch):
+        r = self.add(_reshape(name + "/pre_reshape", x, self.tensor(name + "/pre_reshape"), [-1, ch, 1, 1]))
+        return self.add(_convert(name + "/pre_convert", r, self.tensor(name + "/pre_convert"), "NCHW", "NC4HW4"))
+
+    def linear(self, name, c4, in_ch, out_ch, seed, view=None):
+        c = self.add(_conv(name, c4, self.tensor(name), in_ch, out_ch, seed))
+        n = self.add(_convert(name + "/post_convert", c, self.tensor(name + "/post_convert"), "NC4HW4", "NCHW"))
+        return self.add(_reshape(name + "/post_reshape", n, self.tensor(name + "/post_reshape"),
+                                 view or [1, -1, out_ch]))
+
+
+# LFM3 attention: 2 query heads and 1 kv head of size 4, so q and o_proj span HIDDEN.
+HEADS = 2
+HEAD_DIM = 4
+
+
+def _short_conv(g, p, xn, conv_weight):
+    qkv = g.linear(p + "in_proj", g.to_c4(p + "in_proj", xn, HIDDEN), HIDDEN, 3 * HIDDEN, seed=2)
+    t = g.emit("Permute", p + "permute", [qkv], "Permute", {"dims": [0, 2, 1]})
+    a = g.emit("LinearAttention", p + "conv", [t, conv_weight], "LinearAttentionParam",
+               {"attn_type": "short_conv", "num_k_heads": 1, "num_v_heads": 1,
+                "head_k_dim": HIDDEN, "head_v_dim": HIDDEN})
+    v = g.add(_reshape(p + "conv_view", a, g.tensor(p + "conv_view"), [1, -1, HIDDEN]))
+    return g.linear(p + "out_proj", g.to_c4(p + "out_proj", v, HIDDEN), HIDDEN, HIDDEN, seed=3)
+
+
+def _gated_attention(g, p, xn, rope_inputs):
+    c4 = g.to_c4(p + "qkv", xn, HIDDEN)
+    q = g.linear(p + "q_proj", c4, HIDDEN, HEADS * HEAD_DIM, seed=4)
+    k = g.linear(p + "k_proj", c4, HIDDEN, HEAD_DIM, seed=6)
+    v = g.linear(p + "v_proj", c4, HIDDEN, HEAD_DIM, seed=8)
+    gate = g.linear(p + "head_gate_proj", c4, HIDDEN, HEADS, seed=9, view=[-1, 1])
+    qr, kr = g.emit("RoPE", p + "rope", [q, k] + rope_inputs[:2], "RoPEParam",
+                    {"rope_cut_head_dim": HEAD_DIM, "num_head": HEADS, "kv_num_head": 1, "head_dim": HEAD_DIM},
+                    outputs=2)
+    a = g.emit("Attention", p + "attention", [qr, kr, v, rope_inputs[2]], "AttentionParam", {"kv_cache": True})
+    # Per-head gate: view per head, MUL by sigmoid(gate), view back with a runtime shape.
+    heads = g.add(_reshape(p + "head_view", a, g.tensor(p + "head_view"), [-1, HEAD_DIM]))
+    gated = g.binary(p + "head_gate", "MUL", heads, g.add(_unary(p + "sigmoid", gate, g.tensor(p + "sigmoid"),
+                                                                  "SIGMOID")))
+    shape = g.emit("Shape", p + "shape", [xn])
+    back = g.emit("Reshape", p + "head_back", [gated, shape], "Reshape", {"dims": [], "dimType": "NCHW"})
+    return g.linear(p + "o_proj", g.to_c4(p + "o_proj", back, HIDDEN), HIDDEN, HIDDEN, seed=10)
+
+
+def _sandwich_block(g, p, x, mixer, detour=False):
+    """LFM3 block: each branch output is normalized before its residual Add.
+
+    detour puts an op between the post-mixer norm and the Add, which the region matcher rejects.
+    """
+    h = g.norm(p + "post_mixer_norm", mixer(g, p, g.norm(p + "input_norm", x)))
+    if detour:
+        h = g.add(_unary(p + "detour", h, g.tensor(p + "detour"), "NEG"))
+    x = g.binary(p + "add", "ADD", x, h)
+    c4 = g.to_c4(p + "mlp", g.norm(p + "pre_ffn_norm", x), HIDDEN)
+    gate = g.linear(p + "gate_proj", c4, HIDDEN, INTER, seed=11)
+    up = g.linear(p + "up_proj", c4, HIDDEN, INTER, seed=12)
+    m = g.binary(p + "mlp_mul", "MUL", g.add(_unary(p + "silu", gate, g.tensor(p + "silu"), "SILU")), up)
+    d = g.linear(p + "down_proj", g.to_c4(p + "down_proj", m, INTER), INTER, HIDDEN, seed=13)
+    return g.binary(p + "add_1", "ADD", x, g.norm(p + "post_ffn_norm", d))
+
+
+def build_lfm3_model(partial=False):
+    g = _Graph()
+    x = g.input("hidden", [1, 1, HIDDEN])
+    conv_weight = g.input("conv_weight", [HIDDEN, 3])
+    short_conv = lambda g, p, xn: _short_conv(g, p, xn, conv_weight)
+    if partial:
+        # Two linked blocks, one block the matcher rejects, then one more block.
+        for i in range(4):
+            x = _sandwich_block(g, "/blocks.%d/" % i, x, short_conv, detour=(i == 2))
+    else:
+        rope_inputs = [g.input("rope_cos", [1, 1, HEAD_DIM]), g.input("rope_sin", [1, 1, HEAD_DIM]),
+                       g.input("mask", [1, 1, 1, 1])]
+        x = _sandwich_block(g, "/blocks.0/", x, short_conv)
+        x = _sandwich_block(g, "/blocks.1/", x, lambda g, p, xn: _gated_attention(g, p, xn, rope_inputs))
+    out = g.add(_unary("sink", x, g.tensor("sink"), "ABS"))
+    return {
+        "oplists": g.ops,
+        "tensorName": g.tensors,
+        "tensorNumber": len(g.tensors),
+        "sourceType": "TENSORFLOW",
+        "bizCode": "test",
+        "outputName": [g.tensors[out]],
+    }
+
+
 def run(cmd):
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if r.returncode != 0:
@@ -190,24 +319,24 @@ def count_fused(graph):
     return main, sub, len(graph.get("subgraphs", []))
 
 
-def convert(mnnconvert, workdir, gate_up_flag):
-    src = os.path.join(workdir, "src.json")
+def convert(mnnconvert, workdir, model, tag, gate_up_flag=1):
+    src = os.path.join(workdir, tag + ".json")
     with open(src, "w") as f:
-        json.dump(build_model(), f)
+        json.dump(model, f)
 
-    staged = os.path.join(workdir, "staged.mnn")
+    staged = os.path.join(workdir, tag + "_staged.mnn")
     run([mnnconvert, "-f", "JSON", "--modelFile", src, "--MNNModel", staged])
 
     # FuseTransformerC4 only runs for MNN -> MNN at optimizeLevel 1 (cli.cpp).
-    opt = os.path.join(workdir, "opt_%d.mnn" % gate_up_flag)
-    run([mnnconvert, "-f", "MNN", "--modelFile", staged, "--MNNModel", opt,
-         "--optimizeLevel=1", "--transformerFuseC4=1",
-         "--transformerFuseGateUpProj=%d" % gate_up_flag])
+    opt = os.path.join(workdir, tag + "_opt.mnn")
+    log = run([mnnconvert, "-f", "MNN", "--modelFile", staged, "--MNNModel", opt,
+               "--optimizeLevel=1", "--transformerFuseC4=1",
+               "--transformerFuseGateUpProj=%d" % gate_up_flag])
 
     dumped = opt + ".json"
     run([mnnconvert, "-f", "MNN", "--modelFile", opt, "--JsonFile", dumped, "--mnn2json"])
     with open(dumped) as f:
-        return count_fused(json.load(f))
+        return json.load(f), log
 
 
 def main():
@@ -216,8 +345,10 @@ def main():
         raise SystemExit("MNNConvert not found: " + mnnconvert)
     failures = []
     with tempfile.TemporaryDirectory() as workdir:
-        on_main, on_sub, on_n = convert(mnnconvert, workdir, 1)
-        off_main, off_sub, off_n = convert(mnnconvert, workdir, 0)
+        on_main, on_sub, on_n = count_fused(convert(mnnconvert, workdir, build_model(), "on", 1)[0])
+        off_main, off_sub, off_n = count_fused(convert(mnnconvert, workdir, build_model(), "off", 0)[0])
+        lfm3, lfm3_log = convert(mnnconvert, workdir, build_lfm3_model(), "lfm3")
+        partial, partial_log = convert(mnnconvert, workdir, build_lfm3_model(partial=True), "partial")
 
     print("flag=1: main FusedLinear=%d, subgraph FusedLinear=%d (%d subgraphs)"
           % (on_main, on_sub, on_n))
@@ -240,9 +371,38 @@ def main():
     if off_main != 0:
         failures.append("--transformerFuseGateUpProj=0 ignored in the main graph")
 
-    # 4 assertions: 2 controls (subgraph survives, flag=1 fuses both) and the
-    # 2 flag=0 checks. Reported the way the CI summary collects results.
-    total = 4
+    # LFM3: an unmatched block keeps its projections' convert/reshape pairs and its residual Adds.
+    def count(graph):
+        ops = graph["oplists"]
+        adds = sum(1 for o in ops if o["type"] == "BinaryOp" and o["main"]["opType"] == "ADD")
+        return ops, adds, sum(1 for o in ops if o["type"] == "ConvertTensor")
+    ops, adds, converts = count(lfm3)
+    print("lfm3: %d ops, %d ADD, %d ConvertTensor" % (len(ops), adds, converts))
+    if "matched only" in lfm3_log:
+        failures.append("LFM3 sandwich-norm blocks not matched by the hidden-state C4 region")
+    # Left: region entry/exit and head_gate_proj's post convert, o_proj's pre convert.
+    if converts != 4:
+        failures.append("LFM3 expected 4 ConvertTensor, got %d" % converts)
+    # Every residual Add but the last folds into a binary LayerNorm or FusedLinear.
+    if adds != 1:
+        failures.append("LFM3 expected 1 residual ADD, got %d" % adds)
+    # The head gate's view-back read its shape from the input norm, which is now C4.
+    back = [o for o in ops if o["name"] == "/blocks.1/head_back"]
+    if len(back) != 1 or len(back[0]["inputIndexes"]) != 1:
+        failures.append("LFM3 head gate view-back still reads a runtime shape")
+
+    # Blocks 0-1 and block 3 form two runs, each with its own entry and exit convert. Block 2
+    # keeps 6 converts and both Adds; each run keeps its last Add (unfused: 36 converts, 8 Adds).
+    ops, adds, converts = count(partial)
+    print("partial: %d ops, %d ADD, %d ConvertTensor" % (len(ops), adds, converts))
+    if "matched only 3 / 4" not in partial_log:
+        failures.append("partial LFM3 expected 3 of 4 blocks matched")
+    if converts != 10 or adds != 4:
+        failures.append("partial LFM3 expected 10 ConvertTensor and 4 ADD, got %d and %d" % (converts, adds))
+
+    # 10 assertions: 2 controls (subgraph survives, flag=1 fuses both), the
+    # 2 flag=0 checks, 4 LFM3 checks and 2 partial LFM3 checks. Reported the way the CI summary collects results.
+    total = 10
     for f in failures:
         print("FAIL: " + f)
     print('TEST_NAME_MODULE: FuseTransformerC4 开关测试\n'
@@ -252,7 +412,7 @@ def main():
           % (len(failures), total - len(failures)))
     if failures:
         return 1
-    print("PASS: gate/up fusion switch honoured in both the main graph and subgraphs")
+    print("PASS: gate/up fusion switch honoured in both the main graph and subgraphs; LFM3 blocks fused")
     return 0
 
 
