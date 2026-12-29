@@ -259,12 +259,13 @@ void ConvInt8TiledExecutor::packWeightAndQuantInfo(int8_t* dstbuffer, const int8
     // dst: [oc/hp, blocknum, packedUnit]
     // packedUnit: [ic/lp*(kx*ky)/blocknum, hp, lp] + [hp] + [hp]
 
-    for (int hU = 0; hU < ocDiv; ++hU) {
+    // Each weight block only moves to a higher offset, so walking backwards lets weight alias dstbuffer.
+    for (int hU = ocDiv - 1; hU >= 0; --hU) {
         auto huPtr = dstbuffer + hU * blockNum * (stride1 + 2 * UNIT * infoBytes);
         int scaleCount = ALIMIN(ocUp4 - hU * UNIT, UNIT);
-        for (int bl = 0; bl < blockNum; ++bl) {
+        for (int bl = blockNum - 1; bl >= 0; --bl) {
             auto blockPtr = huPtr + bl * (stride1 + 2 * UNIT * infoBytes);
-            memcpy(blockPtr, src0 + bl * stride1 + hU * stride0, stride1);
+            memmove(blockPtr, src0 + bl * stride1 + hU * stride0, stride1);
             if (scaleCount < UNIT) {
                 ::memset(blockPtr + stride1, 0, 2 * UNIT * infoBytes);
             }
@@ -747,10 +748,11 @@ DenseConvInt8TiledExecutor::DenseConvInt8TiledExecutor(Backend* backend, const O
                            int DST_XUNIT, int weightlen, int scaleSize, int oc, int offsetTg, bool fastReadWeight,
                            int8_t** addressPtr, weightSummerFuncion sumFunc) -> int {
         auto sh = shape;
-        AutoStorage<int8_t> weightReordered(weightlen);
+        // Reorder into the destination itself; packWeightAndQuantInfo then spreads it in place.
+        int8_t* weightReordered = addressPtr[1];
         AutoStorage<int8_t> reorderedQuantInfo(2 * scaleSize * sizeof(float));
         AutoStorage<int8_t> kernelsum(blockNum * ROUND_UP(oc, UNIT) * sizeof(float));
-        if (weightReordered.get() == nullptr || reorderedQuantInfo.get() == nullptr || kernelsum.get() == nullptr) {
+        if (reorderedQuantInfo.get() == nullptr || kernelsum.get() == nullptr) {
             MNN_ERROR("Memory not enough\n");
             return -1;
         }
@@ -759,7 +761,7 @@ DenseConvInt8TiledExecutor::DenseConvInt8TiledExecutor(Backend* backend, const O
         /* 1. reorder weight */
         auto srcPtr = (uint8_t*)addressPtr[0];
         if (target->mWeightBits == 4 && fastReadWeight) {
-            auto dstPtr = (uint8_t*)weightReordered.get();
+            auto dstPtr = (uint8_t*)weightReordered;
             ::memset(dstPtr, 0, weightlen);
             funcs.MNNReorderWeightInt4(dstPtr, srcPtr, sh.data(), sh.size(), (float*)kernelsum.get());
         } else { // int4 weight but oc/ic not packed
@@ -779,7 +781,7 @@ DenseConvInt8TiledExecutor::DenseConvInt8TiledExecutor(Backend* backend, const O
                     for (int o = 0; o < oc; ++o) {
                         ::memcpy(paddedWeight.get() + o * rowBytes, srcPtr + o * rowBytes, rowBytes);
                     }
-                    funcs.MNNReorderWeightInt4(reinterpret_cast<uint8_t*>(weightReordered.get()), paddedWeight.get(),
+                    funcs.MNNReorderWeightInt4(reinterpret_cast<uint8_t*>(weightReordered), paddedWeight.get(),
                                                sh.data(), sh.size(), reinterpret_cast<float*>(kernelsum.get()));
                 } else {
                     originOffset = -8;
@@ -806,7 +808,7 @@ DenseConvInt8TiledExecutor::DenseConvInt8TiledExecutor(Backend* backend, const O
                     // pack two int4 to int8
                     int leng = weightlen * 2;
                     auto srcint4Ptr = (uint8_t*)packedInt8weight.get();
-                    auto dstint4Ptr = (uint8_t*)weightReordered.get();
+                    auto dstint4Ptr = (uint8_t*)weightReordered;
                     int permuteUnit = UNIT * SRC_UNIT;
                     int halfPermuteStride = static_cast<int32_t>(permuteUnit / 2);
                     for (int i = 0; i < leng / permuteUnit; ++i) {
@@ -847,7 +849,7 @@ DenseConvInt8TiledExecutor::DenseConvInt8TiledExecutor(Backend* backend, const O
                 int quarterPermuteStride = permuteUnit / 4; // 16 bytes for ARMV86, 8 bytes for sdot
                 int leng = weightlen * 4;                   // unsigned int8 stage size
                 auto srcw2Ptr = (uint8_t*)packedInt8weight.get();
-                auto dstw2Ptr = (uint8_t*)weightReordered.get();
+                auto dstw2Ptr = (uint8_t*)weightReordered;
                 MNN_ASSERT(UNIT == 8 && (SRC_UNIT == 8 || SRC_UNIT == 4));
                 if (SRC_UNIT == 8) {
                     // ARMV86 i8mm layout. 16 bytes per cell:
@@ -919,7 +921,7 @@ DenseConvInt8TiledExecutor::DenseConvInt8TiledExecutor(Backend* backend, const O
                 int cellMain = (SRC_UNIT == 8) ? 16 : 8;
                 int cellAux = (SRC_UNIT == 8) ? 8 : 4;
                 auto srcStgPtr = (uint8_t*)packedInt8weight.get();
-                auto dstPtr = (uint8_t*)weightReordered.get();
+                auto dstPtr = (uint8_t*)weightReordered;
                 MNN_ASSERT(UNIT == 8 && (SRC_UNIT == 8 || SRC_UNIT == 4));
                 if (SRC_UNIT == 8) {
                     for (int i = 0; i < cellCount; ++i) {
@@ -983,7 +985,7 @@ DenseConvInt8TiledExecutor::DenseConvInt8TiledExecutor(Backend* backend, const O
                     }
                 }
             } else { // int8 weight
-                reorderWeight((uint8_t*)weightReordered.get(), srcPtr, info, 0, (float*)kernelsum.get(), sumFunc);
+                reorderWeight((uint8_t*)weightReordered, srcPtr, info, 0, (float*)kernelsum.get(), sumFunc);
             }
         }
         if (convOp->symmetricQuan() && convOp->symmetricQuan()->bias()) {
@@ -1026,7 +1028,7 @@ DenseConvInt8TiledExecutor::DenseConvInt8TiledExecutor(Backend* backend, const O
                     compactInfo.get()[scaleSize + b * ocUp4 + i] = quanHalfPtr[2 * (i * blockNum + b)];
                 }
             }
-            ConvInt8TiledExecutor::packWeightAndQuantInfo(weightInt8, weightReordered.get(),
+            ConvInt8TiledExecutor::packWeightAndQuantInfo(weightInt8, weightReordered,
                                                           reinterpret_cast<int8_t*>(compactInfo.get()), params,
                                                           (int)sizeof(int16_t));
             return 0;
@@ -1051,12 +1053,12 @@ DenseConvInt8TiledExecutor::DenseConvInt8TiledExecutor(Backend* backend, const O
             }
             coreFuncs->MNNFp32ToLowp(reinterpret_cast<float*>(reorderedQuantInfo.get()), compactInfo.get(),
                                      2 * scaleSize);
-            ConvInt8TiledExecutor::packWeightAndQuantInfo(weightInt8, weightReordered.get(),
+            ConvInt8TiledExecutor::packWeightAndQuantInfo(weightInt8, weightReordered,
                                                           reinterpret_cast<int8_t*>(compactInfo.get()), params,
                                                           (int)sizeof(int16_t));
         } else {
-            ConvInt8TiledExecutor::packWeightAndQuantInfo(weightInt8, weightReordered.get(),
-                                                          reorderedQuantInfo.get(), params, (int)sizeof(float));
+            ConvInt8TiledExecutor::packWeightAndQuantInfo(weightInt8, weightReordered, reorderedQuantInfo.get(), params,
+                                                          (int)sizeof(float));
         }
 
         return 0;
