@@ -120,11 +120,23 @@ This route supports text and image requests in the Anthropic Messages format, in
 The server loads one chat model and an optional embedding model at startup. Use the corresponding ID from `/v1/models` in each request.
 `GET /api/status` reports the active models, chat model configuration and vision support.
 When using `--config`, an optional positional model name sets the ID; otherwise the config directory name is used.
-Each request supplies its complete conversation history. Requests are serialized and their KV state is reset between
+Each request supplies its complete conversation history. By default requests are serialized and KV state is reset between
 requests. `max_tokens` is supported on both APIs, and OpenAI requests may instead use `max_completion_tokens`.
 Token counts and finish reasons come from the inference engine; OpenAI streaming also supports
 `stream_options: {"include_usage": true}`. OpenAI responses include prefill and decode timings in `mnn_timings`,
 including in the final usage chunk when requested.
+
+For a trusted single-user CPU text server, set `prompt_cache` and `reuse_kv` to `true` in the model config to
+reuse the exact token prefix from a previous request. Reuse requires greedy sampling with speculative decoding
+disabled. The cache is shared by requests to this server. Leave it disabled for multi-user deployments.
+
+For optional disk checkpoints set `kvcache_mmap` to `true`, leave `quant_kv` at 0 and set `prompt_cache_slots`
+to a value from 1 to 16 (default 0). Give each server its own writable `tmp_path` and `prefix_cache_path`.
+`prompt_cache_tail_tokens` (default 64) leaves a suffix to evaluate after restoring the longest matching prefix.
+`prompt_cache_max_mb` limits retained checkpoint files (default 256 MiB, maximum 2048 MiB). Temporary files
+require additional space. Keep these directories private. The in-memory index lasts for the life of the server.
+`POST /reset` clears live history and indexed checkpoints. Check `usage.prompt_tokens_details.cached_tokens`
+in the OpenAI response or its final streaming usage chunk.
 
 The OpenAI and Anthropic chat routes accept text and base64 PNG/JPEG images when the loaded model supports vision.
 OpenAI uses `image_url` data URLs; Anthropic uses base64 `image` source blocks. Remote image URLs, audio and video are

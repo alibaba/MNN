@@ -4,6 +4,7 @@
 
 #include "mnncli_server.hpp"
 #include "chat_page.hpp"
+#include "prompt_checkpoint.hpp"
 #include "omni.hpp"
 #include <atomic>
 #include <climits>
@@ -40,6 +41,9 @@ struct Request {
 };
 
 struct Result {
+    size_t cached_tokens = 0;
+    const char* cache_reason = "disabled";
+    const char* checkpoint = "disabled";
     int prompt_tokens = 0;
     int completion_tokens = 0;
     int decode_tokens = 0;
@@ -360,26 +364,135 @@ json samplerDefaults(const std::string& model_config) {
             {"top_p", config.topP()}};
 }
 
+struct SessionCache {
+    explicit SessionCache(const json& config) : options(config) {}
+    const json options;
+    PromptCheckpointStore prompt_checkpoints_;
+    std::vector<int> prompt_cache_tokens_;
+    const char* reason = "disabled";
+    const char* checkpoint = "disabled";
+    size_t respond(Llm* llm, const std::vector<int>& tokens,
+                   std::ostream* output, int max_tokens);
+};
+
+size_t SessionCache::respond(Llm* llm, const std::vector<int>& tokens,
+                             std::ostream* output, int max_tokens) {
+    const auto& config = options;
+    const char* statusName = "disabled";
+    const auto cached = prompt_cache_tokens_.size();
+    const auto history = llm->getCurrentHistory();
+    const auto compare = std::min(cached, tokens.size());
+    const auto common = static_cast<size_t>(std::mismatch(prompt_cache_tokens_.begin(),
+        prompt_cache_tokens_.begin() + compare, tokens.begin()).first - prompt_cache_tokens_.begin());
+    const bool hit = cached > 0 && cached == history && tokens.size() > cached && common == cached;
+    reason = hit ? "exact_prefix" : cached == 0 ? "empty_cache" :
+        cached != history ? "history_mismatch" : common < compare ? "prefix_changed" :
+        "not_an_extension";
+    if (!hit) {
+        llm->reset();
+    }
+    size_t prefix = hit ? cached : 0;
+    const int slots = std::max(0, std::min(16, config.value("prompt_cache_slots", 0)));
+    const int megabytes = std::max(0, std::min(2048, config.value("prompt_cache_max_mb", 256)));
+    const size_t tail = std::max(1, std::min(1024, config.value("prompt_cache_tail_tokens", 64)));
+    bool checkpoints = false;
+    if (!hit && slots > 0 && megabytes > 0 && config.value("kvcache_mmap", false) &&
+        config.value("quant_kv", 0) == 0) {
+        checkpoints = prompt_checkpoints_.configure(config.value("prefix_cache_path", std::string("prefixcache")),
+                                                    slots, static_cast<size_t>(megabytes) * 1024 * 1024);
+        if (!checkpoints) {
+            statusName = "directory_unavailable";
+        }
+    }
+    auto match = checkpoints ? prompt_checkpoints_.find(tokens) : PromptCheckpointStore::Match{};
+    if (checkpoints && (match.tokens > 0 || tokens.size() > tail + 1)) {
+        const size_t checkpoint_tokens = match.tokens > 0 ? match.tokens : tokens.size() - tail;
+        const auto name = match.tokens > 0 ? match.name : prompt_checkpoints_.nextName();
+        const bool restored = llm->setPrefixCacheFile(name);
+        std::vector<int> checkpoint(tokens.begin(), tokens.begin() + checkpoint_tokens);
+        llm->response(checkpoint, output, "", 0);
+        bool saved = false;
+        if (!restored) {
+            prompt_checkpoints_.forget(name);
+            // PendingWrite files are live, writable KV. Freeze them before prefill/decode continues.
+            const auto status = llm->getContext()->status;
+            if ((status == MNN::Transformer::LlmStatus::RUNNING ||
+                 status == MNN::Transformer::LlmStatus::NORMAL_FINISHED ||
+                 status == MNN::Transformer::LlmStatus::MAX_TOKENS_FINISHED) &&
+                llm->getCurrentHistory() == checkpoint_tokens) {
+                saved = prompt_checkpoints_.save(name, checkpoint);
+            }
+        }
+        // A zero-token cached prefill can finish normally; generate() checks actual error states itself.
+        llm->generate(std::vector<int>(tokens.begin() + checkpoint_tokens, tokens.end()), max_tokens);
+        if (!restored) {
+            prompt_checkpoints_.removeFiles(name);
+        }
+        prefix = restored ? checkpoint_tokens : 0;
+
+        reason = restored ? "checkpoint_restored" : saved ? "checkpoint_created" : "checkpoint_not_saved";
+        statusName = restored ? "restored" : saved ? "saved" : "save_failed";
+    } else {
+        if (checkpoints) {
+            statusName = "prompt_too_short";
+        }
+        // Only exact physical prefixes can continue without restoring every recurrent/attention layer.
+        llm->response(std::vector<int>(tokens.begin() + prefix, tokens.end()), output, "", max_tokens);
+    }
+
+    prompt_cache_tokens_ = tokens;
+    const auto* ctx = llm->getContext();
+    prompt_cache_tokens_.insert(prompt_cache_tokens_.end(), ctx->output_tokens.begin(), ctx->output_tokens.end());
+    const auto physical = llm->getCurrentHistory();
+    if ((ctx->status != MNN::Transformer::LlmStatus::NORMAL_FINISHED &&
+         ctx->status != MNN::Transformer::LlmStatus::MAX_TOKENS_FINISHED) ||
+        physical < tokens.size() || physical > prompt_cache_tokens_.size()) {
+        prompt_cache_tokens_.clear();
+    } else {
+        // A sampled EOS is in output_tokens but has not necessarily been forwarded into KV/state.
+        prompt_cache_tokens_.resize(physical);
+    }
+    checkpoint = statusName;
+    return prefix;
+}
+
 Result generate(
-    Llm* llm, const Request& request, const json& defaults, const std::function<void(const std::string&)>& on_text,
+    Llm* llm, SessionCache& cache, const Request& request, const json& defaults, const std::function<void(const std::string&)>& on_text,
     const std::function<void(size_t)>& on_ready = [](size_t) {}) {
     Result result;
     Utf8StreamProcessor processor(on_text);
     LlmStreamBuffer buffer([&](const char* data, size_t size) { processor.processStream(data, size); });
     std::ostream output(&buffer);
-    // Each HTTP request contains its own full history; never reuse another client's KV state.
-    llm->reset();
+
     auto settings = defaults;
     settings.update(request.sampler);
     if (!llm->set_config(settings.dump()))
         return result;
+    const auto& config = cache.options;
+    // Only a single-user server explicitly configured for reuse can keep history.
+    const bool reuse = config.value("prompt_cache", false) && config.value("reuse_kv", false) &&
+                       config.value("backend_type", std::string("cpu")) == "cpu" &&
+                       request.prompt.images.empty() && request.prompt.audios.empty() && request.prompt.videos.empty() &&
+                       settings.value("sampler_type", std::string()) == "greedy" &&
+                       config.value("speculative_type", std::string()).empty();
+    if (!reuse) {
+        cache.prompt_cache_tokens_.clear();
+        llm->reset();
+    }
     auto ids = llm->tokenizer_encode(request.prompt, !llm->has_chat_template());
-    if (ids.empty())
+    if (ids.empty()) {
         return result;
+    }
     on_ready(ids.size());
-    llm->response(ids, &output, "", request.max_tokens);
+    if (reuse) {
+        result.cached_tokens = cache.respond(llm, ids, &output, request.max_tokens);
+        result.cache_reason = cache.reason;
+        result.checkpoint = cache.checkpoint;
+    } else {
+        llm->response(ids, &output, "", request.max_tokens);
+    }
     const auto* context = llm->getContext();
-    result.prompt_tokens = context->prompt_len;
+    result.prompt_tokens = reuse ? static_cast<int>(ids.size()) : context->prompt_len;
     result.completion_tokens = static_cast<int>(context->output_tokens.size());
     result.decode_tokens = result.completion_tokens;
     if (!context->output_tokens.empty() && context->status == LlmStatus::NORMAL_FINISHED)
@@ -392,7 +505,8 @@ Result generate(
 }
 
 json generationTimings(const Result& result) {
-    return {{"prefill_ms", result.prefill_us / 1000.0},
+    return {{"cache_reason", result.cache_reason}, {"checkpoint_status", result.checkpoint},
+            {"prefill_ms", result.prefill_us / 1000.0},
             {"decode_ms", result.decode_us / 1000.0},
             {"decode_tokens", result.decode_tokens},
             {"vision_ms", result.vision_us / 1000.0}};
@@ -418,6 +532,7 @@ bool MnncliServer::Start(Llm* llm, const std::string& model, const std::string& 
     const auto model_config = llm->dump_config();
     const auto defaults = samplerDefaults(model_config);
     const auto config = json::parse(model_config, nullptr, false);
+    auto cache = std::make_shared<SessionCache>(config);
     const bool vision = config.is_object() && config.value("is_visual", false);
     json model_info = json::object();
     if (!config_path.empty()) {
@@ -551,6 +666,8 @@ bool MnncliServer::Start(Llm* llm, const std::string& model, const std::string& 
         if (!authorized(req, res, false))
             return;
         std::lock_guard<std::mutex> lock(llm_mutex_);
+        cache->prompt_checkpoints_.clear();
+        cache->prompt_cache_tokens_.clear();
         llm->reset();
         res.set_content("{\"status\":\"ok\"}", "application/json");
     });
@@ -584,7 +701,7 @@ bool MnncliServer::Start(Llm* llm, const std::string& model, const std::string& 
         if (!request.stream) {
             std::lock_guard<std::mutex> lock(llm_mutex_);
             std::string text;
-            auto result = generate(llm, request, defaults, [&](const std::string& chunk) { text += chunk; });
+            auto result = generate(llm, *cache, request, defaults, [&](const std::string& chunk) { text += chunk; });
             if (!successful(result)) {
                 sendError(res, 500, "Model generation failed", anthropic);
                 return;
@@ -611,6 +728,7 @@ bool MnncliServer::Start(Llm* llm, const std::string& model, const std::string& 
                             {"usage",
                              {{"prompt_tokens", result.prompt_tokens},
                               {"completion_tokens", result.completion_tokens},
+                              {"prompt_tokens_details", {{"cached_tokens", result.cached_tokens}}},
                               {"total_tokens", result.prompt_tokens + result.completion_tokens}}},
                             {"mnn_timings", generationTimings(result)}};
             }
@@ -650,7 +768,7 @@ bool MnncliServer::Start(Llm* llm, const std::string& model, const std::string& 
                            {"content_block", {{"type", "text"}, {"text", ""}}}});
             };
             auto result = generate(
-                llm, request, defaults,
+                llm, *cache, request, defaults,
                 [&](const std::string& text) {
                     if (anthropic)
                         sendEvent(sink, "content_block_delta",
@@ -685,6 +803,7 @@ bool MnncliServer::Start(Llm* llm, const std::string& model, const std::string& 
                                {"usage",
                                 {{"prompt_tokens", result.prompt_tokens},
                                  {"completion_tokens", result.completion_tokens},
+                                 {"prompt_tokens_details", {{"cached_tokens", result.cached_tokens}}},
                                  {"total_tokens", result.prompt_tokens + result.completion_tokens}}},
                                {"mnn_timings", generationTimings(result)}});
                 }
