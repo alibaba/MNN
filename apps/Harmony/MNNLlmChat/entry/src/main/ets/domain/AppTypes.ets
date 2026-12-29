@@ -93,7 +93,18 @@ export class ModelCapabilities {
 
 export enum RuntimeBackendType {
   CPU = 'cpu',
-  OPENCL = 'opencl'
+  OPENCL = 'opencl',
+  CANN = 'cann'
+}
+
+export function runtimeBackendLabel(backendType: RuntimeBackendType): string {
+  if (backendType === RuntimeBackendType.OPENCL) {
+    return 'OpenCL';
+  }
+  if (backendType === RuntimeBackendType.CANN) {
+    return 'CANN (NPU)';
+  }
+  return 'CPU';
 }
 
 export enum RuntimePrecision {

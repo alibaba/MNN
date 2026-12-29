@@ -7,7 +7,7 @@ import { image } from '@kit.ImageKit';
 import pasteboard from '@ohos.pasteboard';
 import { ModelPickerSheet } from '../../components/ModelPickerSheet';
 import { ModelRepository } from '../../data/ModelRepository';
-import { ModelRecord, ModelState, RuntimeBackendType } from '../../domain/AppTypes';
+import { ModelRecord, ModelState, RuntimeBackendType, runtimeBackendLabel } from '../../domain/AppTypes';
 import { AppInitializer } from '../../services/AppInitializer';
 import { BenchmarkService, BenchmarkSummary } from '../../services/BenchmarkService';
 import { GenerationCoordinator, NativeBenchmarkSample } from '../../services/GenerationCoordinator';
@@ -341,13 +341,16 @@ export struct BenchmarkPage {
               .fontSize(14)
               .layoutWeight(1)
             Select([
+              { value: 'CPU' },
               { value: 'OpenCL' },
-              { value: 'CPU' }
+              { value: 'CANN (NPU)' }
             ])
-              .selected(this.backendType === RuntimeBackendType.OPENCL ? 0 : 1)
+              .selected(this.backendType === RuntimeBackendType.CANN ? 2 :
+                (this.backendType === RuntimeBackendType.OPENCL ? 1 : 0))
               .enabled(!this.running)
               .onSelect((index: number) => {
-                this.backendType = index === 0 ? RuntimeBackendType.OPENCL : RuntimeBackendType.CPU;
+                this.backendType = index === 2 ? RuntimeBackendType.CANN :
+                  (index === 1 ? RuntimeBackendType.OPENCL : RuntimeBackendType.CPU);
                 this.summary = new BenchmarkSummary();
               })
           }
@@ -428,7 +431,7 @@ export struct BenchmarkPage {
 
         if (this.summary.samples.length > 0) {
           Column({ space: 9 }) {
-            Text(`${this.summary.backendType === RuntimeBackendType.OPENCL ? 'OpenCL' : 'CPU'} · ` +
+            Text(`${runtimeBackendLabel(this.summary.backendType)} · ` +
               (this.summary.canceled ? tr('测试已停止') : tr('测试完成')))
               .fontSize(18)
               .fontWeight(FontWeight.Bold)
