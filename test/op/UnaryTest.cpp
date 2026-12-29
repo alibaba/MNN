@@ -7,6 +7,8 @@
 //
 
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 #include "MNN_generated.h"
@@ -640,9 +642,36 @@ class ExpTest : public UnaryTestCommon {
 public:
     virtual ~ExpTest() = default;
     virtual bool run(int precision) {
-        return test<float, float>(_Exp, "ExpTest", 0.01,
+        if (!test<float, float>(_Exp, "ExpTest", 0.01,
                     {1.0, 2.0, 3.0, 4.0}, {2.718, 7.389, 20.086, 54.598},
-                    {4}, {4});
+                    {4}, {4})) {
+            return false;
+        }
+#if defined(__x86_64__) || defined(_M_X64)
+        // Verify the scalar tail matches the 8-lane SIMD path (round-to-nearest-even).
+        if (MNNTestSuite::get()->pStaus.forwardType == MNN_FORWARD_CPU &&
+            precision == MNN::BackendConfig::Precision_Normal) {
+            const float exactProbeVals[] = {-0.69f, -0.5f, 0.5f, 0.69f, 1.0f};
+            for (float x : exactProbeVals) {
+                auto inp = _Input({9}, NCHW, halide_type_of<float>());
+                auto ptr = inp->writeMap<float>();
+                for (int i = 0; i < 9; ++i) {
+                    ptr[i] = x;
+                }
+                inp->unMap();
+                auto out = _Exp(inp);
+                auto got = out->readMap<float>();
+                uint32_t lane0 = 0, lane8 = 0;
+                memcpy(&lane0, &got[0], sizeof(float));
+                memcpy(&lane8, &got[8], sizeof(float));
+                if (lane0 != lane8) {
+                    MNN_ERROR("ExpTest tail mismatch at x=%f: lane0=0x%08x lane8=0x%08x\n", x, lane0, lane8);
+                    return false;
+                }
+            }
+        }
+#endif
+        return true;
     }
 };
 class LogTest : public UnaryTestCommon {

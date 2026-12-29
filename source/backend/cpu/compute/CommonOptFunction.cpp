@@ -3067,10 +3067,11 @@ void MNNExpC8(float* dest, const float* source, float* offset, const float* para
         auto x = source[i] * offset[0] + offset[2];
         x = ALIMAX(x, -xLimit);
         x = ALIMIN(x, xLimit);
-        int div = (x * parameters[1]);
-        int div2 = (div + 127) << 23;
+        int div = static_cast<int>(rintf(x * parameters[1]));
+        uint32_t div2 = static_cast<uint32_t>(div + 127) << 23;
         auto xReamin = x - div * param;
-        float expBasic = *(float*)(&div2);
+        float expBasic;
+        memcpy(&expBasic, &div2, sizeof(float));
         auto t = xReamin * 0.25f;
         auto expRemain =
             ((((parameters[7] * t + parameters[6]) * t + parameters[5]) * t + parameters[4]) * t + 1.0f) * t + 1.0f;
@@ -3248,10 +3249,11 @@ void MNNExp(float* dst, const float* src, float* offset, size_t dataSize) {
             auto x = source[i] * offset[0] + offset[2];
             x = ALIMAX(x, -xLimit);
             x = ALIMIN(x, xLimit);
-            int div = (x * parameters[1]);
-            int div2 = (div + 127) << 23;
+            int div = static_cast<int>(rintf(x * parameters[1]));
+            uint32_t div2 = static_cast<uint32_t>(div + 127) << 23;
             auto xReamin = x - div * param;
-            float expBasic = *(float*)(&div2);
+            float expBasic;
+            memcpy(&expBasic, &div2, sizeof(float));
             auto t = xReamin * 0.25f;
             auto expRemain =
                 ((((parameters[7] * t + parameters[6]) * t + parameters[5]) * t + parameters[4]) * t + 1.0f) * t + 1.0f;
