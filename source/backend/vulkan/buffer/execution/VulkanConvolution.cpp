@@ -638,6 +638,9 @@ public:
             } else {
                 quanWeight = ConvolutionCommon::load(op, backend, true);
             }
+            if (!quanWeight) {
+                return nullptr;
+            }
             if (quanWeight->weight.get() != nullptr) {
                 useInt8Conv = true;
                 srcCount = inputs[0]->channel();

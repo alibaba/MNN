@@ -10,6 +10,7 @@
 #import "MNNMetalContext.h"
 #import "backend/metal/MetalBackend.hpp"
 #import "MetalExecution.hpp"
+#import "MetalAttention.hpp"
 #import "MetalLayerNorm.hpp"
 #import "MetalEnv.hpp"
 #import "core/TensorUtils.hpp"
@@ -313,9 +314,8 @@ kernel void rope_kernel(
 }
 
 #ifdef ROPE_TILE
-static inline ftype4 ropeNormQuad(const threadgroup ftype4* row, int qi, float var,
-                                  const device float4* gamma) {
-    ftype4 v = row[qi] * (ftype4)var;
+static inline ftype4 ropeNormQuad(ftype4 input, int qi, float var, const device float4* gamma) {
+    ftype4 v = input * (ftype4)var;
     if (nullptr != gamma) {
         v = ftype4(float4(v) * gamma[qi]);
     }
@@ -342,7 +342,9 @@ kernel void rope_kernel_tile(
                         uint3 gid                       [[ threadgroup_position_in_grid ]],
                         uint tiisg                      [[ thread_index_in_simdgroup ]],
                         uint sgitg                      [[ simdgroup_index_in_threadgroup ]]) {
+#ifndef ROPE_ROW
     threadgroup ftype4 sm[ROPE_NSG * ROPE_TILE_T * ROPE_PLANES];
+#endif
 
     uint actual_z = gid.z * ROPE_NSG + sgitg;
     if (actual_z >= (uint)p.fullHead) {
@@ -383,6 +385,7 @@ kernel void rope_kernel_tile(
 #endif
     }
 
+#ifndef ROPE_ROW
     const int smBase = (int)sgitg * (ROPE_TILE_T * ROPE_PLANES);
     {
         int tl = (int)tiisg % ROPE_TILE_T;
@@ -401,6 +404,7 @@ kernel void rope_kernel_tile(
     // Each simdgroup only ever reads back its own slice of sm, so simdgroup scope
     // is enough -- which is also what makes the early return above safe.
     simdgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 
     const device ftype4* cos4 = (const device ftype4*)cos;
     const device ftype4* sin4 = (const device ftype4*)sin;
@@ -409,7 +413,11 @@ kernel void rope_kernel_tile(
         if (tok >= p.outerSize) {
             break;
         }
+#ifdef ROPE_ROW
+        const device ftype4* row = xTensor + tok * headStride + yHead;
+#else
         const threadgroup ftype4* row = sm + smBase + t * ROPE_PLANES;
+#endif
         float ss = 0.0f;
         for (int c = 0; c < ROPE_QUADS_PER_LANE; ++c) {
             int qi = (int)tiisg + c * 32;
@@ -433,13 +441,17 @@ kernel void rope_kernel_tile(
                 // out[c] = xn[c] * cos[c] +- xn[c -+ ropeHalfD] * sin[c]; the quads
                 // never straddle the half boundary because ropeHalfD % 4 == 0.
                 int partner = (ch < ROPE_HALF_D) ? (qi + ROPE_HALF_QUADS) : (qi - ROPE_HALF_QUADS);
-                ftype4 selfN = ropeNormQuad(row, qi, var, gamma);
-                ftype4 partN = ropeNormQuad(row, partner, var, gamma);
+                ftype4 selfN = ropeNormQuad(row[qi], qi, var, gamma);
+#ifdef ROPE_ROW
+                ftype4 partN = simd_shuffle_xor(selfN, 16);
+#else
+                ftype4 partN = ropeNormQuad(row[partner], partner, var, gamma);
+#endif
                 ftype4 cv = cos4[cosBase + qi];
                 ftype4 sv = sin4[cosBase + qi];
                 out = (ch < ROPE_HALF_D) ? (selfN * cv - partN * sv) : (selfN * cv + partN * sv);
             } else {
-                out = ropeNormQuad(row, qi, var, gamma);
+                out = ropeNormQuad(row[qi], qi, var, gamma);
             }
             yTensor[yBase + qi] = out;
         }
@@ -778,6 +790,22 @@ public:
                 rt->insertPipeline(tileKeys, tilePipeline);
             }
             mPipelineTile = tilePipeline;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+            if (rt->prefersFp8Compute() && mHeadDim == 128 && ropeHalfD == 64 &&
+                mtbn->useFp16InsteadFp32()) {
+                tileKeys.emplace_back("row");
+                mRowPipeline = rt->findPipeline(tileKeys);
+                if (!mRowPipeline && !rt->pipelineCompileFailed(tileKeys)) {
+                    macros[@"ROPE_ROW"] = @"1";
+                    macros[@"ROPE_TILE_T"] = @"1";
+                    macros[@"ROPE_NSG"] = @"4";
+                    option.preprocessorMacros = macros;
+                    mRowPipeline = mtbn->makeComputePipelineWithSourceOption(gMetalRopeKernelSource(),
+                                                                             "rope_kernel_tile", option, true);
+                    rt->insertPipeline(tileKeys, mRowPipeline);
+                }
+            }
+#endif
         }
     }
 
@@ -797,6 +825,7 @@ public:
         int headDim = mHeadDim;
         int batch = 1;
         int seqLen = q->length(0);
+        mRopeKey.reset();
         int numHead = mNumHead;
         int kvnumHead = mKvNumHead;
 
@@ -832,6 +861,12 @@ public:
             if (mUseSG) {
                 bool useTile = (nil != mPipelineTile) && p->outerSize >= kRopeTileMinSeq;
                 if (useTile) {
+                    const auto desc = TensorUtils::getDescribe(outputs[1]);
+                    if (headDim == 128 && desc->useCount == 1 &&
+                        desc->usage == Tensor::InsideDescribe::NORMAL && !desc->storageRoot) {
+                        const bool rowReady = mRowPipeline.maxTotalThreadsPerThreadgroup >= 128;
+                        mRopeKey = mtbn->offerRopeKey(outputs[0], outputs[1], rowReady ? q : nullptr, k);
+                    }
                     mActivePipeline = mPipelineTile;
                     mThreads = std::make_pair(MTLSizeMake(1, UP_DIV(p->outerSize, mTileT),
                                                          (NSUInteger)UP_DIV(numHead + kvnumHead, kRopeTileNsg)),
@@ -858,13 +893,23 @@ public:
         
         auto backend = static_cast<MetalBackend *>(this->backend());
 
-        [encoder setComputePipelineState:mActivePipeline];
+        Tensor* key = outputs[1];
+        bool rowInputs = false;
+        if (auto link = mRopeKey.lock()) {
+            if (link->consumer && link->key == key && link->query == outputs[0]) {
+                rowInputs = link->rowInputs;
+                link->rowInputs = false;
+                mEncodeStatus = link->consumer->prepareRopeKey(key);
+                if (mEncodeStatus != NO_ERROR) return;
+            }
+        }
+        [encoder setComputePipelineState:(rowInputs ? mRowPipeline : mActivePipeline)];
         MetalBackend::setTensor(inputs[0], encoder, 0);
         MetalBackend::setTensor(inputs[1], encoder, 1);
         MetalBackend::setTensor(inputs[2], encoder, 2);
         MetalBackend::setTensor(inputs[3], encoder, 3);
         MetalBackend::setTensor(outputs[0], encoder, 4);
-        MetalBackend::setTensor(outputs[1], encoder, 5);
+        MetalBackend::setTensor(key, encoder, 5);
         [encoder setBuffer:mParam offset:0 atIndex:6];
         if (mQNorm && mQNorm->mGammaBuffer) {
             MetalBackend::setTensor(mQNorm->mGammaBuffer.get(), encoder, 7);
@@ -872,7 +917,12 @@ public:
         if (mKNorm && mKNorm->mGammaBuffer) {
             MetalBackend::setTensor(mKNorm->mGammaBuffer.get(), encoder, 8);
         }
-        [encoder dispatchThreadgroups:mThreads.first threadsPerThreadgroup:mThreads.second];
+        if (rowInputs) {
+            [encoder dispatchThreadgroups:MTLSizeMake(1, inputs[0]->length(0), UP_DIV(mNumHead + mKvNumHead, 4))
+                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [encoder dispatchThreadgroups:mThreads.first threadsPerThreadgroup:mThreads.second];
+        }
     }
     
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override {
@@ -887,6 +937,11 @@ public:
     }
 
 private:
+    // A fresh KV allocation can change the destination without changing the RoPE I/O tensors.
+    bool canRecordEncode() const override {
+        return mRopeKey.expired();
+    }
+    std::weak_ptr<MetalBackend::RopeKey> mRopeKey;
     int mRopeCutHeadDim = 0;
     int mNumHead = 0;
     int mKvNumHead = 0;
@@ -900,6 +955,7 @@ private:
     id<MTLBuffer> mParam = nil;
     id<MTLComputePipelineState> mPipeline = nil;
     id<MTLComputePipelineState> mPipelineTile = nil;
+    id<MTLComputePipelineState> mRowPipeline = nil;
     id<MTLComputePipelineState> mActivePipeline = nil;
     std::pair<MTLSize, MTLSize> mThreads;
 };

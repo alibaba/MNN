@@ -38,11 +38,15 @@ struct AttentionConfig {
     Quant keyCacheQuantMode = Quant::None;
     Quant valueCacheQuantMode = Quant::None;
     bool useFlashAttention = true;
+    bool useFp8KVCache = false;
 
     static AttentionConfig parseAttentionOption(int option) {
         AttentionConfig config;
         config.useFlashAttention = option / 8 == 1;
         const int mode = option % 8;
+#ifdef MNN_METAL_FP8
+        config.useFp8KVCache = mode == 7;
+#endif
         if (mode > 0 && mode <= 6) {
             config.keyCacheQuantMode = mode <= 2 ? Quant::Int8 : mode <= 4 ? Quant::TQ3 : Quant::TQ4;
             if (mode % 2 == 0) {
@@ -53,6 +57,7 @@ struct AttentionConfig {
     }
 
     bool quantizedKVCache() const {
+        // The Metal E4M3 preference does not require quantization on other execution paths.
         return keyCacheQuantMode != Quant::None || valueCacheQuantMode != Quant::None;
     }
 };
@@ -105,6 +110,8 @@ struct RuntimeHint {
     // per single SME core is six times that of NEON,
     //while during the Decode stage it is the same (1×).
     int divisionRatio = 41;
+
+    FloatFormat floatComputeFormat = FloatFormat::Auto;
 };
 /** abstract backend */
 struct Command;

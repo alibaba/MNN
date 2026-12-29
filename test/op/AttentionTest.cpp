@@ -13,6 +13,9 @@
 #include "core/OpCommonUtils.hpp"
 #include "core/MNNFileUtils.h"
 #include "core/AttentionCommon.hpp"
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+#include "MetalFp8Reference.hpp"
+#endif
 #include "MNNTestSuite.h"
 #include "RuntimeAttr.hpp"
 #include "TestUtils.h"
@@ -1224,6 +1227,7 @@ MNNTestSuiteRegister(AttentionPrefixCacheContinuousSessionTest, "op/attention_pr
 // A prefix flag flip skips resize, so the plan key and K/V quant widths must follow the KV storage mode.
 // Otherwise int8 rows are written where the next reader decodes float.
 class AttentionPrefixCacheModeSwitchTest : public AttentionTest {
+protected:
     bool runMode(int attentionMode, int precision, float tolerance, bool startDisk) {
         const int seqLen = 8;
         const std::string suffix = std::to_string(attentionMode) + (startDisk ? "_d" : "_m");
@@ -1334,8 +1338,7 @@ public:
         if (forwardType == MNN_FORWARD_METAL && precision != (int)MNN::BackendConfig::Precision_High) {
             tolerance = 0.1f;
         }
-        // attentionOption % 8: 0 = float KV, 1 = int8 K, 2 = int8 K + V.
-        // Starting on disk is what exercises quantization being restored on the way back into memory.
+        // Exercise float and int8 K/V in both directions. E4M3 runs in metal/fp8/prefix_switch.
         for (int mode : {8, 10}) {
             for (bool startDisk : {false, true}) {
                 if (!runMode(mode, precision, tolerance, startDisk)) {
@@ -2387,7 +2390,9 @@ public:
     virtual bool run(int precision) {
         OpenCLBufferScope clBufferScope;
         srand(2024);
-        return runOne(10, precision) && runOne(32, precision);
+        // Cross the fused prefill threshold with an odd row count, then append one decode token.
+        return runOne(10, precision) && runOne(32, precision) &&
+               (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL || runOne(129, precision));
     }
 };
 
@@ -2893,6 +2898,10 @@ public:
         // past the cache buffer; the engine itself only runs batch=1.
         pass &= runPrefillCase(16, 8, 128, 1, 192, 8, false, 0.0f, 0.0f, "g2 hd128 seq192");
         pass &= runPrefillCase(16, 8, 128, 1, 511, 8, false, 0.0f, 0.0f, "g2 hd128 seq511");
+        // Cross the 256-group query grid boundary with a partial final tile.
+        if (MNNTestSuite::get()->pStaus.forwardType == MNN_FORWARD_METAL) {
+            pass &= runPrefillCase(32, 8, 128, 1, 513, 8, false, 0.0f, 0.0f, "g4 hd128 seq513");
+        }
         pass &= runPrefillCase(16, 4, 128, 1, 192, 8, false, 0.0f, 0.0f, "g4 hd128");
         pass &= runPrefillCase(32, 4, 128, 1, 192, 8, false, 0.0f, 0.0f, "g8 hd128");
         pass &= runPrefillCase(16, 16, 128, 1, 192, 8, false, 0.0f, 0.0f, "g1 mqa hd128");
@@ -2996,6 +3005,490 @@ private:
 
 MNNTestSuiteRegister(AttentionDecodeTest, "op/attention_decode");
 MNNTestSuiteRegister(AttentionPrefillPathTest, "op/attention_prefill_paths");
+
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+static std::shared_ptr<Executor> metalAttentionExecutor() {
+    const auto status = MNNTestSuite::get()->pStaus;
+    MNN::BackendConfig config;
+    config.memory = (MNN::BackendConfig::MemoryMode)status.memory;
+    config.precision = (MNN::BackendConfig::PrecisionMode)status.precision;
+    config.power = (MNN::BackendConfig::PowerMode)status.power;
+    return Executor::newExecutor(MNN_FORWARD_METAL, config, std::max(status.thread, 1));
+}
+
+class AttentionFp8PrefixSwitchTest : public AttentionPrefixCacheModeSwitchTest {
+public:
+    bool run(int precision) override {
+        if (!MNN::MetalFp8::deviceSupported()) {
+            ++MNNTestSuite::get()->skipped;
+            return true;
+        }
+        ExecutorScope scope(metalAttentionExecutor());
+        const float tolerance = precision == MNN::BackendConfig::Precision_High ? _opExprDiffThreshold(precision) : 0.1f;
+        return MNNCreateDir(kAttentionPrefixCacheDir) && runMode(15, precision, tolerance, false) &&
+               runMode(15, precision, tolerance, true);
+    }
+};
+MNNTestSuiteRegister(AttentionFp8PrefixSwitchTest, "metal/fp8/prefix_switch");
+
+// Reject unquantized KV/Q/P references to distinguish the native path from fallback.
+class AttentionFp8Test : public MNNTestCase {
+public:
+    virtual bool run(int precision) override {
+        auto suite = MNNTestSuite::get();
+        if (MNN_FORWARD_METAL != (MNNForwardType)suite->pStaus.forwardType) {
+            return true;
+        }
+        if (!MNN::MetalFp8::deviceSupported()) {
+            ++suite->skipped;
+            MNN_PRINT("\tskip: Metal FP8 attention needs the tensor-op build, SDK/OS 27+ and an Apple11+ GPU\n");
+            return true;
+        }
+        ExecutorScope scope(metalAttentionExecutor());
+        mPrecision = precision;
+        mHalf = precision != (int)MNN::BackendConfig::Precision_High;
+        MNN_PRINT("attention_fp8: option=15, no scales; eligible causal prefill expected_path=%s\n",
+                  mFaTcEnabled ? "FA-TC(FP8-Q/KV/P)"
+                               : (mHalf ? "fallback(FP16-Q/decoded-FP8-KV)"
+                                        : "fallback(FP32-Q/decoded-FP8-KV)"));
+        return runOne(2, 16, 4, 128, true, true, Causal, false, "S16 D128 B2 C4 V/output") &&
+               runOne(1, 64, 4, 64, false, false, Causal, false, "S64 D64") &&
+               runOne(1, 64, 4, 64, false, false, Causal, false, "S64 D64 KV1 unaligned stride", 1) &&
+               runOne(1, 64, 6, 64, false, false, Causal, false, "S64 D64 KV3 unaligned stride", 3) &&
+               runOne(2, 64, 4, 64, true, true, Causal, false, "S64 D64 B2 KV1 aligned stride", 1) &&
+               runOne(2, 77, 4, 128, true, true, Causal, false, "S77 D128 B2 C4 V/output") &&
+               runOne(2, 77, 8, 256, true, true, Causal, false, "S77 D256 B2 C4 V/output") &&
+               runOne(1, 129, 8, 256, false, true, Causal, false, "S129 D256 GQA4 C4 output") &&
+               runOne(1, 320, 4, 128, true, false, Causal, false, "S320 D128 C4 V") &&
+               runOne(1, 512, 4, 64, false, true, Causal, false, "S512 D64 C4 output") &&
+               runOne(1, 512, 4, 128, false, true, Causal, false, "S512 D128 C4 output") &&
+               runOne(2, 7, 4, 64, true, true, Causal, true, "short prefill RNE/saturation") &&
+               runOne(2, 77, 4, 128, false, false, Bidirectional, false, "bidirectional B2") &&
+               runOne(2, 64, 4, 64, true, true, Dense, false, "dense mask B2 C4") &&
+               runIncremental(4, 65) && runIncremental(2) && runIncremental(4) && runIncremental(8) &&
+               runIncremental(4, 128) && runIncremental(8, 256) && runIncremental(4, 192) &&
+               runIncremental(8, 128, 480) && runLongHistory(64) && runLongHistory(128);
+    }
+
+private:
+    enum MaskMode { Causal, Bidirectional, Dense };
+    enum Quantization { QuantKV = 1, QuantQ = 2, QuantP = 4 };
+    struct Input {
+        int length;
+        std::vector<float> query, key, value;
+    };
+    struct Error {
+        float maximum = 0.0f;
+        double relativeL2 = 0.0;
+        size_t rejected = 0;
+        size_t worst = 0;
+        bool finite = true;
+    };
+
+    static uint32_t _hash(uint32_t a, uint32_t b, uint32_t c) {
+        uint32_t h = a * 2654435761u + b * 2246822519u + c * 3266489917u;
+        h ^= h >> 15;
+        h *= 2246822519u;
+        h ^= h >> 13;
+        return h;
+    }
+    static float fp8(float value) { return MNN::MetalFp8::decode(MNN::MetalFp8::encode(value)); }
+    static float half(float value) {
+        uint32_t bits;
+        ::memcpy(&bits, &value, sizeof(bits));
+        const unsigned exponent = (bits >> 23) & 255;
+        uint16_t result = (bits >> 16) & 0x8000;
+        if (exponent == 255) {
+            return value;
+        }
+        if (exponent > 142) {
+            result |= 0x7c00;
+        } else if (exponent >= 102) {
+            const bool normal = exponent >= 113;
+            const unsigned shift = normal ? 13 : 126 - exponent;
+            const unsigned mantissa = (bits & 0x7fffff) | (normal ? 0 : 0x800000);
+            unsigned rounded = mantissa >> shift;
+            const unsigned remainder = mantissa & ((1u << shift) - 1);
+            const unsigned midpoint = 1u << (shift - 1);
+            rounded += remainder > midpoint || (remainder == midpoint && (rounded & 1));
+            result |= (normal ? (exponent - 112) << 10 : 0) + rounded;
+        }
+        return MNN::MetalFp8::decodeFp16(result);
+    }
+    float physical(float value) const { return mHalf ? half(value) : value; }
+    static float noise(int batch, int token, int head, int dim, int stream) {
+        return (float)(_hash(token + batch * 1009u, head + stream * 131u, dim + stream * 7919u) % 2001u) /
+                   1000.0f -
+               1.0f;
+    }
+    static float keyValue(int batch, int token, int head, int dim) {
+        return 1.6f * (1.0f + 0.1f * ((token / 32) % 4)) * noise(batch, token, head, dim, 1) + 0.03f * (token % 5) +
+               0.07f * batch;
+    }
+    Input generate(int length, int firstToken, bool edges = false) const {
+        Input input;
+        input.length = length;
+        input.query.resize(mBatch * length * mHeads * mDim);
+        input.key.resize(mBatch * length * mKvHeads * mDim);
+        input.value.resize(input.key.size());
+        const float edgeValues[] = {500.0f,        -500.0f,        1.0625f,  1.1875f,  0.0009765625f,
+                                    0.0029296875f, -0.0029296875f, 1.06251f, -1.18749f};
+        for (int b = 0; b < mBatch; ++b) {
+            for (int s = 0; s < length; ++s) {
+                const int token = firstToken + s;
+                for (int h = 0; h < mKvHeads; ++h) {
+                    for (int d = 0; d < mDim; ++d) {
+                        const int i = ((b * length + s) * mKvHeads + h) * mDim + d;
+                        input.key[i] = keyValue(b, token, h, d);
+                        input.value[i] = 2.4f * noise(b, token, h, d, 2) + 0.13f * ((token + 3 * h) % 7 - 3);
+                        if (edges && d < (int)(sizeof(edgeValues) / sizeof(float))) {
+                            input.value[i] = edgeValues[d] * ((b + token) % 2 ? -1.0f : 1.0f);
+                        }
+                    }
+                }
+                for (int h = 0; h < mHeads; ++h) {
+                    int target = (17 * token + 11 * h + 3 * b) % (token + 1);
+                    if (length == 1) {
+                        const int probes[] = {0, std::min(31, token), token / 2, token};
+                        target = probes[(token + h + b) % 4];
+                    }
+                    for (int d = 0; d < mDim; ++d) {
+                        const int i = ((b * length + s) * mHeads + h) * mDim + d;
+                        input.query[i] = (0.55f + 0.04f * (h % 4)) * keyValue(b, target, h / (mHeads / mKvHeads), d) +
+                                         0.25f * noise(b, token, h, d, 3);
+                    }
+                }
+            }
+        }
+        return input;
+    }
+    static VARP tensor(const std::vector<float>& data, const std::vector<int>& shape) {
+        auto result = _Input(shape, NCHW, halide_type_of<float>());
+        ::memcpy(result->writeMap<float>(), data.data(), data.size() * sizeof(float));
+        result->unMap();
+        return result;
+    }
+    VARP valueTensor(const Input& input) const {
+        if (!mValueC4) {
+            return tensor(input.value, {mBatch, input.length, mKvHeads, mDim});
+        }
+        return _Convert(tensor(input.value, {mBatch * input.length, mKvHeads * mDim, 1, 1}), NC4HW4);
+    }
+    static float maskBias(int batch, int query, int key) {
+        return (3 * key + 7 * query + batch) % 11 < 3 ? kMaskNegative : 0.0f;
+    }
+    VARP maskTensor(int length, MaskMode mode) const {
+        if (mode == Causal) {
+            return _Scalar<float>(MNN::kAttentionMaskCausal);
+        }
+        if (mode == Bidirectional) {
+            return tensor({MNN::kAttentionMaskBidirectional}, {1});
+        }
+        std::vector<float> bias(mBatch * length * mLength);
+        for (int b = 0; b < mBatch; ++b) {
+            for (int q = 0; q < length; ++q) {
+                for (int k = 0; k < mLength; ++k) {
+                    bias[(b * length + q) * mLength + k] = maskBias(b, q, k);
+                }
+            }
+        }
+        return tensor(bias, {mBatch, 1, length, mLength});
+    }
+
+    void reset(int batch, int heads, int dim, bool valueC4, bool outputC4) {
+        mBatch = batch;
+        mHeads = heads;
+        mKvHeads = 2;
+        mDim = dim;
+        mValueC4 = valueC4;
+        mOutputC4 = outputC4;
+        mLength = 0;
+        mPhysicalKey.clear();
+        mPhysicalValue.clear();
+        mKey.clear();
+        mValue.clear();
+    }
+    void append(const Input& input) {
+        for (int s = 0; s < input.length; ++s) {
+            for (int b = 0; b < mBatch; ++b) {
+                for (int h = 0; h < mKvHeads; ++h) {
+                    for (int d = 0; d < mDim; ++d) {
+                        const int i = ((b * input.length + s) * mKvHeads + h) * mDim + d;
+                        const float k = physical(input.key[i]);
+                        const float v = physical(input.value[i]);
+                        mPhysicalKey.push_back(k);
+                        mPhysicalValue.push_back(v);
+                        mKey.push_back(fp8(k));
+                        mValue.push_back(fp8(v));
+                    }
+                }
+            }
+        }
+        mLength += input.length;
+    }
+    void compact(int remove, int keepTail) {
+        const int stride = mBatch * mKvHeads * mDim;
+        const int prefix = (mLength - remove) * stride;
+        const int tail = (mLength - keepTail) * stride;
+        for (auto data : {&mPhysicalKey, &mPhysicalValue, &mKey, &mValue}) {
+            std::copy(data->begin() + tail, data->end(), data->begin() + prefix);
+            data->resize(prefix + keepTail * stride);
+        }
+        mLength -= remove - keepTail;
+    }
+
+    std::vector<float> reference(const Input& input, MaskMode mask, bool faTc, unsigned quantization,
+                                 bool halfP = false) const {
+        const auto& key = quantization & QuantKV ? mKey : mPhysicalKey;
+        const auto& value = quantization & QuantKV ? mValue : mPhysicalValue;
+        const int past = mLength - input.length;
+        const float scale = 1.0f / sqrtf((float)mDim);
+        const float scaleLog2 = scale * 1.4426950408889634f;
+        std::vector<float> output(input.query.size());
+        std::vector<float> query(mDim), scores(mLength), numerator(mDim);
+        for (int b = 0; b < mBatch; ++b) {
+            for (int q = 0; q < input.length; ++q) {
+                const int visible = mask == Causal ? past + q + 1 : mLength;
+                for (int h = 0; h < mHeads; ++h) {
+                    const int outputOffset = ((b * input.length + q) * mHeads + h) * mDim;
+                    const int kh = h / (mHeads / mKvHeads);
+                    for (int d = 0; d < mDim; ++d) {
+                        const float x = physical(input.query[outputOffset + d]);
+                        query[d] = faTc && (quantization & QuantQ) ? fp8(x) : x;
+                    }
+                    for (int k = 0; k < visible; ++k) {
+                        const int offset = ((k * mBatch + b) * mKvHeads + kh) * mDim;
+                        float dot = 0.0f;
+                        for (int d = 0; d < mDim; ++d) {
+                            dot += query[d] * key[offset + d];
+                        }
+                        scores[k] = dot * (faTc ? scaleLog2 : scale);
+                        if (mask == Dense) {
+                            scores[k] += maskBias(b, q, k);
+                        }
+                    }
+                    std::fill(numerator.begin(), numerator.end(), 0.0f);
+                    float denominator = 0.0f;
+                    if (faTc) {
+                        float maximum = -std::numeric_limits<float>::infinity();
+                        const int kvBlock = (mDim <= 128 && mLength >= 1024) ? 64 : 32;
+                        // Keep the online denominator unquantized so FP8 P rounding only affects PV.
+                        for (int block = 0; block < visible; block += kvBlock) {
+                            const int end = std::min(block + kvBlock, visible);
+                            float newMaximum = maximum;
+                            for (int k = block; k < end; ++k) {
+                                newMaximum = std::max(newMaximum, scores[k]);
+                            }
+                            const float factor = block == 0 ? 0.0f : exp2f(maximum - newMaximum);
+                            denominator *= factor;
+                            for (int d = 0; d < mDim; ++d) {
+                                numerator[d] *= factor;
+                            }
+                            float blockSum = 0.0f;
+                            for (int k = block; k < end; ++k) {
+                                const float p = exp2f(scores[k] - newMaximum);
+                                blockSum += p;
+                                const float operand = quantization & QuantP ? fp8(p) : p;
+                                const int offset = ((k * mBatch + b) * mKvHeads + kh) * mDim;
+                                for (int d = 0; d < mDim; ++d) {
+                                    numerator[d] += operand * value[offset + d];
+                                }
+                            }
+                            denominator += blockSum;
+                            maximum = newMaximum;
+                        }
+                    } else {
+                        const float maximum = *std::max_element(scores.begin(), scores.begin() + visible);
+                        for (int k = 0; k < visible; ++k) {
+                            scores[k] = expf(scores[k] - maximum);
+                            denominator += scores[k];
+                        }
+                        for (int k = 0; k < visible; ++k) {
+                            float p = scores[k] / denominator;
+                            p = halfP ? half(p) : p;
+                            const int offset = ((k * mBatch + b) * mKvHeads + kh) * mDim;
+                            for (int d = 0; d < mDim; ++d) {
+                                numerator[d] += p * value[offset + d];
+                            }
+                        }
+                        denominator = 1.0f;
+                    }
+                    for (int d = 0; d < mDim; ++d) {
+                        output[outputOffset + d] = physical(numerator[d] / denominator);
+                    }
+                }
+            }
+        }
+        return output;
+    }
+
+    static float tolerance(float value) { return 0.001f + 0.002f * fabsf(value); }
+    static Error error(const std::vector<float>& actual, const std::vector<float>& expected) {
+        Error result;
+        double squaredError = 0.0, squaredExpected = 0.0;
+        for (size_t i = 0; i < expected.size(); ++i) {
+            if (!std::isfinite(actual[i]) || !std::isfinite(expected[i])) {
+                result.finite = false;
+                result.maximum = std::numeric_limits<float>::infinity();
+                result.worst = i;
+                ++result.rejected;
+                continue;
+            }
+            const float diff = fabsf(actual[i] - expected[i]);
+            if (diff > result.maximum) {
+                result.maximum = diff;
+                result.worst = i;
+            }
+            result.rejected += diff > tolerance(expected[i]);
+            squaredError += (double)diff * diff;
+            squaredExpected += (double)expected[i] * expected[i];
+        }
+        result.relativeL2 = result.finite ? sqrt(squaredError / std::max(squaredExpected, 1.0e-30))
+                                          : std::numeric_limits<double>::infinity();
+        return result;
+    }
+    bool rejectCounterfactual(const std::vector<float>& actual, const std::vector<float>& expected,
+                              const std::vector<float>& wrong, const char* name, const char* tag) const {
+        size_t separated = 0;
+        for (size_t i = 0; i < expected.size(); ++i) {
+            separated += fabsf(expected[i] - wrong[i]) > tolerance(expected[i]) + tolerance(wrong[i]);
+        }
+        const auto result = error(actual, wrong);
+        MNN_PRINT("  %s reject %s: max_error=%.8g relL2=%.8g rejected=%zu separated=%zu\n", tag, name, result.maximum,
+                  result.relativeL2, result.rejected, separated);
+        return result.finite && separated >= 3 && result.rejected >= 3;
+    }
+    bool compare(VARP output, const Input& input, MaskMode mask, bool faTc, const char* tag) const {
+        auto logical = mOutputC4 ? _Convert(output, NCHW) : output;
+        auto info = logical->getInfo();
+        if (info == nullptr || info->size != input.query.size()) {
+            MNN_ERROR("attention_fp8 %s: output size mismatch\n", tag);
+            return false;
+        }
+        const float* ptr = logical->readMap<float>();
+        if (ptr == nullptr) {
+            MNN_ERROR("attention_fp8 %s: output mapping failed\n", tag);
+            return false;
+        }
+        std::vector<float> actual(ptr, ptr + input.query.size());
+        logical->unMap();
+        auto expected = reference(input, mask, faTc, faTc ? QuantKV | QuantQ | QuantP : QuantKV);
+        auto result = error(actual, expected);
+        bool halfP = false;
+        if (result.finite && result.rejected != 0 && !faTc && mHalf) {
+            auto rounded = reference(input, mask, false, QuantKV, true);
+            const auto roundedError = error(actual, rounded);
+            MNN_PRINT("attention_fp8 %s: float-P max_error=%.8g relL2=%.8g; half-P max_error=%.8g relL2=%.8g\n", tag,
+                      result.maximum, result.relativeL2, roundedError.maximum, roundedError.relativeL2);
+            if (roundedError.finite && roundedError.rejected == 0) {
+                halfP = true;
+                expected.swap(rounded);
+                result = roundedError;
+            }
+        }
+        MNN_PRINT("attention_fp8 %s: precision=%d expected_path=%s P=%s past=%d "
+                  "max_error=%.8g relL2=%.8g rejected=%zu\n", tag,
+                  mPrecision, faTc ? "FA-TC(FP8-Q/KV/P)"
+                                   : (mHalf ? "fallback(FP16-Q/decoded-FP8-KV)"
+                                            : "fallback(FP32-Q/decoded-FP8-KV)"),
+                  faTc ? "E4M3" : (halfP ? "FP16" : "FP32"), mLength - input.length, result.maximum,
+                  result.relativeL2, result.rejected);
+        bool correct = rejectCounterfactual(actual, expected, reference(input, mask, faTc, QuantQ | QuantP, halfP),
+                                            "unquantized KV", tag);
+        if (faTc) {
+            correct &= rejectCounterfactual(actual, expected, reference(input, mask, true, QuantKV | QuantP),
+                                            "unquantized Q", tag);
+            correct &= rejectCounterfactual(actual, expected, reference(input, mask, true, QuantKV | QuantQ),
+                                            "unquantized P", tag);
+        }
+        if (!result.finite || result.rejected != 0) {
+            MNN_ERROR("attention_fp8 %s: index=%zu actual=%.8g expected=%.8g atol=0.001 rtol=0.002\n", tag,
+                      result.worst, actual[result.worst], expected[result.worst]);
+            return false;
+        }
+        return correct;
+    }
+    bool forward(const std::shared_ptr<Module>& module, SequenceStatePolicy& meta, const Input& input, MaskMode mask, bool check,
+                 const char* tag) {
+        meta.setAppend(input.length);
+        append(input);
+        auto outputs = module->onForward({tensor(input.query, {mBatch, input.length, mHeads, mDim}),
+                                          tensor(input.key, {mBatch, input.length, mKvHeads, mDim}), valueTensor(input),
+                                          maskTensor(input.length, mask)});
+        if (outputs.empty() || outputs[0] == nullptr) {
+            MNN_ERROR("attention_fp8 %s: no output\n", tag);
+            return false;
+        }
+        const bool faTc = mFaTcEnabled && mask == Causal && input.length >= 64 &&
+                          (mBatch * mKvHeads * mDim) % 128 == 0 &&
+                          (mDim == 64 || mDim == 128 || mDim == 256);
+        const bool correct =
+            check ? compare(outputs[0], input, mask, faTc, tag) : outputs[0]->readMap<float>() != nullptr;
+        if (!check && correct) {
+            outputs[0]->unMap();
+        }
+        if (meta.sync() != MNN::SequenceStateError::None || meta.currentLength != mLength) {
+            MNN_ERROR("attention_fp8 %s: metadata/history length mismatch\n", tag);
+            return false;
+        }
+        return correct;
+    }
+    bool runOne(int batch, int length, int heads, int dim, bool valueC4, bool outputC4, MaskMode mask, bool edges,
+                const char* tag, int kvHeads = 2) {
+        reset(batch, heads, dim, valueC4, outputC4);
+        mKvHeads = kvHeads;
+        auto context = MNN::makeSequenceContext();
+        auto& meta = *context->get<SequenceStatePolicy>();
+        auto module = _makeAttentionModule(15, outputC4, false, -1, context);
+        return module != nullptr && forward(module, meta, generate(length, 0, edges), mask, true, tag);
+    }
+    bool runIncremental(int heads, int dim = 64, int prefillLength = 64) {
+        reset(2, heads, dim, true, true);
+        auto context = MNN::makeSequenceContext();
+        auto& meta = *context->get<SequenceStatePolicy>();
+        auto module = _makeAttentionModule(15, true, false, -1, context);
+        if (module == nullptr || !forward(module, meta, generate(prefillLength, 0), Causal, true, "incremental prefill B2")) {
+            return false;
+        }
+        for (int step = 0; step < 70; ++step) {
+            const bool check = step == 0 || step == 1 || step == 30 || step == 31 || step >= 62;
+            const auto tag = std::string("incremental decode ") + std::to_string(step);
+            if (!forward(module, meta, generate(1, prefillLength + step), Causal, check, tag.c_str())) {
+                return false;
+            }
+        }
+        if (!forward(module, meta, generate(64, prefillLength + 70), Causal, true, "continuation64 B2")) {
+            return false;
+        }
+        meta.erase(meta.currentLength - 48, 32);
+        compact(48, 16);
+        return forward(module, meta, generate(3, prefillLength + 134), Causal, true, "remove48 reserve-tail16 B2");
+    }
+    bool runLongHistory(int dim) {
+        reset(1, 4, dim, false, true);
+        auto context = MNN::makeSequenceContext();
+        auto& meta = *context->get<SequenceStatePolicy>();
+        auto module = _makeAttentionModule(15, true, false, -1, context);
+        // Only the continuation needs a quadratic reference; the prefix seeds the KV cache.
+        return module != nullptr && forward(module, meta, generate(2048, 0), Causal, false, "long history prefix") &&
+               forward(module, meta, generate(77, 2048), Causal, true, "S77 past2048 C4 output");
+    }
+
+    int mPrecision = 0;
+    int mBatch = 1;
+    int mHeads = 4;
+    int mKvHeads = 2;
+    int mDim = 64;
+    int mLength = 0;
+    bool mHalf = true;
+    bool mFaTcEnabled = true;
+    bool mValueC4 = false;
+    bool mOutputC4 = false;
+    std::vector<float> mPhysicalKey, mPhysicalValue, mKey, mValue;
+};
+
+MNNTestSuiteRegister(AttentionFp8Test, "metal/fp8/attention");
+#endif
 
 class AttentionKvCacheOOMTest : public MNNTestCase {
     static VARP scalarMask() {

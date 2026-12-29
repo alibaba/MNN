@@ -284,6 +284,9 @@ static void weightInBlock(int group, int kh, int kw, const FType *src, uint8_t* 
 }
 
 bool MetalConvolutionDepthwise::onClone(Backend* bn, const Op* op, Execution** dst) {
+    if (!mValid) {
+        return false;
+    }
     if (nullptr == dst) {
         return true;
     }

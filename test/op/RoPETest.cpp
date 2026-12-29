@@ -14,6 +14,12 @@
 #include <vector>
 #include "MNNTestSuite.h"
 #include "TestUtils.h"
+#if MNN_METAL_ENABLED
+#include <MNN/expr/ExecutorScope.hpp>
+#include <MNN/expr/Module.hpp>
+#include "core/StatePolicies.hpp"
+#include "RuntimeAttr.hpp"
+#endif
 
 using namespace MNN;
 using namespace MNN::Express;
@@ -543,5 +549,101 @@ public:
 };
 
 MNNTestSuiteRegister(RoPETest, "op/rope");
+
+#if MNN_METAL_ENABLED
+class MetalRopeKeyTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL) {
+            return true;
+        }
+        const int dim = 128, heads = 4, kv = 2;
+        auto q = _Input(), k = _Input(), v = _Input(), c = _Input(), s = _Input();
+        q->setName("q");
+        k->setName("k");
+        v->setName("v");
+        c->setName("cos");
+        s->setName("sin");
+        std::vector<float> gamma(dim, 1.0f);
+        auto rope = _RoPEExpr(q, k, c, s, dim, heads, kv, dim, &gamma, &gamma, 1e-6f);
+        auto query = Variable::create(rope, 0);
+        auto key = Variable::create(rope, 1);
+        key->setName("key");
+        std::unique_ptr<OpT> att(new OpT);
+        att->type = OpType_Attention;
+        att->main.type = OpParameter_AttentionParam;
+        att->main.value = new AttentionParamT;
+        att->main.AsAttentionParam()->kv_cache = true;
+        auto out = Variable::create(Expr::create(std::move(att), {query, key, v}));
+        out->setName("out");
+        auto tap = _Abs(key);
+        tap->setName("tap");
+        auto buffer = Variable::save({out, key, tap});
+        BackendConfig bn;
+        bn.precision = (BackendConfig::PrecisionMode)precision;
+        ExecutorScope scope(Executor::newExecutor(MNN_FORWARD_METAL, bn, 1));
+        ScheduleConfig config;
+        config.type = MNN_FORWARD_METAL;
+        config.backendConfig = &bn;
+        config.numThread = 1;
+        std::vector<std::vector<float>> reference, saved;
+        for (const std::string& extra : {"key", "", "tap"}) {
+            auto context = makeSequenceContext();
+            auto& sequence = *context->get<SequenceStatePolicy>();
+            std::shared_ptr<Executor::RuntimeManager> manager(Executor::RuntimeManager::createRuntimeManager(config));
+            manager->setHint(Interpreter::ATTENTION_OPTION, 8);
+            std::vector<std::string> names = {"out"};
+            if (!extra.empty()) names.push_back(extra);
+            std::shared_ptr<Module> module(manager->getInside()->loadModule(
+                {"q", "k", "v", "cos", "sin"}, names, {(uint8_t*)buffer.data(), buffer.size()}, manager, nullptr, context));
+            MNNTEST_ASSERT(module != nullptr);
+            int step = 0;
+            // Alternate fresh and appended windows without resizing, then switch through Decode and a tail.
+            for (int n : {512, 512, 512, 512, 512, 1, 1, 1, 1, 513, 512}) {
+                auto fill = [&](VARP x, int count, int seed) {
+                    auto ptr = x->writeMap<float>();
+                    for (int i = 0; i < count; ++i) {
+                        ptr[i] = ((i * 73 + seed + step * 31) % 211 - 105) * 0.008f;
+                    }
+                    x->unMap();
+                    return x;
+                };
+                if (n != 1 && step != 1 && step != 3) {
+                    sequence.eraseHistory();
+                }
+                sequence.setAppend(n);
+                auto result = module->onForward({
+                    fill(_Input({n, heads * dim, 1, 1}, NC4HW4), n * heads * dim, 3),
+                    fill(_Input({n, kv * dim, 1, 1}, NC4HW4), n * kv * dim, 7),
+                    fill(_Input({1, n, kv, dim}, NCHW), n * kv * dim, 19),
+                    fill(_Input({1, n, dim}, NCHW), n * dim, 23),
+                    fill(_Input({1, n, dim}, NCHW), n * dim, 47)});
+                MNNTEST_ASSERT(result.size() == names.size() && result[0]->getInfo()->size == n * heads * dim);
+                const auto ptr = result[0]->readMap<float>();
+                MNNTEST_ASSERT(ptr != nullptr);
+                if (extra == "key") {
+                    reference.emplace_back(ptr, ptr + n * heads * dim);
+                    const auto values = result[1]->readMap<float>();
+                    MNNTEST_ASSERT(values != nullptr && result[1]->getInfo()->size == n * kv * dim);
+                    saved.emplace_back(values, values + n * kv * dim);
+                } else {
+                    MNNTEST_ASSERT(::memcmp(ptr, reference[step].data(), n * heads * dim * sizeof(float)) == 0);
+                    if (extra == "tap") {
+                        const auto values = result[1]->readMap<float>();
+                        MNNTEST_ASSERT(values != nullptr && result[1]->getInfo()->size == n * kv * dim);
+                        for (int i = 0; i < n * kv * dim; ++i) {
+                            MNNTEST_ASSERT(values[i] == std::fabs(saved[step][i]));
+                        }
+                    }
+                }
+                MNNTEST_ASSERT(sequence.sync() == SequenceStateError::None);
+                ++step;
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(MetalRopeKeyTest, "op/rope_key_metal");
+#endif
 
 #endif

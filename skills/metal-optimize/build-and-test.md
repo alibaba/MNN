@@ -85,6 +85,12 @@ EOF
 
 **只测速度不测正确性 = 假信号。**
 
+测试 runtime hint 时，必须让被测图通过设置了该 hint 的 RuntimeManager 加载并执行；
+只创建 manager、随后直接 readMap 原始 Expr 不会应用它。用实际 dispatch 记录核验路径，不能仅检查配置值。
+
+修改 Execution 的 clone/权重共享逻辑时，覆盖 `onClone(nullptr, op, nullptr)` 能力探测、
+目标 backend 兼容性，以及开启 `rearrange` 的 Module 加载/clone；不能只测已有 backend 的直接 clone。
+
 强制使用 `sampler_type: greedy, temperature: 0.0, top_k: 1` 的 config（跨 run byte-identical 是黄金标准）。
 
 对每一次改动，跑满这套矩阵：
@@ -103,6 +109,10 @@ EOF
 Baseline 选取原则：
 - **首选** CPU 后端 greedy 输出（layout 无关，最干净的 oracle）
 - **次选** 已知正确的 Metal path（比如改 `prefill_qkv_tensor` 时用 FA on 的输出对拍）
+
+For batched quantized kernels, cover both the main loop and the remainder for each storage format; quantization flags
+alone do not distinguish INT8 from FP8. Include lengths on both sides of automatic variant-switch thresholds so the
+default test does not exercise only the scalar variant.
 
 ### Step 3. 全模型正确性 sweep（模板）
 
@@ -125,6 +135,11 @@ done
 ---
 
 ## 编译
+
+To verify `MNN_LOW_MEMORY=OFF`, use a separate build with both `MNN_BUILD_LLM=OFF` and
+`MNN_BUILD_DIFFUSION=OFF`: either option forces low-memory support back on. Check the final
+CMake cache and compiler definitions, and make quantized-convolution tests expect load-time
+dequantization even when the runtime requests `Memory_Low`.
 
 ```bash
 # 标准 Metal + LLM 编译
@@ -151,6 +166,15 @@ python llmexport.py --export mnn \
 ```
 
 ## 性能测试
+
+使用 packed numeric tensor（如 FP8）时，先加 `MTL_SHADER_VALIDATION=1` 和
+`MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1` 跑正确性；即使单测退出成功，只要有 `Invalid Metal usage`
+也不算通过。性能计时必须另起进程关闭 validation。
+做版本间输出对拍时，两侧必须使用相同的 validation 设置；再单独核验关闭 validation 的生产路径，避免把插桩差异误判成代码回归。
+记录 pipeline 静态 threadgroup 内存等资源占用时也必须关闭 validation；插桩可能改变资源占用，不能用它推断正常运行的 occupancy。
+
+`llm_bench` 会用 `-qa/-fa` 的默认值覆盖 config 的 `attention_mode`；测 FP8 KV 必须显式传
+`-qa 7 -fa 1`，并核验 pipeline 的 `FP8_KV` 宏，不能仅凭 config 判定命中。
 
 **用 `llm_bench` 而不是 `llm_demo` 测性能，且必须带 `-pg`。** `-pg <pp>,<tg>`：prefill pp 个 token 后复用该 KV cache 继续 decode tg 个 token，**分列报告 prefill / decode 两个速度**。`-kv` 已废弃（`-p A -n B -kv true` == `-pg A,B`）；单独的 `-p` / `-n` 是 prefill-only / decode-only 口径，默认值 512/128 会额外生成独立测试，**只想跑 -pg 时须加 `-p 0 -n 0` 压掉**。`-pg` 可重复传，多组累加。
 

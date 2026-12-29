@@ -21,7 +21,6 @@ TRTDepthwiseConvolution::TRTDepthwiseConvolution(Backend *b, const Op *op, const
 }
 
 std::vector<ITensor *> TRTDepthwiseConvolution::onEncode(const std::vector<ITensor *> &xOp) {
-    auto opName = mOp->name()->str();
 
     auto conv2D       = mOp->main_as_Convolution2D();
     auto conv2DCommon = conv2D->common();
@@ -37,6 +36,9 @@ std::vector<ITensor *> TRTDepthwiseConvolution::onEncode(const std::vector<ITens
     std::shared_ptr<ConvolutionCommon::Int8Common> quanWeight;
     if (nullptr != mOp->main_as_Convolution2D()->quanParameter()) {
         quanWeight = ConvolutionCommon::load(mOp, backend(), true);
+        if (!quanWeight || !quanWeight->weightFloat.get()) {
+            return {};
+        }
         source     = quanWeight->weightFloat.get();
         weightSize = quanWeight->weightFloat.size();
     } else {
@@ -62,7 +64,9 @@ std::vector<ITensor *> TRTDepthwiseConvolution::onEncode(const std::vector<ITens
     if (conv2DCommon->padMode() == PadMode_SAME) {
         conv_layer->setPaddingMode(nvinfer1::PaddingMode::kSAME_UPPER);
     }
-    conv_layer->setName(mOp->name()->str().c_str());
+    if (mOp->name()) {
+        conv_layer->setName(mOp->name()->c_str());
+    }
     auto relu  = conv2DCommon->relu();
     auto relu6 = conv2DCommon->relu6();
 

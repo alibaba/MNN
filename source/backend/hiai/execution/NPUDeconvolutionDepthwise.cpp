@@ -21,7 +21,7 @@ NPUDeconvolutionDepthwise::NPUDeconvolutionDepthwise(Backend *b, const Op *op, c
 
 ErrorCode NPUDeconvolutionDepthwise::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
     mNpuBackend->setNetworkInput(inputs, mOp);
-    auto opName = mOp->name()->str();
+    auto opName = mOp->name() ? mOp->name()->str() : "";
 
     auto conv2D       = mOp->main_as_Convolution2D();
     auto conv2DCommon = conv2D->common();
@@ -43,14 +43,11 @@ ErrorCode NPUDeconvolutionDepthwise::onResize(const std::vector<Tensor *> &input
         pads.push_back(static_cast<int64_t>(conv2DCommon->padX()));
         pads.push_back(static_cast<int64_t>(conv2DCommon->padX()));
     }
-    int weightSize             = 0;
-    const float *filterDataPtr = nullptr;
-
-    if (nullptr == filterDataPtr) {
-        weightSize    = conv2D->weight()->size();
-        filterDataPtr = conv2D->weight()->data();
+    if (!conv2D->weight()) {
+        return NOT_SUPPORT;
     }
-
+    const auto weightSize = conv2D->weight()->size();
+    const float* filterDataPtr = conv2D->weight()->data();
     int inputCount = weightSize / (kernelX * kernelY * outputCount);
     
     shared_ptr<hiai::op::ConvTranspose> deconv(new hiai::op::ConvTranspose(opName));

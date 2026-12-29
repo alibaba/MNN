@@ -230,7 +230,7 @@ Execution* ConvolutionFloatFactory::create(const std::vector<Tensor*>& inputs, c
         }
         quanCommon = ConvolutionCommon::load(op, backend, forceFloat, lowMemory);
         if (nullptr == quanCommon) {
-            MNN_ERROR("Memory not Enough, can't extract IDST Convolution: %s \n", op->name()->c_str());
+            MNN_ERROR("Cannot load convolution weights for %s\n", op->name() ? op->name()->c_str() : "<unnamed>");
             return nullptr;
         }
 

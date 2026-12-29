@@ -86,9 +86,7 @@ ConvWinograd::ConvWinograd(const MNN::Op *op, Backend* backend) : CommonExecutio
     std::shared_ptr<MNN::ConvolutionCommon::Int8Common> quanCommon;
     if (nullptr != conv2D->quanParameter()) {
         quanCommon = ConvolutionCommon::load(op, backend, true);
-        if (nullptr == quanCommon) {
-            MNN_ERROR("Memory not Enough, can't extract IDST Convolution \n");
-        }
+        OPENCL_CHECK_PTR_CTOR(quanCommon);
         if (quanCommon->weightFloat.get() == nullptr) {
             MNN_PRINT("quanCommon->weightFloat.get() == nullptr \n");
         }

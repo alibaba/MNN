@@ -13,6 +13,8 @@ namespace MNN {
 
 struct PrefillCaps {
     bool allowTensorApi = false;
+    bool fp8Compute = false;
+    int tgBudget = 0;
     bool hasSgMatrix = false;
     bool hasSgReduce = false;
     bool lowMemoryKernelsAvailable = false;
@@ -34,6 +36,11 @@ struct QuantPrefillShape {
 
 enum class PrefillKernel {
     Unsupported,
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    TensorFp8Dequant8x64,
+    TensorFp8Dequant32x64,
+    TensorFp8Dequant64x64,
+#endif
     TensorInKernel8x64,
     TensorInKernel16x64,
     TensorInKernel32x64,
@@ -69,9 +76,33 @@ struct QuantPrefillPlan {
     bool protectPieceTail = false;
     bool loopK64 = false;
     bool hoistW4Scale = false;
+    bool wideB64 = false;
+    bool fullTileB64 = false;
+    bool parallelB64 = false;
+    bool reuseWeightTile = false;
+
+    bool usesFp8Dequant() const {
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+        switch (kernel) {
+            case PrefillKernel::TensorFp8Dequant8x64:
+            case PrefillKernel::TensorFp8Dequant32x64:
+            case PrefillKernel::TensorFp8Dequant64x64:
+                return true;
+            default:
+                return false;
+        }
+#else
+        return false;
+#endif
+    }
 
     bool usesTensorApi() const {
         switch (kernel) {
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+            case PrefillKernel::TensorFp8Dequant8x64:
+            case PrefillKernel::TensorFp8Dequant32x64:
+            case PrefillKernel::TensorFp8Dequant64x64:
+#endif
             case PrefillKernel::TensorInKernel8x64:
             case PrefillKernel::TensorInKernel16x64:
             case PrefillKernel::TensorInKernel32x64:
@@ -107,7 +138,7 @@ struct QuantPrefillPlan {
 };
 
 inline int prefillUpDiv(int x, int y) {
-    return (x + y - 1) / y;
+    return x / y + (x % y != 0);
 }
 
 inline bool prefillBlockFitsQuads(int ic, int blockCount, int quads) {
@@ -175,6 +206,58 @@ inline QuantPrefillPlan selectTensorPrefill(const PrefillCaps& c, const QuantPre
         return selectSimdInKernelPrefill(c, s);
     }
     QuantPrefillPlan p;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    const bool q4OrQ8 = s.dequantBits == 4 || s.dequantBits == 8;
+    if (c.fp8Compute && q4OrQ8 && prefillUpDiv(s.ic, 4) % 16 == 0) {
+        p.kernel = s.area >= 64 ? PrefillKernel::TensorFp8Dequant64x64
+                                : (s.area > 8 ? PrefillKernel::TensorFp8Dequant32x64
+                                              : PrefillKernel::TensorFp8Dequant8x64);
+        // Compare tile coverage with the same device budget used by quantized GEMV.
+        const int64_t n64 = prefillUpDiv(s.oc, 64);
+        const int64_t groups64 = n64 * prefillUpDiv(s.area, 64);
+        const int64_t groups128 = n64 * prefillUpDiv(s.area, 128);
+        constexpr size_t panelBytes = 32 * 128; // N32, one row-aligned E4M3 K panel
+        const int64_t minSimdGroups = int64_t(c.tgBudget) * 4; // Four SIMD groups per M128 tile.
+        const bool block64 = s.dequantBits == 4 && s.ic % 128 == 0 && s.ic / 64 == s.blockCount;
+        const bool fullRows = s.area % 128 == 0;
+        const bool canStageB64 = fullRows && block64 && c.maxThreadgroupMemoryBytes >= 4 * panelBytes;
+        // Gate and Up share the input tile. Only complete tiles can store directly.
+        if (s.dualOffer && s.fp16Storage && canStageB64 && s.area >= s.gateUpDualMinArea && s.oc % 32 == 0) {
+            p.fusion = PrefillFusion::GateUpDual;
+        } else if (s.siluOffer && s.area >= 64) {
+            p.fusion = PrefillFusion::SiluMul;
+        }
+        const bool ordinary = p.fusion == PrefillFusion::None;
+        if (block64 && ordinary && s.fp16Storage) {
+            if (s.oc <= 32 && s.area % 64 == 0 && groups64 * 4 < minSimdGroups) {
+                p.kernel = PrefillKernel::TensorFp8Dequant32x64;
+                p.tileN = 32;
+            }
+            p.fullTileB64 = canStageB64 && s.oc % 64 == 0 && c.tgBudget > 0 &&
+                            groups128 * 4 >= 2 * minSimdGroups;
+        }
+        p.parallelB64 = p.fusion == PrefillFusion::GateUpDual ||
+            (p.kernel == PrefillKernel::TensorFp8Dequant64x64 && !p.fullTileB64 && canStageB64 &&
+             groups128 * 4 < 2 * minSimdGroups &&
+             prefillUpDiv(s.oc, 32) * int64_t(s.area / 128) * 4 >= minSimdGroups);
+        if (p.kernel == PrefillKernel::TensorFp8Dequant64x64 && !p.fullTileB64 && !p.parallelB64) {
+            if (s.dequantBits == 4 && (s.oc <= 32 || groups64 * 4 < minSimdGroups)) {
+                p.tileN = 32;
+            }
+            const int n = p.tileN == 32 ? 32 : 64;
+            const int simds = n * 2 / 32;
+            const int64_t pairedGroups = int64_t(prefillUpDiv(s.oc, n)) * prefillUpDiv(s.area, 128);
+            const int accumulatorFloatsPerLane = 2 * 64 * n / (simds * 32);
+            // Two M64 accumulators double the live FP32 values per lane. Require a
+            // full grid before paying that cost and keep the two weight panels in shared memory.
+            p.reuseWeightTile = c.tgBudget > 0 && s.area >= 128 && c.maxThreadgroupMemoryBytes >= size_t(2 * n * 128) &&
+                                pairedGroups * simds * 32 >= int64_t(minSimdGroups) * accumulatorFloatsPerLane;
+            p.wideB64 = ordinary && s.fp16Storage && block64 && n == 64 &&
+                        !p.reuseWeightTile && prefillUpDiv(s.ic, 128) >= groups128;
+        }
+        return p;
+    }
+#endif
     if (c.gpuGen >= 13 && c.gpuGen < 16 && !lowBits && s.area >= 64 && s.ic % 16 == 0 &&
         prefillBlockFitsQuads(s.ic, s.blockCount, 4)) {
         p.kernel = PrefillKernel::TensorRowDeviceM64;
@@ -336,6 +419,20 @@ inline PrefillDescription describeQuantPrefill(const QuantPrefillPlan& p, const 
     if (p.usesGemmBindings()) {
         base.keys.emplace_back("conv1x1_dequant_weight_outter");
         base.optionalCompilation = p.usesTensorApi();
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+        if (p.usesFp8Dequant()) {
+            const int tileM = p.kernel == PrefillKernel::TensorFp8Dequant64x64 ? 64
+                              : (p.kernel == PrefillKernel::TensorFp8Dequant32x64 ? 32 : 8);
+            const int packedK = prefillUpDiv(icDiv4 * 4, 128) * 128;
+            d.packedInputBytes = (size_t)(prefillUpDiv(s.area, tileM) * tileM) * packedK;
+            d.pack = base;
+            const auto& pack = d.pack.setKernel(Conv1x1Kernel::Fp8PackInput);
+            d.pack.specialize("USE_METAL_TENSOR_OPS");
+            d.pack.keys.emplace_back(d.pack.entry);
+            d.pack.grid = PrefillSize(prefillUpDiv(s.area, 64), packedK / 64, 1);
+            d.pack.threads = PrefillSize(pack.threads, 1, 1);
+        }
+#endif
         if (row) {
             base.keys.emplace_back("DEVICE_TENSOR_GEMM");
             d.pack = base;
@@ -375,6 +472,13 @@ inline PrefillDescription describeQuantPrefill(const QuantPrefillPlan& p, const 
     d.main = base;
     Conv1x1Kernel mainKernel = Conv1x1Kernel::Count;
     switch (p.kernel) {
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+        case PrefillKernel::TensorFp8Dequant8x64:
+        case PrefillKernel::TensorFp8Dequant32x64:
+        case PrefillKernel::TensorFp8Dequant64x64:
+            mainKernel = Conv1x1Kernel::Fp8DequantGemm;
+            break;
+#endif
         case PrefillKernel::TensorInKernel8x64:
         case PrefillKernel::TensorInKernel16x64:
         case PrefillKernel::TensorInKernel32x64:
@@ -465,13 +569,47 @@ inline PrefillDescription describeQuantPrefill(const QuantPrefillPlan& p, const 
         d.main.keys.emplace_back("conv1x1_wquant_sg_matrix");
     }
     d.main.keys.emplace_back(d.main.entry);
+    const bool fp8Dequant = p.usesFp8Dequant();
     const bool unifiedTensor = mainKernel == Conv1x1Kernel::FusedQuantStageGemm;
-    const int tileM = p.kernel == PrefillKernel::TensorInKernel8x64  ? 8  :
-                      p.kernel == PrefillKernel::TensorInKernel16x64 ? 16 :
-                      p.kernel == PrefillKernel::TensorInKernel32x64 ? 32 : body.tileM;
-    const int tileN = unifiedTensor && p.fusion == PrefillFusion::GateUpDual ? body.tileN / 2 :
+    const bool parallelB64 = p.parallelB64;
+    const int tileM = (p.fullTileB64 || parallelB64) ? 128 :
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+                      p.kernel == PrefillKernel::TensorFp8Dequant8x64  ? 8  :
+                      p.kernel == PrefillKernel::TensorFp8Dequant32x64 ? 32 :
+                      p.kernel == PrefillKernel::TensorFp8Dequant64x64 ? 64 :
+#endif
+                      p.kernel == PrefillKernel::TensorInKernel8x64    ? 8  :
+                      p.kernel == PrefillKernel::TensorInKernel16x64   ? 16 :
+                      p.kernel == PrefillKernel::TensorInKernel32x64   ? 32 : body.tileM;
+    const int tileN = parallelB64 || (fp8Dequant && p.tileN == 32) ? 32 :
+                      unifiedTensor && p.fusion == PrefillFusion::GateUpDual ? body.tileN / 2 :
                       (unifiedTensor && p.tileN > 0 ? p.tileN : body.tileN);
+    const bool fp8TileK128 = fp8Dequant && (icDiv4 % 32 == 0);
+    const int fp8MMult = p.reuseWeightTile ? 2 : 1;
     if (p.usesGemmBindings()) {
+        if (fp8Dequant) {
+            d.main.keys.emplace_back("FQ8_TILE_M_" + std::to_string(tileM));
+            d.main.define("FQ8_TILE_M", std::to_string(tileM));
+            if (tileN == 32) {
+                d.main.keys.emplace_back("FQ8_TN32");
+                d.main.define("FQ8_TILE_N", std::to_string(tileN));
+            }
+            if (fp8TileK128) {
+                d.main.keys.emplace_back("FQ8_TK128");
+                d.main.define("FQ8_TILE_K", "128");
+            }
+            if (fp8MMult > 1) {
+                d.main.keys.emplace_back("FQ8_MM2");
+                d.main.define("FQ8_M_MULT", "2");
+            } else if (p.fullTileB64) {
+                d.main.specialize("FQ4_B64_SPLIT");
+            } else if (p.wideB64 && tileM == 64 && tileN == 64) {
+                d.main.specialize("FQ4_B64_K16");
+            }
+            if (p.fusion == PrefillFusion::SiluMul) {
+                d.main.specialize("FQ8_SILU_MUL");
+            }
+        }
         if (unifiedTensor && tileM != body.tileM) {
             d.main.keys.emplace_back("TM" + std::to_string(tileM));
             d.main.define("FQ_TILE_M", std::to_string(tileM));
@@ -497,7 +635,7 @@ inline PrefillDescription describeQuantPrefill(const QuantPrefillPlan& p, const 
         }
         if (p.fusion == PrefillFusion::GateUpDual) {
             d.main.keys.emplace_back("FQ4_GATEUP_DUAL");
-        } else if (p.fusion == PrefillFusion::SiluMul) {
+        } else if (!fp8Dequant && p.fusion == PrefillFusion::SiluMul) {
             d.main.keys.emplace_back("FQ4_SILU_MUL");
         }
         if (icDiv4 % 8 != 0) {
@@ -505,14 +643,14 @@ inline PrefillDescription describeQuantPrefill(const QuantPrefillPlan& p, const 
         }
         if (p.usesTensorApi()) {
             d.main.specialize("USE_METAL_TENSOR_OPS");
-            if ((!unifiedTensor && p.loopK64) ||
+            if ((!unifiedTensor && !fp8Dequant && p.loopK64) ||
                 (row && s.ic > s.oc && s.ic > 2048 && (s.ic / s.blockCount) % 64 == 0)) {
                 d.main.specialize("LOOP_K64");
             }
         }
         if (p.dequantInKernel()) {
             d.main.specialize(quant);
-            if (s.dequantBits == 4) {
+            if (!fp8Dequant && s.dequantBits == 4) {
                 d.main.specialize("FUSED_Q4_REAL_UNPACK");
                 if (p.hoistW4Scale && unifiedTensor) {
                     d.main.specialize("FQ4_HOIST_BLOCK_SCALE");
@@ -522,15 +660,15 @@ inline PrefillDescription describeQuantPrefill(const QuantPrefillPlan& p, const 
         if (p.doubleBuf) {
             d.main.define("FQ_DOUBLE_BUF");
         }
-        if (p.fusion == PrefillFusion::SiluMul) {
+        if (!fp8Dequant && p.fusion == PrefillFusion::SiluMul) {
             d.main.define("FQ4_SILU_MUL");
         } else if (p.fusion == PrefillFusion::GateUpDual) {
             d.main.define("FQ4_GATEUP_DUAL");
         }
     }
     d.profileTag = d.main.keys.back();
-    d.main.grid = PrefillSize(prefillUpDiv(s.area, tileM), prefillUpDiv(s.oc, tileN), p.kPartitions);
-    d.main.threads = PrefillSize(body.threads, 1, 1);
+    d.main.grid = PrefillSize(prefillUpDiv(s.area, tileM * fp8MMult), prefillUpDiv(s.oc, tileN), p.kPartitions);
+    d.main.threads = PrefillSize(parallelB64 ? 128 : (fp8Dequant ? tileN * 2 : body.threads), 1, 1);
     if (p.kPartitions > 1) {
         d.reducer = base;
         const auto& reducer = d.reducer.setKernel(Conv1x1Kernel::KSplitReduce);

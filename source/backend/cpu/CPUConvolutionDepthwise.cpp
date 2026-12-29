@@ -284,6 +284,9 @@ public:
         std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon;
         if (nullptr != conv2d->quanParameter()) {
             quanCommon = ConvolutionCommon::load(op, backend, true);
+            if (!quanCommon) {
+                return nullptr;
+            }
             // Back to float
             originWeight     = quanCommon->weightFloat.get();
             originWeightSize = quanCommon->weightFloat.size();

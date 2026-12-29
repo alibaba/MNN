@@ -22,7 +22,7 @@ NPUConvolutionDepthwise::NPUConvolutionDepthwise(Backend *b, const Op *op, const
 ErrorCode NPUConvolutionDepthwise::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
     mNpuBackend->setNetworkInput(inputs, mOp);
 
-    auto opName = mOp->name()->str();
+    auto opName = mOp->name() ? mOp->name()->str() : "";
 
     auto conv2D       = mOp->main_as_Convolution2D();
     auto conv2DCommon = conv2D->common();
@@ -50,11 +50,8 @@ ErrorCode NPUConvolutionDepthwise::onResize(const std::vector<Tensor *> &inputs,
     std::shared_ptr<MNN::ConvolutionCommon::Int8Common> quanCommon;
     if (nullptr != conv2D->quanParameter()) {
         quanCommon = ConvolutionCommon::load(mOp, backend(), true);
-        if (nullptr == quanCommon) {
-            MNN_ERROR("Memory not Enough, can't extract IDST Convolution: %s \n", mOp->name()->c_str());
-        }
-        if (quanCommon->weightFloat.get() == nullptr) {
-            MNN_PRINT("quanCommon->weightFloat.get() == nullptr \n");
+        if (!quanCommon || !quanCommon->weightFloat.get()) {
+            return INPUT_DATA_ERROR;
         }
         // Back to float
         filterDataPtr = quanCommon->weightFloat.get();

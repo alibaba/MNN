@@ -20,6 +20,13 @@ if(NOT MNN_BUILD_TRAIN)
   list(REMOVE_ITEM Files ${GradTestFiles} ${NNTestFiles})
 endif()
 
+if(NOT (APPLE AND MNN_METAL AND MNN_METAL_FP8))
+  list(REMOVE_ITEM Files
+    ${CMAKE_CURRENT_LIST_DIR}/op/MetalFp8Test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/MetalFp8ConvolutionTest.mm
+    ${CMAKE_CURRENT_LIST_DIR}/op/MetalMatMulFp8Test.mm)
+endif()
+
 add_executable(run_test.out ${Files})
 if(TARGET MNNRVV)
   target_compile_definitions(run_test.out PRIVATE MNN_USE_RVV)
@@ -62,6 +69,21 @@ target_include_directories(run_test.out PRIVATE
 if (APPLE)
   find_library(FOUNDATION Foundation REQUIRED)
   target_link_libraries(run_test.out ${FOUNDATION})
+endif()
+if (APPLE AND MNN_METAL AND MNN_METAL_FP8)
+  if(MNN_METAL_TENSOR)
+    target_compile_definitions(run_test.out PRIVATE MNN_METAL_TENSOR)
+  endif()
+  set_property(SOURCE
+    ${CMAKE_CURRENT_LIST_DIR}/op/MetalMatMulFp8Test.mm
+    ${CMAKE_CURRENT_LIST_DIR}/op/MetalFp8ConvolutionTest.mm
+    APPEND PROPERTY COMPILE_OPTIONS -fobjc-arc)
+  # Internal GEMM tests link against the real backend in static builds, without exporting private symbols.
+  set_property(SOURCE ${CMAKE_CURRENT_LIST_DIR}/op/MetalMatMulFp8Test.mm APPEND PROPERTY
+    COMPILE_DEFINITIONS
+    MNN_TEST_METAL_MATMUL_ENABLED=$<AND:$<BOOL:${MNN_METAL_TENSOR}>,$<NOT:$<BOOL:${MNN_BUILD_SHARED_LIBS}>>>)
+  find_library(METAL Metal REQUIRED)
+  target_link_libraries(run_test.out ${METAL})
 endif()
 if (MNN_METAL AND APPLE)
   # The Metal weight-quant numeric tests are gated on MNN_METAL_ENABLED; mirror

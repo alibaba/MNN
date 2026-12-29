@@ -28,6 +28,9 @@ namespace MNN {
 
 static constexpr int kSdpaKvBlock = 512;
 static constexpr int kSdpaMinKv = 2;
+// Online softmax rounds P to E4M3 per KV tile. Keep the numerical boundary
+// shared by plan selection and prefix-cache pipeline preparation.
+static constexpr int kFp8Kv64MinLength = 1024;
 static constexpr int kSdpaTwoPassMinKv = 2048;
 
 AttentionBufExecution::AttentionBufExecution(Backend* backend, bool kvCache, bool outputC4,
@@ -156,12 +159,29 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
             qkvPrefillKeys.emplace_back("DYNAMIC_QUANT_V");
         }
     }
+    // Reuse one-byte loads, but exclude the int8 scale/bias arithmetic.
+    if (mFp8KV) {
+        for (auto* k : {&qkKeys, &qkPrefillKeys}) {
+            k->emplace_back("QUANT_K");
+            k->emplace_back("FP8_KV");
+        }
+        for (auto* k : {&qkvKeys, &qkvPrefillKeys}) {
+            k->emplace_back("QUANT_V");
+            k->emplace_back("FP8_KV");
+        }
+    }
     std::vector<std::string> copyPastKeys = {{"pastkv_copy", ftype, group_str}};
+    if (useVectorCopy()) {
+        copyPastKeys.emplace_back("KV_COPY_VEC4");
+    }
     if (mQuantValue) {
         copyPastKeys.emplace_back("KV_QUANT_V");
     }
     if (mQuantKey) {
         copyPastKeys.emplace_back("KV_QUANT_K");
+    }
+    if (mFp8KV) {
+        copyPastKeys.emplace_back("FP8_KV");
     }
     if (dynamicQuantK || dynamicQuantV) {
         copyPastKeys.emplace_back("DYNAMIC_QUANT");
@@ -200,6 +220,11 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
             for (int j = 3; j < keys[i].size(); ++j) {
                 [dic setValue:@"1" forKey:@(keys[i][j].c_str())];
             }
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+            if (dic[@"FP8_KV"]) {
+                setFp8LanguageVersion(option);
+            }
+#endif
             option.preprocessorMacros = dic;
 
             pipeline = mtbn->makeComputePipelineWithSourceOption(sources[i], shaders[i].c_str(), option,
@@ -275,6 +300,10 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
                 keys.emplace_back("DYNAMIC_QUANT_K");
             }
         }
+        if (mFp8KV) {
+            keys.emplace_back("QUANT_K");
+            keys.emplace_back("FP8_KV");
+        }
         auto pipeline = rt->findPipeline(keys);
         if (nil == pipeline) {
             MTLCompileOptions* option = [[MTLCompileOptions alloc] init];
@@ -286,6 +315,11 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
             for (int j = 4; j < keys.size(); ++j) {
                 [dic setValue:@"1" forKey:@(keys[j].c_str())];
             }
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+            if (dic[@"FP8_KV"]) {
+                setFp8LanguageVersion(option);
+            }
+#endif
             option.preprocessorMacros = dic;
             pipeline = mtbn->makeComputePipelineWithSourceOption(gDecodeQkSoftmax(), "decode_qk_softmax", option);
             rt->insertPipeline(keys, pipeline);
@@ -319,6 +353,11 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
                     keys.emplace_back("DYNAMIC_QUANT_V");
                 }
             }
+            if (mFp8KV) {
+                keys.emplace_back("QUANT_K");
+                keys.emplace_back("QUANT_V");
+                keys.emplace_back("FP8_KV");
+            }
             auto pipeline = rt->findPipeline(keys);
             if (nil == pipeline && !rt->pipelineCompileFailed(keys)) {
                 MTLCompileOptions* option = [[MTLCompileOptions alloc] init];
@@ -343,6 +382,11 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
                 for (size_t j = flagStart; j < keys.size(); ++j) {
                     [dic setValue:@"1" forKey:@(keys[j].c_str())];
                 }
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+                if (dic[@"FP8_KV"]) {
+                    setFp8LanguageVersion(option);
+                }
+#endif
                 option.preprocessorMacros = dic;
                 pipeline = mtbn->makeComputePipelineWithSourceOption(gDecodeSplitKV(), "decode_splitkv", option, true);
                 rt->insertPipeline(keys, pipeline);
@@ -381,6 +425,11 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
             if (mPlan.sdpaKvTokensPerIter > 1) pkeys.emplace_back("KVB_" + std::to_string(mPlan.sdpaKvTokensPerIter));
             if (mQuantKey) { pkeys.emplace_back("QUANT_K"); if (dynamicQuantK) pkeys.emplace_back("DYNAMIC_QUANT_K"); }
             if (mQuantValue) { pkeys.emplace_back("QUANT_V"); if (dynamicQuantV) pkeys.emplace_back("DYNAMIC_QUANT_V"); }
+            if (mFp8KV) {
+                pkeys.emplace_back("QUANT_K");
+                pkeys.emplace_back("QUANT_V");
+                pkeys.emplace_back("FP8_KV");
+            }
             auto ppipeline = rt->findPipeline(pkeys);
             if (nil == ppipeline && !rt->pipelineCompileFailed(pkeys)) {
                 MTLCompileOptions* option = [[MTLCompileOptions alloc] init];
@@ -396,6 +445,16 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
                 [dic setValue:@"1" forKey:@"SPLITKV_PARTIAL"];
                 if (mQuantKey) { [dic setValue:@"1" forKey:@"QUANT_K"]; if (dynamicQuantK) [dic setValue:@"1" forKey:@"DYNAMIC_QUANT_K"]; }
                 if (mQuantValue) { [dic setValue:@"1" forKey:@"QUANT_V"]; if (dynamicQuantV) [dic setValue:@"1" forKey:@"DYNAMIC_QUANT_V"]; }
+                if (mFp8KV) {
+                    [dic setValue:@"1" forKey:@"QUANT_K"];
+                    [dic setValue:@"1" forKey:@"QUANT_V"];
+                    [dic setValue:@"1" forKey:@"FP8_KV"];
+                }
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+                if (dic[@"FP8_KV"]) {
+                    setFp8LanguageVersion(option);
+                }
+#endif
                 option.preprocessorMacros = dic;
                 ppipeline = mtbn->makeComputePipelineWithSourceOption(gDecodeSplitKV(), "decode_splitkv", option, true);
                 rt->insertPipeline(pkeys, ppipeline);
@@ -427,7 +486,16 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
     }
     if (mPlan.route == AttnRoute::PrefillFaTc) {
         std::string head_dim_str = std::to_string(mHeadDim);
+        // Wider PV tiles reduce matmul calls without increasing total O capacity.
+        const int faTcPvN = mFp8KV && mHeadDim <= 128 ? 64 : 32;
+        const std::string pv_n_str = std::to_string(faTcPvN);
         std::vector<std::string> keys = {"prefill_flash_attn_tc", ftype, "HEAD_DIM_" + head_dim_str};
+        if (faTcPvN != 32) {
+            keys.emplace_back("FATC_PV_N_" + pv_n_str);
+        }
+        if (mFp8KV) {
+            keys.emplace_back("FP8_KV");
+        }
         const bool preGen17CoopLayout = rt->gpuInfo().gen >= 13 && rt->gpuInfo().gen < 17;
         if (preGen17CoopLayout) {
             keys.emplace_back("MNN_METAL_COOP_PRE_G17");
@@ -440,17 +508,31 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
         }
         const bool dynScale = mKVCache && mKVStorage->useDynamicScaleBuffer();
         const bool useKvDevTensor = !mQuantKey && !mQuantValue;
-        keys.emplace_back("FATC_Q_REG");
-        keys.emplace_back("FATC_QK_K32");
+        bool fullQk = false;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+        // The FP8 output offer requires a complete D128 slice and floating-point KV.
+        fullQk = !mFp8Output.expired() && useKvDevTensor && mHeadDim == 128 * mPlan.faTcHeadDimNsg;
+#endif
+        // FP8 KV QK consumes the staged e4m3 tensor in one wide matmul2d, so
+        // the q_reg / wide-K QK spellings do not apply.
+        if (!mFp8KV) {
+            keys.emplace_back("FATC_Q_REG");
+            keys.emplace_back(fullQk ? "FATC_QK_K128" : "FATC_QK_K32");
+            keys.emplace_back("FATC_Q_CT");
+        }
         keys.emplace_back("FATC_O_CT");
         if (useKvDevTensor) {
             // K/V read in place as matmul2d tensor handles.
             keys.emplace_back("FATC_KV_DEV_TENSOR");
         }
         keys.emplace_back("FATC_QREV");
-        // Persistent QK left-input CTs replace the q_reg array.
-        keys.emplace_back("FATC_Q_CT");
-        keys.emplace_back("FATC_PV_K32");
+        const bool faTcKv64 = mPlan.faTcKv64;
+        if (faTcKv64) {
+            keys.emplace_back("FATC_KV_64");
+            keys.emplace_back("FATC_PV_K64");
+        } else {
+            keys.emplace_back("FATC_PV_K32");
+        }
         if (mQuantKey) {
             keys.emplace_back("QUANT_K");
             if (dynScale) {
@@ -474,6 +556,13 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
         if (faTcHeadDimNsg > 1) {
             keys.emplace_back("FATC_HEADDIM_NSG_" + wn_str);
         }
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+        mCanPackOutput = fullQk && !mFp8KV && !mFp8Output.expired() && faTcHeadDimNsg == 1 &&
+                         mSeqLen % (16 * faTcQueryNsg) == 0;
+        if (mCanPackOutput) {
+            keys.emplace_back("FATC_FP8_OUTPUT");
+        }
+#endif
         auto pipeline = rt->findPipeline(keys);
         if (nil == pipeline && !rt->pipelineCompileFailed(keys)) {
             MTLCompileOptions* option = [[MTLCompileOptions alloc] init];
@@ -484,21 +573,34 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
             [dic setValue:@(ftype.c_str()) forKey:@"ftype"];
             [dic setValue:@(ftype4.c_str()) forKey:@"ftype4"];
             [dic setValue:@(head_dim_str.c_str()) forKey:@"HEAD_DIM"];
+            if (mFp8KV) {
+                [dic setValue:@"1" forKey:@"FP8_KV"];
+            }
+            if (faTcPvN != 32) {
+                [dic setValue:@(pv_n_str.c_str()) forKey:@"FATC_PV_N"];
+            }
             if (mHasTensorMask) {
                 [dic setValue:@"1" forKey:@"HAS_MASK"];
             }
             if (mOutputC4) {
                 [dic setValue:@"1" forKey:@"ATTENTION_C4"];
             }
-            [dic setValue:@"1" forKey:@"FATC_Q_REG"];
-            [dic setValue:@"1" forKey:@"FATC_QK_K32"];
+            if (!mFp8KV) {
+                [dic setValue:@"1" forKey:@"FATC_Q_REG"];
+                [dic setValue:@"1" forKey:(fullQk ? @"FATC_QK_K128" : @"FATC_QK_K32")];
+                [dic setValue:@"1" forKey:@"FATC_Q_CT"];
+            }
             [dic setValue:@"1" forKey:@"FATC_O_CT"];
             if (useKvDevTensor) {
                 [dic setValue:@"1" forKey:@"FATC_KV_DEV_TENSOR"];
             }
             [dic setValue:@"1" forKey:@"FATC_QREV"];
-            [dic setValue:@"1" forKey:@"FATC_Q_CT"];
-            [dic setValue:@"1" forKey:@"FATC_PV_K32"];
+            if (faTcKv64) {
+                [dic setValue:@"64" forKey:@"FATC_KV_SEQ_TILE_SIZE"];
+                [dic setValue:@"1" forKey:@"FATC_PV_K64"];
+            } else {
+                [dic setValue:@"1" forKey:@"FATC_PV_K32"];
+            }
             if (mQuantKey) {
                 [dic setValue:@"1" forKey:@"QUANT_K"];
                 if (dynScale) {
@@ -517,6 +619,16 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
             if (faTcHeadDimNsg > 1) {
                 [dic setValue:@(wn_str.c_str()) forKey:@"FATC_HEADDIM_NSG"];
             }
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+            if (mCanPackOutput) {
+                [dic setValue:@"1" forKey:@"FATC_FP8_OUTPUT"];
+            }
+#endif
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+            if (dic[@"FP8_KV"] || dic[@"FATC_FP8_OUTPUT"]) {
+                setFp8LanguageVersion(option);
+            }
+#endif
             option.preprocessorMacros = dic;
             pipeline = mtbn->makeComputePipelineWithSourceOption(
                 gPrefillFlashAttnTc(), "prefill_flash_attn_tc", option, true);
@@ -524,6 +636,15 @@ ErrorCode AttentionBufExecution::compilePipelines(const std::vector<Tensor*>& in
         }
         if (nil == pipeline || (int)pipeline.maxTotalThreadsPerThreadgroup < 32 * faTcQueryNsg * faTcHeadDimNsg ||
             pipeline.staticThreadgroupMemoryLength > context.device.maxThreadgroupMemoryLength) {
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+            if (mCanPackOutput) {
+                if (auto output = mFp8Output.lock()) {
+                    output->packed = false;
+                }
+                mFp8Output.reset();
+                return compilePipelines(inputs);
+            }
+#endif
             MNN_ERROR("MNN::Metal FA-TC: pipeline unavailable (cap %d), falling back to three-stage prefill\n",
                       pipeline ? (int)pipeline.maxTotalThreadsPerThreadgroup : -1);
             // The staged fallback differs in causal optimizations and scratch requirements.
@@ -671,6 +792,9 @@ AttentionBufExecution::AttnFacts AttentionBufExecution::_collectFacts(const std:
     f.quantKey = mQuantKey;
     f.quantValue = mQuantValue;
     f.dynamicScaleBuffer = mKVStorage->useDynamicScaleBuffer();
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    f.fp8KV = mFp8KV;
+#endif
     f.sinks = mHasSinks;
     // Shape only: the h2d blit is still queued, so mask bytes may be stale at encode time.
     const bool hasMask = inputs.size() > 3;
@@ -775,13 +899,15 @@ AttentionBufExecution::AttnPlan AttentionBufExecution::_resolvePlan(const AttnFa
     p.copySimdReduce = f.kvCache && f.deviceSupportsSimdReduce && f.dynamicScaleBuffer;
 
     // Scores stay on-chip; kv >= q keeps the diagonal offset non-negative.
-    const bool canUseFusedPrefill = !f.sinks && f.useFp16 && f.causal && !f.kvInDisk && f.kvLen >= f.seqLen;
+    // FP8 device tensors require a 128-byte KV row stride; odd D64 rows use the decoded-KV path.
+    const bool fp8StrideAligned = !f.fp8KV || (f.batch * f.kvNumHead * f.headDim) % 128 == 0;
+    const bool canUseFusedPrefill = !f.sinks && (f.useFp16 || f.fp8KV) && f.causal && !f.kvInDisk && f.kvLen >= f.seqLen;
     const bool isSupportedFaHeadDim = f.headDim == 64 || f.headDim == 128 || f.headDim == 256;
-    const bool canUsePrefillFaTc = canUseTensorApi && canUseFusedPrefill && isSupportedFaHeadDim &&
+    const bool canUsePrefillFaTc = canUseTensorApi && canUseFusedPrefill && fp8StrideAligned && isSupportedFaHeadDim &&
                                    f.seqLen >= 64 && !(mVeto & AttnVetoFaTc);
     const int faSgSeqFloor = f.headDim == 256 ? 64 : (f.highBandwidth ? 512 : 1024);
-    const bool canUsePrefillFaSg = !canUsePrefillFaTc && canUseFusedPrefill && isSupportedFaHeadDim &&
-                                   f.seqLen >= faSgSeqFloor && f.deviceSupportsSimdMatrix &&
+    const bool canUsePrefillFaSg = !canUsePrefillFaTc && canUseFusedPrefill && f.useFp16 && !f.fp8KV &&
+                                   isSupportedFaHeadDim && f.seqLen >= faSgSeqFloor && f.deviceSupportsSimdMatrix &&
                                    f.groupDivides && !(mVeto & AttnVetoFaSg);
 
     if (f.decode) {
@@ -811,7 +937,12 @@ AttentionBufExecution::AttnPlan AttentionBufExecution::_resolvePlan(const AttnFa
                 wm = (tg64 * 2 < 16) ? 1 : 2;
             }
         }
+        if (f.fp8KV && p.faTcHeadDimNsg > 1) {
+            // Keep per-TG Q/P + s_xchg scratch within the 32KB threadgroup budget.
+            wm = ALIMIN(wm, 2);
+        }
         p.faTcQueryNsg = wm;
+        p.faTcKv64 = f.fp8KV && p.faTcHeadDimNsg == 1 && f.kvLen >= kFp8Kv64MinLength;
     } else if (canUsePrefillFaSg) {
         p.route = AttnRoute::PrefillFaSg;
         if (f.headDim >= 256) {
@@ -827,7 +958,7 @@ AttentionBufExecution::AttnPlan AttentionBufExecution::_resolvePlan(const AttnFa
     if (p.isStaged()) {
         p.qkSimdMatrix = f.deviceSupportsSimdMatrix && f.seqLen >= 16 && f.headDim % 8 == 0;
         p.qkTensorMatrix = canUseTensorApi && f.seqLen >= 32 && f.headDim % 32 == 0;
-        p.qkvSimdMatrix = f.deviceSupportsSimdMatrix && f.seqLen >= 16;
+        p.qkvSimdMatrix = f.deviceSupportsSimdMatrix && f.seqLen >= 16 && f.headDim % 4 == 0;
         if (p.route == AttnRoute::PrefillStaged) {
             // Fused kernels early-exit per tile themselves.
             const bool canUseCausalPrefill = f.causal && !f.kvInDisk && f.kvLen >= f.seqLen;
@@ -852,7 +983,7 @@ uint64_t AttentionBufExecution::pipelineSignature() const {
     }
     // A vetoed SDPA falls back to routes that flip at more kv boundaries.
     if (mPlan.isDecode()) {
-        const int boundaries[] = {2, 129, 256, 512, 513, 1025, 2048, 2049};
+        const int boundaries[] = {2, 129, 256, 512, 513, kFp8Kv64MinLength, 1025, 2048, 2049};
         unsigned interval = 0;
         for (int boundary : boundaries) interval += mFacts.kvLen >= boundary;
         signature |= uint64_t(interval) << 48;
@@ -863,10 +994,12 @@ uint64_t AttentionBufExecution::pipelineSignature() const {
 ErrorCode AttentionBufExecution::preparePipelines(const std::vector<Tensor*>& inputs) {
     const int maskDims = inputs.size() > 3 ? inputs[3]->dimensions() : -1;
     const int maskElements = maskDims >= 0 ? inputs[3]->elementSize() : 0;
-    auto mtbn = static_cast<MetalBackend*>(backend());
     const std::vector<int> shape = {mBatch, mSeqLen, mNumHead, mHeadDim, mKvNumHead, mCurrentKvLen,
                                    int(mHasTensorMask), int(mIsAddMask), maskDims, maskElements,
-                                   int(mQuantKey), int(mQuantValue), int(inputs.size() > 4),
+                                   int(mQuantKey), int(mQuantValue), int(mFp8KV), int(inputs.size() > 4),
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+                                   int(!mFp8Output.expired()),
+#endif
                                    int(mKvInDisk)};
     if (!mPipelinePlans.empty() && mPreparedShape == shape) {
         return NO_ERROR;
@@ -876,7 +1009,7 @@ ErrorCode AttentionBufExecution::preparePipelines(const std::vector<Tensor*>& in
     std::vector<int> kvLengths = {mCurrentKvLen};
     if (mKVCache) {
         // kv boundaries where routing or shader specialization flips; lengths only, no cache data.
-        const int boundaries[] = {kSdpaMinKv, 129, 256, 512, 513, 1025,
+        const int boundaries[] = {kSdpaMinKv, 129, 256, 512, 513, kFp8Kv64MinLength, 1025,
                                   kSdpaTwoPassMinKv, kSdpaTwoPassMinKv + 1, mSeqLen,
                                   int(int64_t(mHeadDim) * mNumHead / 32 + 1)};
         for (int boundary : boundaries) {
@@ -898,6 +1031,9 @@ ErrorCode AttentionBufExecution::preparePipelines(const std::vector<Tensor*>& in
         mKernel_qk = mKernel_qkv = mKernel_copy = mKernel_softmax = nil;
         mKernelPrefill_qk = mKernelPrefill_qkv = mKernel_qk_softmax = nil;
         mKernel_sdpa = mKernel_faTc = mKernel_faSg = nil;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+        mCanPackOutput = false;
+#endif
         mKernelSdpaPartial = mKernelSdpaReduce = nil;
         code = compilePipelines(inputs);
         if (code != NO_ERROR) break;
@@ -911,6 +1047,9 @@ ErrorCode AttentionBufExecution::preparePipelines(const std::vector<Tensor*>& in
         plan.qkSoftmax = mKernel_qk_softmax;
         plan.sdpa = mKernel_sdpa;
         plan.flashTc = mKernel_faTc;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+        plan.canPackOutput = mCanPackOutput;
+#endif
         plan.flashSg = mKernel_faSg;
         plan.sdpaPartial = mKernelSdpaPartial;
         plan.sdpaReduce = mKernelSdpaReduce;
@@ -927,8 +1066,55 @@ ErrorCode AttentionBufExecution::preparePipelines(const std::vector<Tensor*>& in
     return code;
 }
 
-ErrorCode AttentionBufExecution::updateExecutionState(const std::vector<Tensor*>& inputs) {
+ErrorCode AttentionBufExecution::prepareFreshCache(bool& ready) {
+    ready = false;
+    // Only a fresh in-memory window starts at offset zero. Append, compaction and prefix I/O stay in Attention.
+    if (mKvDirOnDisk || mKVStorage->inDisk() || mFp8KV || backend()->getRuntime()->hint().attention.quantizedKVCache()) {
+        return NO_ERROR;
+    }
+    if (auto* sequence = SequenceStatePolicy::fromBackend(backend())) {
+        SequenceStatePolicy::Step standalone;
+        const auto* history = sequence->resolveStep(standalone);
+        if (!history) {
+            return INPUT_DATA_ERROR;
+        }
+        if (!history->resetsHistory() || history->appendLen != size_t(mCurrentKvLen) ||
+            sequence->loadsPrefix() || sequence->savesPrefix()) {
+            return NO_ERROR;
+        }
+    }
     auto code = updateKVCache();
+    ready = code == NO_ERROR;
+    return code;
+}
+
+ErrorCode AttentionBufExecution::prepareProjectionValue(Tensor*& target) {
+    auto code = prepareFreshCache(mValueInCache);
+    if (mValueInCache) {
+        target = mKVStorage->getValueTensor();
+        if (MetalEnv::get().pipelineInfo) {
+            MNN_PRINT("[Attention] projection direct V seq=%d heads=%d\n", mSeqLen, mKvNumHead);
+        }
+    }
+    return code;
+}
+
+ErrorCode AttentionBufExecution::prepareRopeKey(Tensor*& target) {
+    // In a matched QKV group the V projection precedes RoPE and has already allocated both tensors.
+    mKeyInCache = mValueInCache;
+    if (!mKeyInCache) {
+        auto code = prepareFreshCache(mKeyInCache);
+        if (!mKeyInCache) return code;
+    }
+    target = mKVStorage->getKeyTensor();
+    if (MetalEnv::get().pipelineInfo) {
+        MNN_PRINT("[Attention] RoPE direct K seq=%d heads=%d\n", mSeqLen, mKvNumHead);
+    }
+    return NO_ERROR;
+}
+
+ErrorCode AttentionBufExecution::updateExecutionState(const std::vector<Tensor*>& inputs) {
+    auto code = mKeyInCache ? NO_ERROR : updateKVCache();
     if (code != NO_ERROR) return code;
     mVeto = AttnVetoNone;
     _resolveRoute(inputs, mKvSeqLen);
@@ -965,6 +1151,15 @@ ErrorCode AttentionBufExecution::updateExecutionState(const std::vector<Tensor*>
     mKernelSdpaPartial = plan.sdpaPartial;
     mKernelSdpaReduce = plan.sdpaReduce;
     mKernel_faTc = plan.flashTc;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+    if (auto output = mFp8Output.lock()) {
+        output->packed = output->claimed && plan.canPackOutput && mPlan.route == AttnRoute::PrefillFaTc &&
+                         !mKvInDisk && mPlan.seqLenSplitCount == 1;
+        if (output->packed && MetalEnv::get().pipelineInfo) {
+            MNN_PRINT("[Attention] FP8 projection input seq=%d heads=%d\n", mSeqLen, mNumHead);
+        }
+    }
+#endif
     mKernel_faSg = plan.flashSg;
     return handleKVAllocMemory();
 }
@@ -1004,6 +1199,9 @@ ErrorCode AttentionBufExecution::updateKVCache() {
     mKvInDisk = mKVStorage->inDisk();
     mQuantKey = mKVStorage->quantKey();
     mQuantValue = mKVStorage->quantValue();
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    mFp8KV = mKVStorage->fp8KV();
+#endif
     if (mKvMaxLen < mKvSeqLen ||
         (mKvInDisk ? (nil == mKVStorage->getKeyBuffer() || nil == mKVStorage->getValueBuffer())
                    : (nullptr == mKVStorage->getKeyTensor() || nullptr == mKVStorage->getValueTensor()))) {
@@ -1150,6 +1348,8 @@ ErrorCode AttentionBufExecution::onResize(const std::vector<Tensor*>& inputs, co
     mScale = 1.0f / sqrt(mHeadDim);
     mKvNumHead = key->shape()[2];
     mCurrentKvLen = key->shape()[1];
+    mRopeKey.reset();
+    mKeyInCache = mValueInCache = false;
     mKvSeqLen = mCurrentKvLen;
     // Align to MetalKVCache::kAlignment, for simd/tensor matrix load
     mKvMaxLen = ROUND_UP(mKvSeqLen, MetalKVCache::kAlignment);
@@ -1157,14 +1357,40 @@ ErrorCode AttentionBufExecution::onResize(const std::vector<Tensor*>& inputs, co
     if (code != NO_ERROR) {
         return code;
     }
-    return preparePipelines(inputs);
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+    if (auto old = mFp8Output.lock()) {
+        old->packed = false;
+    }
+    mFp8Output.reset();
+    if (mOutputC4 && mKVCache && !mIsKVShared && !mHasTensorMask && mBatch == 1 && mHeadDim == 128 &&
+        mSeqLen % 64 == 0 && !mFp8KV && !mQuantKey && !mQuantValue && mtbn->useFp16InsteadFp32() &&
+        mtbn->runtime()->prefersFp8Compute()) {
+        auto desc = TensorUtils::getDescribe(outputs[0]);
+        if (desc->useCount == 1 && desc->usage == Tensor::InsideDescribe::NORMAL && !desc->storageRoot &&
+            desc->dimensionFormat == MNN_DATA_FORMAT_NC4HW4) {
+            mFp8Output = mtbn->offerFp8AttentionOutput(outputs[0]);
+        }
+    }
+#endif
+    code = preparePipelines(inputs);
+    if (code == NO_ERROR && mKVCache && !mIsKVShared && !mKvInDisk && !mQuantKey && !mQuantValue && !mFp8KV &&
+        mBatch == 1 && mSeqLen == mCurrentKvLen && mHeadDim == 128 && !mHasTensorMask &&
+        mtbn->useFp16InsteadFp32()) {
+        const bool valueShape = value->dimensions() == 4 && value->length(0) == mCurrentKvLen &&
+                                value->length(1) == mKvNumHead * mHeadDim &&
+                                value->length(2) == 1 && value->length(3) == 1;
+        mRopeKey = mtbn->takeRopeKey(query, key, valueShape ? value : nullptr, this);
+    }
+    return code;
 }
 
 // The manager selects the active layout when allocating or restoring a disk prefix.
 ErrorCode AttentionBufExecution::_resolveKvFormat() {
     const bool inDisk = mKVCache && (mKvDirOnDisk || mKVStorage->inDisk());
-    const bool quantize = mKVCache;
     const auto& attention = backend()->getRuntime()->hint().attention;
+    const bool wantFp8KV = mKVCache && attention.useFp8KVCache &&
+                           static_cast<MetalBackend*>(backend())->runtime()->supportFp8Compute();
+    const bool quantize = mKVCache && !wantFp8KV;
     const bool quantK = attention.keyCacheQuantMode != AttentionConfig::Quant::None;
     // Metal maps legacy TurboQuant requests to dynamic int8 for both tensors.
     const bool quantV = attention.valueCacheQuantMode != AttentionConfig::Quant::None ||
@@ -1185,11 +1411,14 @@ ErrorCode AttentionBufExecution::_resolveKvFormat() {
     mQuantKey = !inDisk && wantQuantKey;
     const bool wantQuantValue = staticQuantV || dynamicQuantV;
     mQuantValue = !inDisk && wantQuantValue;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    mFp8KV = !inDisk && wantFp8KV;
+#endif
     if (mKVCache && !mIsKVShared) {
         mKVStorage->setBatch(mBatch);
         // Metadata with both KV scales unset still permits dynamic quantization.
         mKVStorage->setKVQuantParameter(hasStaticQuant ? mKVQuantParameter : nullptr);
-        mKVStorage->setAttenQuantKeyValue(wantQuantKey, wantQuantValue);
+        mKVStorage->setAttenQuantKeyValue(wantQuantKey, wantQuantValue, wantFp8KV);
         mKVStorage->onResize(mKvNumHead, mHeadDim);
     }
     return NO_ERROR;
@@ -1237,6 +1466,8 @@ uint64_t AttentionBufExecution::_pathSignature(bool forReplay) const {
         qhLog2++;
     }
     put((uint64_t)qhLog2, 3);
+    put(mFp8KV, 1);
+    put(mPlan.faTcKv64, 1);
     if (forReplay) {
         // Changes event layout and is a compile outcome: replay key only.
         put(mPlan.sdpaTwoPass, 1);
@@ -1264,7 +1495,7 @@ AttentionCopyParam AttentionBufExecution::_makeCopyParam(const Tensor* key, cons
     p.max_kv_len = mKvMaxLen;
     int pastLength = mKVCache ? _pastKvLength() : 0;
     p.past_kv_len = pastLength;
-    p.reserved = 0;
+    p.key_in_cache = mKeyInCache;
     p.batch = mBatch;
     p.value_c4 =
         TensorUtils::getDescribe(value)->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 ? 1 : 0;
@@ -1332,7 +1563,15 @@ AttentionSoftmaxParam AttentionBufExecution::_makeSoftmaxParam(int seqLenPiece) 
 }
 ErrorCode AttentionBufExecution::onBeforeExecute(const std::vector<Tensor*>& inputs,
                                                  const std::vector<Tensor*>& outputs) {
-    return updateExecutionState(inputs);
+    auto code = updateExecutionState(inputs);
+    if (code != NO_ERROR) {
+        mKeyInCache = mValueInCache = false;
+    }
+    return code;
+}
+
+void AttentionBufExecution::onAfterExecute(const std::vector<Tensor*>&, const std::vector<Tensor*>&, ErrorCode) {
+    mKeyInCache = mValueInCache = false;
 }
 
 void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
@@ -1363,7 +1602,7 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
 #if MNN_METAL_OP_PROFILE
     static_cast<MetalBackend*>(backend())->setProfileSubtag("copy");
 #endif
-    if (!mIsKVShared) {
+    if (!mIsKVShared && !(mKeyInCache && mValueInCache)) {
         const AttentionCopyParam copyParam = _makeCopyParam(key, value);
         int copy_line = key->shape()[1];
 
@@ -1391,7 +1630,8 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
         } else if (mPlan.route == AttnRoute::DecodeFusedQkSoftmax) {
             gl = std::make_pair(MTLSizeMake(UP_DIV(mKvNumHead * mHeadDim, 128), copy_line, mBatch), MTLSizeMake(128, 1, 1));
         } else {
-            gl = [context computeBestGroupAndLocal:pipeline threads:MTLSizeMake(mKvNumHead * mHeadDim, copy_line, mBatch)];
+            const int width = copyParam.head_count / (useVectorCopy() ? 4 : 1);
+            gl = [context computeBestGroupAndLocal:pipeline threads:MTLSizeMake(width, copy_line, mBatch)];
         }
 
         [encoder dispatchThreadgroups:gl.first threadsPerThreadgroup:gl.second];
@@ -1401,6 +1641,7 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
         auto* mtbn = static_cast<MetalBackend*>(backend());
         const char* subtag = "qk";
         switch (mPlan.route) {
+            case AttnRoute::PrefillFaTc:          subtag = "fa_tc"; break;
             case AttnRoute::DecodeSdpa:           subtag = "sdpa_fused"; break;
             case AttnRoute::DecodeFusedQkSoftmax: subtag = "qk_softmax_fused"; break;
             case AttnRoute::DecodeStaged:         subtag = "qk_short"; break;
@@ -1421,7 +1662,17 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
             MetalBackend::setTensor(outputs[0], encoder, 1);
             MetalBackend::setTensor(tempTensorK, encoder, 2);
             MetalBackend::setTensor(tempTensorV, encoder, 3);
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY)
+            // Resize compiles one pipeline before the downstream projection can claim the output.
+            auto output = mFp8Output.lock();
+            struct {
+                AttentionQKVParam qkv;
+                int packOutput;
+            } tcParam = {qkvParam, output && output->packed};
+            [encoder setBytes:&tcParam length:sizeof(tcParam) atIndex:4];
+#else
             [encoder setBytes:&qkvParam length:sizeof(AttentionQKVParam) atIndex:4];
+#endif
             [encoder setBytes:&seq_idx length:sizeof(seq_idx) atIndex:5];
             if (mHasTensorMask) {
                 MetalBackend::setTensor(inputs[3], encoder, 8);
@@ -1436,9 +1687,8 @@ void AttentionBufExecution::onEncode(const std::vector<Tensor*>& inputs, const s
             [encoder dispatchThreadgroups:MTLSizeMake(UP_DIV(seqLenPiece, faTcBQ), mBatch * mNumHead, 1)
                     threadsPerThreadgroup:MTLSizeMake(32 * mPlan.faTcQueryNsg * mPlan.faTcHeadDimNsg, 1, 1)];
 #if MNN_METAL_OP_PROFILE
-            {
-                auto* mtbn2 = static_cast<MetalBackend*>(backend());
-                encoder = mtbn2->profileNextSubpass("fa_tc");
+            if (seq_idx + 1 < mPlan.seqLenSplitCount) {
+                encoder = static_cast<MetalBackend*>(backend())->profileNextSubpass("fa_tc");
             }
 #endif
             continue;

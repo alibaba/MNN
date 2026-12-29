@@ -59,6 +59,25 @@ public:
     int multiProjPrefillTileM() const;
     id<MTLComputePipelineState> multiProjPrefillPipeline(int count) const;
 
+    // Same-input consumers only; the group releases the DYNAMIC allocation after all child resizes.
+    struct Fp8InputPack {
+        std::shared_ptr<Tensor> tensor;
+        int area = 0;
+        int packedK = 0;
+        bool acquired = false;
+    };
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    void requestFp8InputPack(Fp8InputPack* pack) { mRequestedFp8InputPack = pack; }
+    bool sharesFp8InputPack(const Fp8InputPack& pack) const {
+        return mPrepared && mPrefillPlan.usesFp8Dequant() && mSharedFp8Input == pack.tensor.get();
+    }
+    void setFp8InputPackReady() { mFp8PackInput = false; }
+    bool usePackedSiluOutput(int area, int ic, int oc);
+    id<MTLComputePipelineState> rowOutputPipeline(int area, int ic, int oc) const;
+#endif
+    void encodeProjection(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                          id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> pipeline);
+
     // Call before onResize; read prefillSiluMulFused() back afterwards.
     void requestPrefillSiluMul(const Tensor* gateOutput) { mPrefillSilu.gateOffer = gateOutput; }
     bool prefillSiluMulFused() const { return mPrepared && mPrefillPlan.fusion == PrefillFusion::SiluMul; }
@@ -116,10 +135,12 @@ private:
 
     QuantMember quantMember() const;
     ErrorCode resizeImpl(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
-                         bool allowTensorApi, QuantPrefillPlan& candidate);
+                         bool allowTensorApi, QuantPrefillPlan& candidate,
+                         Fp8InputPack* inputPack);
     ErrorCode prepareDecodeConv(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
     ErrorCode prepareQuantPrefill(const QuantPrefillPlan& plan, const QuantPrefillShape& shape,
-                                  const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
+                                  const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                                  Fp8InputPack* inputPack);
     ErrorCode prepareQuantScalar(const PrefillPipeline& stage, const std::vector<Tensor*>& inputs,
                                  const std::vector<Tensor*>& outputs);
     // Build one stage from its description and record the launch geometry with it.
@@ -129,10 +150,14 @@ private:
                                 const std::pair<MTLSize, MTLSize>* explicitThreads);
     // Reserve the scratch the description asks for, after every pipeline is known to
     // build. Only reservations acquired here are rolled back on failure.
-    ErrorCode acquirePrefillScratch(const PrefillDescription& description, MetalBackend* backend);
+    ErrorCode acquirePrefillScratch(const PrefillDescription& description, const QuantPrefillPlan& plan,
+                                    const QuantPrefillShape& shape, MetalBackend* backend, Fp8InputPack* inputPack);
     MetalConv1x1WQuant(Backend* backend, const MNN::Op* op, std::shared_ptr<MNN::Tensor> weight,
                        std::shared_ptr<MNN::Tensor> bias, std::shared_ptr<MNN::Tensor> dequantScale,
                        int dequantBits, float scaleCoef);
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    id<MTLComputePipelineState> fp8OutputPipeline(int area, int ic, int oc, const char* macro) const;
+#endif
     QuantPrefillPlan mPrefillPlan;
     bool mPrepared = false;
     const Tensor* mRowScaleOffer = nullptr;
@@ -149,6 +174,14 @@ private:
     // (or by mReducer, for the split-K partials).
     std::shared_ptr<Tensor> mTempWeight;    // mDequant writes, mMain reads
     std::shared_ptr<Tensor> mPackedInput;   // mPack writes, mMain reads
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    Fp8InputPack* mRequestedFp8InputPack = nullptr;
+#endif
+    const Tensor* mSharedFp8Input = nullptr;
+    bool mFp8PackInput = true;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+    std::shared_ptr<MetalBackend::Fp8AttentionOutput> mAttentionInput;
+#endif
     bool mDecodeFusionEligible = false;
     Conv1x1DeviceProfile mDeviceProfile = {};
 

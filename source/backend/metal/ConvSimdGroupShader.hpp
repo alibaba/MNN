@@ -10,6 +10,9 @@
 
 #include "MetalConv1x1Kernels.hpp"
 #include "MetalShaderSource.hpp"
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+#include "MetalFp8ConvolutionShader.hpp"
+#endif
 
 static inline MNN_METAL_SHADER(gBasicConvPrefix, R"metal(
 #include <metal_stdlib>
@@ -4802,6 +4805,16 @@ static inline std::string conv1x1ShaderSource(PrefillSource source) {
     switch (source) {
         case PrefillSource::WfpMatrix:
             return std::string(gBasicConvPrefix()) + gConv1x1WfpSgMatrix() + gConv1x1WfpSgMatrixM64();
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+        case PrefillSource::Fp8Matrix:
+            return std::string(gBasicConvPrefix()) +
+                   "#ifdef USE_METAL_TENSOR_OPS\n"
+                   "#include <metal_tensor>\n"
+                   "#include <metal_numeric>\n"
+                   "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+                   "#endif\n" +
+                   gMetalFp8DequantGemm();
+#endif
         case PrefillSource::WqMatrix:
             return std::string(gBasicConvPrefix()) + gConv1x1WqSgMatrix();
         case PrefillSource::WqReduce:

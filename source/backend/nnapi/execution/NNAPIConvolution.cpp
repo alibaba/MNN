@@ -92,15 +92,17 @@ ErrorCode NNAPIConvolution::onResize(const std::vector<Tensor *> &inputs, const 
         const void *weightPtr, *biasPtr;
         int weightSize, biasSize;
         if (isQuantInt8) {
-            weightPtr = conv2D->quanParameter()->buffer()->data();
-            weightSize = conv2D->quanParameter()->buffer()->size();
+            auto quant = conv2D->quanParameter();
+            if (!quant || quant->type() == ConvolutionCommon::QUANT_FP8_E4M3 || !quant->buffer() ||
+                !quant->alpha() || quant->alpha()->size() < outputCount) {
+                return NOT_SUPPORT;
+            }
+            weightPtr = quant->buffer()->data();
+            weightSize = quant->buffer()->size();
         } else if (nullptr != conv2D->quanParameter()) {
             quanCommon = ConvolutionCommon::load(mOp, backend(), true);
-            if (nullptr == quanCommon) {
-                MNN_ERROR("Memory not Enough, can't extract IDST Convolution: %s \n", mOp->name()->c_str());
-            }
-            if (quanCommon->weightFloat.get() == nullptr) {
-                MNN_PRINT("quanCommon->weightFloat.get() == nullptr \n");
+            if (!quanCommon || !quanCommon->weightFloat.get()) {
+                return INPUT_DATA_ERROR;
             }
             // Back to float
             weightPtr  = quanCommon->weightFloat.get();

@@ -43,8 +43,24 @@ void MetalOpProfileFlush();
 #if MNN_METAL_ENABLED
 namespace MNN {
 
+// Native E4M3 pack/unpack and tensor operands require Metal Shading Language 4.1.
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && \
+    ((defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000) || \
+     (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000))
+#define MNN_METAL_FP8_SDK_AVAILABLE 1
+#endif
+
+inline void setFp8LanguageVersion(MTLCompileOptions *options) {
+#ifdef MNN_METAL_FP8_SDK_AVAILABLE
+    if (@available(macOS 27.0, iOS 27.0, *)) {
+        options.languageVersion = MTLLanguageVersion4_1;
+    }
+#endif
+}
+
 class MetalConvolution1x1; // forward declaration for Gate/Up fusion
 class MetalRaster;         // forward declaration for the gated-norm fold leader
+class AttentionBufExecution;
 
 // Compile with -DMNN_SESSION_CPU_TRACE: cumulative CPU-side timers for the op encode path
 // and command-buffer waits, printed at process exit. Quantifies the
@@ -100,7 +116,7 @@ class MetalRuntime : public Runtime {
 public:
     friend class MetalBackend;
     virtual ~ MetalRuntime();
-    
+
     void *context() const {
         return mContext;
     }
@@ -115,6 +131,21 @@ public:
     bool supportSimdGroupMatrix() const {
         return mSimdGroupMatrix;
     }
+    // MTLGPUFamilyApple11 = M6/A20 Pro and later.
+    bool supportFp8Compute() const {
+#ifdef MNN_METAL_FP8_SDK_AVAILABLE
+        return mSupportNativeFp8;
+#else
+        return false;
+#endif
+    }
+
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    // Raw E4M3 weights only require device support. Optional conversion also needs the compute preference.
+    bool prefersFp8Compute() const {
+        return supportFp8Compute() && hint().floatComputeFormat == FloatFormat::FP8_E4M3;
+    }
+#endif
 
     // ---- Layer 2: hardware identity ----
     // Chip tiers key on layer 2 alone; layer-1 capabilities are checked at
@@ -135,7 +166,7 @@ public:
     bool userSync() const {
         return mUserSync;
     }
-    
+
     std::pair<const void*, size_t> makeCache(TunedInfo* info);
     bool setCache(std::pair<const void*, size_t> cache);
     id<MTLComputePipelineState> findPipeline(const std::vector<std::string>& keys) const;
@@ -227,6 +258,9 @@ private:
     bool mSimdGroupReduce = false;
     bool mSimdGroupMatrix = false;
     bool mMetal4TensorApi = false;
+#ifdef MNN_METAL_FP8_SDK_AVAILABLE
+    bool mSupportNativeFp8 = false;
+#endif
     // Layer 2: hardware identity.
     MetalGpuInfo mGpuInfo;
     // Final capabilities shared by all backends of this runtime.
@@ -255,14 +289,14 @@ public:
     private:
         id<MTLBuffer> mBuffer;
     };
-    
+
     MetalRuntimeAllocator(id<MTLDevice> device): mDevice(device) {
         // Do nothing
     }
     virtual ~ MetalRuntimeAllocator() = default;
     virtual MemChunk onAlloc(size_t size, size_t align) override;
     virtual void onRelease(MemChunk ptr) override;
-    
+
 private:
     id<MTLDevice> mDevice;
 };
@@ -289,6 +323,8 @@ public:
      */
     static void addCreator(OpType type, Creator *creator);
     static void setTensor(const MNN::Tensor* tensor, id<MTLComputeCommandEncoder> encoder, int index);
+    static void setTensor(const MNN::Tensor* tensor, id<MTLComputeCommandEncoder> encoder, int index,
+                          size_t byteOffset);
     static void setMem(const MemChunk& chunk, id<MTLComputeCommandEncoder> encoder, int index);
     static uint8_t* getMemPtr(const MemChunk& chunk);
     static void setBuffer(id<MTLBuffer> buffer, int offset, id<MTLComputeCommandEncoder> encoder, int index);
@@ -413,7 +449,7 @@ public:
     bool isIphone(){
         return mIsIphone;
     }
-    
+
     void commit() const;
     void commit_net() const;
     void wait(int traceSite = -1) const;
@@ -448,14 +484,81 @@ public:
     }
     // Export-time FusedLinear ops finalize their Decode plans after the
     // allocator's compute(), when the planned buffer ranges are known.
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+    struct RopeKey;
+#endif
     class FusedProjFusionHost {
     public:
         virtual ~FusedProjFusionHost() = default;
         virtual void setupFusion() = 0;
+#if defined(MNN_LOW_MEMORY) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+        virtual void tryValueCache(const Tensor*, const std::shared_ptr<RopeKey>&) {}
+#endif
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+        virtual bool tryFp8Output(const Tensor*, int, int) { return false; }
+#endif
     };
     void registerFusedProj(FusedProjFusionHost* host) {
         mFusedProjs.push_back(host);
     }
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    bool tryFp8ProjectionInput(const Tensor* input, int area, int channels) {
+        return !mFusedProjs.empty() && mFusedProjs.back()->tryFp8Output(input, area, channels);
+    }
+#endif
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+    // After resize only the matching Attention owns the link. RoPE never retains a cache tensor.
+    struct RopeKey {
+        const Tensor* query;
+        const Tensor* key;
+        const Tensor* queryInput;
+        const Tensor* keyInput;
+        AttentionBufExecution* consumer = nullptr;
+        bool rowInputs = false;
+    };
+    std::weak_ptr<RopeKey> offerRopeKey(const Tensor* query, const Tensor* key,
+                                        const Tensor* queryInput, const Tensor* keyInput) {
+        mRopeKey = std::make_shared<RopeKey>();
+        mRopeKey->queryInput = queryInput;
+        mRopeKey->keyInput = keyInput;
+        mRopeKey->query = query;
+        mRopeKey->key = key;
+        return mRopeKey;
+    }
+    std::shared_ptr<RopeKey> takeRopeKey(const Tensor* query, const Tensor* key, const Tensor* value,
+                                         AttentionBufExecution* consumer) {
+        if (!mRopeKey || mRopeKey->query != query || mRopeKey->key != key) {
+            return nullptr;
+        }
+        mRopeKey->consumer = consumer;
+#ifdef MNN_LOW_MEMORY
+        if (value && !mFusedProjs.empty()) {
+            mFusedProjs.back()->tryValueCache(value, mRopeKey);
+        }
+#endif
+        return std::move(mRopeKey);
+    }
+#endif
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+    // Only the matching projection keeps the offer alive after resize.
+    struct Fp8AttentionOutput {
+        const Tensor* tensor = nullptr;
+        bool claimed = false;
+        bool packed = false;
+    };
+    std::weak_ptr<Fp8AttentionOutput> offerFp8AttentionOutput(const Tensor* output) {
+        mAttentionOutput = std::make_shared<Fp8AttentionOutput>();
+        mAttentionOutput->tensor = output;
+        return mAttentionOutput;
+    }
+    std::shared_ptr<Fp8AttentionOutput> takeFp8AttentionOutput(const Tensor* input) {
+        if (mAttentionOutput && mAttentionOutput->tensor == input) {
+            mAttentionOutput->claimed = true;
+            return std::move(mAttentionOutput);
+        }
+        return nullptr;
+    }
+#endif
     // True when two tensors share backing memory. Not static because the span
     // depends on the backend's fp16 mode; under-reporting misses aliases.
     bool tensorsOverlap(const Tensor* a, const Tensor* b) const;
@@ -484,8 +587,20 @@ public:
     void clearConv1x1Map() {
         mFusedProjs.clear();
         mLinearAttnFolds.clear();
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+        mRopeKey.reset();
+#endif
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+        mAttentionOutput.reset();
+#endif
     }
 private:
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+    std::shared_ptr<RopeKey> mRopeKey;
+#endif
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_LOW_MEMORY) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+    std::shared_ptr<Fp8AttentionOutput> mAttentionOutput;
+#endif
     BackendConfig::MemoryMode mMemoryMode;
     // Export-time fused projections, in resize order
     std::vector<FusedProjFusionHost*> mFusedProjs;

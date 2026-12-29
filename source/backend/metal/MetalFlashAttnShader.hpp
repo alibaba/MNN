@@ -9,18 +9,29 @@
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
 //  prefill_flash_attn_tc -- fused prefill attention on the Metal tensor API.
-//  Each simdgroup runs its own 16x32x16 matmul with input cooperative tensors,
-//  so the QK destination feeds PV in registers. See
+//  Each simdgroup owns a 16x32 QK tile; the floating-KV path feeds PV through
+//  input cooperative tensors, while FP8 stages Q/P in threadgroup memory. See
 //  skills/metal-optimize/kernel-dev-and-optimize.md for the coop-tensor lane
 //  layout. Macros: ftype, HEAD_DIM, GROUP_SIZE, ATTENTION_C4, HAS_MASK,
-//  FATC_QK_K32. Tiles: 64 queries/threadgroup over 4 simdgroups, 32 kv/step.
+//  FATC_QK_K32/K128, FATC_QUERY_NSG, FATC_HEADDIM_NSG, FATC_PV_N. Tiles: 16 queries/row-group, 32 kv/step.
 #include "MetalShaderSource.hpp"
 static inline MNN_METAL_SHADER(gPrefillFlashAttnTc, R"metal(
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(FP8_KV) || defined(FATC_FP8_OUTPUT)
+#include <metal_numeric>
+#endif)metal", "") R"metal(
 using namespace metal;
 using namespace mpp::tensor_ops;
+
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+using fatc_kv_storage = uchar;
+using fatc_kv_type = metal_fp8_e4m3_format;)metal", "#if 0") R"metal(
+#else
+using fatc_kv_storage = ftype;
+using fatc_kv_type = ftype;
+#endif
 
 struct FaParam {
     int query_seq_len;
@@ -39,6 +50,9 @@ struct FaParam {
     int mask_k_len;
     float v_scale;
     float k_scale;
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FATC_FP8_OUTPUT
+    int pack_output;
+#endif)metal", "") R"metal(
 };
 
 static inline long fatc_mask_offset(constant FaParam& param, int b, int hn, int q, int k) {
@@ -57,10 +71,16 @@ static inline long fatc_mask_offset(constant FaParam& param, int b, int hn, int 
 #define FATC_HEADDIM_NSG    1
 #endif
 #define FATC_NSG   (FATC_QUERY_NSG * FATC_HEADDIM_NSG)
-#define FATC_Q_SEQ_TILE_SIZE    (FATC_QUERY_NSG * 16)       // queries per threadgroup (16 per simdgroup)
+#define FATC_Q_SEQ_TILE_SIZE    (FATC_QUERY_NSG * 16)       // queries per threadgroup (16 per row-group)
 // kv columns per step (matmul2d N for QK). Widening N inflates s_acc; prefer
 // widening K (FATC_QK_K) instead, whose capacity is K-independent.
+// A 128-byte padded P stride leaves room for a 64-wide KV tile.
+#ifndef FATC_KV_SEQ_TILE_SIZE
 #define FATC_KV_SEQ_TILE_SIZE    32
+#endif
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if FATC_KV_SEQ_TILE_SIZE != 32 && (!defined(FP8_KV) || !defined(FATC_O_CT) || !defined(FATC_KV_DEV_TENSOR))
+#error "Wide KV tile requires FP8 persistent O and device K/V tensors"
+#endif)metal", "") R"metal(
 #define FATC_TK    (FATC_KV_SEQ_TILE_SIZE / 16)      // kv frags
 #define FATC_HEADDIM_TILE16_COUNT    (FATC_HEADDIM_SIZE_PER_SG / 16)     // head_dim frags
 #define FATC_NEG   (-1.0e30f)
@@ -73,16 +93,29 @@ static inline long fatc_mask_offset(constant FaParam& param, int b, int hn, int 
 #error "FATC_HEADDIM_NSG requires FATC_O_CT (only the persistent-CT PV path is d-sliced)"
 #endif
 
-// 32-wide O tiles, one destination coop tensor each; expanded through
+// One destination coop tensor per PV output tile; expanded through
 // FATC_O_FOREACH since cooperative tensors are not default-constructible.
-#define FATC_HEADDIM_TILE32_COUNT (FATC_HEADDIM_SIZE_PER_SG / 32)
-#if FATC_HEADDIM_TILE32_COUNT == 1
+#ifndef FATC_PV_N
+#define FATC_PV_N 32
+#endif
+#if FATC_PV_N != 32 && FATC_PV_N != 64
+#error "FATC_PV_N must be 32 or 64"
+#endif
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if FATC_PV_N != 32 && (!defined(FP8_KV) || !defined(FATC_O_CT) || !defined(FATC_KV_DEV_TENSOR))
+#error "Wide PV requires FP8 persistent O and device K/V tensors"
+#endif)metal", "") R"metal(
+#if FATC_HEADDIM_SIZE_PER_SG % FATC_PV_N != 0
+#error "D-slices must contain whole PV tiles"
+#endif
+#define FATC_OCAP (FATC_PV_N / 2)
+#define FATC_HEADDIM_TILE_COUNT (FATC_HEADDIM_SIZE_PER_SG / FATC_PV_N)
+#if FATC_HEADDIM_TILE_COUNT == 1
 #define FATC_O_FOREACH(F) F(0, ct_o0)
-#elif FATC_HEADDIM_TILE32_COUNT == 2
+#elif FATC_HEADDIM_TILE_COUNT == 2
 #define FATC_O_FOREACH(F) F(0, ct_o0) F(1, ct_o1)
-#elif FATC_HEADDIM_TILE32_COUNT == 4
+#elif FATC_HEADDIM_TILE_COUNT == 4
 #define FATC_O_FOREACH(F) F(0, ct_o0) F(1, ct_o1) F(2, ct_o2) F(3, ct_o3)
-#elif FATC_HEADDIM_TILE32_COUNT == 8
+#elif FATC_HEADDIM_TILE_COUNT == 8
 #define FATC_O_FOREACH(F) F(0, ct_o0) F(1, ct_o1) F(2, ct_o2) F(3, ct_o3) \
                            F(4, ct_o4) F(5, ct_o5) F(6, ct_o6) F(7, ct_o7)
 #else
@@ -91,7 +124,12 @@ static inline long fatc_mask_offset(constant FaParam& param, int b, int hn, int 
 
 // QK accumulate width. FATC_QK_K32 doubles K per matmul2d (two 16-K frags)
 // with the K=16 layout replicated and +16 offset in the upper half.
-#ifdef FATC_QK_K32
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+// A full-slice QK call avoids accumulator transfers without widening its destination.
+#define FATC_QK_K FATC_HEADDIM_SIZE_PER_SG)metal", "#if 0") R"metal(
+#elif defined(FATC_QK_K128)
+#define FATC_QK_K 128
+#elif defined(FATC_QK_K32)
 #define FATC_QK_K 32
 #else
 #define FATC_QK_K 16
@@ -99,16 +137,18 @@ static inline long fatc_mask_offset(constant FaParam& param, int b, int hn, int 
 #define FATC_NH    (FATC_QK_K / 16)        // 16-K halves per QK call
 #define FATC_TDK   (FATC_HEADDIM_SIZE_PER_SG / FATC_QK_K)  // QK accumulate steps
 
-// PV accumulate width. FATC_PV_K32 consumes the whole BK=32 kv tile in one
+// PV accumulate width. FATC_PV_K32 / FATC_PV_K64 consumes the whole kv tile in one
 // matmul2d, cutting PV call count. Layout matches QK's +16 upper-half K.
-#ifdef FATC_PV_K32
+#ifdef FATC_PV_K64
+#define FATC_PV_K 64
+#elif defined(FATC_PV_K32)
 #define FATC_PV_K 32
 #else
 #define FATC_PV_K 16
 #endif
 #define FATC_PV_NH (FATC_PV_K / 16)        // 16-K halves per PV call
-#if defined(FATC_PV_K32) && !defined(FATC_O_CT)
-#error "FATC_PV_K32 requires FATC_O_CT (only the persistent-CT PV path is wide-K)"
+#if (defined(FATC_PV_K32) || defined(FATC_PV_K64)) && !defined(FATC_O_CT)
+#error "FATC_PV_K32/FATC_PV_K64 requires FATC_O_CT (only the persistent-CT PV path is wide-K)"
 #endif
 
 // Pass K/V to matmul2d as device-tensor slices instead of hand-filling the
@@ -124,7 +164,7 @@ static inline long fatc_mask_offset(constant FaParam& param, int b, int hn, int 
 // device reads stay contiguous along d (4 consecutive halves per lane).
 #define FATC_DESC_QK matmul2d_descriptor(16, FATC_KV_SEQ_TILE_SIZE, FATC_QK_K, false, true, true, \
                                        matmul2d_descriptor::mode::multiply_accumulate)
-#define FATC_DESC_PV matmul2d_descriptor(16, 32, FATC_PV_K, false, false, true, \
+#define FATC_DESC_PV matmul2d_descriptor(16, FATC_PV_N, FATC_PV_K, false, false, true, \
                                        matmul2d_descriptor::mode::multiply_accumulate)
 
 // Scalar tiles keep [column-fragment][row-half][four columns] order on both layouts.
@@ -145,12 +185,16 @@ static inline ushort fatc_acc_index(ushort i) {
 static inline ushort fatc_left_index(ushort i, ushort k) {
     return k == 32 ? fatc_acc_index(i) : i;
 }
-#ifdef QUANT_K
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+#define FATC_K_TYPE uchar)metal", "#if 0") R"metal(
+#elif defined(QUANT_K)
 #define FATC_K_TYPE char
 #else
 #define FATC_K_TYPE ftype
 #endif
-#ifdef QUANT_V
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+#define FATC_V_TYPE uchar)metal", "#if 0") R"metal(
+#elif defined(QUANT_V)
 #define FATC_V_TYPE char
 #else
 #define FATC_V_TYPE ftype
@@ -191,8 +235,7 @@ kernel void prefill_flash_attn_tc(
 #endif
     uint3 tgpig  [[threadgroup_position_in_grid]],
     ushort tiisg [[thread_index_in_simdgroup]],
-    ushort sgitg [[simdgroup_index_in_threadgroup]],
-    uint tiitg [[thread_index_in_threadgroup]])
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
 {
     const int hb = int(tgpig.y);
     const int b  = hb / param.head_num;
@@ -228,26 +271,62 @@ kernel void prefill_flash_attn_tc(
     matmul2d<FATC_DESC_QK, metal::execution_simdgroup> mm;
     matmul2d<FATC_DESC_PV, metal::execution_simdgroup> mm_pv;
 
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+    // Packed numeric tensors require 128-byte row strides, including in threadgroup memory.
+    constexpr int q_rs = (FATC_HEADDIM_SIZE_PER_SG + 127) / 128 * 128;
+    constexpr int p_rs = (FATC_KV_SEQ_TILE_SIZE + 127) / 128 * 128;
+    threadgroup uchar q_storage[FATC_NSG * 16 * q_rs];
+    threadgroup uchar p_storage[FATC_NSG * 16 * p_rs];
+    auto* q_bytes = q_storage + int(sgitg) * 16 * q_rs;
+    auto* p_bytes = p_storage + int(sgitg) * 16 * p_rs;
+    auto t_q = tensor<threadgroup metal_fp8_e4m3_format, dextents<int32_t, 2>, tensor_inline>(
+        q_bytes, dextents<int32_t, 2>(FATC_HEADDIM_SIZE_PER_SG, 16), array<int, 2>{1, q_rs});
+    auto t_p = tensor<threadgroup metal_fp8_e4m3_format, dextents<int32_t, 2>, tensor_inline>(
+        p_bytes, dextents<int32_t, 2>(FATC_KV_SEQ_TILE_SIZE, 16), array<int, 2>{1, p_rs});
+    for (int quad = int(tiisg); quad < 16 * FATC_HEADDIM_SIZE_PER_SG / 4; quad += 32) {
+        const int row = quad / (FATC_HEADDIM_SIZE_PER_SG / 4), d = (quad % (FATC_HEADDIM_SIZE_PER_SG / 4)) * 4;
+        const int qr = q_row_base + row;
+        const long off = ((long)b * seq_q * param.head_num + (long)qr * param.head_num + h) * HEAD_DIM + d_base + d;
+        const float4 q = qr < seq_q ? float4(*(const device ftype4*)(Q + off)) : float4(0);
+        *((threadgroup packed_vec<uchar, 4>*)(q_bytes + row * q_rs + d)) =
+            pack<metal_fp8_e4m3_format>(q).as_storage_type();
+    }
+    // Causal KV limits differ per simdgroup; each owns disjoint scratch and synchronizes independently.
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+#endif)metal", "") R"metal(
+
 #ifdef FATC_KV_DEV_TENSOR
     // Handles span all seq_k rows of this kv head, so slice() also does the
     // tail-row edge checking that the staged path had to do by hand.
     const int kv_row_stride_t = param.batch * kv_heads * param.head_dim;
     const long kv_head_off = ((long)b * kv_heads + kh) * param.head_dim;
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+    // D64 heads can start halfway through the required 128-byte tensor alignment.
+    const int kv_head_pad = int(kv_head_off % 128);)metal", "#if 0") R"metal(
+#else
+    constexpr int kv_head_pad = 0;
+#endif
     const array<int, 2> kv_strides = {1, kv_row_stride_t};
     // Element type must be non-const: tensor_ops only accepts unqualified
     // element types. The handles are still only ever read.
-    auto t_k = tensor<device ftype, dextents<int32_t, 2>, tensor_inline>(
-        (device ftype*)(K + kv_head_off), dextents<int32_t, 2>(param.head_dim, seq_k), kv_strides);
-    auto t_v = tensor<device ftype, dextents<int32_t, 2>, tensor_inline>(
-        (device ftype*)(V + kv_head_off), dextents<int32_t, 2>(param.head_dim, seq_k), kv_strides);
+    auto t_k = tensor<device fatc_kv_type, dextents<int32_t, 2>, tensor_inline>(
+        (device fatc_kv_storage*)(K + kv_head_off - kv_head_pad),
+        dextents<int32_t, 2>(param.head_dim + kv_head_pad, seq_k), kv_strides);
+    auto t_v = tensor<device fatc_kv_type, dextents<int32_t, 2>, tensor_inline>(
+        (device fatc_kv_storage*)(V + kv_head_off - kv_head_pad),
+        dextents<int32_t, 2>(param.head_dim + kv_head_pad, seq_k), kv_strides);
 #endif
 
 #ifdef FATC_O_CT
-    // One persistent coop_tensor destination per 32-D tile keeps O in
+    // One persistent coop_tensor destination per PV tile keeps O in
     // registers across the kv loop. Reference input CTs are grabbed once so
     // decltype() can spell out the destination CT type; they are shadowed
     // inside the inner loops.
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+    auto ct_a_ref = t_p.slice(0, 0);)metal", "#if 0") R"metal(
+#else
     auto ct_a_ref = mm_pv.get_left_input_cooperative_tensor<float, ftype, float>();
+#endif
 #ifdef FATC_KV_DEV_TENSOR
     // The destination CT type depends on both operand types, so the reference B
     // must be the same tensor-slice type that run() will be handed below.
@@ -256,19 +335,21 @@ kernel void prefill_flash_attn_tc(
     auto ct_b_ref = mm_pv.get_right_input_cooperative_tensor<float, ftype, float>();
 #endif
     (void)ct_a_ref; (void)ct_b_ref;
+    // MPP's __is_cooperative_tensor_type_v strips cv/ref but not the address
+    // space, so a thread-space CT type must be unwrapped before being fed back.
 #define FATC_DECL_O(IDX, CT) \
     auto CT = mm_pv.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a_ref)>, metal::remove_addrspace_t<decltype(ct_b_ref)>, float>();
     FATC_O_FOREACH(FATC_DECL_O)
 #undef FATC_DECL_O
 #define FATC_ZERO_O(IDX, CT) CT[i] = 0.0f;
-    for (ushort i = 0; i < 16; i++) {
+    for (ushort i = 0; i < FATC_OCAP; i++) {
         FATC_O_FOREACH(FATC_ZERO_O)
     }
 #undef FATC_ZERO_O
 #else
     // O accumulator: HEAD_DIM/32 destination tiles of 16x32, 16 floats each.
-    float o_acc[FATC_HEADDIM_TILE32_COUNT][16];
-    for (int t = 0; t < FATC_HEADDIM_TILE32_COUNT; t++) {
+    float o_acc[FATC_HEADDIM_TILE_COUNT][16];
+    for (int t = 0; t < FATC_HEADDIM_TILE_COUNT; t++) {
         for (int i = 0; i < 16; i++) {
             o_acc[t][i] = 0.0f;
         }
@@ -298,9 +379,10 @@ kernel void prefill_flash_attn_tc(
     const int q_valid_rows = seq_q - q_row_base;   // rows >= this are padding
 
 #if defined(FATC_Q_CT)
-    // Build one QK left-input CT per K-step and reuse across tiles (Q is
-    // kv-invariant). FATC_Q_CT implies wide-K QK, so FATC_TDK = FATC_HEADDIM_SIZE_PER_SG/32.
-#if FATC_TDK == 2
+    // Reuse the QK left operands across all KV tiles.
+#if FATC_TDK == 1
+#define FATC_Q_FOREACH(F) F(0, ct_q0)
+#elif FATC_TDK == 2
 #define FATC_Q_FOREACH(F) F(0, ct_q0) F(1, ct_q1)
 #elif FATC_TDK == 4
 #define FATC_Q_FOREACH(F) F(0, ct_q0) F(1, ct_q1) F(2, ct_q2) F(3, ct_q3)
@@ -308,7 +390,7 @@ kernel void prefill_flash_attn_tc(
 #define FATC_Q_FOREACH(F) F(0, ct_q0) F(1, ct_q1) F(2, ct_q2) F(3, ct_q3) \
                            F(4, ct_q4) F(5, ct_q5) F(6, ct_q6) F(7, ct_q7)
 #else
-#error "FATC_Q_CT expects FATC_TDK in {2, 4, 8}"
+#error "FATC_Q_CT expects FATC_TDK in {1, 2, 4, 8}"
 #endif
 #define FATC_FILL_Q(dd, ctq)                                                                      \
     {                                                                                              \
@@ -356,8 +438,12 @@ kernel void prefill_flash_attn_tc(
             s_acc[i] = 0.0f;
         }
         for (int dd = 0; dd < FATC_TDK; dd++) {
-#ifdef FATC_Q_CT
-#if FATC_TDK == 2
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+            auto ct_a = t_q.slice(dd * FATC_QK_K, 0);)metal", "#if 0") R"metal(
+#elif defined(FATC_Q_CT)
+#if FATC_TDK == 1
+            thread auto& ct_a = ct_q0;
+#elif FATC_TDK == 2
             thread auto& ct_a = (dd == 0) ? ct_q0 : ct_q1;
 #elif FATC_TDK == 4
             thread auto& ct_a = (dd == 0) ? ct_q0 : (dd == 1) ? ct_q1 : (dd == 2) ? ct_q2 : ct_q3;
@@ -372,7 +458,7 @@ kernel void prefill_flash_attn_tc(
 #ifdef FATC_KV_DEV_TENSOR
             // B operand is the K tile itself: origin (k = dd*QK_K, n = this
             // tile's first kv row), extents from the descriptor. No per-lane fill.
-            auto ct_b = t_k.slice(d_base + dd * FATC_QK_K, kv0);
+            auto ct_b = t_k.slice(kv_head_pad + d_base + dd * FATC_QK_K, kv0);
 #else
             auto ct_b = mm.get_right_input_cooperative_tensor<ftype, ftype, float>();
 #endif
@@ -382,7 +468,9 @@ kernel void prefill_flash_attn_tc(
             auto ct_c = mm.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, float>();
 #endif
 
-#if defined(FATC_Q_CT)
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#if defined(FP8_KV)
+            // Q was quantized before the KV loop; scaling follows FP32 accumulation.)metal", "#if 0") R"metal(
+#elif defined(FATC_Q_CT)
             // A was filled once before the kv loop.
 #elif defined(FATC_Q_REG) && !defined(MNN_METAL_COOP_PRE_G17)
             // K=32 extends the K=16 A layout along K: element i sits at
@@ -517,7 +605,7 @@ kernel void prefill_flash_attn_tc(
         if (!tile_all_valid) {
             for (ushort i = 0; i < FATC_SCAP; i++) {
                 const int qr = q_row_base + int(fm) + ((i >> 2) & 1) * 8;
-                const int kv = kv0 + int(fn) + fatc_col(i & 3) + ((i >> 3) & 1) * 16;
+                const int kv = kv0 + int(fn) + fatc_col(i & 3) + (i >> 3) * 16;
                 const bool ok = (kv < seq_k) && (kv <= qr + kv_valid_offset);
                 s_acc[i] = ok ? s_acc[i] : FATC_NEG;
             }
@@ -525,7 +613,7 @@ kernel void prefill_flash_attn_tc(
 #ifdef HAS_MASK
         for (ushort i = 0; i < FATC_SCAP; i++) {
             const int qr = q_row_base + int(fm) + ((i >> 2) & 1) * 8;
-            const int kv = kv0 + int(fn) + fatc_col(i & 3) + ((i >> 3) & 1) * 16;
+            const int kv = kv0 + int(fn) + fatc_col(i & 3) + (i >> 3) * 16;
             if (s_acc[i] > FATC_NEG && kv < seq_k && qr < seq_q) {
                 s_acc[i] += M_LOG2E_F * float(Mask[fatc_mask_offset(param, b, h, qr, kv)]);
             }
@@ -551,22 +639,26 @@ kernel void prefill_flash_attn_tc(
             s_acc[i] = p;
             tile_sum[r] += p;
         }
-    for (int r = 0; r < 2; r++) {
+        for (int r = 0; r < 2; r++) {
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifndef FATC_FP8_OUTPUT)metal", "#if 1") R"metal(
             tile_sum[r] += simd_shuffle_xor(tile_sum[r], 1u);
             tile_sum[r] += simd_shuffle_xor(tile_sum[r], 8u);
+#endif
             factor[r] = (run_max[r] == FATC_NEG) ? 0.0f : exp2(run_max[r] - m_new[r]);
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifndef FATC_FP8_OUTPUT)metal", "#if 1") R"metal(
             run_sum[r] = run_sum[r] * factor[r] + tile_sum[r];
+#endif
             run_max[r] = m_new[r];
         }
 #ifdef FATC_O_CT
 #define FATC_RESCALE_O(IDX, CT) CT[fatc_acc_index(i)] *= f;
-        for (ushort i = 0; i < 16; i++) {
+        for (ushort i = 0; i < FATC_OCAP; i++) {
             const float f = factor[(i >> 2) & 1];
             FATC_O_FOREACH(FATC_RESCALE_O)
         }
 #undef FATC_RESCALE_O
 #else
-    for (int t = 0; t < FATC_HEADDIM_TILE32_COUNT; t++) {
+    for (int t = 0; t < FATC_HEADDIM_TILE_COUNT; t++) {
         for (ushort i = 0; i < 16; i++) {
                 o_acc[t][i] *= factor[(i >> 2) & 1];
             }
@@ -574,21 +666,37 @@ kernel void prefill_flash_attn_tc(
 #endif
 
 #ifdef FATC_O_CT
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (ushort frag = 0; frag < FATC_TK; frag++) {
+            for (ushort r = 0; r < 2; r++) {
+                const ushort i = frag * 8 + r * 4;
+                const float4 p = float4(s_acc[i], s_acc[i + 1], s_acc[i + 2], s_acc[i + 3]);
+                *((threadgroup packed_vec<uchar, 4>*)(p_bytes + (int(fm) + r * 8) * p_rs + int(fn) + frag * 16)) =
+                    pack<metal_fp8_e4m3_format>(p).as_storage_type();
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+#endif)metal", "") R"metal(
         // Persistent-CT PV: run() accumulates into ct_oX directly, so the
         // per-iteration ct_c pack/unpack goes away and O never leaves regs.
         // FATC_PV_NH kv frags per call, so FATC_TK/FATC_PV_NH steps.
         for (int ik = 0; ik < FATC_TK / FATC_PV_NH; ik++) {
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FP8_KV
+            auto ct_a = t_p.slice(ik * FATC_PV_K, 0);)metal", "#if 0") R"metal(
+#else
             auto ct_a = mm_pv.get_left_input_cooperative_tensor<float, ftype, float>();
             for (ushort j = 0; j < 8 * FATC_PV_NH; j++) {
                 ct_a[fatc_left_index(j, FATC_PV_K)] = s_acc[ik * 8 * FATC_PV_NH + j];
             }
+#endif
 #ifdef FATC_KV_DEV_TENSOR
-            // V straight from the tile: origin (n = T_IDX*32 along head_dim,
+            // V straight from the tile: origin (n = T_IDX*FATC_PV_N along head_dim,
             // k = this call's kv frag base).
             // run() takes non-const lvalue refs, so the slice must be named.
 #define FATC_PV_ONE(T_IDX, CT_O) \
             { \
-                auto ct_b = t_v.slice(d_base + (T_IDX) * 32, kv0 + ik * FATC_PV_K); \
+                auto ct_b = t_v.slice(kv_head_pad + d_base + (T_IDX) * FATC_PV_N, kv0 + ik * FATC_PV_K); \
                 mm_pv.run(ct_a, ct_b, CT_O); \
             }
 #else
@@ -624,6 +732,14 @@ kernel void prefill_flash_attn_tc(
             FATC_O_FOREACH(FATC_PV_ONE)
 #undef FATC_PV_ONE
         }
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FATC_FP8_OUTPUT
+        // Issue PV before the independent row reduction. Preserve the original fused FP32 rounding.
+        for (int r = 0; r < 2; r++) {
+            tile_sum[r] += simd_shuffle_xor(tile_sum[r], 1u);
+            tile_sum[r] += simd_shuffle_xor(tile_sum[r], 8u);
+            run_sum[r] = fma(run_sum[r], factor[r], tile_sum[r]);
+        }
+#endif)metal", "") R"metal(
 #else
         // ---- PV: O[16 q][32 d] += P[16 q][16 kv] * V ----
         // P needs no shuffling: the QK destination element carrying (m, kv) is
@@ -666,21 +782,45 @@ kernel void prefill_flash_attn_tc(
 #ifdef FATC_O_CT
     // Unpack the persistent destination CTs into a scalar array once, so the
     // existing store loop below stays generic.
-    float o_acc[FATC_HEADDIM_TILE32_COUNT][16];
+    float o_acc[FATC_HEADDIM_TILE_COUNT][FATC_OCAP];
 #define FATC_UNPACK_O(IDX, CT) o_acc[IDX][i] = CT[fatc_acc_index(i)];
-    for (ushort i = 0; i < 16; i++) {
+    for (ushort i = 0; i < FATC_OCAP; i++) {
         FATC_O_FOREACH(FATC_UNPACK_O)
     }
 #undef FATC_UNPACK_O
 #endif
-    for (int t = 0; t < FATC_HEADDIM_TILE32_COUNT; t++) {
-        for (ushort i = 0; i < 16; i++) {
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef FATC_FP8_OUTPUT
+    if (param.pack_output) {
+        // D128, full query tiles. Preserve the FP16 rounding of the C4 store before packing.
+        for (ushort r = 0; r < 2; ++r) {
+            const int qr = q_row_base + int(fm) + r * 8;
+            const long off = ((long)qr * param.head_num + h) * param.head_dim;
+            for (int tile = 0; tile < 2; ++tile) {
+                uint4 words;
+                #pragma unroll
+                for (int z = 0; z < 4; ++z) {
+                    const int t = tile * 2 + (z >> 1);
+                    const int i = 4 * r + 8 * (z & 1);
+                    const float4 v(o_acc[t][i], o_acc[t][i + 1], o_acc[t][i + 2], o_acc[t][i + 3]);
+                    const half4 rounded = half4(v * inv_s[r]);
+                    words[z] = as_type<uint>(pack<metal_fp8_e4m3_format>(float4(rounded)).as_storage_type());
+                }
+                for (int z = 0; z < 4; ++z) {
+                    ((device uint*)O)[off / 4 + tile * 16 + fn / 4 + z * 4] = words[z];
+                }
+            }
+        }
+        return;
+    }
+#endif)metal", "") R"metal(
+    for (int t = 0; t < FATC_HEADDIM_TILE_COUNT; t++) {
+        for (ushort i = 0; i < FATC_OCAP; i++) {
             const ushort r = (i >> 2) & 1;
             const int qr = q_row_base + int(fm) + r * 8;
             if (qr >= seq_q) {
                 continue;
             }
-            const int d = d_base + t * 32 + int(fn) + fatc_col(i & 3) + (i >> 3) * 16;
+            const int d = d_base + t * FATC_PV_N + int(fn) + fatc_col(i & 3) + (i >> 3) * 16;
             const float v = o_acc[t][i] * inv_s[r];
 #ifdef ATTENTION_C4
             long o_off = (long)(h * (param.head_dim / 4) + (d / 4)) * 4 * param.batch * seq_q

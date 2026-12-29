@@ -27,7 +27,7 @@
 
 | Env 变量 | 默认 | 功能 | 生效条件 |
 |---|---|---|---|
-| `MNN_METAL_LN_TOKENS_PER_TG` | 8 | `=N` 让 N 个 token 共用一个 threadgroup（N 个 simdgroup 各归约一行，互不通信）；`1` 回退一 token 一 threadgroup 的 `layernorm_c4_rms_sg`。归约始终在 simdgroup 内，本开关只在 threadgroup 数与 threadgroup 宽度之间取舍 | C4 + RMSNorm + simdgroup reduce + `outside>=256`（prefill；decode `outside==1` 恒走旧路径） |
+| `MNN_METAL_LN_TOKENS_PER_TG` | 自动，通常 8 | 大输入的 FP8 直写可自动选 16 行并转置归约中间量。显式设置 `=N` 固定为每组 N 行并关闭自动转置，`=8` 可作原路径对照，`=1` 回退单行 | C4 + RMSNorm + simdgroup reduce + `outside>=256`。Decode 保持单行 |
 
 ## Decode GEMV（量化权重）
 
@@ -46,7 +46,7 @@
 
 | Env 变量 | 默认 | 功能 | 生效条件 |
 |---|---|---|---|
-| `MNN_METAL_FUSED_Q4_GATEUP_DUAL_MIN_AREA` | 128 | `=N` 覆盖启用 gate/up 双累加器（`FQ4_GATEUP_DUAL`，N 拆成两个 32 宽 tile、gate 张量完全不落地）与 `FQ4_SILU_MUL` 折叠的最小 prefill area；非法值（<64）回落 128 | `conv1x1_fused_q4_gemm_stage_m64`，**仅 Q4**（W8 走同一 kernel 但不启用 dual/silu 折叠），且 owner 提供了 dual peer / gate 张量 |
+| `MNN_METAL_FUSED_Q4_GATEUP_DUAL_MIN_AREA` | 5 | 覆盖 Gate/Up 双累加器的最小 prefill area，值小于 2 时回落到 5 | `conv1x1_fused_q4_gemm_stage_m64` 的双投影与 SiLU 折叠，以及 `conv1x1_fp8_dequant_gemm` 的 Q4 B64 双投影。仍须满足各自的分块、权重与输入条件 |
 
 ## 调度 / 运行时
 

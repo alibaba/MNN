@@ -230,6 +230,7 @@ public:
         // 0: Do not quantize
         // 1: Q,K: Int8, V: Float
         // 2: Q,K,V: Int8
+        // 7: E4M3 in-memory KV cache on supported Metal devices (15 with flash attention)
 
         // attentionOption / 8:
         // 0: don't use flash attention
@@ -262,6 +263,11 @@ public:
 
         // Set CPU SME2 NEON division ratio, default is 41
         CPU_SME2_NEON_DIVISION_RATIO = 17,
+
+        // Pass int(FloatFormat::...) before loading a module or creating a session. Default is Auto.
+        // This preference does not change tensor storage or KV cache precision (ATTENTION_OPTION).
+        // Metal FP8_E4M3 for INT4/INT8 conv1x1 requires Memory_Low.
+        FLOAT_COMPUTE_FORMAT = 18,
     };
 
     enum ExternalPathType {

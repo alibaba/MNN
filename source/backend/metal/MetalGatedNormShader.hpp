@@ -35,6 +35,9 @@
 static inline MNN_METAL_SHADER(gLinearAttnGatedNorm, R"metal(
 #include <metal_stdlib>
 #include <simd/simd.h>
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef GATED_NORM_FP8
+#include <metal_numeric>
+#endif)metal", "") R"metal(
 using namespace metal;
 
 #define SIMD_GROUP_WIDTH 32
@@ -57,6 +60,9 @@ kernel void linear_attn_gated_norm(const device ftype4 *la     [[buffer(0)]],
                                    constant gated_norm_constants& cst [[buffer(3)]],
                                    const device float4 *gamma  [[buffer(4)]],
                                    const device float4 *beta   [[buffer(5)]],
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef GATED_NORM_FP8
+                                   constant bool &packOutput   [[buffer(6)]],
+#endif)metal", "") R"metal(
                                    uint3 gid   [[threadgroup_position_in_grid]],
                                    uint  tiisg [[thread_index_in_simdgroup]],
                                    uint  sgitg [[simdgroup_index_in_threadgroup]]) {
@@ -94,7 +100,15 @@ kernel void linear_attn_gated_norm(const device ftype4 *la     [[buffer(0)]],
         }
         float4 v = float4(z[flat]);
         ftype4 gate = (ftype4)(v / (1.0f + exp(clamp(-v, (float4)(-87.0f), (float4)(87.0f)))));
-        out[flat] = normed * gate;
+        // Keep both stores on the same FP16 product so packing preserves the intermediate rounding.
+        const ftype4 result = normed * gate;
+)metal" MNN_METAL_FP8_SOURCE(R"metal(#ifdef GATED_NORM_FP8
+        if (packOutput) {
+            ((device uchar4*)out)[h * channelUnit + c] = pack<metal_fp8_e4m3_format>(float4(result)).as_storage_type();
+            continue;
+        }
+#endif)metal", "") R"metal(
+        out[flat] = result;
     }
 }
 )metal");

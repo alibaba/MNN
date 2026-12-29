@@ -46,6 +46,7 @@ DepthwiseConvSubgroupBufExecution::DepthwiseConvSubgroupBufExecution(const std::
             int filterDataSize         = 0;
             std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon;
             ConvolutionCommon::getConvParameters(&quanCommon, backend, op, &filterDataPtr, &filterDataSize);
+            OPENCL_CHECK_ALLOC_CTOR(quanCommon || !op->main_as_Convolution2D()->quanParameter());
             if (filterDataPtr != nullptr) {
                 std::shared_ptr<Tensor> sourceWeight(Tensor::create<float>(
                                                                            std::vector<int>{1, outputChannel, kernelWidth, kernelHeight},

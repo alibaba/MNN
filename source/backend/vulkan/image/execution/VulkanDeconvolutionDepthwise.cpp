@@ -9,7 +9,7 @@
 #include "VulkanDeconvolutionDepthwise.hpp"
 #include "core/Macro.h"
 namespace MNN {
-VulkanDeconvolutionDepthwise::VulkanDeconvolutionDepthwise(Backend* bn, const Op* op)
+VulkanDeconvolutionDepthwise::VulkanDeconvolutionDepthwise(Backend* bn, const Op* op, const float* tempWeight)
     : VulkanBasicExecution(bn) {
     auto conv = op->main_as_Convolution2D();
     mConvCommonOption = conv->common();
@@ -38,11 +38,6 @@ VulkanDeconvolutionDepthwise::VulkanDeconvolutionDepthwise(Backend* bn, const Op
         std::make_shared<VulkanBuffer>(vkBn->getMemoryPool(), false, alignedWeightSize * sizeof(float));
     auto tempReorderWeight = (float*)tempWeightBuffer->map();
     ::memset(tempReorderWeight, 0, alignedWeightSize * sizeof(float));
-
-    const float* tempWeight = nullptr;
-    int tempWeightSize   = 0;
-    std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon;
-    ConvolutionCommon::getConvParameters(&quanCommon, bn, op, &tempWeight, &tempWeightSize);
 
     for (int b = 0; b < co; ++b) {
         int b_4      = b / 4;
@@ -113,7 +108,14 @@ public:
         if (inputs.size() > 1) {
             return nullptr;
         }
-        return new VulkanDeconvolutionDepthwise(backend, op);
+        const float* weight = nullptr;
+        int weightSize = 0;
+        std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon;
+        ConvolutionCommon::getConvParameters(&quanCommon, backend, op, &weight, &weightSize);
+        if (!weight) {
+            return nullptr;
+        }
+        return new VulkanDeconvolutionDepthwise(backend, op, weight);
     }
 };
 

@@ -20,7 +20,7 @@ static void writeReorderBuffer(VulkanMatMul::Reorder::nchwBuffer& buffer, int co
     buffer.stride[3] = 1;
 }
 
-VulkanDeconvolution::VulkanDeconvolution(Backend* bn, const std::vector<Tensor*>& inputs, const Op* op) : VulkanBasicExecution(bn) {
+VulkanDeconvolution::VulkanDeconvolution(Backend* bn, const std::vector<Tensor*>& inputs, const Op* op, const float* filterDataPtr) : VulkanBasicExecution(bn) {
     auto conv = op->main_as_Convolution2D();
     mConvCommonOption = conv->common();
     auto vkBn         = (VulkanBackend*)bn;
@@ -31,11 +31,6 @@ VulkanDeconvolution::VulkanDeconvolution(Backend* bn, const std::vector<Tensor*>
     int kw     = mConvCommonOption->kernelX();
     int co     = mConvCommonOption->outputCount();
     int ci     = inputs[0]->channel();
-
-    const float* filterDataPtr = nullptr;
-    int tempWeightSize   = 0;
-    std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon;
-    ConvolutionCommon::getConvParameters(&quanCommon, bn, op, &filterDataPtr, &tempWeightSize);
 
     if (nullptr != filterDataPtr) {
         MNN_ASSERT(inputs.size() == 1);
@@ -187,7 +182,14 @@ public:
         if (nullptr == conv2d || (nullptr == conv2d->quanParameter() && nullptr == conv2d->weight())) {
             return nullptr;
         }
-        return new VulkanDeconvolution(backend, inputs, op);
+        const float* weight = nullptr;
+        int weightSize = 0;
+        std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon;
+        ConvolutionCommon::getConvParameters(&quanCommon, backend, op, &weight, &weightSize);
+        if (!weight) {
+            return nullptr;
+        }
+        return new VulkanDeconvolution(backend, inputs, op, weight);
     }
 };
 

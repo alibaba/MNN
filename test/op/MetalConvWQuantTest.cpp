@@ -40,6 +40,8 @@
 #include "TestUtils.h"
 #include "CommonOpCreator.hpp"
 #include "core/IDSTEncoder.hpp"
+#include "core/StatePolicies.hpp"
+#include "RuntimeAttr.hpp"
 #include "core/TensorUtils.hpp"
 #include "backend/metal/MetalConv1x1Decode.hpp"
 #include "backend/metal/MetalConv1x1Prefill.hpp"
@@ -925,6 +927,492 @@ public:
     }
 };
 MNNTestSuiteRegister(MetalFusedProjReplaySwitchTest, "op/fused_proj_replay_switch_metal");
+
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+class MetalFp8PrefillPlanTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        PrefillCaps fp8Caps;
+        fp8Caps.allowTensorApi = true;
+        fp8Caps.hasSgMatrix = true;
+        fp8Caps.hasSgReduce = true;
+        fp8Caps.lowMemoryKernelsAvailable = true;
+        fp8Caps.maxThreadgroupMemoryBytes = 32768;
+        fp8Caps.fp8Compute = true;
+        QuantPrefillShape s;
+        s.dequantBits = 4;
+        s.ic = s.oc = 2048;
+        fp8Caps.tgBudget = 64;
+        s.blockCount = s.ic / 64;
+        s.fp16Storage = true;
+        auto plan = [&]() { return selectQuantPrefill(fp8Caps, s); };
+        s.area = 2048;
+        auto full = plan();
+        MNNTEST_ASSERT(full.fullTileB64);
+        auto main = describeQuantPrefill(full, s).main;
+        MNNTEST_ASSERT(main.grid.x == s.area / 128 && main.grid.y == s.oc / 64 && main.threads.x == 128);
+        MNNTEST_ASSERT(std::find(main.keys.begin(), main.keys.end(), "FQ4_B64_SPLIT") != main.keys.end());
+        for (int ic : {384, 896, 1536, 6144}) {
+            s.ic = ic;
+            s.blockCount = ic / 64;
+            MNNTEST_ASSERT(plan().fullTileB64);
+        }
+        auto fullShape = s;
+        --s.area;
+        MNNTEST_ASSERT(!plan().fullTileB64);
+        s = fullShape;
+        --s.oc;
+        MNNTEST_ASSERT(!plan().fullTileB64);
+        s = fullShape;
+        s.blockCount /= 2;
+        MNNTEST_ASSERT(!plan().fullTileB64);
+        s = fullShape;
+        fp8Caps.maxThreadgroupMemoryBytes = 8192;
+        MNNTEST_ASSERT(!plan().fullTileB64);
+        fp8Caps.maxThreadgroupMemoryBytes = 32768;
+        for (int area : {64, 257, 512}) {
+            s.area = area;
+            s.oc = 17;
+            auto narrow = plan();
+            auto dispatch = describeQuantPrefill(narrow, s).main;
+            MNNTEST_ASSERT(narrow.tileN == 32 && dispatch.grid.y == 1 && dispatch.threads.x == 64);
+            MNNTEST_ASSERT(dispatch.grid.x == size_t(prefillUpDiv(area, area % 64 == 0 ? 32 : 64)));
+        }
+        s = fullShape;
+        s.area = 256;
+        s.oc = 2048;
+        MNNTEST_ASSERT(plan().parallelB64);
+        s.area++;
+        MNNTEST_ASSERT(!plan().parallelB64);
+        s = fullShape;
+        s.area = 513;
+        s.dequantBits = 8;
+        s.oc = 8192;
+        auto reuse = plan();
+        MNNTEST_ASSERT(reuse.reuseWeightTile && describeQuantPrefill(reuse, s).main.grid.x == 5);
+        s = fullShape;
+        s.dualOffer = true;
+        auto dual = [&]() { return plan().fusion == PrefillFusion::GateUpDual; };
+        MNNTEST_ASSERT(dual() && plan().parallelB64);
+        fp8Caps.maxThreadgroupMemoryBytes = 8192;
+        MNNTEST_ASSERT(!dual());
+        fp8Caps.maxThreadgroupMemoryBytes = 32768;
+        --s.oc;
+        MNNTEST_ASSERT(!dual());
+        ++s.oc;
+        --s.area;
+        MNNTEST_ASSERT(!dual());
+        ++s.area;
+        s.blockCount /= 2;
+        MNNTEST_ASSERT(!dual());
+        return true;
+    }
+};
+MNNTestSuiteRegister(MetalFp8PrefillPlanTest, "metal/fp8/prefill_plan");
+
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+class MetalFp8RmsProjectionTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL ||
+            precision == BackendConfig::Precision_High) {
+            return true;
+        }
+        return runCase(precision, 1024, 2048, {64, 64}) && runCase(precision, 512, 1024, {256, 128, 16, 16}) &&
+               runCase(precision, 256, 1024, {16, 32, 128, 64});
+    }
+
+private:
+    bool runCase(int precision, int rows, int ic, std::vector<int> widths) {
+        const int count = (int)widths.size();
+        auto residual = _Input({rows, ic, 1, 1}, NC4HW4);
+        auto hidden = _Input({rows, ic, 1, 1}, NC4HW4);
+        residual->setName("residual");
+        hidden->setName("hidden");
+        std::unique_ptr<OpT> op(new OpT);
+        op->type = OpType_FusedLinear;
+        op->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
+        op->main.type = OpParameter_FusedLinearParam;
+        op->main.value = new FusedLinearParamT;
+        auto p = op->main.AsFusedLinearParam();
+        p->has_ln = true;
+        p->ln.reset(new LayerNormT);
+        p->ln->epsilon = 1e-6f;
+        p->ln->axis = {-1};
+        p->ln->useRMSNorm = true;
+        p->ln->gamma.resize(ic);
+        p->ln->beta.resize(ic);
+        for (int i = 0; i < ic; ++i) {
+            p->ln->gamma[i] = 0.8f + (i % 23) * 0.015f;
+            p->ln->beta[i] = (i % 7 - 3) * 0.01f;
+        }
+        for (int i = 0; i < count; ++i) {
+            std::vector<float> weight, bias;
+            p->convs.emplace_back(MetalFusedProjReplaySwitchTest::member(ic, widths[i], 64, 3 + 14 * i, weight, bias));
+        }
+        widths.push_back(ic);
+        auto expr = Expr::create(std::move(op), {residual, hidden}, count + 1);
+        std::vector<VARP> vars;
+        for (int i = 0; i <= count; ++i) {
+            vars.push_back(Variable::create(expr, i));
+        }
+        auto buffer = Variable::save(vars);
+        BackendConfig bn;
+        bn.precision = (BackendConfig::PrecisionMode)precision;
+        bn.memory = BackendConfig::Memory_Low;
+        ExecutorScope scope(Executor::newExecutor(MNN_FORWARD_METAL, bn, 1));
+        ScheduleConfig config;
+        config.type = MNN_FORWARD_METAL;
+        config.backendConfig = &bn;
+        std::shared_ptr<Executor::RuntimeManager> manager(Executor::RuntimeManager::createRuntimeManager(config));
+        manager->setHint(Interpreter::FLOAT_COMPUTE_FORMAT, int(FloatFormat::FP8_E4M3));
+        std::shared_ptr<Module> module(Module::load({"residual", "hidden"}, {}, (uint8_t*)buffer.data(),
+                                                   buffer.size(), manager));
+        MNNTEST_ASSERT(module != nullptr);
+        std::vector<std::vector<float>> refs;
+        // A partial group uses the original row kernel. The common prefix must be bit-identical.
+        for (int n : {rows + 1, rows, rows + 1, rows}) {
+            auto input = [&](int seed) {
+                auto x = _Input({n, ic, 1, 1}, NC4HW4);
+                auto ptr = x->writeMap<float>();
+                for (int i = 0; i < n * ic; ++i) {
+                    int offset = (i % ic / 4 * n + i / ic) * 4 + i % 4;
+                    ptr[offset] = ((i * 73 + seed) % 211 - 105) * 0.003f;
+                }
+                x->unMap();
+                return x;
+            };
+            auto outputs = module->onForward({input(11), input(43)});
+            MNNTEST_ASSERT(outputs.size() == widths.size());
+            for (int i = 0; i <= count; ++i) {
+                const int width = widths[i];
+                auto plain = _Convert(outputs[i], NCHW);
+                const auto ptr = plain->readMap<float>();
+                MNNTEST_ASSERT(ptr && plain->getInfo()->size == n * width);
+                if (refs.size() == i) {
+                    refs.emplace_back(ptr, ptr + rows * width);
+                } else {
+                    MNNTEST_ASSERT(::memcmp(ptr, refs[i].data(), rows * width * sizeof(float)) == 0);
+                }
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(MetalFp8RmsProjectionTest, "metal/fp8/rms_projection");
+
+class MetalProjectionValueTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL ||
+            precision == BackendConfig::Precision_High) {
+            return true;
+        }
+        return checkProjection(precision, false) && checkProjection(precision, true);
+    }
+
+private:
+    bool checkProjection(int precision, bool fp8) {
+        const int dim = 128, heads = 4, kv = 2, ic = 512;
+        auto x = _Input({512, ic, 1, 1}, NC4HW4);
+        auto c = _Input(), s = _Input();
+        x->setName("x");
+        c->setName("cos");
+        s->setName("sin");
+        std::unique_ptr<OpT> op(new OpT);
+        op->type = OpType_FusedLinear;
+        op->main.type = OpParameter_FusedLinearParam;
+        op->main.value = new FusedLinearParamT;
+        op->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
+        auto param = op->main.AsFusedLinearParam();
+        std::vector<float> weight, bias;
+        for (int i = 0; i < 3; ++i) {
+            const int oc = (i == 0 ? heads : kv) * dim;
+            param->convs.emplace_back(MetalFusedProjReplaySwitchTest::member(ic, oc, 64, i * 17, weight, bias));
+        }
+        auto qkv = Expr::create(std::move(op), {x}, 3);
+        auto v = Variable::create(qkv, 2);
+        v->setName("value");
+        std::unique_ptr<OpT> rot(new OpT);
+        rot->type = OpType_RoPE;
+        rot->main.type = OpParameter_RoPEParam;
+        rot->main.value = new RoPEParamT;
+        auto rp = rot->main.AsRoPEParam();
+        rp->rope_cut_head_dim = rp->head_dim = dim;
+        rp->num_head = heads;
+        rp->kv_num_head = kv;
+        rp->q_norm.reset(new LayerNormT);
+        rp->q_norm->epsilon = 1e-6f;
+        rp->q_norm->gamma.assign(dim, 1.0f);
+        rp->q_norm->useRMSNorm = true;
+        rp->k_norm.reset(new LayerNormT(*rp->q_norm));
+        auto rawQuery = Variable::create(qkv, 0);
+        auto rawKey = Variable::create(qkv, 1);
+        rawQuery->setName("raw_query");
+        rawKey->setName("raw_key");
+        auto rope = Expr::create(std::move(rot), {rawQuery, rawKey, c, s}, 2);
+        auto query = Variable::create(rope, 0);
+        auto key = Variable::create(rope, 1);
+        std::unique_ptr<OpT> att(new OpT);
+        att->type = OpType_Attention;
+        att->main.type = OpParameter_AttentionParam;
+        att->main.value = new AttentionParamT;
+        att->main.AsAttentionParam()->kv_cache = true;
+        auto out = Variable::create(Expr::create(std::move(att), {query, key, v}));
+        out->setName("out");
+        auto tap = _Abs(v);
+        tap->setName("tap");
+        auto buffer = Variable::save({out, v, tap, rawQuery, rawKey});
+        BackendConfig bn;
+        bn.precision = (BackendConfig::PrecisionMode)precision;
+        bn.memory = BackendConfig::Memory_Low;
+        ExecutorScope scope(Executor::newExecutor(MNN_FORWARD_METAL, bn, 1));
+        ScheduleConfig config;
+        config.type = MNN_FORWARD_METAL;
+        config.backendConfig = &bn;
+        config.numThread = 1;
+        std::vector<std::vector<float>> reference, saved;
+        for (const std::string& extra : {"value", "", "tap", "raw_query", "raw_key"}) {
+            auto context = makeSequenceContext();
+            auto& sequence = *context->get<SequenceStatePolicy>();
+            std::shared_ptr<Executor::RuntimeManager> manager(Executor::RuntimeManager::createRuntimeManager(config));
+            manager->setHint(Interpreter::ATTENTION_OPTION, 8);
+            manager->setHint(Interpreter::FLOAT_COMPUTE_FORMAT,
+                int(fp8 ? FloatFormat::FP8_E4M3 : FloatFormat::Auto));
+            std::vector<std::string> names = {"out"};
+            if (!extra.empty()) names.push_back(extra);
+            std::shared_ptr<Module> module(manager->getInside()->loadModule(
+                {"x", "cos", "sin"}, names, {(uint8_t*)buffer.data(), buffer.size()}, manager, nullptr, context));
+            MNNTEST_ASSERT(module != nullptr);
+            int step = 0;
+            // Alternate fresh and appended windows without resizing, then switch through Decode and a tail.
+            for (int n : {512, 512, 512, 512, 512, 1, 1, 1, 1, 513, 512}) {
+                auto fill = [&](VARP x, int count, int seed) {
+                    auto ptr = x->writeMap<float>();
+                    for (int i = 0; i < count; ++i) {
+                        ptr[i] = ((i * 73 + seed + step * 31) % 211 - 105) * 0.008f;
+                    }
+                    x->unMap();
+                    return x;
+                };
+                if (n != 1 && step != 1 && step != 3) {
+                    sequence.eraseHistory();
+                }
+                sequence.setAppend(n);
+                auto result = module->onForward({
+                    fill(_Input({n, ic, 1, 1}, NC4HW4), n * ic, 3),
+                    fill(_Input({1, n, dim}, NCHW), n * dim, 23),
+                    fill(_Input({1, n, dim}, NCHW), n * dim, 47)});
+                MNNTEST_ASSERT(result.size() == names.size() && result[0]->getInfo()->size == n * heads * dim);
+                const auto ptr = result[0]->readMap<float>();
+                MNNTEST_ASSERT(ptr != nullptr);
+                if (extra == "value") {
+                    reference.emplace_back(ptr, ptr + n * heads * dim);
+                    const auto values = result[1]->readMap<float>();
+                    MNNTEST_ASSERT(values != nullptr && result[1]->getInfo()->size == n * kv * dim);
+                    saved.emplace_back(values, values + n * kv * dim);
+                } else {
+                    MNNTEST_ASSERT(::memcmp(ptr, reference[step].data(), n * heads * dim * sizeof(float)) == 0);
+                    if (extra == "tap") {
+                        const auto values = result[1]->readMap<float>();
+                        MNNTEST_ASSERT(values != nullptr && result[1]->getInfo()->size == n * kv * dim);
+                        for (int i = 0; i < n * kv * dim; ++i) {
+                            MNNTEST_ASSERT(values[i] == std::fabs(saved[step][i]));
+                        }
+                    }
+                }
+                MNNTEST_ASSERT(sequence.sync() == SequenceStateError::None);
+                ++step;
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(MetalProjectionValueTest, "metal/fp8/projection_value");
+
+class MetalAttentionProjectionTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL) {
+            return true;
+        }
+        const int heads = 16, dim = 128, oc = 256;
+        auto q = _Input(), k = _Input(), v = _Input();
+        q->setName("q");
+        k->setName("k");
+        v->setName("v");
+        std::unique_ptr<OpT> attention(new OpT);
+        attention->type = OpType_Attention;
+        attention->main.type = OpParameter_AttentionParam;
+        attention->main.value = new AttentionParamT;
+        attention->main.AsAttentionParam()->kv_cache = true;
+        attention->main.AsAttentionParam()->output_c4 = true;
+        auto a = Variable::create(Expr::create(std::move(attention), {q, k, v}));
+        a->setName("a");
+        std::vector<float> weight, bias;
+        std::unique_ptr<OpT> proj(new OpT);
+        proj->type = OpType_Convolution;
+        proj->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
+        proj->main.type = OpParameter_Convolution2D;
+        proj->main.value = MetalFusedProjReplaySwitchTest::member(heads * dim, oc, 64, 5, weight, bias).release();
+        auto out = Variable::create(Expr::create(std::move(proj), {a}));
+        out->setName("proj");
+        auto tap = _Convert(_Reshape(a, {-1, heads * dim, 1}, NC4HW4), NCHW);
+        tap->setName("tap");
+        auto buffer = Variable::save({out, a, tap});
+        BackendConfig bn;
+        bn.precision = (BackendConfig::PrecisionMode)precision;
+        bn.memory = BackendConfig::Memory_Low;
+        ExecutorScope scope(Executor::newExecutor(MNN_FORWARD_METAL, bn, 1));
+        ScheduleConfig config;
+        config.type = MNN_FORWARD_METAL;
+        config.backendConfig = &bn;
+        config.numThread = 1;
+        std::vector<std::vector<float>> refs, intermediate;
+        // Saved C4 output, private projection input, and a second consumer through a view.
+        for (const std::string& extra : {"a", "", "tap"}) {
+            auto context = makeSequenceContext();
+            auto& sequence = *context->get<SequenceStatePolicy>();
+            std::shared_ptr<Executor::RuntimeManager> manager(Executor::RuntimeManager::createRuntimeManager(config));
+            manager->setHint(Interpreter::ATTENTION_OPTION, 8);
+            manager->setHint(Interpreter::FLOAT_COMPUTE_FORMAT, int(FloatFormat::FP8_E4M3));
+            std::vector<std::string> names = {"proj"};
+            if (!extra.empty()) {
+                names.emplace_back(extra);
+            }
+            std::shared_ptr<Module> module(manager->getInside()->loadModule(
+                {"q", "k", "v"}, names, {(uint8_t*)buffer.data(), buffer.size()}, manager, nullptr, context));
+            MNNTEST_ASSERT(module != nullptr);
+            int step = 0;
+            for (int n : {512, 512, 512, 512, 1, 1, 1, 1, 127, 256, 512}) {
+                auto input = [&](int h, int seed) {
+                    auto x = _Input({1, n, h, dim}, NCHW);
+                    auto ptr = x->writeMap<float>();
+                    for (int i = 0; i < n * h * dim; ++i) {
+                        ptr[i] = ((i * 73 + seed + step * 31) % 211 - 105) * 0.003f;
+                    }
+                    x->unMap();
+                    return x;
+                };
+                if (n != 1) {
+                    sequence.eraseHistory();
+                }
+                sequence.setAppend(n);
+                auto outputs = module->onForward({input(heads, 0), input(4, 13), input(4, 71)});
+                MNNTEST_ASSERT(outputs.size() == names.size() && outputs[0]->getInfo()->size == n * oc);
+                auto ptr = outputs[0]->readMap<float>();
+                MNNTEST_ASSERT(ptr != nullptr);
+                if (extra == "a") {
+                    refs.emplace_back(ptr, ptr + n * oc);
+                    auto plain = _Convert(outputs[1], NCHW);
+                    const auto values = plain->readMap<float>();
+                    MNNTEST_ASSERT(values != nullptr && plain->getInfo()->size == n * heads * dim);
+                    intermediate.emplace_back(values, values + n * heads * dim);
+                } else {
+                    MNNTEST_ASSERT(::memcmp(ptr, refs[step].data(), n * oc * sizeof(float)) == 0);
+                    if (extra == "tap") {
+                        const auto values = outputs[1]->readMap<float>();
+                        MNNTEST_ASSERT(values != nullptr && outputs[1]->getInfo()->size == n * heads * dim);
+                        MNNTEST_ASSERT(::memcmp(values, intermediate[step].data(), n * heads * dim * sizeof(float)) == 0);
+                    }
+                }
+                MNNTEST_ASSERT(sequence.sync() == SequenceStateError::None);
+                ++step;
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(MetalAttentionProjectionTest, "metal/fp8/attention_projection");
+
+#ifdef MNN_GATED_RMS_NORM
+class MetalGatedProjectionTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL) {
+            return true;
+        }
+        return checkProjection(precision, 16, 128) && checkProjection(precision, 8, 64);
+    }
+
+private:
+    bool checkProjection(int precision, int heads, int dim) {
+        const int oc = 256;
+        auto x = _Input(), z = _Input();
+        x->setName("x");
+        z->setName("z");
+        std::unique_ptr<OpT> norm(new OpT);
+        norm->type = OpType_GatedRMSNorm;
+        norm->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
+        norm->main.type = OpParameter_LayerNorm;
+        norm->main.value = new LayerNormT;
+        auto param = norm->main.AsLayerNorm();
+        param->epsilon = 1e-6f;
+        param->useRMSNorm = true;
+        param->axis = {-1};
+        for (int c = 0; c < dim; ++c) {
+            param->gamma.emplace_back(0.9f + 0.003f * c);
+            param->beta.emplace_back(0.001f * c - 0.02f);
+        }
+        auto a = Variable::create(Expr::create(std::move(norm), {x, z}));
+        a->setName("norm");
+        std::vector<float> weight, bias;
+        std::unique_ptr<OpT> proj(new OpT);
+        proj->type = OpType_Convolution;
+        proj->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
+        proj->main.type = OpParameter_Convolution2D;
+        proj->main.value = MetalFusedProjReplaySwitchTest::member(heads * dim, oc, 64, 5, weight, bias).release();
+        auto out = Variable::create(Expr::create(std::move(proj), {a}));
+        out->setName("proj");
+        auto buffer = Variable::save({out, a});
+        BackendConfig bn;
+        bn.precision = (BackendConfig::PrecisionMode)precision;
+        bn.memory = BackendConfig::Memory_Low;
+        ExecutorScope scope(Executor::newExecutor(MNN_FORWARD_METAL, bn, 1));
+        ScheduleConfig config;
+        config.type = MNN_FORWARD_METAL;
+        config.backendConfig = &bn;
+        config.numThread = 1;
+        std::vector<std::vector<float>> refs;
+        // Exposing the intermediate forces the original C4 store and independent FP8 pack.
+        for (bool expose : {true, false}) {
+            std::shared_ptr<Executor::RuntimeManager> manager(Executor::RuntimeManager::createRuntimeManager(config));
+            manager->setHint(Interpreter::FLOAT_COMPUTE_FORMAT, int(FloatFormat::FP8_E4M3));
+            std::vector<std::string> names = {"proj"};
+            if (expose) names.emplace_back("norm");
+            std::shared_ptr<Module> module(
+                Module::load({"x", "z"}, names, (uint8_t*)buffer.data(), buffer.size(), manager));
+            MNNTEST_ASSERT(module != nullptr);
+            int step = 0;
+            for (int n : {64, 512, 512, 512, 512, 1, 129, 256, 512}) {
+                auto input = [&](int batch, int channels, int seed) {
+                    auto v = _Input({batch, channels, 1, 1}, NC4HW4);
+                    auto ptr = v->writeMap<float>();
+                    for (int i = 0; i < batch * channels; ++i) {
+                        ptr[i] = ((i * 73 + seed + step * 31) % 211 - 105) * 0.013f;
+                    }
+                    v->unMap();
+                    return v;
+                };
+                auto outputs = module->onForward({input(n * heads, dim, 0), input(n, heads * dim, 13)});
+                MNNTEST_ASSERT(outputs.size() == names.size() && outputs[0]->getInfo()->size == n * oc);
+                auto ptr = outputs[0]->readMap<float>();
+                MNNTEST_ASSERT(ptr != nullptr);
+                if (expose) {
+                    refs.emplace_back(ptr, ptr + n * oc);
+                } else {
+                    MNNTEST_ASSERT(::memcmp(ptr, refs[step].data(), n * oc * sizeof(float)) == 0);
+                }
+                ++step;
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(MetalGatedProjectionTest, "metal/fp8/gated_projection");
+#endif
+#endif
+#endif // MNN_METAL_FP8
 
 // Gates the in-kernel 32x64 wquant split-k tile lowered to area 64-127 small weight
 // (non-tensor regime). Run with the local probe forcing non-tensor + wquant small.

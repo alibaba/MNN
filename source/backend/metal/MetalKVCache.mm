@@ -82,6 +82,20 @@ struct ScopedPrefixFile {
 };
 } // namespace
 
+int MetalKVCache::keyBytes() const {
+    if (mQuantKey || mFp8KV) {
+        return 1;
+    }
+    return static_cast<MetalBackend *>(mBackend)->useFp16InsteadFp32() ? 2 : 4;
+}
+
+int MetalKVCache::valueBytes() const {
+    if (mQuantValue || mFp8KV) {
+        return 1;
+    }
+    return static_cast<MetalBackend *>(mBackend)->useFp16InsteadFp32() ? 2 : 4;
+}
+
 void MetalKVCache::addReplayUser(MetalExecution* execution) {
     mReplayUsers.emplace_back(execution);
 }
@@ -102,9 +116,6 @@ void MetalKVCache::invalidateReplay() {
 void MetalKVCache::onResize(int kv_num_head, int head_dim) {
     mKvNumHead = kv_num_head;
     mHeadDim = head_dim;
-    auto mtbn = static_cast<MetalBackend *>(mBackend);
-    // Record bytes for K cache element. When mQuantKey is enabled, key is stored as int8.
-    mBytes = mQuantKey ? 1 : (mtbn->useFp16InsteadFp32() ? 2 : 4);
 }
 
 KVBackendTraits MetalKVCache::traits() const {
@@ -157,6 +168,9 @@ ErrorCode MetalKVCache::loadPrefix(const std::string& keyPath, const std::string
     clear(nullptr);
     mQuantKey = false;
     mQuantValue = false;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    mFp8KV = false;
+#endif
     mMaxLength = static_cast<int>(std::max(targetCapacity, oldMaxLength));
     mCurrentKeySize = ALIMAX((size_t)mBatch * mKvNumHead * mMaxLength * mHeadDim * keyByte, (size_t)oldKeySize);
     mCurrentValueSize = ALIMAX((size_t)mBatch * mKvNumHead * mMaxLength * mHeadDim * valueByte, (size_t)oldValueSize);
@@ -195,12 +209,17 @@ ErrorCode MetalKVCache::allocate(size_t targetCapacity, void* ctx) {
         MNN_ERROR("MNN::Metal Attention: mixing static and dynamic KV cache quantization is not supported.\n");
         return NOT_SUPPORT;
     }
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    // A fresh allocation may switch between a floating-point disk prefix and in-memory E4M3.
+    const bool prevFp8KV = mFp8KV;
+    mFp8KV = !useDisk && mWantFp8KV;
+#endif
     const bool prevQuantKey = mQuantKey;
     const bool prevQuantValue = mQuantValue;
     mQuantKey = !useDisk && mWantQuantKey;
     mQuantValue = !useDisk && mWantQuantValue;
-    int keyByte = mQuantKey ? 1 : (mtbn->useFp16InsteadFp32() ? 2 : 4);
-    int valueByte = mQuantValue ? 1 : (mtbn->useFp16InsteadFp32() ? 2 : 4);
+    int keyByte = keyBytes();
+    int valueByte = valueBytes();
 
     const int prevMaxLength = mMaxLength;
     const size_t prevKeySize = mCurrentKeySize;
@@ -278,6 +297,9 @@ ErrorCode MetalKVCache::allocate(size_t targetCapacity, void* ctx) {
             mMaxLength = prevMaxLength;
             mCurrentKeySize = prevKeySize;
             mCurrentValueSize = prevValueSize;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+            mFp8KV = prevFp8KV;
+#endif
             mQuantKey = prevQuantKey;
             mQuantValue = prevQuantValue;
             return OUT_OF_MEMORY;
@@ -297,6 +319,11 @@ ErrorCode MetalKVCache::allocate(size_t targetCapacity, void* ctx) {
             }
             if (newVScale == nil) {
                 MNN_ERROR("MNN::Metal: OUT_OF_MEMORY allocating kv scale buffers for %d tokens, keep old cache\n", mMaxLength);
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+                mFp8KV = prevFp8KV;
+#endif
+                mQuantKey = prevQuantKey;
+                mQuantValue = prevQuantValue;
                 mMaxLength = prevMaxLength;
                 mCurrentKeySize = prevKeySize;
                 mCurrentValueSize = prevValueSize;
@@ -316,9 +343,8 @@ ErrorCode MetalKVCache::allocate(size_t targetCapacity, void* ctx) {
 
 ErrorCode MetalKVCache::growAndCompact(size_t targetCapacity, size_t baseLength,
                                               const std::vector<ReserveSpan>& spans, void* ctx) {
-    auto mtbn = static_cast<MetalBackend *>(mBackend);
-    int keyByte = mQuantKey ? 1 : (mtbn->useFp16InsteadFp32() ? 2 : 4);
-    int valueByte = mQuantValue ? 1 : (mtbn->useFp16InsteadFp32() ? 2 : 4);
+    int keyByte = keyBytes();
+    int valueByte = valueBytes();
 
     // Copy all previously valid rows (including tail spans) before compacting in the new buffer.
     size_t copyLen = KVCache::logicalLength();
@@ -367,8 +393,8 @@ ErrorCode MetalKVCache::compactInPlace(const std::vector<ReserveSpan>& spans, vo
         return NO_ERROR;
     }
     auto mtbn = static_cast<MetalBackend *>(mBackend);
-    int keyByte = mQuantKey ? 1 : (mtbn->useFp16InsteadFp32() ? 2 : 4);
-    int valueByte = mQuantValue ? 1 : (mtbn->useFp16InsteadFp32() ? 2 : 4);
+    int keyByte = keyBytes();
+    int valueByte = valueBytes();
 
     int8_t* key_ptr = nullptr;
     int8_t* value_ptr = nullptr;
@@ -423,8 +449,8 @@ ErrorCode MetalKVCache::compactOutOfPlace(size_t baseLength, const std::vector<R
         return NO_ERROR;
     }
     auto mtbn = static_cast<MetalBackend *>(mBackend);
-    int keyByte = mQuantKey ? 1 : (mtbn->useFp16InsteadFp32() ? 2 : 4);
-    int valueByte = mQuantValue ? 1 : (mtbn->useFp16InsteadFp32() ? 2 : 4);
+    int keyByte = keyBytes();
+    int valueByte = valueBytes();
 
     int8_t* key_ptr = nullptr;
     int8_t* value_ptr = nullptr;
@@ -500,8 +526,8 @@ ErrorCode MetalKVCache::compactOutOfPlace(size_t baseLength, const std::vector<R
 
 bool MetalKVCache::expandKVCacheInMem(size_t oldSize, int copy_len, bool need_copy, int oldMaxLength) {
     auto mtbn = static_cast<MetalBackend *>(mBackend);
-    int keyByte = mQuantKey ? 1 : (mtbn->useFp16InsteadFp32() ? 2 : 4);
-    int valueByte = mQuantValue ? 1 : (mtbn->useFp16InsteadFp32() ? 2 : 4);
+    int keyByte = keyBytes();
+    int valueByte = valueBytes();
     auto context = (__bridge MNNMetalContext *)mtbn->context();
     auto new_key = allocateKVBuffer(mtbn, [context device], {mMaxLength, mBatch * mKvNumHead, mHeadDim * keyByte});
     if (!new_key) {

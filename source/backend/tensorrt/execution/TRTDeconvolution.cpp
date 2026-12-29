@@ -24,7 +24,6 @@ std::vector<ITensor *> TRTDeconvolution::onEncode(const std::vector<ITensor *> &
 #ifdef TRT_LOG
     printf("TRTDeconvolution in\n");
 #endif
-    auto opName       = mOp->name()->str();
     auto conv2D       = mOp->main_as_Convolution2D();
     auto conv2DCommon = conv2D->common();
 
@@ -36,6 +35,12 @@ std::vector<ITensor *> TRTDeconvolution::onEncode(const std::vector<ITensor *> &
 
     std::shared_ptr<ConvolutionCommon::Int8Common> quanCommon;
     ConvolutionCommon::getConvParameters(&quanCommon, backend(), mOp, &source, &weightSize);
+    if (!source) {
+        return {};
+    }
+    if (quanCommon) {
+        mTrtBackend->pushCache(quanCommon);
+    }
 
     nvinfer1::DimsHW NVKSize(kernelY, kernelX);
     nvinfer1::DimsHW NVKSSize(conv2DCommon->strideY(), conv2DCommon->strideX());
@@ -57,7 +62,9 @@ std::vector<ITensor *> TRTDeconvolution::onEncode(const std::vector<ITensor *> &
     if (conv2DCommon->padMode() == PadMode_SAME) {
         conv_layer->setPaddingMode(nvinfer1::PaddingMode::kSAME_UPPER);
     }
-    conv_layer->setName(mOp->name()->str().c_str());
+    if (mOp->name()) {
+        conv_layer->setName(mOp->name()->c_str());
+    }
     auto relu  = conv2DCommon->relu();
     auto relu6 = conv2DCommon->relu6();
 

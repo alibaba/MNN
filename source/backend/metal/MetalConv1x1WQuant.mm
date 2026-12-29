@@ -191,12 +191,25 @@ MetalConv1x1WQuant::QuantMember MetalConv1x1WQuant::quantMember() const {
 }
 
 ErrorCode MetalConv1x1WQuant::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    auto inputPack = mRequestedFp8InputPack;
+    mRequestedFp8InputPack = nullptr;
+#else
+    Fp8InputPack* inputPack = nullptr;
+#endif
     auto mtbn = static_cast<MetalBackend*>(backend());
     auto context = (__bridge MNNMetalContext*)mtbn->context();
     auto previousPipeline = mMain.pipeline;
     auto clearPreparation = [&]() {
         mPrepared = false;
         mFusedRowScale = nullptr;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+        mSharedFp8Input = nullptr;
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+        mAttentionInput.reset();
+#endif
+        mFp8PackInput = true;
+#endif
         mPrefillPlan = QuantPrefillPlan();
         mMain.pipeline = nil;
         mDequant.pipeline = nil;
@@ -217,13 +230,14 @@ ErrorCode MetalConv1x1WQuant::onResize(const std::vector<Tensor *> &inputs, cons
         clearPreparation();
         const bool allowTensorApi = tensorSupported && attempt == 0;
         QuantPrefillPlan candidate;
-        auto code = resizeImpl(inputs, outputs, allowTensorApi, candidate);
+        auto code = resizeImpl(inputs, outputs, allowTensorApi, candidate, inputPack);
+        const bool needsPack = candidate.weightPreparation() == WeightPreparation::RowDevice ||
+                               (candidate.usesFp8Dequant() && mFp8PackInput);
         if (code == NO_ERROR &&
             (!ready(mMain.pipeline, mMain.threads.second) ||
              (candidate.weightPreparation() != WeightPreparation::None &&
               !ready(mDequant.pipeline, mDequant.threads.second)) ||
-             (candidate.weightPreparation() == WeightPreparation::RowDevice &&
-              !ready(mPack.pipeline, mPack.threads.second)) ||
+             (needsPack && !ready(mPack.pipeline, mPack.threads.second)) ||
              (candidate.kPartitions > 1 && !ready(mReducer.pipeline, mReducer.threads.second)))) {
             code = NOT_SUPPORT;
         }
@@ -252,7 +266,8 @@ ErrorCode MetalConv1x1WQuant::onResize(const std::vector<Tensor *> &inputs, cons
 
 ErrorCode MetalConv1x1WQuant::resizeImpl(const std::vector<Tensor *> &inputs,
                                          const std::vector<Tensor *> &outputs, bool allowTensorApi,
-                                         QuantPrefillPlan& candidate) {
+                                         QuantPrefillPlan& candidate,
+                                         Fp8InputPack* inputPack) {
     MetalConvolutionCommon::onResize(inputs, outputs);
 
     // prepare
@@ -312,6 +327,10 @@ ErrorCode MetalConv1x1WQuant::resizeImpl(const std::vector<Tensor *> &inputs,
 
     PrefillCaps caps;
     caps.allowTensorApi = allowTensorApi;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    caps.fp8Compute = allowTensorApi && rt->prefersFp8Compute();
+    caps.tgBudget = mDeviceProfile.tgBudget;
+#endif
     caps.hasSgMatrix = rt->supportSimdGroupMatrix();
     caps.hasSgReduce = rt->supportSimdGroupReduce();
     caps.lowMemoryKernelsAvailable = true;
@@ -330,13 +349,16 @@ ErrorCode MetalConv1x1WQuant::resizeImpl(const std::vector<Tensor *> &inputs,
     shape.dualOffer = quantLayoutCompatible(mPrefillSilu.dualPeerOffer);
     shape.gateUpDualMinArea = MetalEnv::get().fusedQ4GateUpDualMinArea;
     candidate = selectQuantPrefill(caps, shape);
-    return prepareQuantPrefill(candidate, shape, inputs, outputs);
+    return prepareQuantPrefill(candidate, shape, inputs, outputs, inputPack);
 }
 
 static const char* prefillSourceName(PrefillSource source) {
     switch (source) {
         case PrefillSource::None: return "None";
         case PrefillSource::WfpMatrix: return "WfpMatrix";
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+        case PrefillSource::Fp8Matrix: return "Fp8Matrix";
+#endif
         case PrefillSource::WqMatrix: return "WqMatrix";
         case PrefillSource::WqReduce: return "WqReduce";
         case PrefillSource::Precompiled: return "Precompiled";
@@ -384,6 +406,11 @@ static id<MTLComputePipelineState> loadPrefillPipeline(MetalBackend* backend, co
     }
     MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
     options.preprocessorMacros = macros;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    if (stage.source == PrefillSource::Fp8Matrix) {
+        setFp8LanguageVersion(options);
+    }
+#endif
     pipeline = backend->makeComputePipelineWithSourceOption(
         source.c_str(), stage.entry.c_str(), options, stage.optionalCompilation);
     if (pipeline != nil) {
@@ -393,6 +420,52 @@ static id<MTLComputePipelineState> loadPrefillPipeline(MetalBackend* backend, co
     }
     return pipeline;
 }
+
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+bool MetalConv1x1WQuant::usePackedSiluOutput(int area, int ic, int oc) {
+    if ((!prefillSiluMulFused() && !prefillGateUpDualFused()) || !mPrefillPlan.usesFp8Dequant() || mDequantBits != 4) {
+        return false;
+    }
+    auto pipeline = fp8OutputPipeline(area, ic, oc, "FQ8_PACK_SILU");
+    if (!pipeline) return false;
+    mMain.pipeline = pipeline;
+    invalidateReplay();
+    return true;
+}
+
+id<MTLComputePipelineState> MetalConv1x1WQuant::rowOutputPipeline(int area, int ic, int oc) const {
+    if (!mPrepared || !mPrefillPlan.usesFp8Dequant() || mPrefillPlan.fusion != PrefillFusion::None ||
+        mDequantBits != 4 || (mPrefillPlan.wideB64 && !mPrefillPlan.fullTileB64) || mPrefillPlan.kPartitions > 1) {
+        return nil;
+    }
+    return fp8OutputPipeline(area, ic, oc, "FQ8_ROW_OUTPUT");
+}
+
+id<MTLComputePipelineState> MetalConv1x1WQuant::fp8OutputPipeline(int area, int ic, int oc, const char* macro) const {
+    auto metal = static_cast<MetalBackend*>(backend());
+    const auto* param = static_cast<const Param*>(mConstBuffer.contents);
+    if (param->outputSize * param->batch != area || param->outputChannel != oc ||
+        !metal->useFp16InsteadFp32()) {
+        return nil;
+    }
+    QuantPrefillShape shape;
+    shape.area = area;
+    shape.ic = ic;
+    shape.oc = oc;
+    shape.blockCount = mBlockCount;
+    shape.dequantBits = mDequantBits;
+    shape.fp16Storage = true;
+    auto desc = describeQuantPrefill(mPrefillPlan, shape).main;
+    desc.specialize(macro);
+    auto pipeline = loadPrefillPipeline(metal, desc);
+    auto context = (__bridge MNNMetalContext*)metal->context();
+    if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < desc.threads.x ||
+        pipeline.staticThreadgroupMemoryLength > context.device.maxThreadgroupMemoryLength) {
+        return nil;
+    }
+    return pipeline;
+}
+#endif
 
 // The group holds its own launch geometry; reuse this member's Tensor prefill specialization.
 id<MTLComputePipelineState> MetalConv1x1WQuant::multiProjPrefillPipeline(int count) const {
@@ -445,7 +518,42 @@ ErrorCode MetalConv1x1WQuant::buildPrefillStage(PrefillStage& stage, const Prefi
 // Reservations only, after every pipeline of the plan is known to build: a pipeline that
 // cannot compile must not hit an allocation failure first. Only reservations actually
 // acquired here are rolled back.
-ErrorCode MetalConv1x1WQuant::acquirePrefillScratch(const PrefillDescription& description, MetalBackend* backend) {
+ErrorCode MetalConv1x1WQuant::acquirePrefillScratch(const PrefillDescription& description,
+                                                    const QuantPrefillPlan& plan,
+                                                    const QuantPrefillShape& shape,
+                                                    MetalBackend* backend,
+                                                    Fp8InputPack* inputPack) {
+    if (plan.usesFp8Dequant() && description.packedInputBytes > 0) {
+        const int packedK = prefillUpDiv(prefillUpDiv(shape.ic, 4) * 4, 128) * 128;
+        const int64_t packBytes = (int64_t)description.packedInputBytes;
+        if (inputPack && (!inputPack->acquired || (inputPack->area == shape.area && inputPack->packedK == packedK &&
+                                                   inputPack->tensor->elementSize() == packBytes))) {
+            mFp8PackInput = !inputPack->acquired;
+            if (!inputPack->acquired) {
+                if (!inputPack->tensor || inputPack->tensor->elementSize() != packBytes) {
+                    inputPack->tensor.reset(Tensor::createDevice<uint8_t>({(int)packBytes}));
+                    ++mScratchGeneration;
+                }
+                if (!backend->onAcquireBuffer(inputPack->tensor.get(), Backend::DYNAMIC)) {
+                    return OUT_OF_MEMORY;
+                }
+                inputPack->area = shape.area;
+                inputPack->packedK = packedK;
+                inputPack->acquired = true;
+            }
+            mSharedFp8Input = inputPack->tensor.get();
+        } else {
+            mFp8PackInput = true;
+            if (!mPackedInput || (int64_t)mPackedInput->elementSize() != packBytes) {
+                mPackedInput.reset(Tensor::createDevice<uint8_t>({(int)packBytes}));
+                ++mScratchGeneration;
+            }
+            if (!backend->onAcquireBuffer(mPackedInput.get(), Backend::DYNAMIC)) {
+                return OUT_OF_MEMORY;
+            }
+            backend->onReleaseBuffer(mPackedInput.get(), Backend::DYNAMIC);
+        }
+    }
     if (description.tempWeightBytes > 0) {
         const int tempSize = (int)description.tempWeightBytes;
         // Replay retains Tensor pointers; only a size change replaces the object.
@@ -487,7 +595,8 @@ ErrorCode MetalConv1x1WQuant::acquirePrefillScratch(const PrefillDescription& de
 
 ErrorCode MetalConv1x1WQuant::prepareQuantPrefill(const QuantPrefillPlan& plan, const QuantPrefillShape& shape,
                                                   const std::vector<Tensor *> &inputs,
-                                                  const std::vector<Tensor*>& outputs) {
+                                                  const std::vector<Tensor*>& outputs,
+                                                  Fp8InputPack* inputPack) {
     if (plan.kernel == PrefillKernel::Unsupported) {
         return NOT_SUPPORT;
     }
@@ -514,15 +623,29 @@ ErrorCode MetalConv1x1WQuant::prepareQuantPrefill(const QuantPrefillPlan& plan, 
         return ready(stage) ? NO_ERROR : NOT_SUPPORT;
     };
     if (description.pack.source != PrefillSource::None) {
-        // Historical launch formula, computed once from the actual input; ready, encode
-        // and Replay all consume this saved dispatch.
-        const auto threads = description.pack.threads.x;
-        const size_t packQuads = (size_t)inputs[0]->elementSize() / 4;
-        const auto packThreads = std::make_pair(MTLSizeMake((packQuads + threads - 1) / threads, 1, 1),
-                                                MTLSizeMake(threads, 1, 1));
-        auto code = build(mPack, description.pack, &packThreads);
-        if (code != NO_ERROR) {
-            return code;
+        if (plan.usesFp8Dequant()) {
+            const int packedK = prefillUpDiv(prefillUpDiv(shape.ic, 4) * 4, 128) * 128;
+            const bool reusePack = inputPack && inputPack->acquired && inputPack->area == shape.area &&
+                                   inputPack->packedK == packedK &&
+                                   (size_t)inputPack->tensor->elementSize() == description.packedInputBytes;
+            mFp8PackInput = !reusePack;
+            if (mFp8PackInput) {
+                auto code = build(mPack, description.pack, nullptr);
+                if (code != NO_ERROR) {
+                    return code;
+                }
+            }
+        } else {
+            // Historical launch formula, computed once from the actual input; ready, encode
+            // and Replay all consume this saved dispatch.
+            const auto threads = description.pack.threads.x;
+            const size_t packQuads = (size_t)inputs[0]->elementSize() / 4;
+            const auto packThreads = std::make_pair(MTLSizeMake((packQuads + threads - 1) / threads, 1, 1),
+                                                    MTLSizeMake(threads, 1, 1));
+            auto code = build(mPack, description.pack, &packThreads);
+            if (code != NO_ERROR) {
+                return code;
+            }
         }
     }
     if (description.dequant.source != PrefillSource::None) {
@@ -556,10 +679,32 @@ ErrorCode MetalConv1x1WQuant::prepareQuantPrefill(const QuantPrefillPlan& plan, 
             return code;
         }
     }
-    auto code = acquirePrefillScratch(description, backend);
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    // Only negotiate after the consumer pipeline is ready. Full tiles fit the existing
+    // intermediate without padding, so the producer and consumer need no extra allocation.
+    if (!inputPack && plan.usesFp8Dequant() && shape.dequantBits == 4 && shape.fp16Storage &&
+        shape.area % 64 == 0 && shape.ic % 128 == 0 && shape.ic > shape.oc &&
+        backend->tryFp8ProjectionInput(inputs[0], shape.area, shape.ic)) {
+        mFp8PackInput = false;
+        return NO_ERROR;
+    }
+#endif
+    // Leave the pack unclaimed for Gate when a dual probe was declined.
+    if (mPrefillSilu.dualPeerOffer && plan.fusion != PrefillFusion::GateUpDual) {
+        inputPack = nullptr;
+    }
+    auto code = acquirePrefillScratch(description, plan, shape, backend, inputPack);
     if (code != NO_ERROR) {
         return code;
     }
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+    // Keep the regular pack for execution-time route changes (e.g. disk KV).
+    if (!inputPack && !mPrefillSilu.dualPeerOffer && plan.usesFp8Dequant() && shape.dequantBits == 4 &&
+        shape.fp16Storage && shape.area % 64 == 0 && shape.ic % 128 == 0 &&
+        TensorUtils::getDescribe(inputs[0])->useCount == 1) {
+        mAttentionInput = backend->takeFp8AttentionOutput(inputs[0]);
+    }
+#endif
     CONV1X1_SET_TAG(description.profileTag);
     return NO_ERROR;
 }
@@ -791,8 +936,16 @@ uint64_t MetalConv1x1WQuant::replayStructure(const std::vector<Tensor*>& inputs)
     mixPipeline(mReducer.pipeline);
     mixGrid(mMain.threads);
     mixGrid(mDequant.threads);
+    mixGrid(mPack.threads);
     mixGrid(mReducer.threads);
     mix((uint64_t)mPrepared);
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    mix((uint64_t)mFp8PackInput);
+#ifdef MNN_SUPPORT_TRANSFORMER_FUSE
+    mix(mAttentionInput && mAttentionInput->packed);
+#endif
+    mixPtr(mSharedFp8Input);
+#endif
     mix((uint64_t)mPrefillPlan.kernel);
     mix((uint64_t)mPrefillPlan.tileN);
     mix((uint64_t)mPrefillPlan.weightPreparation());
@@ -848,6 +1001,11 @@ MetalConv1x1WQuant::RouteFacts MetalConv1x1WQuant::routeFacts() const {
 #endif
 
 void MetalConv1x1WQuant::onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, id<MTLComputeCommandEncoder> encoder) {
+    encodeProjection(inputs, outputs, encoder, mMain.pipeline);
+}
+
+void MetalConv1x1WQuant::encodeProjection(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                                          id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> pipeline) {
     if (!mPrepared) {
         mEncodeStatus = NOT_SUPPORT;
         return;
@@ -902,7 +1060,22 @@ void MetalConv1x1WQuant::onEncode(const std::vector<Tensor *> &inputs, const std
             static_cast<MetalBackend*>(backend())->setProfileSubtag(std::string("fused_gemm_") + mProfileTag);
         }
 #endif
-        if (weightPreparation == WeightPreparation::RowDevice) {
+        const bool fp8Dequant = mPrefillPlan.usesFp8Dequant();
+        bool packInput = mFp8PackInput;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR) && defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+        if (mAttentionInput && mAttentionInput->packed) {
+            packInput = false;
+        }
+#endif
+        const Tensor* fp8Input = mSharedFp8Input ? mSharedFp8Input : (packInput ? mPackedInput.get() : input);
+        if (fp8Dequant && packInput) {
+            [encoder setComputePipelineState:mPack.pipeline];
+            MetalBackend::setTensor(input, encoder, 0);
+            MetalBackend::setTensor(fp8Input, encoder, 1);
+            [encoder setBuffer:mConstBuffer offset:0 atIndex:2];
+            [encoder dispatchThreadgroups:mPack.threads.first threadsPerThreadgroup:mPack.threads.second];
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        } else if (weightPreparation == WeightPreparation::RowDevice) {
             [encoder setComputePipelineState:mPack.pipeline];
             MetalBackend::setTensor(input, encoder, 0);
             MetalBackend::setTensor(mPackedInput.get(), encoder, 1);
@@ -911,13 +1084,16 @@ void MetalConv1x1WQuant::onEncode(const std::vector<Tensor *> &inputs, const std
         }
         // convolution pipeline
         {
-            [encoder setComputePipelineState:mMain.pipeline];
-            MetalBackend::setTensor(input, encoder, 0);
+            [encoder setComputePipelineState:pipeline];
+            if (fp8Dequant) {
+                MetalBackend::setTensor(fp8Input, encoder, 0);
+            } else if (weightPreparation == WeightPreparation::RowDevice) {
+                MetalBackend::setTensor(mPackedInput.get(), encoder, 0);
+            } else {
+                MetalBackend::setTensor(input, encoder, 0);
+            }
             MetalBackend::setTensor(output, encoder, 1);
             [encoder setBuffer:mConstBuffer offset:0 atIndex:2];
-            if (weightPreparation == WeightPreparation::RowDevice) {
-                MetalBackend::setTensor(mPackedInput.get(), encoder, 0);
-            }
             if (mPrefillPlan.kPartitions > 1) {
                 // Two-pass: the ksplit GEMM writes fp32 partials, the reduce pass sums
                 // them into the real output.
@@ -941,8 +1117,10 @@ void MetalConv1x1WQuant::onEncode(const std::vector<Tensor *> &inputs, const std
             MetalBackend::setTensor(mBias.get(), encoder, 4);
             MetalBackend::setTensor(getDequantScale().get(), encoder, 5);
             if (tensorInKernel) {
-                // Only Tensor in-kernel GEMM declares the unused weight alias at buffer(6).
-                MetalBackend::setTensor(mWeight.get(), encoder, 6);
+                if (!fp8Dequant) {
+                    // Only Tensor in-kernel GEMM declares the unused weight alias at buffer(6).
+                    MetalBackend::setTensor(mWeight.get(), encoder, 6);
+                }
                 if (mPrefillPlan.fusion == PrefillFusion::GateUpDual) {
                     // Peer (gate) operands mirror 3/4/5 at 7/8/9, with its own coefficient at 10.
                     MetalBackend::setTensor(mPrefillSilu.dualPeerOffer->getWeight().get(), encoder, 7);

@@ -162,6 +162,10 @@ MetalDeconvolution::MetalDeconvolution(Backend *backend, const MNN::Op *op) : Me
     std::shared_ptr<ConvolutionCommon::Int8Common> qnt = NULL;
     if (deconv->quanParameter()) {
         qnt = ConvolutionCommon::load(op, backend, true);
+        if (!qnt) {
+            mValid = false;
+            return;
+        }
     }
     auto kw     = common->kernelX();
     auto kh     = common->kernelY();

@@ -265,6 +265,9 @@ public:
                 }
             }
             quanWeight = ConvolutionCommon::load(op, backend, true);
+            if (!quanWeight) {
+                return nullptr;
+            }
             srcCount = quanWeight->weightFloat.size() / (outputCount * fh * fw);
             source   = quanWeight->weightFloat.get();
             weightSize = quanWeight->weightFloat.size();

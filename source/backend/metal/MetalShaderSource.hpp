@@ -6,6 +6,17 @@
 #ifndef MetalShaderSource_hpp
 #define MetalShaderSource_hpp
 
+// A shader can serve both FP8 and ordinary pipelines. Omit optional source
+// before embedding it, including in uncompressed Xcode and CocoaPods builds.
+// generate_compressed_shaders.py applies the same choice when packing sources.
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+// Mark standalone FP8 entries for the packer, even in files shared with regular shaders.
+#define MNN_METAL_FP8_SHADER MNN_METAL_SHADER
+#define MNN_METAL_FP8_SOURCE(source, fallback) source
+#else
+#define MNN_METAL_FP8_SOURCE(source, fallback) fallback
+#endif
+
 #ifdef MNN_METAL_COMPRESS_SHADER_SOURCE
 #include <cstddef>
 #include "MetalShaderSourceData.hpp"

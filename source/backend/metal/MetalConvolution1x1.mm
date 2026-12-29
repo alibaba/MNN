@@ -22,19 +22,14 @@
 namespace MNN {
 
 MetalConvolution1x1::MetalConvolution1x1(Backend *backend, const MNN::Op *op) : MetalConvolutionCommon(backend, op, nullptr) {
-    loadWeight(op, false);
+    loadWeight(op, false, true);
 }
 
-MetalConvolution1x1::MetalConvolution1x1(Backend *backend, const MNN::Op *op,
-                                         std::shared_ptr<MNN::Tensor> weight,
-                                         std::shared_ptr<MNN::Tensor> bias)
-    : MetalConvolutionCommon(backend, op, bias) {
-    mWeight = weight;
-    mBias = bias;
-}
+MetalConvolution1x1::MetalConvolution1x1(Backend *backend, const MNN::Op *op, const MetalConvolutionCommon& src)
+    : MetalConvolutionCommon(backend, op, src) {}
 
 bool MetalConvolution1x1::onClone(Backend* bn, const Op* op, Execution** dst) {
-    if (!mValid) {
+    if (!canCloneWeight(bn, op)) {
         return false;
     }
     if (nullptr == dst) {
@@ -44,7 +39,7 @@ bool MetalConvolution1x1::onClone(Backend* bn, const Op* op, Execution** dst) {
         // Tied weight-quant gather needs dequant metadata, which the float executor never builds.
         return false;
     }
-    *dst = new MetalConvolution1x1(bn, op, mWeight, mBias);
+    *dst = new MetalConvolution1x1(bn, op, *this);
     MNN_METAL_PROFILE_REGISTER_CLONE(bn, op, *dst);
     return true;
 }
@@ -66,6 +61,16 @@ ErrorCode MetalConvolution1x1::onResize(const std::vector<Tensor *> &inputs, con
                pipeline.staticThreadgroupMemoryLength <= context.device.maxThreadgroupMemoryLength;
     };
     clearPreparation();
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    if (usesIm2ColGemm()) {
+        MetalConvolutionCommon::onResize(inputs, outputs);
+        auto code = onResizeGemm(inputs, outputs);
+        if (code == NO_ERROR) {
+            mPrepared = true;
+        }
+        return code;
+    }
+#endif
     auto code = resizeImpl(inputs, outputs);
     if (code == NO_ERROR && !ready(mPipeline, mThreads.second)) {
         code = NOT_SUPPORT;
@@ -316,7 +321,7 @@ uint64_t MetalConvolution1x1::replayStructure(const std::vector<Tensor*>& inputs
 }
 
 bool MetalConvolution1x1::onReplayUpdate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
-    return mPrepared && replayStructure(inputs) == mRecordedStructure;
+    return mPrepared && (usesIm2ColGemm() || replayStructure(inputs) == mRecordedStructure);
 }
 
 void MetalConvolution1x1::onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, id<MTLComputeCommandEncoder> encoder) {
@@ -324,6 +329,12 @@ void MetalConvolution1x1::onEncode(const std::vector<Tensor *> &inputs, const st
         mEncodeStatus = NOT_SUPPORT;
         return;
     }
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    if (usesIm2ColGemm()) {
+        onEncodeGemm(inputs, outputs, encoder);
+        return;
+    }
+#endif
     mRecordedStructure = replayStructure(inputs);
 #if MNN_METAL_OP_PROFILE
     static_cast<MetalBackend *>(backend())->setProfileSubtag(mProfileTag);

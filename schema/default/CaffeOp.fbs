@@ -62,7 +62,7 @@ enum ScaleStorageType : byte {
 table IDSTQuan {
     buffer:[byte];
     alpha:[float];
-    // 1->idstQuanInt8, 2->idstSparseQuan, 3->fp16, 4->weightInt8
+    // 1->idstQuanInt8, 2->idstSparseQuan, 3->fp16, 4->weightInt8, 5->raw FP8 E4M3 [OC,IC,KH,KW]
     type:int;
     useInt32:bool;
     quantScale:float;

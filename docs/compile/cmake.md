@@ -42,6 +42,7 @@ MNN使用CMake构建项目，CMake中的宏定义列表如下：
 | MNN_JNI              | 是否构建MNN的JNI支持，默认为`OFF` |
 | MNN_METAL            | 是否构建`Metal`后端，默认为`OFF` |
 | MNN_METAL_TENSOR     | 是否启用`Metal Tensor`接口，该宏仅在`MNN_METAL=ON`时生效，默认为`ON` |
+| MNN_METAL_FP8 | 默认 `ON`，仅在 Apple 平台启用 Metal 时生效。Metal 原生 FP8 计算和 E4M3 KV 缓存还需开启 `MNN_METAL_TENSOR`。设置 `-DMNN_METAL_FP8=OFF` 可同时移除 E4M3 权重解码，保留普通 Tensor 和 INT4/INT8 路径。直接配置 Xcode 预处理宏时，关闭此功能需移除该宏，定义为 `0` 仍会被视为开启。 |
 | MNN_METAL_OP_PROFILE | 是否启用`Metal`后端的逐算子GPU耗时profiling，该宏仅在`MNN_METAL=ON`时生效，默认为`OFF` |
 | MNN_METAL_COMPRESS_SHADER_SOURCE | Metal 的 CMake 构建默认 `ON`：构建时压缩内嵌 shader，首次使用时解压。只在启用 Metal 压缩时需要 Python 3.6+；可显式设为 `OFF` 保留明文。[新增 shader 的写法](embedded_sources.md#新增-metal-shader) |
 | MNN_OPENCL           | 是否构建`OpenCL`后端，默认为`OFF` |

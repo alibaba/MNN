@@ -40,6 +40,10 @@ public:
     float getEps() const { return mResource->mEps; }
     bool isRMSNormWithGammaBeta() const { return mResource->mRMSNorm && mResource->mHasGammaBeta; }
     bool isNC4HW4() const { return mIsNC4HW4; }
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    // Owning FusedLinear must ensure all consumers use this row-major A8 buffer.
+    bool useFp8Output(const Tensor* output, int area, int packedK);
+#endif
 
 private:
     // Simdgroups per threadgroup for the NC4HW4 RMS simdgroup-reduce kernels.
@@ -60,6 +64,10 @@ private:
     bool mIsNC4HW4 = false;
     bool mIsBinaryNCHW = false;
     int mChannelUnit;
+#if defined(MNN_METAL_FP8) && defined(MNN_METAL_TENSOR)
+    bool mCanOutputFp8 = false;
+    const Tensor* mFp8Output = nullptr;
+#endif
     std::shared_ptr<Resource> mResource;
     id<MTLBuffer> mShapeBuffer;
     id<MTLComputePipelineState> mPipeline;

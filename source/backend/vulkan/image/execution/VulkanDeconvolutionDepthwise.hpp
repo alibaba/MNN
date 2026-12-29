@@ -17,7 +17,7 @@ public:
     virtual ~VulkanDeconvolutionDepthwise() {
     }
 
-    VulkanDeconvolutionDepthwise(Backend* bn, const Op* op);
+    VulkanDeconvolutionDepthwise(Backend* bn, const Op* op, const float* tempWeight);
     virtual ErrorCode onEncode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                                const VulkanCommandPool::Buffer* cmdBuffer) override;
 
