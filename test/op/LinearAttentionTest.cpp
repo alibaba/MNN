@@ -1785,8 +1785,8 @@ class LinearAttentionSpecRejectionTest : public MNNTestCase {
             int backends[2] = {-1, -1};
             if (!module || !module->getInfo() || !module->getInfo()->runTimeManager ||
                 !module->getInfo()->runTimeManager->getInfo(MNN::Interpreter::BACKENDS, backends) ||
-                backends[0] != MNN_FORWARD_METAL) {
-                MNN_ERROR("SpecRejection: requires an available Metal runtime\n");
+                backends[0] != MNNTestSuite::get()->pStaus.forwardType) {
+                MNN_ERROR("SpecRejection: requested runtime unavailable\n");
                 module.reset();
             }
             return module;
@@ -1958,8 +1958,9 @@ class LinearAttentionSpecRejectionTest : public MNNTestCase {
 
 public:
     bool run(int precision) override {
-        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL) {
-            MNN_PRINT("LinearAttention SpecRejection SKIP: Metal-only test\n");
+        const auto backend = MNNTestSuite::get()->pStaus.forwardType;
+        if (backend != MNN_FORWARD_METAL && backend != MNN_FORWARD_CPU) {
+            MNN_PRINT("skip: linear attention verification requires Metal or CPU\n");
             return true;
         }
         for (int accepted : {8, 3, 0}) {
@@ -2809,15 +2810,14 @@ public:
 
 MNNTestSuiteRegister(LinearAttentionShortConvTest, "op/linear_attention_short_conv");
 
-// ─── Speculative-decode verify path (Metal-only) ───
+// ─── Speculative-decode verify path (CPU and Metal) ───
 //
 // RecurrentStatePolicy::verifyLength tags a verify forward. MetalLinearAttention defers the
 // recurrent-state update: the verify kernel replays the accepted prefix of the
 // previous pending block (a suffix erase specifies the rejected rows), computes the
 // new block against that state, and saves the new block as pending without
 // persisting its effect. The next non-verify forward flushes the pending
-// block's accepted prefix before running normally. CPU has no verifyLength
-// support (its recurrent state cannot roll back), so this test is Metal-only.
+// block's accepted prefix before running normally. CPU restores the equivalent prefix from its saved states.
 struct NaiveSpecVerify {
     NaiveLinearAttention core;
     int B, D, K, numK, H, dk, dv;
@@ -2998,8 +2998,9 @@ public:
     virtual ~LinearAttentionSpecVerifyTest() = default;
 
     virtual bool run(int precision) {
-        if ((MNNForwardType)MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL) {
-            MNN_PRINT("skip: LinearAttention spec-verify is Metal-only (CPU has no verifyLength support)\n");
+        const auto backend = MNNTestSuite::get()->pStaus.forwardType;
+        if (backend != MNN_FORWARD_METAL && backend != MNN_FORWARD_CPU) {
+            MNN_PRINT("skip: linear attention verification requires Metal or CPU\n");
             return true;
         }
         const int B = 1, numK = 4, numV = 8, dk = 64, dv = 64, K_conv = 4, verifyLength = 8;
