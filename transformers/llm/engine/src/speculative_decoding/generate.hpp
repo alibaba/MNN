@@ -94,6 +94,7 @@ class LookaheadGeneration: public Generation {
 public:
     LookaheadGeneration(Llm* llm, std::shared_ptr<LlmContext> context, std::shared_ptr<LlmConfig> config);
     virtual ~LookaheadGeneration() = default;
+    bool marksSpecBlock() const override { return mLlm->mConfig->expert_offload(); }
     virtual void generate(GenerationParams& param) override;
 private:
     int mNgramKeyMaxLen = 4;

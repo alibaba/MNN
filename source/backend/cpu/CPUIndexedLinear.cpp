@@ -8,6 +8,10 @@
 
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
+#ifdef MNN_EXPERT_STREAMING
+#include "core/ModuleContext.hpp"
+#include "core/ExpertOffload.hpp"
+#endif
 #include "CPUIndexedLinear.hpp"
 #include "backend/cpu/CPUBackend.hpp"
 #include "backend/cpu/compute/CommonOptFunction.h"
@@ -1322,6 +1326,12 @@ class CPUIndexedLinearCreator : public CPUBackend::Creator {
 public:
     Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs, const Op* op,
                         Backend* backend) const override {
+#ifdef MNN_EXPERT_STREAMING
+        // A failed streaming clone must not fall back to materializing the entire bank on CPU.
+        if (WeightStreamingPolicy::fromBackend(backend)) {
+            return nullptr;
+        }
+#endif
         const auto param = op->main_as_IndexedLinearParam();
         if (!param || !param->linears() || param->linears()->size() == 0 ||
             param->linears()->size() >= std::numeric_limits<int>::max() ||

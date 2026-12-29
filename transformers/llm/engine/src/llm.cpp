@@ -6,6 +6,7 @@
 //
 // #define MNN_OPEN_TIME_TRACE 1
 
+#include "core/ExpertOffload.hpp"
 #include <algorithm>
 #include <fstream>
 #include <limits>
@@ -16,6 +17,7 @@
 
 #include "RuntimeAttr.hpp"
 #include "prompt_cache_utils.hpp"
+#include "ple_state.hpp"
 #include <MNN/AutoTime.hpp>
 #include "core/TensorUtils.hpp"
 #include "core/Backend.hpp"
@@ -46,255 +48,6 @@
 namespace MNN {
 using namespace Express;
 namespace Transformer {
-struct PleState {
-    std::vector<int> pending;
-    size_t consumed = 0;
-    const float* next = nullptr;
-    float* destination = nullptr;
-
-    // Keep at most one extra window of frames evicted from the convolution.
-    // A step longer than the window hides intermediate frames from the runtime.
-    std::vector<float> evicted;
-    size_t cursor = 0, available = 0;
-    bool trackWindow = false;
-
-    void remember(const VARP& conv, size_t length) {
-        const size_t rows = conv->getInfo()->dim[1];
-        if (!rows || length > rows) {
-            available = 0;
-            return;
-        }
-        const size_t width = conv->getInfo()->dim[2];
-        evicted.resize(rows * width);
-        for (size_t i = 0; i < length; ++i) {
-            ::memcpy(evicted.data() + cursor * width, destination + i * width, width * sizeof(float));
-            cursor = (cursor + 1) % rows;
-        }
-        available = std::min(rows, available + length);
-    }
-
-    bool rewind(const VARP& conv, size_t count) {
-        if (count > available) {
-            return false;
-        }
-        auto data = conv->writeMap<float>();
-        if (!data) {
-            return false;
-        }
-        const size_t rows = conv->getInfo()->dim[1], width = conv->getInfo()->dim[2];
-        ::memmove(data + count * width, data, (rows - count) * width * sizeof(float));
-        for (size_t i = count; i > 0; --i) {
-            cursor = (cursor + rows - 1) % rows;
-            ::memcpy(data + (i - 1) * width, evicted.data() + cursor * width, width * sizeof(float));
-        }
-        available -= count;
-        return true;
-    }
-};
-
-inline bool LlmAttentionState::stagePle(Llm& llm, StepScope& scope, const VARPS& outputs, int length) {
-    const int index = llm.mPleStateIndex;
-    if (index < 0 || size_t(index) >= outputs.size()) {
-        return false;
-    }
-    auto output = outputs[index];
-    if (!output.get() || !output->getInfo() || output->getInfo()->size != llm.mPleConvState->getInfo()->size) {
-        return false;
-    }
-    auto next = output->readMap<float>();
-    auto destination = llm.mPleConvState->writeMap<float>();
-    if (!next || !destination) {
-        return false;
-    }
-    // Publish the convolution and token window together with the KV update.
-    ple->next = next;
-    ple->destination = destination;
-    scope.stage([&llm, length](bool publish) {
-        auto& state = *llm.mAttentionStates->ple;
-        if (publish) {
-            if (state.trackWindow) {
-                state.remember(llm.mPleConvState, length);
-            }
-            ::memmove(state.destination, state.next, llm.mPleConvState->getInfo()->size * sizeof(float));
-            auto& history = llm.mPleHistory;
-            const size_t count = std::min<size_t>(length, history.size());
-            std::move(history.begin() + count, history.end(), history.begin());
-            state.consumed += length;
-            auto end = state.pending.begin() + state.consumed;
-            std::copy(end - count, end, history.end() - count);
-        }
-        state.next = nullptr;
-        state.destination = nullptr;
-    });
-    return true;
-}
-
-// One prompt boundary per model. Dense KV rows stay in place. Only recurrent
-// tensors, the PLE window and the outputs needed to resume sampling are copied.
-struct HistoryCheckpoint {
-    struct Layer {
-        std::shared_ptr<SessionState> graph;
-        size_t index;
-        LinearCheckpoint buffers;
-    };
-    std::vector<Layer> layers;
-    int length = 0;
-    VARPS outputs;
-    int logitStart = 0;
-    int logitSize = 0;
-    std::vector<float> pleConv;
-    std::vector<int> pleHistory;
-
-    bool transfer(bool restore) {
-        std::vector<Backend*> backends;
-        for (auto& layer : layers) {
-            auto backend = layer.graph->entries[layer.index].backend();
-            if (std::find(backends.begin(), backends.end(), backend) == backends.end()) {
-                if (backend->onSync(Tensor::MAP_TENSOR_READ, true, nullptr) != NO_ERROR) {
-                    return false;
-                }
-                backends.push_back(backend);
-            }
-        }
-        bool ok = true;
-        for (auto& layer : layers) {
-            auto& entry = layer.graph->entries[layer.index];
-            auto transfer = AttentionStateOps::get(entry).transfer;
-            if (!transfer || !transfer(entry.data(), entry.backend(), layer.buffers, restore)) {
-                ok = false;
-                break;
-            }
-        }
-        for (auto backend : backends) {
-            if (backend->onSync(Tensor::MAP_TENSOR_READ, true, nullptr) != NO_ERROR) {
-                ok = false;
-            }
-        }
-        return ok;
-    }
-};
-
-inline size_t LlmAttentionState::restoreCheckpoint(Llm& llm, const ModuleContext& context,
-                                                   const std::vector<int>& kept, size_t begin, size_t previous) {
-    if (ple && !llm.mPleConvState.get()) {
-        return 0;
-    }
-    auto& saved = checkpoint;
-    const size_t boundary = saved && saved->length > 0 && saved->length <= begin ? saved->length : 0;
-    // Without saved logits, tail deletion must evaluate the last retained token.
-    const size_t windowPrefix = begin == kept.size() ? begin - 1 : begin;
-    size_t prefix = boundary;
-    if (ple && ple->trackWindow && windowPrefix > boundary &&
-        ple->rewind(llm.mPleConvState, previous - windowPrefix)) {
-        prefix = windowPrefix;
-        auto& history = llm.mPleHistory;
-        const size_t n = std::min(prefix, history.size());
-        std::fill(history.begin(), history.end() - n, llm.mNgramEmbedding->eosTokenId());
-        std::copy(kept.begin() + prefix - n, kept.begin() + prefix, history.end() - n);
-    } else {
-        if (!boundary || !saved->transfer(true)) {
-            return 0;
-        }
-        if (ple) {
-            auto data = llm.mPleConvState->writeMap<float>();
-            if (!data || saved->pleConv.size() != llm.mPleConvState->getInfo()->size) {
-                return 0;
-            }
-            std::copy(saved->pleConv.begin(), saved->pleConv.end(), data);
-            llm.mPleHistory = saved->pleHistory;
-            ple->available = 0;
-        }
-    }
-    // A partial restore must reset every layer before the next forward.
-    if (model.hasSparseCache && !rewindSparse(context, static_cast<int>(prefix))) {
-        return 0;
-    }
-    if (prefix == kept.size()) {
-        auto& current = *llm.mGenerateParam;
-        current.outputs = std::move(saved->outputs);
-        current.validLogitStart = saved->logitStart;
-        current.validLogitSize = saved->logitSize;
-        current.input_embeds = nullptr;
-        saved->length = 0;
-    }
-    return prefix;
-}
-
-inline void LlmAttentionState::saveCheckpoint(Llm& llm) {
-    if (!llm.mConfig->config_.value("history_checkpoint", false) || !llm.mHistoryTokensAligned) {
-        return;
-    }
-    const auto& plan = *llm.mModuleContext->get<SequenceStatePolicy>();
-    if (!llm.mModule || (checkpoint && checkpoint->length == plan.currentLength) ||
-        (llm.mInSpec && llm.mConfig->speculative_type() != "dflash") ||
-        llm.mPrefixCacheMode || llm.mContext->gen_seq_len != 0 || llm.mContext->all_seq_len <= 0 ||
-        llm.mContext->all_seq_len != plan.currentLength || !llm.inspectCacheLayout()) {
-        return;
-    }
-    const auto& current = *llm.mGenerateParam;
-    if (!model.supported || !needsReplayOnErase() ||
-        !plan.actions().empty() || llm.mModuleContext->get<RecurrentStatePolicy>()->verifyLength || plan.needsRebuild ||
-        plan.prefixAction != SequenceStatePolicy::PrefixAction::None || current.outputs.empty()) {
-        return;
-    }
-    auto& saved = checkpoint;
-    if (!saved) {
-        saved = std::make_shared<HistoryCheckpoint>();
-        for (const auto& weak : llm.mModuleContext->sessions) {
-            if (auto graph = weak.lock()) {
-                for (size_t i = 0; i < graph->entries.size(); ++i) {
-                    if (AttentionStateOps::get(graph->entries[i]).transfer) {
-                        saved->layers.push_back({graph, i, {}});
-                    }
-                }
-            }
-        }
-        if (saved->layers.size() != model.recurrentWriters) {
-            saved.reset();
-            return;
-        }
-    }
-    // Invalidate before overwriting any buffer. Publish only a complete snapshot.
-    saved->length = 0;
-    // Module outputs may be reused by the next forward. Materializing them
-    // also waits for the active clone before the allocating backend copies state.
-    saved->outputs = current.outputs;
-    saved->logitStart = current.validLogitStart;
-    saved->logitSize = current.validLogitSize;
-    for (auto& output : saved->outputs) {
-        if (!output.get() || !output->readMap<void>()) {
-            return;
-        }
-        output = _Clone(output, true);
-        if (!output.get() || !output->readMap<void>()) {
-            return;
-        }
-    }
-    if (ple) {
-        auto data = llm.mPleConvState.get() ? llm.mPleConvState->readMap<float>() : nullptr;
-        if (!data) {
-            return;
-        }
-        saved->pleConv.assign(data, data + llm.mPleConvState->getInfo()->size);
-        saved->pleHistory = llm.mPleHistory;
-    }
-    if (saved->transfer(false)) {
-        saved->length = plan.currentLength;
-    }
-}
-
-inline void LlmAttentionState::decode(Llm& llm, int maxTokens) {
-    if (llm.mContext->status == LlmStatus::MAX_TOKENS_FINISHED) {
-        llm.mContext->status = LlmStatus::RUNNING;
-    }
-    saveCheckpoint(llm);
-    if (llm.mConfig->backend_type() == "opencl") {
-        llm.mRuntimeManager->setHint(Interpreter::OP_ENCODER_NUMBER_FOR_COMMIT, 512);
-    }
-    llm.mGenerateParam->max_new_tokens = maxTokens;
-    llm.mGenerationStrategy->generate(*llm.mGenerateParam);
-}
-
 namespace {
 class ScopedHistoryTracking {
 public:
@@ -549,7 +302,16 @@ void Llm::setRuntimeHint(std::shared_ptr<Express::Executor::RuntimeManager> &rtg
     rtg->setHint(MNN::Interpreter::MEM_ALLOCATOR_TYPE, 0);
 
     rtg->setHint(MNN::Interpreter::ATTENTION_OPTION, mConfig->attention_mode());
-    if (mConfig->use_cached_mmap()) {
+    bool mapStaticWeights = false;
+#ifdef MNN_EXPERT_STREAMING
+    if (!mllm && mConfig->expert_offload()) {
+        const auto* runtime = rtg->getInside();
+        ExpertWeightLayout layout;
+        mapStaticWeights = ExpertOffloadLoader::queryLayout(runtime->mRuntime, runtime->mContent->mConfig, layout)
+                           == NO_ERROR && layout.mapStaticWeights;
+    }
+#endif
+    if (!mapStaticWeights && mConfig->use_cached_mmap()) {
         rtg->setHint(MNN::Interpreter::USE_CACHED_MMAP, 1);
     }
     std::string tmpPath = mConfig->tmp_path();
@@ -568,7 +330,7 @@ void Llm::setRuntimeHint(std::shared_ptr<Express::Executor::RuntimeManager> &rtg
     }
     auto cachePath = mConfig->prefix_cache_path();
     rtg->setExternalPath(cachePath, MNN::Interpreter::EXTERNAL_PATH_PREFIXCACHE_DIR);
-    if (mConfig->use_mmap()) {
+    if (!mapStaticWeights && mConfig->use_mmap()) {
         rtg->setExternalPath(tmpPath, MNN::Interpreter::EXTERNAL_WEIGHT_DIR);
     }
     // set npu model dir
@@ -664,7 +426,8 @@ void Llm::setSpeculativeConfig(const ModuleContext& context) {
         if(!canSpecDecode(mModule)) {
             return;
         }
-        const bool taggedVerify = specultive_type == "dflash";
+        const bool taggedVerify = specultive_type == "dflash" ||
+                                  (specultive_type == "lookahead" && mConfig->expert_offload());
         if (!inspectCacheLayout() || !mAttentionStates->canVerify(context, taggedVerify)) {
             MNN_PRINT("State rollback unavailable for speculative verification, using autoregressive decode.\n");
             return;
@@ -742,6 +505,20 @@ bool Llm::prepareModuleLoad() {
 }
 
 bool Llm::load() {
+    const bool offload = mConfig->expert_offload();
+    if (offload) {
+#ifndef MNN_EXPERT_STREAMING
+        MNN_ERROR("Expert offload requires MNN_EXPERT_STREAMING.\n");
+        return false;
+#else
+        const auto spec = mConfig->speculative_type();
+        if (!mConfig->diskCacheEnabled() || mBaseModule || mConfig->has_ple() || mConfig->config_.contains("ple_ngram") ||
+            (!spec.empty() && spec != "lookahead")) {
+            MNN_ERROR("Unsupported expert offload configuration.\n");
+            return false;
+        }
+#endif
+    }
     // check required files before loading
     std::string tokenizer_path = mConfig->tokenizer_file();
     std::string model_path = mConfig->llm_model();
@@ -754,7 +531,7 @@ bool Llm::load() {
         }
         return true;
     };
-    if (!readable(model_path) || !readable(tokenizer_path) || !readable(weight_path) ||
+    if (!readable(model_path) || !readable(tokenizer_path) || (!offload && !readable(weight_path)) ||
         (mConfig->needsEmbeddingFile() && !readable(mConfig->embedding_file())) ||
         (mConfig->has_ple() && !readable(mConfig->ple_embed_file()))) {
         return false;
@@ -776,7 +553,10 @@ bool Llm::load() {
     if (!mRuntimeManager) {
         return false;
     }
-    // A failed graph may have registered sessions. Only
+#ifdef MNN_EXPERT_STREAMING
+    ExpertOffloadLoader loader;
+#endif
+    // A failed graph may have registered sessions or opened expert files. Only
     // pre-load sequence requests can be carried into the next attempt.
     struct LoadGuard {
         Llm* model;
@@ -823,9 +603,11 @@ bool Llm::load() {
             }
         }
     }
-    mDiskEmbedding.reset(new DiskEmbedding(mConfig));
-    if (!mDiskEmbedding->valid()) {
-        return false;
+    if (!offload) {
+        mDiskEmbedding.reset(new DiskEmbedding(mConfig));
+        if (!mDiskEmbedding->valid()) {
+            return false;
+        }
     }
     // PLE (Per-Layer Embeddings) for gemma4
     if (mConfig->has_ple()) {
@@ -893,15 +675,48 @@ bool Llm::load() {
         outputNames.emplace_back("ple_conv_state_next");
     }
     const auto& context = mModuleContext;
+#ifdef MNN_EXPERT_STREAMING
+    WeightStreamingPolicy* experts = nullptr;
+    if (offload) {
+        experts = context->add<WeightStreamingPolicy>(mConfig->openWeightStreaming(loader, *mRuntimeManager));
+        if (!experts) {
+            return false;
+        }
+    }
+#endif
     mModule.reset(mConfig->loadModule(inputNames, outputNames, model_path, mRuntimeManager, &module_config,
                                       weight_path, context));
-    if(nullptr == mModule) {
+    if (!mModule) {
+#ifdef MNN_EXPERT_STREAMING
+        if (experts) {
+            const auto failure = experts->failure();
+            MNN_ERROR("Expert load failed (%d), bank '%s', stage '%s'\n", int(failure.code),
+                      failure.bank.c_str(), failure.stage.c_str());
+            return false;
+        }
+#endif
         MNN_ERROR("[Error]: Load module failed, please check model.\n");
-        if(outputNames.size() > 1) {
+        if (outputNames.size() > 1) {
             MNN_ERROR("[Warning]: Set module multi outputs, please double check.\n");
         }
         return false;
     }
+#ifdef MNN_EXPERT_STREAMING
+    const bool generated = experts && experts->weights->building();
+    if (generated) {
+        const auto code = loader.finalize(*experts);
+        if (code != NO_ERROR) {
+            MNN_ERROR("Expert offload finalize failed (%d)\n", int(code));
+            return false;
+        }
+    }
+    if (experts) {
+        mDiskEmbedding.reset(new DiskEmbedding(mConfig, "", 0, {}, experts->externalLocator()));
+        if (!mDiskEmbedding->valid()) {
+            return false;
+        }
+    }
+#endif
     // set speculative decoding params
     setSpeculativeConfig(*context);
     // create generation strategy
@@ -924,10 +739,14 @@ bool Llm::load() {
 #endif
 
     // autoregressive decode module
-    auto& decode = mModulePool[std::make_pair(1, false)];
-    decode.reset(Module::clone(mModule.get()));
-    if (!decode) {
-        return false;
+    if (offload && !mInSpec) {
+        mModulePool[std::make_pair(1, false)] = mModule;
+    } else {
+        auto& decode = mModulePool[std::make_pair(1, false)];
+        decode.reset(Module::clone(mModule.get()));
+        if (!decode) {
+            return false;
+        }
     }
     // prefill module
     mModulePool[std::make_pair(mPrefillKey, mConfig->all_logits())] = mModule;
@@ -954,6 +773,18 @@ bool Llm::load() {
         MNN_ERROR("Llm::load: generation strategy failed to load\n");
         return false;
     }
+#ifdef MNN_EXPERT_STREAMING
+    if (generated) {
+        const auto code = loader.publish(*experts);
+        if (code != NO_ERROR) {
+            MNN_ERROR("Expert offload publish failed (%d)\n", int(code));
+            return false;
+        }
+    }
+    if (experts) {
+        MNN_PRINT("Llm: expert offload weights %s\n", generated ? "generated and published" : "reused read-only");
+    }
+#endif
     guard.model = nullptr;
     mContext->load_us += _t.durationInUs();
     mContext->status = LlmStatus::RUNNING;  // Set status to RUNNING after successful load
@@ -1231,10 +1062,7 @@ std::vector<Express::VARP> Llm::forwardRaw(Express::VARP hiddenState, Express::V
         mContext->status = LlmStatus::INTERNAL_ERROR;
         return {};
     }
-    auto& checkpoint = mAttentionStates->checkpoint;
-    if (checkpoint && (!mForwardTracksHistory || kvStep.unchangedPrefixLen < checkpoint->length)) {
-        checkpoint->length = 0;
-    }
+    mAttentionStates->invalidateCheckpoint(mForwardTracksHistory ? kvStep.unchangedPrefixLen : 0);
     if (!mForwardTracksHistory || rawEdit) {
         // Low-level forwards and raw KV edits do not update the token transcript.
         mHistoryTokensAligned = false;
@@ -1462,7 +1290,10 @@ std::vector<VARP> Llm::forwardVec(MNN::Express::VARP input_embeds, bool validate
         }
         return outputs;
     };
-    if (mBlockSize <= 0) {
+    // Offloaded Lookahead verifies and commits one exact block, including
+    // during tuning. Splitting or padding invalidates the pending state.
+    if (mBlockSize <= 0 || (mModuleContext->get<RecurrentStatePolicy>()->verifyLength > 0 &&
+                           mConfig->expert_offload() && mConfig->speculative_type() == "lookahead")) {
         return forwardBlock(input_embeds, mPleInput, seq_len);
     }
     MNN_ASSERT(mContext->gen_seq_len <= 0 || seq_len <= mBlockSize);
@@ -1470,13 +1301,14 @@ std::vector<VARP> Llm::forwardVec(MNN::Express::VARP input_embeds, bool validate
     int padded = tail;
     if (tail && !mValidBlockSize.empty() && !mPleInput.get()) {
         padded = *std::lower_bound(mValidBlockSize.begin(), mValidBlockSize.end(), tail);
-        // Padding would advance sparse state past the valid prefix.
+        // Padding would advance sparse or recurrent state past the valid prefix.
         if (padded > tail) {
             if (!inspectCacheLayout()) {
                 mContext->status = LlmStatus::INTERNAL_ERROR;
                 return {};
             }
-            if (mAttentionStates->model.hasSparseCache) {
+            if (mAttentionStates->model.hasSparseCache ||
+                (mAttentionStates->model.recurrentWriters && mConfig->expert_offload())) {
                 padded = tail;
             }
         }
@@ -2574,40 +2406,6 @@ VARP Llm::embedding(const std::vector<int>& input_ids) {
         bindNgramTokens(res, input_ids);
     }
     return res;
-}
-
-void Llm::bindNgramTokens(const VARP& embeds, const std::vector<int>& ids) {
-    // Lookups may be interleaved. Keep the ids only while their embedding is live, without pinning its tensor.
-    for (auto& input : mPleInputs) {
-        if (input.first.expired()) {
-            input.first = embeds->expr().first;
-            input.second = ids;
-            return;
-        }
-    }
-    mPleInputs.emplace_back(embeds->expr().first, ids);
-}
-
-void Llm::prepareNgramInput(const std::vector<int>& input_ids) {
-    if (!mModule) {
-        return;
-    }
-    const auto& info = mConfig->config_["ple_ngram"];
-    const int context = mNgramEmbedding->ngramSize() - 1;
-    auto& ple = *mAttentionStates->ple;
-    ple.trackWindow = mConfig->config_.value("history_checkpoint", false) && inspectCacheLayout() &&
-                      mAttentionStates->model.supported && !mAttentionStates->model.recurrentWriters;
-    const auto& sequence = *mModuleContext->get<SequenceStatePolicy>();
-    if (!mPleConvState.get() || sequence.currentLength == sequence.totalErased()) {
-        ple.available = 0;
-        mPleHistory.assign(context, mNgramEmbedding->eosTokenId());
-        mPleConvState = _Input({1, info.value("conv_state_len", 0), info.value("conv_channels", 0)}, NCHW);
-        ::memset(mPleConvState->writeMap<float>(), 0, mPleConvState->getInfo()->size * sizeof(float));
-    }
-    mPleInput = _Input({1, static_cast<int>(input_ids.size()), mNgramEmbedding->embedDim()}, NCHW);
-    mNgramEmbedding->embedding(mPleHistory, input_ids, mPleInput->writeMap<float>());
-    ple.pending = input_ids;
-    ple.consumed = 0;
 }
 
 std::string Llm::tokenizer_decode(int id) {

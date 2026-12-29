@@ -9,6 +9,8 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <new>
 
 #if MNN_METAL_ENABLED
 namespace MNN {
@@ -91,7 +93,34 @@ MetalTiedBit::MetalTiedBit(Backend* backend, const Op* op, std::shared_ptr<Tenso
     : MetalConvolutionCommon(backend, op, std::move(bias)) {}
 
 Execution* MetalTiedBit::create(MetalBackend* backend, const Op* op) {
-    auto reject = [op](const char* reason) -> Execution* {
+#ifdef MNN_EXPERT_STREAMING
+    if (backend->reusingStaticWeights() && !backend->hasNextTiedBinding()) {
+        return nullptr; // Mainline selected the standard convolution at generation time.
+    }
+    const bool building = backend->buildingStaticWeights();
+    const auto checkpoint = building ? backend->weightCheckpoint() : MetalBackend::WeightCheckpoint{};
+    struct TiedScope {
+        MetalBackend* backend;
+        ~TiedScope() {
+            if (backend) {
+                backend->setWeightTied(false);
+            }
+        }
+    } scope{building || backend->reusingStaticWeights() ? backend : nullptr};
+    if (scope.backend) {
+        backend->setWeightTied(true);
+    }
+#endif
+    std::unique_ptr<MetalTiedBit> result;
+    auto reject = [&](const char* reason) -> Execution* {
+#ifdef MNN_EXPERT_STREAMING
+        if (building) {
+            result.reset();
+            backend->rollbackWeightCheckpoint(checkpoint);
+        } else if (backend->reusingStaticWeights()) {
+            backend->failStaticWeights(INVALID_VALUE, "restore tied weight layout");
+        }
+#endif
         MNN_PRINT("Metal TiedBit: skipping %s (%s), trying standard convolution\n", op->name()->c_str(), reason);
         return nullptr;
     };
@@ -119,7 +148,7 @@ Execution* MetalTiedBit::create(MetalBackend* backend, const Op* op) {
     if (ic <= 0 || ic % 16 != 0 || oc <= 0) {
         return reject("requires positive dimensions and input channels divisible by 16");
     }
-    std::unique_ptr<MetalTiedBit> result(new MetalTiedBit(backend, op));
+    result.reset(new MetalTiedBit(backend, op));
     if (!result->valid()) {
         return reject("failed to allocate bias");
     }
@@ -148,25 +177,46 @@ Execution* MetalTiedBit::create(MetalBackend* backend, const Op* op) {
     if (blocks == 0 || blocks > inputSlices || inputSlices % blocks != 0 || (inputSlices / blocks) % 4 != 0) {
         return reject("quantization groups must evenly divide the input and align to 16 channels");
     }
-    // loadWeight can upload/transform asynchronously. This fence occurs once,
-    // before CPU reads; it is not part of the per-token path.
-    backend->wait();
-    std::shared_ptr<Tensor> split(Tensor::createDevice<uint8_t>({int(weightBytes)}));
-    if (!backend->onAcquireBuffer(split.get(), Backend::STATIC)) {
-        return reject("failed to allocate packed weights");
-    }
-    auto srcWeight = MetalBackend::getBuffer(weight.get());
-    auto dstWeight = MetalBackend::getBuffer(split.get());
-    const auto* codes =
-        reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(srcWeight.first.contents) + srcWeight.second);
-    auto* planes = static_cast<uint8_t*>(dstWeight.first.contents) + dstWeight.second;
-    metalTiedBitPackQ1Q234(codes, planes, inputSlices, outputSlices);
-    const size_t packedBytes = inputSlices * outputSlices * 8;
-    memset(planes + packedBytes, 0, weightBytes - packedBytes);
     result->mInputChannels = ic;
     result->mVocab = oc;
     result->mBlockQuads = int(inputSlices / blocks);
-    result->mWeight = std::move(split); // Release canonical Q4; clones share only the packed allocation.
+#ifdef MNN_EXPERT_STREAMING
+    if (backend->reusingStaticWeights()) {
+        return result.release();
+    }
+#endif
+    // loadWeight can upload/transform asynchronously. This fence occurs once,
+    // before CPU reads; it is not part of the per-token path.
+    backend->wait();
+    const auto srcWeight = MetalBackend::getBuffer(weight.get());
+    const auto* codes = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(srcWeight.first.contents) + srcWeight.second);
+    const size_t packedBytes = inputSlices * outputSlices * 8;
+#ifdef MNN_EXPERT_STREAMING
+    if (building) {
+        // Keep one persistent slice; the canonical Q4 array is only an input
+        // to the mainline plane transform, not another on-disk tensor.
+        std::unique_ptr<uint8_t[]> planes(new (std::nothrow) uint8_t[packedBytes]);
+        if (!planes) {
+            backend->failStaticWeights(OUT_OF_MEMORY, "transform tied weight");
+            return reject("failed to allocate packing scratch");
+        }
+        metalTiedBitPackQ1Q234(codes, planes.get(), inputSlices, outputSlices);
+        auto* dst = static_cast<uint8_t*>(srcWeight.first.contents) + srcWeight.second;
+        memcpy(dst, planes.get(), packedBytes);
+        memset(dst + packedBytes, 0, weightBytes - packedBytes);
+    } else
+#endif
+    {
+        std::shared_ptr<Tensor> split(Tensor::createDevice<uint8_t>({int(weightBytes)}));
+        if (!backend->onAcquireBuffer(split.get(), Backend::STATIC)) {
+            return reject("failed to allocate packed weights");
+        }
+        auto dstWeight = MetalBackend::getBuffer(split.get());
+        auto* planes = static_cast<uint8_t*>(dstWeight.first.contents) + dstWeight.second;
+        metalTiedBitPackQ1Q234(codes, planes, inputSlices, outputSlices);
+        memset(planes + packedBytes, 0, weightBytes - packedBytes);
+        result->mWeight = std::move(split);
+    }
     return result.release();
 }
 

@@ -27,6 +27,8 @@ struct Op;
 struct ModuleContext;
 
 class Execution;
+class WeightStreamingResource;
+struct ExpertWeightLayout;
 
 class Runtime;
 class Backend;
@@ -310,6 +312,10 @@ public:
     // path of the NPU model directory
     std::string pNPUModelDirPath = ".";
 
+#ifdef MNN_EXPERT_STREAMING
+    virtual WeightStreamingResource* onCreateWeightStreamingResource() { return nullptr; }
+#endif
+
 private:
     const MNNForwardType mType;
     const StateBinding mStateBinding;
@@ -434,6 +440,12 @@ public:
     // GPU profiling: last execution time in ms measured by GPU timestamps.
     // Returns -1.0f if profiling is not supported or not enabled.
     virtual float onGetLastGpuTimeMs() const { return -1.0f; }
+
+#ifdef MNN_EXPERT_STREAMING
+    virtual ErrorCode onGetExpertWeightLayout(const BackendConfig& config, ExpertWeightLayout& layout) const {
+        return NOT_SUPPORT;
+    }
+#endif
 
 private:
     std::future<int> mFuture;

@@ -33,6 +33,13 @@ using namespace metal;
 #define RW_LOGIT 0
 #endif
 
+// Each SIMD group must contain whole blocks. A partial group would revisit
+// the first inputs of the next block on the following iteration.
+inline int indexed_linear_lanes(int quadsPerBlock) {
+    const uint lanes = uint(clamp(quadsPerBlock / 4, 1, 32));
+    return 1 << (31 - clz(lanes));
+}
+
 struct indexed_linear_params {
     int inputChannels;
     int outputChannels;
@@ -63,26 +70,11 @@ inline ftype indexed_linear_swiglu(float gate, float up) {
 
 // One simdgroup produces four output channels of one selected expert. The
 // expert index stays on the device, including the single-token decode case.
-kernel void indexed_linear_gemv(const device ftype* input [[buffer(0)]],
-                                const device int* ids [[buffer(1)]],
-                                device ftype* output [[buffer(2)]],
-                                constant indexed_linear_params& p [[buffer(3)]],
-                                const device uchar* weights [[buffer(4)]],
-                                const device float2* scales [[buffer(5)]],
-                                const device float* bias [[buffer(6)]],
-                                uint3 group [[threadgroup_position_in_grid]],
-                                uint lane [[thread_index_in_simdgroup]],
-                                uint simdgroup [[simdgroup_index_in_threadgroup]]) {
-    const int route = int(group.y);
-    const int firstOutput = (int(group.x) * 4 + int(simdgroup)) * 4;
+inline void indexed_linear_gemv_row(const device ftype* row, uint rowStride, device ftype* output,
+                                    constant indexed_linear_params& p, const device uchar* weights,
+                                    const device float* bias, int route, int expert, int firstOutput, uint lane) {
     const int resultChannels = p.outputChannels / (FUSE_SILU_MUL ? 2 : 1);
-    if (route >= p.routes || firstOutput >= resultChannels) {
-        return;
-    }
-    const int expert = ids[route];
     const bool validExpert = expert >= 0 && expert < p.experts;
-    const int sourceRow = p.inputMode == 0 ? route / p.topK : route;
-    const device ftype* row = input + ulong(sourceRow) * p.inputChannels;
     float4 sum = 0.0f;
 #if FUSE_SILU_MUL
     float4 upSum = 0.0f;
@@ -91,10 +83,14 @@ kernel void indexed_linear_gemv(const device ftype* input [[buffer(0)]],
         for (int i = int(lane) * 4; i < p.inputChannels; i += 128) {
             float4 x = 0.0f;
             for (int j = 0; j < 4; ++j) {
-                if (i + j < p.inputChannels) x[j] = float(row[i + j]);
+                if (i + j < p.inputChannels) {
+                    x[j] = float(row[ulong(i) * rowStride + j]);
+                }
             }
             for (int o = 0; o < 4; ++o) {
-                if (firstOutput + o >= resultChannels) break;
+                if (firstOutput + o >= resultChannels) {
+                    break;
+                }
                 float4 w = 0.0f;
 #if FUSE_SILU_MUL
                 float4 upWeight = 0.0f;
@@ -133,35 +129,52 @@ kernel void indexed_linear_gemv(const device ftype* input [[buffer(0)]],
     }
 }
 
+kernel void indexed_linear_gemv(const device ftype* input [[buffer(0)]],
+                                const device int* ids [[buffer(1)]],
+                                device ftype* output [[buffer(2)]],
+                                constant indexed_linear_params& p [[buffer(3)]],
+                                const device uchar* weights [[buffer(4)]],
+                                const device float2* scales [[buffer(5)]],
+                                const device float* bias [[buffer(6)]],
+                                uint3 group [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint simdgroup [[simdgroup_index_in_threadgroup]]) {
+    const int route = int(group.y);
+    const int firstOutput = (int(group.x) * 4 + int(simdgroup)) * 4;
+    const int resultChannels = p.outputChannels / (FUSE_SILU_MUL ? 2 : 1);
+    if (route >= p.routes || firstOutput >= resultChannels) {
+        return;
+    }
+    const int sourceRow = p.inputMode == 0 ? route / p.topK : route;
+    const device ftype* row = input + ulong(sourceRow) * p.inputChannels;
+    indexed_linear_gemv_row(row, 1, output, p, weights, bias, route, ids[route], firstOutput, lane);
+}
+
+struct indexed_linear_scales {
+    static int lanes(int quadsPerBlock, int blockCount) {
+        return indexed_linear_lanes(quadsPerBlock);
+    }
+    static float2 load(const device float2* scales, ulong index, int laneInBlock, uint lane) {
+        return scales[index];
+    }
+};
+
 #if WEIGHT_BITS == 4 || WEIGHT_BITS == 8
 struct indexed_char4x4 {
     char4 rows[4];
 };
 
-kernel void indexed_linear_gemv_packed(const device ftype* input [[buffer(0)]],
-                                       const device int* ids [[buffer(1)]],
-                                       device ftype* output [[buffer(2)]],
-                                       constant indexed_linear_params& p [[buffer(3)]],
-                                       const device uchar* weights [[buffer(4)]],
-                                       const device float2* scales [[buffer(5)]],
-                                       const device float* bias [[buffer(6)]],
-                                       uint3 group [[threadgroup_position_in_grid]],
-                                       uint lane [[thread_index_in_simdgroup]],
-                                       uint simdgroup [[simdgroup_index_in_threadgroup]]) {
-    const int route = int(group.y);
-    const int firstResult = (int(group.x) * 2 + int(simdgroup)) * 4;
+template <typename Scales>
+inline void indexed_linear_packed_row(const device ftype* rowRaw, uint rowStride, device ftype* output,
+                                      constant indexed_linear_params& p, const device uchar* weights,
+                                      const device float2* scales, const device float* bias, int route,
+                                      int expert, int firstResult, uint lane) {
     const int resultChannels = p.outputChannels / (FUSE_SILU_MUL ? 2 : 1);
     const int resultQuads = (resultChannels + 3) / 4;
     const int inputQuads = (p.inputChannels + 3) / 4;
     const bool alignedInput = (p.inputChannels % 4) == 0;
-    if (route >= p.routes || firstResult >= resultChannels) {
-        return;
-    }
-
-    const int expert = ids[route];
     const bool validExpert = expert >= 0 && expert < p.experts;
-    const int sourceRow = p.inputMode == 0 ? route / p.topK : route;
-    const device ftype4* row = reinterpret_cast<const device ftype4*>(input + ulong(sourceRow) * p.inputChannels);
+    const device ftype4* row = reinterpret_cast<const device ftype4*>(rowRaw);
     const uint residentExpert = validExpert ? uint(expert) : 0u;
 #if WEIGHT_BITS == 4
     const device ushort4* bank = reinterpret_cast<const device ushort4*>(weights) +
@@ -185,7 +198,7 @@ kernel void indexed_linear_gemv_packed(const device ftype* input [[buffer(0)]],
 #endif
     if (validExpert) {
         const int quadsPerBlock = p.blockSize / 4;
-        int lanesPerBlock = min(32, max(quadsPerBlock / 4, 1));
+        const int lanesPerBlock = Scales::lanes(quadsPerBlock, p.blockCount);
         const int blocksInFlight = 32 / lanesPerBlock;
         const int laneInBlock = int(lane) % lanesPerBlock;
         const int blockSlot = int(lane) / lanesPerBlock;
@@ -200,13 +213,13 @@ kernel void indexed_linear_gemv_packed(const device ftype* input [[buffer(0)]],
             for (int z = block * quadsPerBlock + laneInBlock; z < zEnd; z += lanesPerBlock) {
                 float4 x;
                 if (alignedInput) {
-                    x = float4(row[z]);
+                    x = float4(row[uint(z) * rowStride]);
                 } else {
                     const int c = z * 4;
-                    x = float4(c < p.inputChannels ? float(input[ulong(sourceRow) * p.inputChannels + c]) : 0.0f,
-                               c + 1 < p.inputChannels ? float(input[ulong(sourceRow) * p.inputChannels + c + 1]) : 0.0f,
-                               c + 2 < p.inputChannels ? float(input[ulong(sourceRow) * p.inputChannels + c + 2]) : 0.0f,
-                               c + 3 < p.inputChannels ? float(input[ulong(sourceRow) * p.inputChannels + c + 3]) : 0.0f);
+                    x = float4(c < p.inputChannels ? float(rowRaw[ulong(c) * rowStride]) : 0.0f,
+                               c + 1 < p.inputChannels ? float(rowRaw[ulong(c) * rowStride + 1]) : 0.0f,
+                               c + 2 < p.inputChannels ? float(rowRaw[ulong(c) * rowStride + 2]) : 0.0f,
+                               c + 3 < p.inputChannels ? float(rowRaw[ulong(c) * rowStride + 3]) : 0.0f);
                 }
                 inputSum += dot(x, float4(1.0f));
 #if WEIGHT_BITS == 4
@@ -245,18 +258,15 @@ kernel void indexed_linear_gemv_packed(const device ftype* input [[buffer(0)]],
                 if (firstResult + o >= resultChannels) {
                     break;
                 }
+                const int channel = (firstResult + o) * (FUSE_SILU_MUL ? 2 : 1);
+                const ulong index = (ulong(expert) * p.outputChannels + channel) * p.blockCount + block;
+                const float2 gs = Scales::load(scales, index, laneInBlock, lane);
+                scale[o] = gs.x;
+                offset[o] = gs.y;
 #if FUSE_SILU_MUL
-                const int channel = (firstResult + o) * 2;
-                const ulong gateIndex = (ulong(expert) * p.outputChannels + channel) * p.blockCount + block;
-                const ulong upIndex = gateIndex + p.blockCount;
-                scale[o] = scales[gateIndex].x;
-                offset[o] = scales[gateIndex].y;
-                upScale[o] = scales[upIndex].x;
-                upOffset[o] = scales[upIndex].y;
-#else
-                const ulong index = (ulong(expert) * p.outputChannels + firstResult + o) * p.blockCount + block;
-                scale[o] = scales[index].x;
-                offset[o] = scales[index].y;
+                const float2 us = Scales::load(scales, index + p.blockCount, laneInBlock, lane);
+                upScale[o] = us.x;
+                upOffset[o] = us.y;
 #endif
             }
 #if WEIGHT_BITS == 4
@@ -293,6 +303,28 @@ kernel void indexed_linear_gemv_packed(const device ftype* input [[buffer(0)]],
 #endif
         }
     }
+}
+
+kernel void indexed_linear_gemv_packed(const device ftype* input [[buffer(0)]],
+                                       const device int* ids [[buffer(1)]],
+                                       device ftype* output [[buffer(2)]],
+                                       constant indexed_linear_params& p [[buffer(3)]],
+                                       const device uchar* weights [[buffer(4)]],
+                                       const device float2* scales [[buffer(5)]],
+                                       const device float* bias [[buffer(6)]],
+                                       uint3 group [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint simdgroup [[simdgroup_index_in_threadgroup]]) {
+    const int route = int(group.y);
+    const int firstResult = (int(group.x) * 2 + int(simdgroup)) * 4;
+    const int resultChannels = p.outputChannels / (FUSE_SILU_MUL ? 2 : 1);
+    if (route >= p.routes || firstResult >= resultChannels) {
+        return;
+    }
+    const int sourceRow = p.inputMode == 0 ? route / p.topK : route;
+    const device ftype* row = input + ulong(sourceRow) * p.inputChannels;
+    indexed_linear_packed_row<indexed_linear_scales>(row, 1, output, p, weights, scales, bias,
+                                                    route, ids[route], firstResult, lane);
 }
 #endif
 
@@ -603,6 +635,100 @@ kernel void indexed_linear_grouped_simd(
 #endif
 }
 
+template <typename Scales>
+inline float4 indexed_linear_projection(const device ftype* rowRaw, constant indexed_linear_params& p,
+                                        const device uchar* weights, const device float2* scales,
+                                        int expertid, int firstResult, uint lane) {
+    const int resultChannels = p.outputChannels;
+    float4 projectionSum = 0.0f;
+#if WEIGHT_BITS == 4 || WEIGHT_BITS == 8
+    const int inputQuads = (p.inputChannels + 3) / 4;
+    const bool alignedInput = (p.inputChannels % 4) == 0;
+    const uint tileBase = uint(firstResult / 4) * uint(inputQuads);
+    const device ftype4* row = reinterpret_cast<const device ftype4*>(rowRaw);
+#if WEIGHT_BITS == 4
+    const device ushort4* bank = reinterpret_cast<const device ushort4*>(weights) +
+                                 uint(expertid) * uint(p.weightStride / 8);
+#else
+    const device indexed_char4x4* bank = reinterpret_cast<const device indexed_char4x4*>(weights) +
+                                         uint(expertid) * uint(p.weightStride / 16);
+#endif
+    const int quadsPerBlock = p.blockSize / 4;
+    const int lanesPerBlock = Scales::lanes(quadsPerBlock, p.blockCount);
+    const int blocksInFlight = 32 / lanesPerBlock;
+    const int laneInBlock = int(lane) % lanesPerBlock;
+    const int blockSlot = int(lane) / lanesPerBlock;
+    for (int block = blockSlot; block < p.blockCount; block += blocksInFlight) {
+        const int blockInputEnd = min((block + 1) * p.blockSize, p.inputChannels);
+        const int zEnd = min((block + 1) * quadsPerBlock, (blockInputEnd + 3) / 4);
+        float4 gateRaw = 0.0f;
+        float inputSum = 0.0f;
+        for (int z = block * quadsPerBlock + laneInBlock; z < zEnd; z += lanesPerBlock) {
+            float4 x;
+            if (alignedInput) {
+                x = float4(row[z]);
+            } else {
+                const int c = z * 4;
+                x = float4(c < p.inputChannels ? float(rowRaw[c]) : 0.0f,
+                           c + 1 < p.inputChannels ? float(rowRaw[c + 1]) : 0.0f,
+                           c + 2 < p.inputChannels ? float(rowRaw[c + 2]) : 0.0f,
+                           c + 3 < p.inputChannels ? float(rowRaw[c + 3]) : 0.0f);
+            }
+            inputSum += dot(x, float4(1.0f));
+#if WEIGHT_BITS == 4
+            const float4 in0 = x.xxxx * (1.0f / 16.0f);
+            const float4 in2 = x.zzzz * (1.0f / 4096.0f);
+            const float4 in3 = x.wwww * (1.0f / 256.0f);
+            const ushort4 gateWeights = bank[tileBase + uint(z)];
+            gateRaw += in0 * float4(gateWeights & ushort4(0x00F0u)) +
+                       x.yyyy * float4(gateWeights & ushort4(0x000Fu)) +
+                       in2 * float4(gateWeights & ushort4(0xF000u)) +
+                       in3 * float4(gateWeights & ushort4(0x0F00u));
+#else
+            const indexed_char4x4 gateWeights = bank[tileBase + uint(z)];
+            gateRaw += float4(dot(x, float4(gateWeights.rows[0])), dot(x, float4(gateWeights.rows[1])),
+                              dot(x, float4(gateWeights.rows[2])), dot(x, float4(gateWeights.rows[3])));
+#endif
+        }
+        float4 scale = 0.0f, offset = 0.0f;
+        for (int o = 0; o < 4 && firstResult + o < resultChannels; ++o) {
+            const ulong index = (ulong(expertid) * p.outputChannels + firstResult + o) * p.blockCount + block;
+            const float2 gs = Scales::load(scales, index, laneInBlock, lane);
+            scale[o] = gs.x;
+            offset[o] = gs.y;
+        }
+#if WEIGHT_BITS == 4
+        offset -= 8.0f * scale;
+#endif
+        projectionSum += gateRaw * scale + inputSum * offset;
+    }
+#else
+    for (int i = int(lane) * 4; i < p.inputChannels; i += 128) {
+        float4 x = 0.0f;
+        for (int j = 0; j < 4; ++j) {
+            if (i + j < p.inputChannels) {
+                x[j] = float(rowRaw[i + j]);
+            }
+        }
+        for (int o = 0; o < 4; ++o) {
+            if (firstResult + o >= resultChannels) {
+                break;
+            }
+            float4 w = 0.0f;
+            for (int j = 0; j < 4; ++j) {
+                if (i + j < p.inputChannels) {
+                    w[j] = indexed_linear_weight(weights, p, expertid, firstResult + o, i + j);
+                }
+            }
+            projectionSum[o] += dot(x, w);
+        }
+    }
+#endif
+    projectionSum = float4(simd_sum(projectionSum.x), simd_sum(projectionSum.y),
+                           simd_sum(projectionSum.z), simd_sum(projectionSum.w));
+    return projectionSum;
+}
+
 kernel void indexed_linear_gemv_rw(const device ftype* input [[buffer(0)]],
                                    const device int* ids [[buffer(1)]],
                                    device ftype* output [[buffer(2)]],
@@ -617,14 +743,9 @@ kernel void indexed_linear_gemv_rw(const device ftype* input [[buffer(0)]],
     const int token = int(group.y);
     const int firstResult = (int(group.x) * 2 + int(simdgroup)) * 4;
     const int resultChannels = p.outputChannels;
-    const int resultQuads = (resultChannels + 3) / 4;
-    const int inputQuads = (p.inputChannels + 3) / 4;
-    const bool alignedInput = (p.inputChannels % 4) == 0;
     if (token >= p.tokens || firstResult >= resultChannels) {
         return;
     }
-    const int quad = firstResult / 4;
-    const uint tileBase = uint(quad) * uint(inputQuads);
     float4 weightedExpertSum = 0.0f;
 #if RW_RAW
     const device ftype* rwRow = routeWeights + ulong(token) * p.experts;
@@ -666,84 +787,8 @@ kernel void indexed_linear_gemv_rw(const device ftype* input [[buffer(0)]],
         const float expertRoutingWeight = float(routeWeights[route]);
 #endif
         const device ftype* rowRaw = input + ulong(route) * p.inputChannels;
-        float4 projectionSum = 0.0f;
-#if WEIGHT_BITS == 4 || WEIGHT_BITS == 8
-        const device ftype4* row = reinterpret_cast<const device ftype4*>(rowRaw);
-#if WEIGHT_BITS == 4
-        const device ushort4* bank = reinterpret_cast<const device ushort4*>(weights) +
-                                     uint(expertid) * uint(p.weightStride / 8);
-#else
-        const device indexed_char4x4* bank = reinterpret_cast<const device indexed_char4x4*>(weights) +
-                                             uint(expertid) * uint(p.weightStride / 16);
-#endif
-        const int quadsPerBlock = p.blockSize / 4;
-        int lanesPerBlock = min(32, max(quadsPerBlock / 4, 1));
-        const int blocksInFlight = 32 / lanesPerBlock;
-        const int laneInBlock = int(lane) % lanesPerBlock;
-        const int blockSlot = int(lane) / lanesPerBlock;
-        for (int block = blockSlot; block < p.blockCount; block += blocksInFlight) {
-            const int blockInputEnd = min((block + 1) * p.blockSize, p.inputChannels);
-            const int zEnd = min((block + 1) * quadsPerBlock, (blockInputEnd + 3) / 4);
-            float4 gateRaw = 0.0f;
-            float inputSum = 0.0f;
-            for (int z = block * quadsPerBlock + laneInBlock; z < zEnd; z += lanesPerBlock) {
-                float4 x;
-                if (alignedInput) {
-                    x = float4(row[z]);
-                } else {
-                    const int c = z * 4;
-                    x = float4(c < p.inputChannels ? float(rowRaw[c]) : 0.0f,
-                               c + 1 < p.inputChannels ? float(rowRaw[c + 1]) : 0.0f,
-                               c + 2 < p.inputChannels ? float(rowRaw[c + 2]) : 0.0f,
-                               c + 3 < p.inputChannels ? float(rowRaw[c + 3]) : 0.0f);
-                }
-                inputSum += dot(x, float4(1.0f));
-#if WEIGHT_BITS == 4
-                const float4 in0 = x.xxxx * (1.0f / 16.0f);
-                const float4 in2 = x.zzzz * (1.0f / 4096.0f);
-                const float4 in3 = x.wwww * (1.0f / 256.0f);
-                const ushort4 gateWeights = bank[tileBase + uint(z)];
-                gateRaw += in0 * float4(gateWeights & ushort4(0x00F0u)) +
-                           x.yyyy * float4(gateWeights & ushort4(0x000Fu)) +
-                           in2 * float4(gateWeights & ushort4(0xF000u)) +
-                           in3 * float4(gateWeights & ushort4(0x0F00u));
-#else
-                const indexed_char4x4 gateWeights = bank[tileBase + uint(z)];
-                gateRaw += float4(dot(x, float4(gateWeights.rows[0])), dot(x, float4(gateWeights.rows[1])),
-                                  dot(x, float4(gateWeights.rows[2])), dot(x, float4(gateWeights.rows[3])));
-#endif
-            }
-            float4 scale = 0.0f, offset = 0.0f;
-            for (int o = 0; o < 4; ++o) {
-                const ulong index = (ulong(expertid) * p.outputChannels + firstResult + o) * p.blockCount + block;
-                scale[o] = scales[index].x;
-                offset[o] = scales[index].y;
-            }
-#if WEIGHT_BITS == 4
-            offset -= 8.0f * scale;
-#endif
-            projectionSum += gateRaw * scale + inputSum * offset;
-        }
-#else
-        for (int i = int(lane) * 4; i < p.inputChannels; i += 128) {
-            float4 x = 0.0f;
-            for (int j = 0; j < 4; ++j) {
-                if (i + j < p.inputChannels) x[j] = float(rowRaw[i + j]);
-            }
-            for (int o = 0; o < 4; ++o) {
-                if (firstResult + o >= resultChannels) break;
-                float4 w = 0.0f;
-                for (int j = 0; j < 4; ++j) {
-                    if (i + j < p.inputChannels) {
-                        w[j] = indexed_linear_weight(weights, p, expertid, firstResult + o, i + j);
-                    }
-                }
-                projectionSum[o] += dot(x, w);
-            }
-        }
-#endif
-        projectionSum = float4(simd_sum(projectionSum.x), simd_sum(projectionSum.y),
-                               simd_sum(projectionSum.z), simd_sum(projectionSum.w));
+        const float4 projectionSum = indexed_linear_projection<indexed_linear_scales>(
+            rowRaw, p, weights, scales, expertid, firstResult, lane);
         if (lane == 0) {
             for (int o = 0; o < 4; ++o) {
                 const int c = firstResult + o;
@@ -769,57 +814,130 @@ kernel void indexed_linear_rw_reduce(const device ftype* tmp [[buffer(0)]],
                                      device ftype* output [[buffer(2)]],
                                      constant indexed_linear_params& p [[buffer(3)]],
                                      const device int* ids [[buffer(4)]],
-                                     uint2 gid [[thread_position_in_grid]]) {
-    const int c = int(gid.x);
+                                     uint2 gid [[thread_position_in_grid]],
+                                     uint lid [[thread_index_in_threadgroup]]) {
     const int token = int(gid.y);
-    if (c >= p.outputChannels || token >= p.tokens) {
+    if (token >= p.tokens) {
         return;
     }
+    threadgroup float shWeights[32];
+    const bool useSharedW = (p.topK <= 32);
+    if (useSharedW && lid == 0) {
 #if RW_RAW
-    const device ftype* rwRow = routeWeights + ulong(token) * p.experts;
-    float rsum = p.routeEps;
+        const device ftype* rwRow = routeWeights + ulong(token) * p.experts;
+        float rsum = p.routeEps;
 #if RW_LOGIT
-    float rmax = -FLT_MAX;
-    for (int k = 0; k < p.topK; ++k) {
-        const int e = ids[token * p.topK + k];
-        if (e >= 0 && e < p.experts) {
-            rmax = max(rmax, float(rwRow[e]));
+        float rmax = -FLT_MAX;
+        for (int k = 0; k < p.topK; ++k) {
+            const int e = ids[token * p.topK + k];
+            if (e >= 0 && e < p.experts) {
+                rmax = max(rmax, float(rwRow[e]));
+            }
         }
-    }
-    for (int k = 0; k < p.topK; ++k) {
-        const int e = ids[token * p.topK + k];
-        if (e >= 0 && e < p.experts) {
-            rsum += exp(float(rwRow[e]) - rmax);
+        for (int k = 0; k < p.topK; ++k) {
+            const int e = ids[token * p.topK + k];
+            if (e >= 0 && e < p.experts) {
+                rsum += exp(float(rwRow[e]) - rmax);
+            }
         }
-    }
 #else
-    for (int k = 0; k < p.topK; ++k) {
-        const int e = ids[token * p.topK + k];
-        if (e >= 0 && e < p.experts) {
-            rsum += float(rwRow[e]);
+        for (int k = 0; k < p.topK; ++k) {
+            const int e = ids[token * p.topK + k];
+            if (e >= 0 && e < p.experts) {
+                rsum += float(rwRow[e]);
+            }
         }
+#endif
+        const float rscale = p.routeScale;
+        for (int k = 0; k < p.topK; ++k) {
+            const int e = ids[token * p.topK + k];
+            if (e < 0 || e >= p.experts) {
+                shWeights[k] = 0.0f;
+            } else {
+#if RW_LOGIT
+                shWeights[k] = exp(float(rwRow[e]) - rmax) / rsum * rscale;
+#else
+                shWeights[k] = float(rwRow[e]) / rsum * rscale;
+#endif
+            }
+        }
+#else
+        for (int k = 0; k < p.topK; ++k) {
+            shWeights[k] = float(routeWeights[token * p.topK + k]);
+        }
+#endif
     }
-#endif
-    const float rscale = p.routeScale;
-#endif
-    float acc = 0.0f;
-    for (int k = 0; k < p.topK; ++k) {
+    if (useSharedW) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int c4 = int(gid.x);
+    const int c = c4 * 4;
+    if (c >= p.outputChannels) {
+        return;
+    }
+    const bool aligned4 = (c + 3 < p.outputChannels) && ((p.outputChannels & 3) == 0);
+    if (useSharedW && aligned4) {
+        float4 acc = 0.0f;
+        const int outQuads = p.outputChannels >> 2;
+        const device ftype4* tmp4 = reinterpret_cast<const device ftype4*>(tmp);
+        for (int k = 0; k < p.topK; ++k) {
+            const float w = shWeights[k];
+            if (w != 0.0f) {
+                acc += w * float4(tmp4[ulong(token * p.topK + k) * uint(outQuads) + uint(c4)]);
+            }
+        }
+        reinterpret_cast<device ftype4*>(output)[ulong(c4) * uint(p.tokens) + uint(token)] = ftype4(acc);
+        return;
+    }
+    for (int o = 0; o < 4 && (c + o) < p.outputChannels; ++o) {
+        const int ch = c + o;
+        float acc = 0.0f;
+        if (useSharedW) {
+            for (int k = 0; k < p.topK; ++k) {
+                const float w = shWeights[k];
+                if (w != 0.0f) {
+                    acc += w * float(tmp[ulong(token * p.topK + k) * p.outputChannels + ch]);
+                }
+            }
+        } else {
 #if RW_RAW
-        const int e = ids[token * p.topK + k];
-        if (e < 0 || e >= p.experts) {
-            continue;
-        }
+            const device ftype* rwRow = routeWeights + ulong(token) * p.experts;
+            float rsum = p.routeEps;
 #if RW_LOGIT
-        const float w = exp(float(rwRow[e]) - rmax) / rsum * rscale;
+            float rmax = -FLT_MAX;
+            for (int k = 0; k < p.topK; ++k) {
+                const int e = ids[token * p.topK + k];
+                if (e >= 0 && e < p.experts) rmax = max(rmax, float(rwRow[e]));
+            }
+            for (int k = 0; k < p.topK; ++k) {
+                const int e = ids[token * p.topK + k];
+                if (e >= 0 && e < p.experts) rsum += exp(float(rwRow[e]) - rmax);
+            }
 #else
-        const float w = float(rwRow[e]) / rsum * rscale;
+            for (int k = 0; k < p.topK; ++k) {
+                const int e = ids[token * p.topK + k];
+                if (e >= 0 && e < p.experts) rsum += float(rwRow[e]);
+            }
 #endif
-        acc += w * float(tmp[ulong(token * p.topK + k) * p.outputChannels + c]);
+            const float rscale = p.routeScale;
+            for (int k = 0; k < p.topK; ++k) {
+                const int e = ids[token * p.topK + k];
+                if (e < 0 || e >= p.experts) continue;
+#if RW_LOGIT
+                const float w = exp(float(rwRow[e]) - rmax) / rsum * rscale;
 #else
-        acc += float(routeWeights[token * p.topK + k]) * float(tmp[ulong(token * p.topK + k) * p.outputChannels + c]);
+                const float w = float(rwRow[e]) / rsum * rscale;
 #endif
+                acc += w * float(tmp[ulong(token * p.topK + k) * p.outputChannels + ch]);
+            }
+#else
+            for (int k = 0; k < p.topK; ++k) {
+                acc += float(routeWeights[token * p.topK + k]) * float(tmp[ulong(token * p.topK + k) * p.outputChannels + ch]);
+            }
+#endif
+        }
+        output[ulong(ch / 4 * p.tokens + token) * 4 + (ch & 3)] = ftype(acc);
     }
-    output[ulong(c / 4 * p.tokens + token) * 4 + (c & 3)] = ftype(acc);
 }
 
 kernel void indexed_linear_permute_a(

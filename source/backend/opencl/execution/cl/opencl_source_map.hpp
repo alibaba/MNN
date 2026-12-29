@@ -514,7 +514,7 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
 #endif
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 #ifndef MNN_OPENCL_BUFFER_CLOSED
-  { "indexed_linear_buf", "9323ef96480e69c905b8a305a187e7a5" },
+  { "indexed_linear_buf", "45bc4f51b995bb170e6261f7c4523020" },
 #endif
 #endif
   { "input_transe_buf", "c80482cd531add8582edc242bcbfa947" },

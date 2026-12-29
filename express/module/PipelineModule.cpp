@@ -18,6 +18,10 @@
 #include "core/WrapExecution.hpp"
 #include "core/FileLoader.hpp"
 #include "core/OpCommonUtils.hpp"
+#ifdef MNN_EXPERT_STREAMING
+#include "core/ModuleContext.hpp"
+#include "core/ExpertOffload.hpp"
+#endif
 #include "utils/InitNet.hpp"
 #include "RuntimeAttr.hpp"
 #include "geometry/GeometryComputer.hpp"
@@ -707,6 +711,15 @@ static Module* _createSubModule(std::shared_ptr<BufferStorage> bufferStorage, co
         Module::destroy(module);
         return nullptr;
     }
+#ifdef MNN_EXPERT_STREAMING
+    // A strict domain records why its arena could not be built; fail the load instead of handing
+    // back a module without a session.
+    auto* experts = runtimeConfig.context ? runtimeConfig.context->get<WeightStreamingPolicy>() : nullptr;
+    if (experts && experts->failure().code != NO_ERROR) {
+        Module::destroy(module);
+        return nullptr;
+    }
+#endif
     return module;
 }
 
@@ -868,6 +881,22 @@ Module* PipelineModule::buildPipeline(const std::vector<std::string>& inputs, co
             return nullptr;
         }
     }
+#ifdef MNN_EXPERT_STREAMING
+    auto* experts = modRuntime.context ? modRuntime.context->get<WeightStreamingPolicy>() : nullptr;
+    if (experts && (!experts->resource || !experts->weights->experts().size)) {
+        experts->fail(NOT_SUPPORT, "", "missing expert weights");
+        return nullptr;
+    }
+    if (experts && experts->mapStaticWeights) {
+        auto* backend = sharedConst->constReplaceBackend.get();
+        auto* mapping = experts->resource->staticMapping();
+        const auto code = backend && mapping ? mapping->finish(*backend, *experts->weights) : NOT_SUPPORT;
+        if (code != NO_ERROR) {
+            experts->fail(code, "", "finalize static weights");
+            return nullptr;
+        }
+    }
+#endif
     bool needReplaceBackend = false;
     if (preReplaceConstTensor) {
         // Prereplace const tensor

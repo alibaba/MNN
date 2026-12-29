@@ -10,13 +10,29 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #endif
 
+// A mapped slot contains weights, float2 quantization parameters and bias in file order.
+// The staged path uses separate arrays with compact per-bank strides.
+#ifdef STREAM_STRIDE
+#define WEIGHT_PITCH STREAM_STRIDE
+inline __global const float* indexed_bias(__global const float* bias, int expert) {
+    // The caller already adds expert * BANK_O.
+    return bias + (size_t)expert * (STREAM_STRIDE / 4 - BANK_O) + BANK_STRIDE / 4 + BANK_O * BANK_GROUPS * 2;
+}
+inline float2 indexed_params(__global const float2* alpha, int expert, int output, int input) {
+    const size_t offset = (size_t)expert * (STREAM_STRIDE / 4) + BANK_STRIDE / 4;
+    return vload2(output * BANK_GROUPS + input / BANK_GROUP_SIZE, (__global const float*)alpha + offset);
+}
+#else
+#define WEIGHT_PITCH BANK_STRIDE
+#endif
+
 // Weights retain their serialized expert-major row layout. Only the currently
 // consumed tile is unpacked; alpha stores [offset, scale] in signed-Q convention.
 inline float indexed_weight(__global const uchar* weights, __global const float2* alpha,
                             int expert, int output, int input, int unused_channels, int unused_outputs,
                             int unused_groups, int unused_group_size, int unused_weight_stride) {
     const int element = output * BANK_I + input;
-    const size_t base = (size_t)expert * BANK_STRIDE;
+    const size_t base = (size_t)expert * WEIGHT_PITCH;
 #if WEIGHT_BITS == 4
     const int packed = weights[base + (element >> 1)];
     const float q = (float)(((element & 1) ? (packed & 15) : (packed >> 4)) - 8);
@@ -30,7 +46,11 @@ inline float indexed_weight(__global const uchar* weights, __global const float2
     return ((__global const float*)(weights + base))[element];
 #endif
 #if WEIGHT_BITS == 4 || WEIGHT_BITS == 8
+#ifdef STREAM_STRIDE
+    const float2 parameters = indexed_params(alpha, expert, output, input);
+#else
     const float2 parameters = alpha[((size_t)expert * BANK_O + output) * BANK_GROUPS + input / BANK_GROUP_SIZE];
+#endif
     return mad(q, parameters.y, parameters.x);
 #endif
 }
@@ -79,6 +99,10 @@ __kernel void indexed_route_scatter(__global const int* ids, __global int* count
     sorted_rows[offsets[expert] + position] = row;
 }
 
+#ifdef STREAM_VECTOR_GEMV
+inline float4 indexed_weight4(__global const uchar* weights, __global const float2* alpha,
+                              int expert, int output, int input);
+#endif
 __kernel void indexed_linear_gemv(__global const FLOAT* input, __global const int* ids,
                                   __global const uchar* weights, __global const float2* alpha,
                                   __global const float* bias, __global FLOAT* output,
@@ -99,6 +123,27 @@ __kernel void indexed_linear_gemv(__global const FLOAT* input, __global const in
 #if FUSE_SILU_MUL
     float4 up_sum = (float4)(0);
 #endif
+#ifdef STREAM_VECTOR_GEMV
+    for (int k = lane * 4; k < BANK_I; k += 256) {
+#if BANK_XC4
+        const float4 x = convert_float4(vload4((size_t)(k / 4) * BANK_TOKENS + input_row, input));
+#else
+        const float4 x = convert_float4(vload4(0, input + (size_t)input_row * BANK_I + k));
+#endif
+        const int step = FUSE_SILU_MUL ? 2 : 1;
+        const int c = first_output * step;
+        sum += (float4)(dot(x, indexed_weight4(weights, alpha, expert, c + 0 * step, k)),
+                        dot(x, indexed_weight4(weights, alpha, expert, c + 1 * step, k)),
+                        dot(x, indexed_weight4(weights, alpha, expert, c + 2 * step, k)),
+                        dot(x, indexed_weight4(weights, alpha, expert, c + 3 * step, k)));
+#if FUSE_SILU_MUL
+        up_sum += (float4)(dot(x, indexed_weight4(weights, alpha, expert, c + 0 * step + 1, k)),
+                        dot(x, indexed_weight4(weights, alpha, expert, c + 1 * step + 1, k)),
+                        dot(x, indexed_weight4(weights, alpha, expert, c + 2 * step + 1, k)),
+                        dot(x, indexed_weight4(weights, alpha, expert, c + 3 * step + 1, k)));
+#endif
+    }
+#else
     for (int k = lane; k < BANK_I; k += 64) {
 #if BANK_XC4
         const float x = (float)input[((size_t)(k / 4) * BANK_TOKENS + input_row) * 4 + (k & 3)];
@@ -152,6 +197,7 @@ __kernel void indexed_linear_gemv(__global const FLOAT* input, __global const in
         up_sum = mad((float4)(x), up_weight, up_sum);
 #endif
     }
+#endif
     __local float4 partial[64];
     partial[lane] = sum;
 #if FUSE_SILU_MUL
@@ -170,6 +216,9 @@ __kernel void indexed_linear_gemv(__global const FLOAT* input, __global const in
     }
     if (lane == 0) {
         const size_t out_base = (size_t)row * BANK_RESULT_O + first_output;
+#ifdef STREAM_STRIDE
+        bias = indexed_bias(bias, expert);
+#endif
         const size_t bias_base = (size_t)expert * BANK_O + first_output * (FUSE_SILU_MUL ? 2 : 1);
         if (first_output + 0 < BANK_RESULT_O) {
 #if FUSE_SILU_MUL
@@ -207,10 +256,10 @@ __kernel void indexed_linear_gemv(__global const FLOAT* input, __global const in
     }
 }
 
-#ifdef INDEXED_VECTOR_GEMM
+#if defined(INDEXED_VECTOR_GEMM) || defined(STREAM_VECTOR_GEMV)
 inline float4 indexed_weight4(__global const uchar* weights, __global const float2* alpha,
                               int expert, int output, int input) {
-    const size_t base = (size_t)expert * BANK_STRIDE;
+    const size_t base = (size_t)expert * WEIGHT_PITCH;
     const int element = output * BANK_I + input;
 #if WEIGHT_BITS == 4
     const uchar2 packed = vload2(0, weights + base + element / 2);
@@ -219,10 +268,16 @@ inline float4 indexed_weight4(__global const uchar* weights, __global const floa
 #else
     const float4 q = convert_float4(vload4(0, (__global const char*)(weights + base) + element));
 #endif
+#ifdef STREAM_STRIDE
+    const float2 sa = indexed_params(alpha, expert, output, input);
+#else
     const float2 sa = alpha[((size_t)expert * BANK_O + output) * BANK_GROUPS + input / BANK_GROUP_SIZE];
+#endif
     return mad(q, (float4)sa.y, (float4)sa.x);
 }
 
+#endif
+#ifdef INDEXED_VECTOR_GEMM
 __kernel void indexed_linear_gemm_vec(__global const FLOAT* input, __global const int* ids,
                                       __global const uchar* weights, __global const float2* alpha,
                                       __global const float* bias, __global FLOAT* output,
@@ -236,6 +291,9 @@ __kernel void indexed_linear_gemm_vec(__global const FLOAT* input, __global cons
     const int local_index = ly * 16 + lx;
     const int first_output = get_group_id(0) * 64;
     const int expert = tile.x, end = offsets[expert + 1];
+#ifdef STREAM_STRIDE
+    bias = indexed_bias(bias, expert);
+#endif
     __local float tile_input[32 * 32];
     __local float tile_weight[32 * 64];
     int row[4];
@@ -325,6 +383,9 @@ __kernel void indexed_linear_gemm(__global const FLOAT* input, __global const in
     const int local_index = ly * 16 + lx;
     const int first_output = get_group_id(0) * 64;
     const int expert = tile.x, expert_end = offsets[expert + 1];
+#ifdef STREAM_STRIDE
+    bias = indexed_bias(bias, expert);
+#endif
     __local float tile_input[512];
     __local float tile_weight[1040];
     const int pos0 = tile.y + ly + 0;
@@ -539,6 +600,9 @@ __kernel void indexed_linear_gemm(__global const FLOAT* input, __global const in
     const int local_index = ly * 8 + lx;
     const int first_output = get_group_id(0) * 32;
     const int expert = tile.x, expert_end = offsets[expert + 1];
+#ifdef STREAM_STRIDE
+    bias = indexed_bias(bias, expert);
+#endif
     __local float tile_input[128];
     __local float tile_weight[528];
     const int pos0 = tile.y + ly + 0;
@@ -620,6 +684,28 @@ __kernel void indexed_linear_gemm(__global const FLOAT* input, __global const in
 }
 #endif
 
+#ifdef RW_LOGIT
+// Decode and prefill normalize the selected logits with the same shift and epsilon.
+inline float2 indexed_route_norm(__global const FLOAT* logits, __global const int* ids,
+                                 int token, int experts, float eps) {
+    float peak = -INFINITY;
+    for (int k = 0; k < BANK_TOPK; ++k) {
+        const int e = ids[token * BANK_TOPK + k];
+        if (e >= 0 && e < experts) {
+            peak = fmax(peak, (float)logits[(size_t)token * experts + e]);
+        }
+    }
+    float sum = eps;
+    for (int k = 0; k < BANK_TOPK; ++k) {
+        const int e = ids[token * BANK_TOPK + k];
+        if (e >= 0 && e < experts) {
+            sum += exp((float)logits[(size_t)token * experts + e] - peak);
+        }
+    }
+    return (float2)(peak, sum);
+}
+#endif
+
 __kernel void indexed_linear_gemv_rw(__global const FLOAT* input, __global const int* ids,
                                      __global const uchar* weights, __global const float2* alpha,
                                      __global const float* bias, __global const FLOAT* routeWeights,
@@ -629,7 +715,9 @@ __kernel void indexed_linear_gemv_rw(__global const FLOAT* input, __global const
     const int token = get_group_id(1);
     __local float4 partial[64];
     __local float accShare[4];
-#if RW_RAW
+#ifdef RW_LOGIT
+    const float2 norm = indexed_route_norm(routeWeights, ids, token, experts, routeEps);
+#elif RW_RAW
     float rsum = routeEps;
     for (int kk = 0; kk < BANK_TOPK; ++kk) {
         const int e = ids[token * BANK_TOPK + kk];
@@ -646,7 +734,9 @@ __kernel void indexed_linear_gemv_rw(__global const FLOAT* input, __global const
         const int route = token * BANK_TOPK + k;
         const int expert = ids[route];
         const bool valid = expert >= 0 && expert < experts;
-#if RW_RAW
+#ifdef RW_LOGIT
+        const float w = valid ? exp((float)routeWeights[(size_t)token * experts + expert] - norm.x) / norm.y * routeScale : 0.0f;
+#elif RW_RAW
         const float w = valid ? ((float)routeWeights[(size_t)token * experts + expert] / rsum * routeScale) : 0.0f;
 #else
         const float w = valid ? (float)routeWeights[route] : 0.0f;
@@ -706,7 +796,9 @@ __kernel void indexed_linear_rw_reduce(__global const FLOAT* tmp, __global const
     if (c >= BANK_RESULT_O || token >= BANK_TOKENS) {
         return;
     }
-#if RW_RAW
+#ifdef RW_LOGIT
+    const float2 norm = indexed_route_norm(routeWeights, ids, token, experts, routeEps);
+#elif RW_RAW
     float rsum = routeEps;
     for (int kk = 0; kk < BANK_TOPK; ++kk) {
         const int e = ids[token * BANK_TOPK + kk];
@@ -722,7 +814,11 @@ __kernel void indexed_linear_rw_reduce(__global const FLOAT* tmp, __global const
         if (e < 0 || e >= experts) {
             continue;
         }
+#ifdef RW_LOGIT
+        const float w = exp((float)routeWeights[(size_t)token * experts + e] - norm.x) / norm.y * routeScale;
+#else
         const float w = (float)routeWeights[(size_t)token * experts + e] / rsum * routeScale;
+#endif
         acc = mad(w, (float)tmp[(size_t)(token * BANK_TOPK + k) * BANK_RESULT_O + c], acc);
 #else
         acc = mad((float)routeWeights[token * BANK_TOPK + k],

@@ -14,6 +14,7 @@
 #include "core/OpCommonUtils.hpp"
 #include "PipelineModule.hpp"
 #include "core/ModuleContext.hpp"
+#include "core/ExpertOffload.hpp"
 #include "core/FileLoader.hpp"
 #include "backend/cpu/CPUBackend.hpp"
 #include "MNN_generated.h"
@@ -440,7 +441,11 @@ static Module* loadNetModule(const std::vector<std::string>& inputs, const std::
         MNN_ERROR("Invalid net, for null oplist or tensorName\n");
         return nullptr;
     }
-    if (boundedExternalFile) {
+    bool singleExternalFile = boundedExternalFile;
+#ifdef MNN_EXPERT_STREAMING
+    singleExternalFile = singleExternalFile || (context && context->get<WeightStreamingPolicy>());
+#endif
+    if (singleExternalFile) {
         bool bound = usesBoundExternalFile(net->oplists(), externalFile);
         if (net->subgraphs()) {
             for (const auto* graph : *net->subgraphs()) {
@@ -448,7 +453,7 @@ static Module* loadNetModule(const std::vector<std::string>& inputs, const std::
             }
         }
         if (!bound) {
-            MNN_ERROR("Bounded models cannot reference external file paths.\n");
+            MNN_ERROR("This model cannot reference an additional external weight file.\n");
             return nullptr;
         }
     }

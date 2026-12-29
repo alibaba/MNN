@@ -110,6 +110,7 @@ MNN使用CMake构建项目，CMake中的宏定义列表如下：
 | MNN_SUPPORT_SUB4BIT_WEIGHT | 是否构建低内存模式下针对 2/3-bit 权值优化的 CPU、Metal、OpenCL、Vulkan 路径，默认为`OFF`；关闭后 2/3-bit 模型使用通用 8-bit 权值路径，仍保留 4-bit 优化 |
 | MNN_SUPPORT_RENDER   | 是否支持图形渲染相关算子实现，默认为 `OFF` |
 | MNN_SUPPORT_TRANSFORMER_FUSE | 是否支持Fuse Transformer相关OP实现，默认为 `OFF` |
+| MNN_EXPERT_STREAMING | 是否编译 MoE 专家权重卸载支持，默认为 `OFF`。开启时自动启用 `MNN_SUPPORT_TRANSFORMER_FUSE`，依赖 POSIX 文件 I/O，不支持 Windows。支持 Metal 和 OpenCL Buffer（`MNN_OPENCL_SIZE_CUT=OFF`）。运行时还需设置 `"expert_offload": true`，详见 [MoE 专家卸载](../transformers/llm.md#moe-专家卸载)。 |
 | MNN_GATED_RMS_NORM   | 是否启用 GatedRMSNorm 的 Metal 原生融合 kernel，默认为 `ON` 。仅在 MNN_SUPPORT_TRANSFORMER_FUSE 打开时生效；关闭时仅去掉原生 kernel，shape 推导与 geometry 兜底分解（LayerNorm+SILU+MUL）仍然可用，含该算子的模型可正常运行 |
 | MNN_BUILD_LLM        | 是否构建基于MNN的llm库和demo，默认为`OFF` ，打开时 MNN_LOW_MEMORY , MNN_SUPPORT_TRANSFORMER_FUSE 对应开启|
 | MNN_BUILD_LLM_OMNI | 编译 LLM 多模态推理（图像、音频），默认 `OFF`。开启时一并启用 OpenCV、IMGCODECS 和 AUDIO；关闭时仍可单独使用 OpenCV 或 AUDIO。 |

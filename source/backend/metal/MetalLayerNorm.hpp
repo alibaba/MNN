@@ -28,7 +28,7 @@ public:
         std::shared_ptr<Tensor> mGammaBuffer;
         std::shared_ptr<Tensor> mBetaBuffer;
     };
-    MetalLayerNorm(Backend *backend, std::shared_ptr<Resource> res);
+    MetalLayerNorm(Backend *backend, std::shared_ptr<Resource> res, int prefetchLayer = -1);
     virtual ~MetalLayerNorm() = default;
     virtual ErrorCode onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     virtual void onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, id<MTLComputeCommandEncoder> encoder) override;
@@ -52,6 +52,9 @@ private:
     // legacy one-threadgroup-per-token dispatch.
     int rmsTokensPerGroup() const;
 
+#ifdef MNN_EXPERT_STREAMING
+    int mPrefetchLayer = -1;
+#endif
     int mOutside;
     int mInside;
     bool mIsNC4HW4 = false;

@@ -253,7 +253,7 @@ private:
     std::vector<std::pair<std::string, cl::Event>> mEvents;
 
 #ifdef MNN_OPENCL_SVM_ENABLE
-    cl_device_svm_capabilities mSvmCapabilities;
+    cl_device_svm_capabilities mSvmCapabilities = 0;
 #endif
     std::string mDeviceName;
     std::string mDeviceInfo;

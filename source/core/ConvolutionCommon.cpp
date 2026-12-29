@@ -9,6 +9,7 @@
 #include "ConvolutionCommon.hpp"
 #include <limits.h>
 #include <math.h>
+#include <algorithm>
 #include <cstdint>
 #include "backend/cpu/compute/CommonOptFunction.h"
 #include "backend/cpu/CPUBackend.hpp"
@@ -229,13 +230,13 @@ static void ReadQuanInfo(BaseLoader* s, size_t* len, ConvolutionCommon::Int8Comm
     result->canUseInt4 = idxBitsCnt == 4;
 }
 
-static int8_t *ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int8Common* result, const IDSTQuan* quan,
-                              bool forceQuant, bool forceFloat, void*& outputPtr,
-                              const ConvolutionCommon::WeightAllocator& allocWeight) {
+static int8_t* ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int8Common* result, bool shapeInt32,
+                              bool hasScaleInt, bool forceQuant, bool forceFloat, void*& outputPtr,
+                              const ConvolutionCommon::WeightAllocator& allocWeight,
+                              bool* outOfMemory = nullptr) {
     int8_t *blob      = nullptr;
     uint8_t *idxBuf   = nullptr;
-    size_t dataCnt  = 1;
-    bool shapeInt32 = quan->shapeInt32();
+    size_t dataCnt = 1;
     do {
         // blob shape
         unsigned int shape[32] = {0};
@@ -261,7 +262,7 @@ static int8_t *ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int
         idxBitsCnt = idxBitsCnt < 1 ? 1 : idxBitsCnt;
         bool linear = isLinearSample(result->weightMap, idxBitsCnt);
         // index
-        const bool allowOutputPtr = forceQuant || (!forceFloat && quan->has_scaleInt());
+        const bool allowOutputPtr = forceQuant || (!forceFloat && hasScaleInt);
         bool canDirect = linear && (idxBitsCnt == 4 || idxBitsCnt == 8) && (forceQuant || idxBitsCnt == 8);
         size_t idxBufSize   = ceil(idxBitsCnt * dataCnt * 0.125);
         if (allowOutputPtr && canDirect && outputPtr == nullptr && allocWeight) {
@@ -276,6 +277,9 @@ static int8_t *ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int
         }
         if (nullptr == idxBuf) {
             MNN_ERROR("Not enought memory\n");
+            if (outOfMemory) {
+                *outOfMemory = true;
+            }
             break;
         }
         s->read((char*)idxBuf, idxBufSize);
@@ -325,6 +329,9 @@ static int8_t *ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int
                 blob  = (int8_t *)MNNMemoryAllocAlignZeroAlign((size_t)UP_DIV(dataCnt, 2) * 2);
             }
             if (nullptr == blob) {
+                if (outOfMemory) {
+                    *outOfMemory = true;
+                }
                 break;
             }
             bool success = true;
@@ -341,6 +348,9 @@ static int8_t *ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int
                 }
                 // split index value into bytes
                 uint8_t* idxBytes = (uint8_t *)MNNMemoryAllocAlignZeroAlign(dataCnt * sizeof(uint8_t));
+                if (nullptr == idxBytes && outOfMemory) {
+                    *outOfMemory = true;
+                }
                 if (idxBitsCnt == 0 || nullptr == idxBytes) {
                     success = false;
                     break;
@@ -402,6 +412,60 @@ static int8_t *ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int
 
     return blob;
 }
+
+#ifdef MNN_EXPERT_STREAMING
+// Sizes an IDST blob from its leading bytes, mirroring ReadQuanData_c: shape, sample table, packed
+// indexes. count is the element count the model declares; the header may not enlarge it.
+static bool MeasureQuanHead(const uint8_t* head, size_t bytes, int64_t count, bool shapeInt32, int64_t& headBytes,
+                            int64_t& indexBytes, int* storageBits) {
+    const size_t dimBytes = shapeInt32 ? 4 : 2;
+    size_t cursor = 0;
+    if (bytes < 1) {
+        return false;
+    }
+    const uint8_t dims = head[cursor++];
+    if (dims == 0 || dims > 32 || bytes < cursor + dims * dimBytes) {
+        return false;
+    }
+    int64_t elements = 1;
+    for (int i = 0; i < dims; ++i) {
+        uint32_t dim;
+        if (shapeInt32) {
+            ::memcpy(&dim, head + cursor, sizeof(dim));
+        } else {
+            uint16_t narrow;
+            ::memcpy(&narrow, head + cursor, sizeof(narrow));
+            dim = narrow;
+        }
+        cursor += dimBytes;
+        if (dim == 0 || dim > INT64_MAX / elements) {
+            return false;
+        }
+        elements *= dim;
+    }
+    if (elements != count || bytes < cursor + 1) {
+        return false;
+    }
+    const int samples = head[cursor++] ? head[cursor - 1] : 256;
+    headBytes = cursor + samples;
+    const int indexBits = std::max<uint32_t>(atLestBitsCnt(samples), 1);
+    indexBytes = ((int64_t)indexBits * count + 7) / 8;
+    if (nullptr == storageBits) {
+        return true;
+    }
+    if (bytes < headBytes) {
+        return false;
+    }
+    // Width ReadQuanData_c ends up with under forceQuant: a linear 4/8-bit table stays packed and a
+    // non-linear one is one byte per weight; 0 marks the W2/W3 tables, which have no slot here.
+    std::vector<int8_t> sample(head + cursor, head + cursor + samples);
+    *storageBits = !isLinearSample(sample, indexBits)   ? 8
+                   : indexBits == 4                     ? 4
+                   : (indexBits == 2 || indexBits == 3) ? 0
+                                                        : 8;
+    return true;
+}
+#endif
 
 static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float* alpha_ptr, size_t alpha_size, ConvolutionCommon::Int8Common* result, const IDSTQuan* quan, bool forceQuant, bool forceFloat, void* outputPtr) {
     unsigned int shape[32];
@@ -614,6 +678,41 @@ int ConvolutionCommon::getQuantBitFromExternalFile(const Op* op) {
     }
     return 0;
 }
+
+#ifdef MNN_EXPERT_STREAMING
+bool ConvolutionCommon::measureQuantWeight(const uint8_t* head, size_t bytes, int64_t count, bool shapeInt32,
+                                           int64_t& headBytes, int64_t& indexBytes, int* storageBits) {
+    return IDSTDecoder::MeasureQuanHead(head, bytes, count, shapeInt32, headBytes, indexBytes, storageBits);
+}
+
+int8_t* ConvolutionCommon::decodeQuantWeight(BaseLoader* loader, size_t* length, Int8Common* result, bool shapeInt32,
+                                             bool forceFloat, void* outputPtr, bool* outOfMemory) {
+    return IDSTDecoder::ReadQuanData_c(loader, length, result, shapeInt32, false, true, forceFloat, outputPtr,
+                                       WeightAllocator(), outOfMemory);
+}
+#endif
+
+void ConvolutionCommon::applyQuantMetadata(Int8Common* result, float minimum, float quantScale, bool legacyInt8) {
+    if (result->asymmetric) {
+        // clampMin is minVal in asymmetric quant, clampMin = -(2^(bit)); the old default is -128.
+        const float clampMin = minimum == 0 ? -128 : minimum;
+        if (clampMin < 0) {
+            // The fold runs in fp32; force the lazy fill when the disk form is fp16.
+            result->getAlphaFloat();
+            for (int o = 0; o < result->alphaSize / 2; ++o) {
+                result->alpha.get()[2 * o] = result->alpha.get()[2 * o] - clampMin * result->alpha.get()[2 * o + 1];
+            }
+        }
+    }
+    // Old type 4 models store 0 here and must not be rescaled.
+    const float extraFactor = legacyInt8 ? 1.0f : quantScale;
+    if (extraFactor != 1.0f) {
+        result->getAlphaFloat();
+        for (int o = 0; o < result->alpha.size(); ++o) {
+            result->alpha.get()[o] *= extraFactor;
+        }
+    }
+}
 // Validate before narrowing to AutoStorage's int element count. Include the
 // alignment overhead added by MNNMemoryAllocAlign in the size_t limit.
 static bool externalElementCount(int64_t bytes, size_t elementBytes, int& count) {
@@ -700,7 +799,9 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
             }
             if (0 != buffer_size) {
                 if (1 == quan->type() && !forceFloat) {
-                    buffer = IDSTDecoder::ReadQuanData_c(external_file.get(), &weightLength, result.get(), quan, forceInt8, forceFloat, weightPtr, allocWeight);
+                    buffer = IDSTDecoder::ReadQuanData_c(external_file.get(), &weightLength, result.get(),
+                                                         quan->shapeInt32(), quan->has_scaleInt(), forceInt8,
+                                                         forceFloat, weightPtr, allocWeight);
                     if(weightLength == 0){
                         MNN_PRINT("ReadQuanData_c return weightLength is 0, maybe the weight data is invalid\n");
                         return nullptr;
@@ -812,7 +913,8 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
 
     std::unique_ptr<MemoryLoader> originBuffer(new MemoryLoader((unsigned char*)buffer_ptr, buffer_size));
     if (1 == quan->type() && weightLength == 0) {
-        buffer = IDSTDecoder::ReadQuanData_c(originBuffer.get(), &weightLength, result.get(), quan, forceInt8, forceFloat, weightPtr, allocWeight);
+        buffer = IDSTDecoder::ReadQuanData_c(originBuffer.get(), &weightLength, result.get(), quan->shapeInt32(),
+                                             quan->has_scaleInt(), forceInt8, forceFloat, weightPtr, allocWeight);
     }
     if (2 == quan->type()) {
         buffer = IDSTDecoder::ReadSparseQuanData_c(originBuffer.get(), &weightLength, alpha_ptr, alpha_size, result.get(), quan, forceInt8, forceFloat, weightPtr);
@@ -858,11 +960,7 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
     }
 
     bool oldType4 = (quan->type() == 4 && quan->aMin() == 0 && std::abs(quan->quantScale()) < 1e-6);
-    if (quan->readType() != 0 || oldType4) {
-        result->asymmetric = true;
-    } else {
-        result->asymmetric = false;
-    }
+    result->asymmetric = quan->readType() != 0 || oldType4;
     if (!useCachedMmap) {
         if (result->weight.get() == nullptr) {
             if (nullptr == buffer) {
@@ -877,35 +975,7 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
                 result->weight.set(buffer, (int)weightLength);
             }
         }
-        int outputCount = 0;
-        if (result->asymmetric) {
-            outputCount   = result->alphaSize / 2;
-            // clampMin is minVal in asymmetric quant, clampMin = -(2^(bit))
-            // and old version clampMin is -128
-            float clampMin = quan->aMin() == 0 ? -128 : quan->aMin();
-            if (clampMin < 0) {
-                // The fold runs in fp32; force the lazy fill when the disk form is fp16.
-                result->getAlphaFloat();
-                for (int o = 0; o < outputCount; ++o) {
-                    result->alpha.get()[2 * o] = result->alpha.get()[2 * o] - clampMin * result->alpha.get()[2 * o + 1];
-                }
-            }
-        } else {
-            outputCount   = result->alphaSize; // backward compability with previous symmetric quantization
-        }
-        if (!quan->has_scaleInt()) {
-            float extraFactor = quan->quantScale();
-            // for old type 4 models, their quan->quantScale is 0. which will introduce a bug here
-            if (oldType4) {
-                extraFactor = 1.0f;
-            } else if (extraFactor != 1.0f) {
-                // Force the lazy fp32 fill when the disk form is fp16.
-                result->getAlphaFloat();
-                for (int o=0; o<result->alpha.size(); ++o) {
-                    result->alpha.get()[o] *= extraFactor;
-                }
-            }
-        }
+        applyQuantMetadata(result.get(), quan->aMin(), quan->has_scaleInt() ? 1.0f : quan->quantScale(), oldType4);
     }
     if (forceInt8) {
         return result;
@@ -981,7 +1051,8 @@ const int16_t* ConvolutionCommon::Int8Common::getAlphaHalf() {
     return nullptr;
 }
 
-void ConvolutionCommon::getConvParameters(std::shared_ptr<Int8Common> *quanCommon, Backend* backend, const MNN::Op *op, const float** originWeight, int* originWeightSize) {
+void ConvolutionCommon::getConvParameters(std::shared_ptr<Int8Common>* quanCommon, Backend* backend, const MNN::Op* op,
+                                          const float** originWeight, int* originWeightSize) {
     auto conv2d = op->main_as_Convolution2D();
     *originWeight = nullptr;
     *originWeightSize = 0;
@@ -1002,8 +1073,9 @@ void ConvolutionCommon::getConvParameters(std::shared_ptr<Int8Common> *quanCommo
     }
 }
 
-bool ConvolutionCommon::getConvInt8Parameters(const MNN::Op* op, std::shared_ptr<Int8Common>& quanCommon, Backend* backend,
-                                              const int8_t*& weight, int& weightSize, float* scale, int32_t* bias, int ocUpHp) {
+bool ConvolutionCommon::getConvInt8Parameters(const MNN::Op* op, std::shared_ptr<Int8Common>& quanCommon,
+                                              Backend* backend, const int8_t*& weight, int& weightSize, float* scale,
+                                              int32_t* bias, int ocUpHp) {
     // Compability for old quant model
     auto conv2d = op->main_as_Convolution2D();
     if (nullptr == conv2d || nullptr == conv2d->common()) {

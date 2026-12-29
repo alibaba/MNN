@@ -160,6 +160,9 @@ private:
     };
     PrefillSiluFold mPrefillSilu;
 
+#ifdef MNN_EXPERT_STREAMING
+    int mPrefetchLayer = -1;
+#endif
     int mBlockCount = 1;
 
     std::shared_ptr<Tensor> mKsplitPartial; // mMain writes, mReducer reads

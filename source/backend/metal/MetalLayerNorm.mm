@@ -15,10 +15,17 @@
 #import "core/OpCommonUtils.hpp"
 
 #if MNN_METAL_ENABLED
+#if defined(MNN_EXPERT_STREAMING)
+#import "MetalRoutePrefetch.hpp"
+#endif
+
 namespace MNN {
 
-MetalLayerNorm::MetalLayerNorm(Backend *backend, std::shared_ptr<Resource> res)
+MetalLayerNorm::MetalLayerNorm(Backend *backend, std::shared_ptr<Resource> res, int prefetchLayer)
     : MetalExecution(backend) {
+#ifdef MNN_EXPERT_STREAMING
+    mPrefetchLayer = prefetchLayer;
+#endif
     auto context = (__bridge MNNMetalContext *)static_cast<MetalBackend *>(backend)->context();
 
     mShapeBuffer = [context newDeviceBuffer:3 * sizeof(int) + sizeof(float) access:CPUWriteOnly];
@@ -29,13 +36,18 @@ bool MetalLayerNorm::onClone(Backend* bn, const Op* op, Execution** dst) {
     if (nullptr == dst) {
         return true;
     }
+#ifdef MNN_EXPERT_STREAMING
+    *dst = new MetalLayerNorm(bn, mResource, mPrefetchLayer);
+#else
     *dst = new MetalLayerNorm(bn, mResource);
+#endif
     MNN_METAL_PROFILE_REGISTER_CLONE(bn, op, *dst);
     return true;
 }
 
 std::shared_ptr<MetalLayerNorm::Resource> MetalLayerNorm::makeResource(Backend *backend, const LayerNorm *layernorm) {
-    const bool useCache = backend->getRuntime()->hint().useCachedMmap > 1;
+    auto metal = static_cast<MetalBackend*>(backend);
+    const bool useCache = metal->isStaticWeightCached();
     const int gamma_size = OpCommonUtils::layerNormWeightCount(layernorm, useCache);
     if (gamma_size < 0) {
         return nullptr;
@@ -61,7 +73,6 @@ std::shared_ptr<MetalLayerNorm::Resource> MetalLayerNorm::makeResource(Backend *
             return nullptr;
         }
     }
-    auto metal = static_cast<MetalBackend*>(backend);
     const bool cachedStatic = gamma_size > 0 &&
                               metal->isCachedStaticBuffer(res->mGammaBuffer.get()) &&
                               metal->isCachedStaticBuffer(res->mBetaBuffer.get());
@@ -412,6 +423,25 @@ ErrorCode MetalLayerNorm::onResize(const std::vector<Tensor *> &inputs, const st
         }
     }
 
+#if defined(MNN_EXPERT_STREAMING)
+    if (WeightStreamingPolicy::fromBackend(backend) != nullptr && mPrefetchLayer >= 0 &&
+        inputs.size() == 2 && outputs.size() == 2 && (mIsNC4HW4 || mIsBinaryNCHW) &&
+        mOutside == 1 && mPipeline != nil && mResource->mHasGammaBeta) {
+        auto& hub = backend->routePrefetchHub();
+        if (auto* spec = hub.matchHidden(mPrefetchLayer, mInside)) {
+            spec->lnPipe = mPipeline;
+            spec->lnShape = mShapeBuffer;
+            auto gBuf = MetalBackend::getBuffer(mResource->mGammaBuffer.get());
+            auto bBuf = MetalBackend::getBuffer(mResource->mBetaBuffer.get());
+            spec->lnGamma = gBuf.first;
+            spec->lnGammaOff = (NSUInteger)gBuf.second;
+            spec->lnBeta = bBuf.first;
+            spec->lnBetaOff = (NSUInteger)bBuf.second;
+            spec->lnGrid = mThreads.first;
+            spec->lnThreads = mThreads.second;
+        }
+    }
+#endif
     return NO_ERROR;
 }
 
@@ -474,7 +504,12 @@ public:
         if (nullptr == res) {
             return nullptr;
         }
+#if defined(MNN_EXPERT_STREAMING)
+        const int layer = metalPrefetchParseLayer(op->name() ? op->name()->c_str() : nullptr);
+        return new MetalLayerNorm(backend, res, layer);
+#else
         return new MetalLayerNorm(backend, res);
+#endif
     }
 };
 REGISTER_METAL_OP_CREATOR(MetalLayerNormCreator, OpType_LayerNorm);

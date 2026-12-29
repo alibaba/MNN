@@ -761,6 +761,12 @@ Omni::Omni(std::shared_ptr<LlmConfig> config) : Embedding(config) {
 Omni::~Omni() = default;
 
 bool Omni::load() {
+    // The visual encoder has its own Module. Only the language graph loads expert weights.
+    if (mConfig->expert_offload() && (mIsEmbedding || !mConfig->is_visual() || mConfig->is_audio() ||
+                                     mConfig->has_talker() || isQwen3TTSTalker(mConfig))) {
+        MNN_ERROR("Expert offload requires a language model with an optional visual encoder.\n");
+        return false;
+    }
     MNN::Express::ExecutorScope s(mExecutor);
     bool res = true;
     if (mIsEmbedding || isQwen3TTSTalker(mConfig)) {

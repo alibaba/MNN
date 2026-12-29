@@ -18,6 +18,10 @@
 #include "MNN_generated.h"
 #include "core/FileLoader.hpp"
 #include "core/OpCommonUtils.hpp"
+#ifdef MNN_EXPERT_STREAMING
+#include "core/ModuleContext.hpp"
+#include "core/ExpertOffload.hpp"
+#endif
 
 namespace MNN {
 namespace Express {
@@ -153,6 +157,13 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
         if (info.type == Schedule::CONSTANT) {
             backend = backupBackend;
         }
+#ifdef MNN_EXPERT_STREAMING
+        auto* experts = WeightStreamingPolicy::fromBackend(backend);
+        auto* mapping = experts ? experts->resource->staticMapping() : nullptr;
+        if (mapping) {
+            mapping->begin(*backend);
+        }
+#endif
         if (op->type() == MNN::OpType_GatherV2) {
             cloneBaseExecution(exe, base_executions, op, backend, backupBackend);
         }
@@ -214,16 +225,29 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
             case MNN::OpType_LayerNorm:
             case MNN::OpType_Scale:
             case MNN::OpType_RoPE: {
-                cloneBaseExecution(exe, base_executions, op, backend, backupBackend);
-                if (exe == nullptr) {
+#ifdef MNN_EXPERT_STREAMING
+                if (experts && op->type() == MNN::OpType_IndexedLinear) {
+                    if (backend->type() == experts->resource->backendType) {
+                        exe.reset(backend->onCreate(info.inputs, info.outputs, op));
+                    }
+                    if (!exe) {
+                        experts->fail(NOT_SUPPORT, op->name() ? op->name()->str() : "", "create IndexedLinear");
+                        break;
+                    }
+                } else
+#endif
+                {
+                    cloneBaseExecution(exe, base_executions, op, backend, backupBackend);
+                }
+                if (!exe) {
                     std::shared_ptr<BufferStorage> tmpstorage;
                     exe.reset(OpCommonUtils::createExecutionWithExternal(backend, info.inputs, info.outputs, op,
                                                                          &loader, tmpstorage));
-                    if (exe.get() == nullptr) {
+                    if (!exe) {
                         exe.reset(OpCommonUtils::createExecutionWithExternal(backupBackend, info.inputs, info.outputs,
                                                                              op, &loader, tmpstorage));
                     }
-                    if (nullptr == exe) {
+                    if (!exe) {
                         break;
                     }
                 }
@@ -281,12 +305,26 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
                 // _RebuildExternalOp does for the first creation.
                 if (OpParameter_FusedLinearParam == op_table->main.type) {
                     auto fused = op_table->main.AsFusedLinearParam();
-                    if (nullptr != fused->ln && fused->ln->external.size() >= 3 && fused->ln->gamma.empty()) {
-                        loader.offset(fused->ln->external[0]);
-                        fused->ln->gamma.resize(fused->ln->external[1] / sizeof(float));
-                        loader.read((char*)fused->ln->gamma.data(), fused->ln->external[1]);
-                        fused->ln->beta.resize(fused->ln->external[2] / sizeof(float));
-                        loader.read((char*)fused->ln->beta.data(), fused->ln->external[2]);
+                    bool cloneNeedsInlineNorm = true;
+#ifdef MNN_EXPERT_STREAMING
+                    // Only the static pool shares immutable LN resources across clones.
+                    cloneNeedsInlineNorm = !mapping || exe->backend()->type() != experts->resource->backendType;
+#endif
+                    if (cloneNeedsInlineNorm && nullptr != fused->ln && fused->ln->external.size() >= 3 &&
+                        fused->ln->gamma.empty()) {
+                        const auto& ext = fused->ln->external;
+                        if (ext[1] < 0 || ext[2] < 0 || ext[1] % sizeof(float) || ext[2] % sizeof(float) ||
+                            loader.offset(ext[0]) != 0) {
+                            exe.reset();
+                            break;
+                        }
+                        fused->ln->gamma.resize(ext[1] / sizeof(float));
+                        fused->ln->beta.resize(ext[2] / sizeof(float));
+                        if ((ext[1] && !loader.read(reinterpret_cast<char*>(fused->ln->gamma.data()), ext[1])) ||
+                            (ext[2] && !loader.read(reinterpret_cast<char*>(fused->ln->beta.data()), ext[2]))) {
+                            exe.reset();
+                            break;
+                        }
                         fused->ln->external.clear();
                     }
                     // Slim the member conv weights from the repacked op, same as
@@ -308,11 +346,24 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
         info.op = flatbuffers::GetRoot<Op>(buf->buffer());
         if (nullptr != exe) {
             // Clone Execution to reset op info
-            Execution* dstExe;
+            Execution* dstExe = nullptr;
             exe->onClone(exe->backend(), info.op, &dstExe);
+#ifdef MNN_EXPERT_STREAMING
+            if (!dstExe && experts) {
+                experts->fail(NOT_SUPPORT, op->name() ? op->name()->str() : "", "clone rearranged execution");
+            }
+#endif
             std::shared_ptr<Execution> dstExeP(dstExe);
             info.executionCache.insert(std::make_pair(info.op, dstExeP));
         }
+#ifdef MNN_EXPERT_STREAMING
+        if (mapping) {
+            mapping->end(*backend, exe && exe->backend() == backend);
+        }
+        if (experts && experts->failure().code != NO_ERROR) {
+            return {};
+        }
+#endif
         splitOps[i] = buf;
     }
     return splitOps;
@@ -454,9 +505,49 @@ StaticModule::StaticModule(std::vector<int> inputs, std::vector<int> outputs,
     }
     bnCache.primary->pNPUModelDirPath = rtm->getInside()->mContent->mNpuDir;
     bnCache.backup->pNPUModelDirPath = rtm->getInside()->mContent->mNpuDir;
+#ifdef MNN_EXPERT_STREAMING
+    auto* experts = context ? context->get<WeightStreamingPolicy>() : nullptr;
+    if (experts) {
+        if (!config.rearrange) {
+            experts->fail(NOT_SUPPORT, "", "rearrange disabled");
+            return;
+        }
+        auto& backend = *bnCache.primary;
+        if (!experts->resource) {
+            experts->resource.reset(backend.onCreateWeightStreamingResource());
+        }
+        if (!experts->resource || experts->resource->backendType != backend.type() ||
+            experts->mapStaticWeights != (experts->resource->staticMapping() != nullptr)) {
+            experts->fail(NOT_SUPPORT, "", "expert backend");
+            return;
+        }
+        std::vector<const Op*> banks;
+        for (const auto& info : scheduleInfo.pipelines.front().ops) {
+            if (info.op->type() == OpType_IndexedLinear) {
+                banks.push_back(info.op);
+            }
+        }
+        if (!banks.empty()) {
+            if (rtm->getInside()->mContent->modes.backendMode == Interpreter::Session_Backend_Auto) {
+                experts->fail(NOT_SUPPORT, "", "autotune");
+                return;
+            }
+            auto code = experts->resource->prepare(backend, banks, scheduleInfo.externalWeightPath);
+            if (code != NO_ERROR) {
+                experts->fail(code, "", "prepare expert weights");
+                return;
+            }
+        }
+    }
+#endif
     if (config.rearrange) {
         mResource->mBuffer =
             preRearrangeWeights(scheduleInfo, bnCache.primary.get(), bnCache.backup.get(), config);
+#ifdef MNN_EXPERT_STREAMING
+        if (experts && experts->failure().code != NO_ERROR) {
+            return;
+        }
+#endif
     } else {
         mResource->mBuffer = std::move(buffer);
     }

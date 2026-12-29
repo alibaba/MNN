@@ -52,6 +52,9 @@ class OpenCLBackend;
 class CLRuntime : public Runtime {
 public:
     CLRuntime(const Backend::Info& info);
+#if defined(MNN_EXPERT_STREAMING) && !defined(MNN_OPENCL_BUFFER_CLOSED)
+    ErrorCode onGetExpertWeightLayout(const BackendConfig&, ExpertWeightLayout& layout) const override;
+#endif
     virtual ~CLRuntime();
 
     virtual Backend* onCreate(const BackendConfig* config, Backend* origin) const override;
@@ -108,6 +111,9 @@ public:
     virtual Backend::MemObj* onAcquire(const Tensor *nativeTensor, StorageType storageType) override;
     bool onCanShareBuffer(const Tensor* source, const Tensor* view) const override;
     virtual bool onClearBuffer() override;
+#if defined(MNN_EXPERT_STREAMING) && !defined(MNN_OPENCL_BUFFER_CLOSED)
+    WeightStreamingResource* onCreateWeightStreamingResource() override;
+#endif
 
     virtual Execution *onCreate(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs,
                                 const MNN::Op *op) override;

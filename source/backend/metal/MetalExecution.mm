@@ -28,8 +28,8 @@ MetalCpuTrace::~MetalCpuTrace() {
         printf("wait  : %.3f ms total, %llu calls, %.3f us/call\n",
                waitNs.load() / 1e6, (unsigned long long)waitCalls.load(),
                waitCalls.load() ? waitNs.load() / 1e3 / waitCalls.load() : 0.0);
-        static const char* kSiteNames[4] = {"resizeFence", "copyD2H", "copyH2D", "onSync"};
-        for (int i = 0; i < 4; ++i) {
+        static const char* kSiteNames[5] = {"resizeFence", "copyD2H", "copyH2D", "onSync", "streaming"};
+        for (int i = 0; i < 5; ++i) {
             if (waitSiteCalls[i].load() > 0) {
                 printf("  wait[%s]: %.3f ms, %llu calls, %.3f us/call\n", kSiteNames[i],
                        waitSiteNs[i].load() / 1e6, (unsigned long long)waitSiteCalls[i].load(),

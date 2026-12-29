@@ -9,6 +9,11 @@ ENDIF()
 FILE(GLOB MNN_Metal_KERNELS_SRC ${CMAKE_CURRENT_LIST_DIR}/*.metal)
 
 if(MNN_METAL_COMPRESS_SHADER_SOURCE)
+  # Keep optional headers in the SDK, but only pack shaders used by this build.
+  set(MNN_Metal_SHADER_INPUTS ${MNN_Metal_SRC})
+  if(NOT MNN_EXPERT_STREAMING)
+    list(REMOVE_ITEM MNN_Metal_SHADER_INPUTS ${CMAKE_CURRENT_LIST_DIR}/MetalExpertShader.hpp)
+  endif()
   if(CMAKE_VERSION VERSION_LESS 3.12)
     find_package(PythonInterp 3.6 REQUIRED)
     set(MNN_METAL_SHADER_PYTHON ${PYTHON_EXECUTABLE})
@@ -33,10 +38,10 @@ if(MNN_METAL_COMPRESS_SHADER_SOURCE)
       COMMAND ${MNN_METAL_SHADER_PYTHON} -B ${CMAKE_CURRENT_LIST_DIR}/generate_compressed_shaders.py
               --codec ${MNN_METAL_SHADER_CODEC} --header ${MNN_METAL_SHADER_DATA_HPP}
               --source ${MNN_METAL_SHADER_DATA_CPP}
-              ${MNN_Metal_SRC}
+              ${MNN_Metal_SHADER_INPUTS}
       DEPENDS ${CMAKE_CURRENT_LIST_DIR}/generate_compressed_shaders.py
               ${CMAKE_CURRENT_LIST_DIR}/../../../tools/script/pack_embedded_sources.py
-              ${MNN_Metal_SRC}
+              ${MNN_Metal_SHADER_INPUTS}
       VERBATIM)
   add_custom_target(MNNMetalShaderSourceData
       DEPENDS ${MNN_METAL_SHADER_DATA_HPP} ${MNN_METAL_SHADER_DATA_CPP})

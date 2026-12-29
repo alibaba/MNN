@@ -217,7 +217,8 @@ public:
                 }
             }
             if (MetalConvolutionWinograd::isValid(backend, conv, inputs[0], outputs[0])) {
-                return new MetalConvolutionWinograd(backend, op);
+                std::unique_ptr<MetalConvolutionWinograd> execution(new MetalConvolutionWinograd(backend, op));
+                return execution->valid() ? execution.release() : nullptr;
             }
             if (MetalConvolutionCommon::isUnpadded1x1(conv->common())) {
 #ifdef MNN_LOW_MEMORY

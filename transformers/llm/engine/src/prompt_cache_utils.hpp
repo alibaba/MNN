@@ -184,6 +184,7 @@ struct LlmAttentionState {
     bool stagePle(Llm& llm, StepScope& scope, const std::vector<Express::VARP>& outputs, int length);
     size_t restoreCheckpoint(Llm& llm, const ModuleContext& context, const std::vector<int>& kept, size_t begin, size_t previous);
     void saveCheckpoint(Llm& llm);
+    void invalidateCheckpoint(size_t unchangedPrefix);
     void decode(Llm& llm, int maxTokens);
     static void endPrefix(Llm& llm);
 

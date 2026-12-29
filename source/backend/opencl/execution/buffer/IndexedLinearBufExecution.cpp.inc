@@ -11,6 +11,9 @@
 #include "core/IndexedLinearCommon.hpp"
 #include "half.hpp"
 #include <climits>
+#ifdef MNN_EXPERT_STREAMING
+#include "CLExpertStreaming.hpp"
+#endif
 
 namespace MNN {
 namespace OpenCL {
@@ -42,6 +45,31 @@ bool IndexedLinearBufExecution::initResource(const Op* op) {
     }
     auto backend = static_cast<OpenCLBackend*>(this->backend());
     auto runtime = backend->getOpenCLRuntime();
+#ifdef MNN_EXPERT_STREAMING
+    if (auto policy = WeightStreamingPolicy::fromBackend(backend)) {
+        if (!policy->resource || policy->resource->backendType != MNN_FORWARD_OPENCL || !op->name()) {
+            return false;
+        }
+        r.pool = static_cast<CLStreamingResource*>(policy->resource.get())->pool;
+        if (!r.pool) {
+            return false;
+        }
+        auto it = r.pool->indices.find(op->name()->str());
+        if (it == r.pool->indices.end()) {
+            return false;
+        }
+        r.bank = it->second;
+        const auto& bank = r.pool->banks[r.bank];
+        r.weightBits = bank.bits;
+        r.groups = bank.groups;
+        r.groupSize = r.inputChannels / bank.groups;
+        r.weightStride = int(bank.sizes[0]);
+        r.weights = r.pool->device[0];
+        r.alpha = r.pool->device[1];
+        r.bias = r.pool->device[2];
+        return true;
+    }
+#endif
     const int64_t elements = (int64_t)r.inputChannels * r.outputChannels;
     if (elements > INT_MAX / 4) {
         return false;
@@ -158,7 +186,7 @@ ErrorCode IndexedLinearBufExecution::onEncode(const std::vector<Tensor*>& inputs
     if (mRouteWeight) {
         auto yDes = TensorUtils::getDescribe(outputs[0]);
         const bool wOk =
-            mRouteWeight == 2
+            (mRouteWeight == 2 || mRouteWeight == 3)
                 ? (inputs[2]->elementSize() == (int64_t)tokens * r.experts &&
                    inputs[2]->length(inputs[2]->dimensions() - 1) == r.experts)
                 : (inputs[2]->length(0) == tokens && inputs[2]->length(1) == topk);
@@ -197,8 +225,16 @@ ErrorCode IndexedLinearBufExecution::onEncode(const std::vector<Tensor*>& inputs
             "-DBANK_TOKENS=" + std::to_string(tokens),
             "-DBANK_XC4=" + std::to_string(xDes->dimensionFormat == MNN_DATA_FORMAT_NC4HW4 ? 1 : 0),
             "-DBANK_INPUT_MODE=" + std::to_string(mInputMode), "-DFUSE_SILU_MUL=" + std::to_string(mFuseSwiGLU ? 1 : 0),
-            "-DRW_RAW=" + std::to_string(mRouteWeight == 2 ? 1 : 0), "-DTILE_M=" + std::to_string(tileM),
+            "-DRW_RAW=" + std::to_string(mRouteWeight == 2 || mRouteWeight == 3 ? 1 : 0), "-DTILE_M=" + std::to_string(tileM),
             "-DTILE_N=" + std::to_string(tileN), "-DTILE_K=" + std::to_string(vectorGemm ? 32 : 16)};
+#ifdef MNN_EXPERT_STREAMING
+        if (r.pool && r.pool->recordStride) {
+            options.insert("-DSTREAM_STRIDE=" + std::to_string(r.pool->recordStride));
+        }
+#endif
+        if (mRouteWeight == 3) {
+            options.insert("-DRW_LOGIT");
+        }
         if (vectorGemm)
             options.insert("-DINDEXED_VECTOR_GEMM");
         return options;
@@ -216,6 +252,123 @@ ErrorCode IndexedLinearBufExecution::onEncode(const std::vector<Tensor*>& inputs
         unit.localWorkSize = cl::NDRange(local[0], local[1], local[2]);
         mUnits.emplace_back(std::move(unit));
     };
+    auto encodeReduce = [&]() -> ErrorCode {
+        if (!mRouteWeight) {
+            return NO_ERROR;
+        }
+        auto reduce = kernel("indexed_linear_rw_reduce");
+        if (!reduce) {
+            return NOT_SUPPORT;
+        }
+        cl_int rerr = reduce->get().setArg(0, *mRouteTmp);
+        rerr |= reduce->get().setArg(1, openCLBuffer(inputs[2]));
+        rerr |= reduce->get().setArg(2, openCLBuffer(outputs[0]));
+        rerr |= reduce->get().setArg(3, openCLBuffer(inputs[1]));
+        rerr |= reduce->get().setArg(4, r.experts);
+        rerr |= reduce->get().setArg(5, mRouteEps);
+        rerr |= reduce->get().setArg(6, mRouteScale);
+        if (rerr != CL_SUCCESS) {
+            return NOT_SUPPORT;
+        }
+        uint32_t reduceLocal = 64;
+        const uint32_t reduceMax = (uint32_t)runtime->getMaxWorkGroupSize(reduce);
+        while (reduceLocal > 1 && (reduceLocal > reduceMax || reduceLocal > maxItems[0])) {
+            reduceLocal /= 2;
+        }
+        if (reduceLocal > reduceMax || reduceLocal > maxItems[0]) {
+            return NOT_SUPPORT;
+        }
+        record(reduce, {(uint32_t)r.outputChannels, (uint32_t)tokens, 1}, {reduceLocal, 1, 1});
+        return NO_ERROR;
+    };
+#ifdef MNN_EXPERT_STREAMING
+    if (r.pool) {
+        if (backend->isUseRecordQueue()) {
+            return NOT_SUPPORT;
+        }
+        const int slots = int(r.pool->slots.size());
+        const bool single = tokens <= 4 && rows <= slots;
+        // Keep the vector GEMM selected above: a small average can hide a few very hot experts.
+        if (single && r.pool->recordStride && r.inputChannels % 4 == 0 && r.groupSize % 4 == 0 &&
+            r.outputChannels % (mFuseSwiGLU ? 8 : 4) == 0) {
+            options.insert("-DSTREAM_VECTOR_GEMV");
+        } else if (!single && !vectorGemm && rows < int64_t(r.experts) * 16) {
+            tileM = localX = 8;
+            tileN = 32;
+            options = buildOptions();
+        }
+        mStreamTile = single ? 0 : tileM;
+        cl_int err = CL_SUCCESS;
+        auto allocate = [&](std::shared_ptr<cl::Buffer>& dst, size_t bytes) {
+            if (err == CL_SUCCESS) {
+                dst.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, bytes, nullptr, &err));
+            }
+        };
+        allocate(mSlotIds, rows * sizeof(int));
+        if (!single) {
+            allocate(mOffsets, (slots + 1) * sizeof(int));
+            allocate(mSortedRows, rows * sizeof(int));
+            allocate(mTiles, size_t(rows) * 2 * sizeof(int));
+        }
+        if (mRouteWeight) {
+            const int bytes = backend->getPrecision() == BackendConfig::Precision_Low ? 2 : 4;
+            allocate(mRouteTmp, size_t(rows) * r.outputChannels * bytes);
+        }
+        if (err != CL_SUCCESS) {
+            return OUT_OF_MEMORY;
+        }
+        auto proj = kernel(single ? "indexed_linear_gemv" : (vectorGemm ? "indexed_linear_gemm_vec" : "indexed_linear_gemm"));
+        if (single && (!proj || runtime->getMaxWorkGroupSize(proj) < 64) && options.erase("-DSTREAM_VECTOR_GEMV")) {
+            proj = kernel("indexed_linear_gemv");
+        }
+        if (!single && tileM == 32 && (!proj || runtime->getMaxWorkGroupSize(proj) < 128)) {
+            mStreamTile = tileM = localX = 8;
+            tileN = 32;
+            vectorGemm = false;
+            options = buildOptions();
+            proj = kernel("indexed_linear_gemm");
+        }
+        if (!proj || runtime->getMaxWorkGroupSize(proj) < (single ? 64 : localX * 8) ||
+            runtime->getMaxLocalMem() < (single ? (mFuseSwiGLU ? 2048 : 1024) : 2624)) {
+            return NOT_SUPPORT;
+        }
+        auto& fn = proj->get();
+        err = fn.setArg(0, openCLBuffer(inputs[0]));
+        err |= fn.setArg(1, *mSlotIds);
+#ifdef MNN_OPENCL_SVM_ENABLE
+        if (r.pool->svm) {
+            for (int j = 2; j <= 4; ++j) {
+                err |= clSetKernelArgSVMPointer(fn.get(), j, r.pool->svm.get());
+            }
+        } else
+#endif
+        {
+            err |= fn.setArg(2, *r.weights);
+            err |= fn.setArg(3, *r.alpha);
+            err |= fn.setArg(4, *r.bias);
+        }
+        err |= fn.setArg(5, mRouteWeight ? *mRouteTmp : openCLBuffer(outputs[0]));
+        int arg = 6;
+        if (single) {
+            for (int value : {r.inputChannels, r.outputChannels, slots, topk, mInputMode, r.groups, r.groupSize, r.weightStride}) {
+                err |= fn.setArg(arg++, value);
+            }
+            record(proj, {uint32_t(UP_DIV(r.outputChannels / (mFuseSwiGLU ? 2 : 1), 4)) * 64, uint32_t(rows), 1}, {64, 1, 1});
+        } else {
+            err |= fn.setArg(arg++, *mOffsets);
+            err |= fn.setArg(arg++, *mSortedRows);
+            err |= fn.setArg(arg++, *mTiles);
+            for (int value : {r.inputChannels, r.outputChannels, topk, mInputMode, r.groups, r.groupSize, r.weightStride}) {
+                err |= fn.setArg(arg++, value);
+            }
+            record(proj, {uint32_t(UP_DIV(r.outputChannels, tileN) * localX), 8, 1}, {uint32_t(localX), 8, 1});
+        }
+        if (err != CL_SUCCESS) {
+            return NOT_SUPPORT;
+        }
+        return encodeReduce();
+    }
+#endif
     // Small-M execution avoids sorting and shares each activation across four
     // output channels while one dispatch covers all selected experts.
     if (tokens <= 4) {
@@ -335,37 +488,183 @@ ErrorCode IndexedLinearBufExecution::onEncode(const std::vector<Tensor*>& inputs
     record(scatter, {(uint32_t)ROUND_UP(rows, 64), 1, 1}, {64, 1, 1});
     record(gemm, {(uint32_t)UP_DIV(r.outputChannels, tileN) * (uint32_t)localX, (uint32_t)maxTiles * 8, 1},
            {(uint32_t)localX, 8, 1});
+    return encodeReduce();
+}
+
+#ifdef MNN_EXPERT_STREAMING
+ErrorCode IndexedLinearBufExecution::onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+    const auto& r = *mResource;
+    if (!r.pool) {
+        return CommonExecution::onExecute(inputs, outputs);
+    }
+    auto backend = static_cast<OpenCLBackend*>(this->backend());
+    if (backend->getRuntime()->pExecutionStatus != NO_ERROR || mUnits.empty()) {
+        return NO_EXECUTION;
+    }
+    auto& queue = backend->getOpenCLRuntime()->commandQueue();
+    auto& pool = *r.pool;
+    auto& scheduler = *pool.scheduler;
+    const auto lease = scheduler.acquireLeaseBlocked();
+    struct Guard {
+        ExpertScheduler& scheduler;
+        ExpertScheduler::Lease lease;
+        ~Guard() { scheduler.releaseLease(lease); }
+    } guard{scheduler, lease};
+    if (pool.unmapFailed) {
+        return NO_EXECUTION;
+    }
+    const int rows = inputs[1]->elementSize();
+    std::vector<int> ids(rows);
+    if (queue.enqueueReadBuffer(openCLBuffer(inputs[1]), CL_TRUE, 0, rows * sizeof(int), ids.data()) != CL_SUCCESS) {
+        return NO_EXECUTION;
+    }
+
+    // Group once across all tokens. Each selected expert is read at most once, even with a single slot.
+    std::vector<int> experts, head(r.experts, -1), next(rows), mapped(rows, -1);
+    int invalid = -1;
+    for (int i = 0; i < rows; ++i) {
+        const int e = ids[i];
+        if (e < 0 || e >= r.experts) {
+            next[i] = invalid;
+            invalid = i;
+            continue;
+        }
+        if (head[e] < 0) {
+            experts.push_back(e);
+        }
+        next[i] = head[e];
+        head[e] = i;
+    }
+    auto& uploaded = pool.uploaded;
+    if (!pool.recordStride && pool.activeBank != r.bank) {
+        // Different banks can have different strides in all three buffers.
+        std::fill(uploaded.begin(), uploaded.end(), -1);
+        pool.activeBank = r.bank;
+    }
+    const auto& sizes = pool.banks[r.bank].sizes;
+    const auto& unit = mUnits.front();
+    std::vector<int> offsets(pool.slots.size() + 1), sorted, tiles, slots, misses, pinned;
+    size_t begin = 0;
+    do {
+        const size_t count = std::min(pool.slots.size(), experts.size() - begin);
+        ExpertBatch batch{r.bank, count ? experts.data() + begin : nullptr, count};
+        pinned.clear();
+        scheduler.resolveWave(lease, batch, slots, misses, pinned);
+        uint8_t* base = nullptr;
+        if (pool.recordStride && !misses.empty()) {
+            cl_int err;
+#ifdef MNN_OPENCL_SVM_ENABLE
+            if (pool.svm) {
+                base = static_cast<uint8_t*>(pool.svm.get());
+                err = clEnqueueSVMMap(queue.get(), CL_TRUE, CL_MAP_WRITE, base,
+                                       pool.recordStride * pool.slots.size(), 0, nullptr, nullptr);
+            } else
+#endif
+            {
+                base = static_cast<uint8_t*>(queue.enqueueMapBuffer(*pool.device[0], CL_TRUE, CL_MAP_WRITE, 0,
+                    pool.recordStride * pool.slots.size(), nullptr, nullptr, &err));
+            }
+            if (!base || err != CL_SUCCESS) {
+                return OUT_OF_MEMORY;
+            }
+            // Only the lease owner can fill slots. The reader joins its workers before unmap.
+            for (size_t i = 0; i < pool.slots.size(); ++i) {
+                auto ptr = base + i * pool.recordStride;
+                scheduler.setSlotStorage(int(i), {{ptr, ptr + sizes[0], ptr + sizes[0] + sizes[1]}});
+            }
+        }
+        auto code = scheduler.fillWave(lease, batch, slots, misses, pinned, -1);
+        if (base) {
+            cl_int status;
+#ifdef MNN_OPENCL_SVM_ENABLE
+            if (pool.svm) {
+                status = clEnqueueSVMUnmap(queue.get(), base, 0, nullptr, nullptr);
+            } else
+#endif
+            {
+                status = queue.enqueueUnmapMemObject(*pool.device[0], base);
+            }
+            if (status != CL_SUCCESS) {
+                // fillWave already published these slots. Block reuse by every clone.
+                pool.unmapFailed = true;
+                return NO_EXECUTION;
+            }
+        }
+        if (code != NO_ERROR) {
+            return code;
+        }
+        sorted.clear();
+        tiles.clear();
+        cl_int error = CL_SUCCESS;
+        auto write = [&](cl::Buffer& dst, size_t offset, size_t bytes, const void* src) {
+            if (error == CL_SUCCESS) {
+                error = queue.enqueueWriteBuffer(dst, CL_FALSE, offset, bytes, src);
+            }
+        };
+        for (size_t i = 0; i < count; ++i) {
+            const int slot = slots[i];
+            const int expert = batch.ids[i];
+            if (!pool.recordStride && uploaded[slot] != expert) {
+                for (int j = 0; j < 3; ++j) {
+                    write(*pool.device[j], slot * sizes[j], sizes[j], pool.slots[slot][j]);
+                }
+                uploaded[slot] = expert;
+            }
+            for (int row = head[expert]; row >= 0; row = next[row]) {
+                mapped[row] = slot;
+            }
+        }
+        if (mStreamTile) {
+            // The kernel checks mapped[row] against the tile slot, so invalid rows produce zero.
+            for (size_t i = 0; i < std::max<size_t>(count, 1); ++i) {
+                const int slot = count ? slots[i] : 0;
+                int start = int(sorted.size());
+                for (int row = count ? head[batch.ids[i]] : -1; row >= 0; row = next[row]) {
+                    sorted.push_back(row);
+                }
+                while (invalid >= 0) {
+                    sorted.push_back(invalid);
+                    invalid = next[invalid];
+                }
+                offsets[slot + 1] = int(sorted.size());
+                for (int pos = start; pos < offsets[slot + 1]; pos += mStreamTile) {
+                    tiles.push_back(slot);
+                    tiles.push_back(pos);
+                }
+            }
+            write(*mOffsets, 0, offsets.size() * sizeof(int), offsets.data());
+            write(*mSortedRows, 0, sorted.size() * sizeof(int), sorted.data());
+            write(*mTiles, 0, tiles.size() * sizeof(int), tiles.data());
+        }
+        write(*mSlotIds, 0, rows * sizeof(int), mapped.data());
+        const auto global = mStreamTile ? cl::NDRange(unit.globalWorkSize.get()[0], tiles.size() / 2 * 8, 1)
+                                        : unit.globalWorkSize;
+        if (error == CL_SUCCESS) {
+            error = queue.enqueueNDRangeKernel(unit.kernel->get(), cl::NullRange, global, unit.localWorkSize);
+        }
+        // Always drain outstanding writes, including partial batches, before reusing host storage.
+        if (queue.finish() != CL_SUCCESS || error != CL_SUCCESS) {
+            pool.activeBank = -1;
+            return NO_EXECUTION;
+        }
+        scheduler.retireBatch(lease, pinned);
+        begin += count;
+    } while (begin < experts.size());
     if (mRouteWeight) {
-        auto reduce = kernel("indexed_linear_rw_reduce");
-        if (!reduce) return NOT_SUPPORT;
-        cl_int rerr = reduce->get().setArg(0, *mRouteTmp);
-        rerr |= reduce->get().setArg(1, openCLBuffer(inputs[2]));
-        rerr |= reduce->get().setArg(2, openCLBuffer(outputs[0]));
-        rerr |= reduce->get().setArg(3, openCLBuffer(inputs[1]));
-        rerr |= reduce->get().setArg(4, r.experts);
-        rerr |= reduce->get().setArg(5, mRouteEps);
-        rerr |= reduce->get().setArg(6, mRouteScale);
-        if (rerr != CL_SUCCESS) return NOT_SUPPORT;
-        uint32_t reduceLocal = 64;
-        const uint32_t reduceMax = (uint32_t)runtime->getMaxWorkGroupSize(reduce);
-        while (reduceLocal > 1 && (reduceLocal > reduceMax || reduceLocal > maxItems[0])) {
-            reduceLocal /= 2;
+        const auto& reduce = mUnits.back();
+        if (queue.enqueueNDRangeKernel(reduce.kernel->get(), cl::NullRange, reduce.globalWorkSize,
+                                       reduce.localWorkSize) != CL_SUCCESS) {
+            return NO_EXECUTION;
         }
-        if (reduceLocal > reduceMax || reduceLocal > maxItems[0]) {
-            return NOT_SUPPORT;
-        }
-        record(reduce, {(uint32_t)r.outputChannels, (uint32_t)tokens, 1}, {reduceLocal, 1, 1});
     }
     return NO_ERROR;
 }
+#endif
 
 class IndexedLinearBufCreator : public OpenCLBackend::Creator {
 public:
     Execution* onCreate(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                         const Op* op, Backend* backend) const override {
-        if (op->main_as_IndexedLinearParam()->routeWeight() == 3) {
-            return nullptr;
-        }
         // StaticModule preloads resources before shape/type inference. Validate
         // dynamic inputs in onEncode, otherwise the untyped ids force CPU fallback.
         for (auto tensor : inputs) TensorUtils::setTensorSupportPack(tensor, false);

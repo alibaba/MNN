@@ -71,7 +71,7 @@ bool DiskEmbedding::seek_read(uint8_t* dst, size_t size, size_t offset) {
            mFile->read(reinterpret_cast<char*>(dst), size);
 }
 
-DiskEmbedding::DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::string fileName, int hiddenSize, std::vector<int64_t> quant_info) {
+DiskEmbedding::DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::string fileName, int hiddenSize, std::vector<int64_t> quant_info, const std::string& tiedLocator) {
     auto open = [&](const std::string& path) {
         mSource = config->resource(path);
         if (!mSource.data) {
@@ -103,7 +103,12 @@ DiskEmbedding::DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::stri
         } else {
             fileName = config->llm_weight();
         }
-        open(fileName);
+        if (mWeightOffset != 0 && !tiedLocator.empty()) {
+            mSource.path = tiedLocator;
+            mFile.reset(new FileLoader(tiedLocator.c_str(), true));
+        } else {
+            open(fileName);
+        }
         if (!mSource.valid() || (!mSource.data && (!mFile || !mFile->valid()))) {
             MNN_ERROR("Failed to open embedding resource: %s\n", fileName.c_str());
             return;

@@ -21,7 +21,7 @@ typedef void (*DequantFunction)(const uint8_t*, float*, float, float, int);
 
 class DiskEmbedding {
 public:
-    explicit DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::string fileName = "", int hiddenSize = 0, std::vector<int64_t> quant_info = {});
+    explicit DiskEmbedding(const std::shared_ptr<LlmConfig>& config, std::string fileName = "", int hiddenSize = 0, std::vector<int64_t> quant_info = {}, const std::string& tiedLocator = {});
     ~DiskEmbedding() {}
     bool valid() const { return mWeight && mSource.valid() && (mSource.data || (mFile && mFile->valid())); }
     bool embedding(const std::vector<int>& input_ids, float* ptr);
