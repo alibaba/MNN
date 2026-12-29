@@ -481,6 +481,8 @@ struct CoreFunctions {
                                size_t biasNumber);
     void (*MNNGridSampleComputeCord)(float* dst, const float* src, size_t inH, size_t inW, size_t outH, size_t outW,
                                      bool alignCorners);
+    void (*MNNGridSampleComputeCordReflect)(float* dst, const float* src, const int* sizes, int dims, size_t area,
+                                            bool alignCorners) = nullptr;
     void (*MNNGridSampleInterp)(float* outputPtr, const float* inputPtr, const float* cordPtr, size_t inH, size_t inW,
                                 size_t outW, size_t channelCUnit, size_t inOffset, size_t outOffset, bool sampleMode,
                                 bool padMode);

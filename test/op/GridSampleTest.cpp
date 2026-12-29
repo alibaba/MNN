@@ -126,6 +126,28 @@ public:
     virtual ~GridSampleTest() = default;
 
     virtual bool run(int precision) {
+        if (getCurrentType() == MNN_FORWARD_CPU) {
+            const float row[] = {1, 2, 3, 4, 5};
+            const float coords[] = {-4.5f, 0, -2, 0, -1.5f, 0, -1, 0, 0, 0, 1, 0, 1.5f, 0, 2, 0, 4.5f, 0};
+            auto input = _Input({1, 1, 1, 5}, NCHW);
+            ::memcpy(input->writeMap<float>(), row, sizeof(row));
+            input = _Convert(input, NC4HW4);
+            auto grid = _Const(coords, {1, 1, 9, 2}, NCHW);
+            std::vector<float> expected;
+            for (auto mode : {BILINEAR, NEAREST}) {
+                for (bool alignCorners : {true, false}) {
+                    reference_grid_sample(row, coords, expected, 1, 1, 5, 1, 9, 1, mode, GRID_SAMPLE_PADDING_REFLECTION,
+                                          alignCorners);
+                    auto output = _GridSample(input, grid, mode, GRID_SAMPLE_PADDING_REFLECTION, alignCorners);
+                    output = _Convert(output, NCHW);
+                    if (!checkVector<float>(output->readMap<float>(), expected.data(), expected.size(), 0.001f)) {
+                        MNN_ERROR("GridSample reflection failed, mode: %d, align: %d\n", mode, alignCorners);
+                        return false;
+                    }
+                }
+            }
+        }
+
         const std::vector<std::vector<int>> configs({
             {1, 3, 5, 10, 5, 10},
             {1, 62, 6, 10, 12, 20},

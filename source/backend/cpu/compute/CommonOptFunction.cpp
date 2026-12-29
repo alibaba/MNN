@@ -5427,6 +5427,7 @@ void MNNCoreFunctionInit() {
     gCoreFunction->penalty = 1.5f;
     gCoreFunction->MNNScaleAndAddBias = MNNScaleAndAddBias;
     gCoreFunction->MNNGridSampleComputeCord = MNNGridSampleComputeCord;
+    gCoreFunction->MNNGridSampleComputeCordReflect = MNNGridSampleComputeCordReflect;
     gCoreFunction->MNNGridSampleInterp = MNNGridSampleInterp;
 #ifndef MNN_REDUCE_SIZE
     gCoreFunction->MNNGridSampleInterpGrad = MNNGridSampleInterpGrad;
