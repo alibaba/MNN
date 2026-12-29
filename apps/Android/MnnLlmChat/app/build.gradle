@@ -77,8 +77,8 @@ android {
         applicationId "com.alibaba.mnnllm.android"
         minSdk 26
         targetSdk 36
-        versionCode 851
-        versionName "0.8.5"
+        versionCode 860
+        versionName "0.8.6"
         buildConfigField "boolean", "ENABLE_FIREBASE", enableFirebase ? "true" : "false"
         buildConfigField "String", "HEXAGON_ALLOWED_SOCS", "\"${hexagonAllowedSocs}\""
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
