@@ -23,7 +23,7 @@ public:
         auto op = expr->get();
         auto extraParam = op->main_as_Extra();
         const int attrSize = extraParam->attr()->size();
-        std::string interpMode;
+        std::string interpMode = "nearest";
         std::string coordMode = ""; // detect align_corner attribute
         for (int i = 0; i < attrSize; ++i) {
             auto attr = extraParam->attr()->GetAs<Attribute>(i);
