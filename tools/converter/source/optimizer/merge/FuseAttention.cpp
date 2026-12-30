@@ -72,6 +72,16 @@ static bool isAttentionTranspose(const EXPRP& expr, bool swapMatrixAxes = false)
            order[2] == (swapMatrixAxes ? 3 : 1) && order[3] == (swapMatrixAxes ? 1 : 3);
 }
 
+// Dense attention uses a single mask matrix for all batches and heads.
+static bool isSharedMask(const std::vector<int>& dims) {
+    for (size_t i = 0; i + 2 < dims.size(); ++i) {
+        if (dims[i] != 1) {
+            return false;
+        }
+    }
+    return dims.size() <= 4;
+}
+
 FuseAttention::FuseAttention() {
     auto match = [this](EXPRP expr) -> bool {
         auto config = Global<modelConfig>::Get();
@@ -135,10 +145,23 @@ FuseAttention::FuseAttention() {
             return false;
         }
         x = x->inputs().at(0)->expr().first;
+        has_sinks = false;
+        VARP penalty;
         // sinks pre
         if (helpers::IsBinarySub(x)) {
-            x = x->inputs().at(0)->expr().first;
-            if (helpers::IsConcat(x)) {
+            auto shift = x->inputs()[1];
+            x = x->inputs()[0]->expr().first;
+            // Subtracting the row maximum cancels in Softmax. A key-dependent
+            // penalty must instead be included in the additive mask.
+            auto rhs = shift->expr().first;
+            auto reduce = rhs->get() ? rhs->get()->main_as_ReductionParam() : nullptr;
+            auto axes = reduce ? reduce->dim() : nullptr;
+            const bool rowMax = reduce && reduce->operation() == ReductionType_MAXIMUM && reduce->keepDims() &&
+                                rhs->inputs().size() == 1 && rhs->inputs()[0]->expr().first == x &&
+                                axes && axes->size() == 1 && (axes->Get(0) == -1 || axes->Get(0) == 3);
+            if (!rowMax) {
+                penalty = shift;
+            } else if (helpers::IsConcat(x)) {
                 y = x->inputs().at(1)->expr().first;
                 x = x->inputs().at(0)->expr().first;
                 if (helpers::IsCast(y)) {
@@ -149,8 +172,6 @@ FuseAttention::FuseAttention() {
                     sinks = y->inputs().at(0);
                 }
             }
-        } else {
-            has_sinks = false;
         }
         // mask
         VARP maskSource;
@@ -198,14 +219,18 @@ FuseAttention::FuseAttention() {
         }
         if (auto info = maskSource->getInfo()) {
             const auto& dims = info->dim;
-            for (size_t i = 0; i + 2 < dims.size(); ++i) {
-                if (dims[i] != 1) {
-                    return false;
-                }
-            }
-            if (dims.size() == 1 || (dims.size() >= 2 && dims[dims.size() - 2] == 1)) {
+            if (!isSharedMask(dims) || dims.size() == 1 ||
+                (dims.size() >= 2 && dims[dims.size() - 2] == 1)) {
                 return false;
             }
+        }
+
+        if (penalty.get()) {
+            auto info = penalty->getInfo();
+            if (!info || info->type != halide_type_of<float>() || !isSharedMask(info->dim)) {
+                return false;
+            }
+            mask = mask - penalty;
         }
 
         // div
