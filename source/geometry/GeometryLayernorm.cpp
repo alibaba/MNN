@@ -6,6 +6,7 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 
+#include <algorithm>
 #include "geometry/GeometryComputer.hpp"
 #include "geometry/GeometryComputerUtils.hpp"
 #include "core/OpCommonUtils.hpp"
@@ -42,20 +43,20 @@ public:
         auto outputShape = outputs[0]->shape();
         int rank = static_cast<int32_t>(inputShape.size());
 
-        // Case1: Do not need permute
-        bool needPermute = true;
-        if (reduceDims[0] < 0 && reduceDims[reduceDimensionCount - 1] == -1) { // [-r,-r+1...]
-            needPermute = false;
-        }
-        if (reduceDims[reduceDimensionCount - 1] > 0 && reduceDims[reduceDimensionCount - 1] == rank - 1 ) { // [...,r-2,r-1]
-            needPermute = false;
-        }
-        if (reduceDims[0] == 0 && rank == 1) { // reduce dim:[0], input dimensions=1
-            needPermute = false;
-        }
+        // Normalize, then sort so the reduced dimensions are the trailing dimensions after permute.
         std::vector<int> lastdims(reduceDimensionCount);
         for (int i = 0; i < reduceDimensionCount; ++i) {
             lastdims[i] = (reduceDims[i] + rank) % rank;
+        }
+        std::sort(lastdims.begin(), lastdims.end());
+
+        // Case1: Do not need permute only when every reduced dimension is the trailing contiguous suffix.
+        bool needPermute = false;
+        for (int i = 0; i < reduceDimensionCount; ++i) {
+            if (lastdims[i] != rank - reduceDimensionCount + i) {
+                needPermute = true;
+                break;
+            }
         }
         if (false == needPermute) {
             std::shared_ptr<Command> cmdP(new Command);
@@ -71,13 +72,19 @@ public:
         int neworder[MNN_MAX_TENSOR_DIM];
 
         {
-            int di = 0;
+            // Non-reduced dimensions keep their order, reduced dimensions move to the end.
             int idx = 0;
-            while (di < rank) {
-                if (di < lastdims[0] || di > lastdims[reduceDimensionCount - 1]) {
+            for (int di = 0; di < rank; ++di) {
+                bool reduced = false;
+                for (int i = 0; i < reduceDimensionCount; ++i) {
+                    if (lastdims[i] == di) {
+                        reduced = true;
+                        break;
+                    }
+                }
+                if (!reduced) {
                     neworder[idx++] = di;
                 }
-                di++;
             }
             for (int i = 0; i < reduceDimensionCount; ++i) {
                 neworder[idx++] = lastdims[i];

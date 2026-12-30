@@ -280,6 +280,18 @@ public:
                 return false;
             }
         }
+        { // test 6: non-contiguous reduce axes [0, 2] on a 3-D input.
+            std::vector<int32_t> axis = {0, 2};
+            std::vector<int> dims = {2, 2, 3};
+            std::vector<float> inputdata = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f};
+            std::vector<float> tgdata = {-1.286535f, -0.96490123f, -0.64326749f, -1.286535f, -0.96490123f, -0.64326749f,
+                                         0.64326749f, 0.96490123f, 1.286535f, 0.64326749f, 0.96490123f, 1.286535f};
+
+            bool testSuc = testKernel(inputdata, tgdata, dims, axis, eps, {}, {}, {}, {}, "Float LayerNorm Test", 1);
+            if (!testSuc) {
+                return false;
+            }
+        }
         { // Group Norm without axis 
             std::vector<int> dims = {2, 4, 2, 2};
             auto input = _Input(dims, NCHW);
