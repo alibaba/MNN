@@ -401,6 +401,10 @@ template<typename T>
 struct json_getter<T, typename std::enable_if<std::is_integral<T>::value && !std::is_same<T, bool>::value>::type> {
     static T get(const json& j) {
         if (!j.m_val->IsNumber()) return 0;
+        // Truncate floats like 20.0 as the nlohmann backend does; GetInt64 asserts on doubles.
+        if (j.m_val->IsDouble()) {
+            return static_cast<T>(j.m_val->GetDouble());
+        }
         if (std::is_signed<T>::value) return static_cast<T>(j.m_val->GetInt64());
         return static_cast<T>(j.m_val->GetUint64());
     }
