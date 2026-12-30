@@ -543,48 +543,58 @@ ErrorCode CPULinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
     if (loadingFromDisk) {
         if (mStateCache->mPrefixLayerIndex < 0) {
             MNN_ERROR(
-                "CPULinearAttention: Load skipped, no prefix-layer-index captured "
+                "CPULinearAttention: Load failed, no prefix-layer-index captured "
                 "for this session (previous=%d removed=%d — capture predicate requires "
                 "the history is empty or fully erased)\n",
                 sequence->currentLength, history.removedLen);
-        } else {
-            int layerIndex = mStateCache->mPrefixLayerIndex;
-            std::string basePath =
-                MNNFilePathConcat(mPrefixCacheDir, sequence->prefixFileName) + "_" + std::to_string(layerIndex);
-            std::string pathk = basePath + ".k";
-            std::string pathv = basePath + ".v";
-            // Load conv state (.k file)
-            auto kfd = MNNOpenFile(pathk.c_str(), MNN_FILE_READ);
-            if (kfd != INVALID_FILE) {
-                size_t kSize = MNNGetFileSize(kfd);
-                if (kSize > 0 && kSize != INVALID_SIZE) {
-                    void* kMap = MNNMmapFile(kfd, kSize, true);
-                    if (kMap != nullptr) {
-                        ::memcpy(mStateCache->mConvState->host<int8_t>(), kMap, kSize);
-                        MNNUnmapFile(kMap, kSize);
-                    }
-                }
-                MNNCloseFile(kfd);
-            } else {
-                MNN_PRINT("CPULinearAttention: Failed to open prefix cache file: %s\n", pathk.c_str());
+            return INPUT_DATA_ERROR;
+        }
+        int layerIndex = mStateCache->mPrefixLayerIndex;
+        std::string basePath =
+            MNNFilePathConcat(mPrefixCacheDir, sequence->prefixFileName) + "_" + std::to_string(layerIndex);
+        // Validate both files against the live state tensors before mapping: a prefix file written with
+        // another precision, model shape or backend must be rejected instead of over-writing the state.
+        const std::shared_ptr<Tensor> states[] = {mStateCache->mConvState, mStateCache->mRecurrentState};
+        const std::string paths[] = {basePath + ".k", basePath + ".v"};
+        const int stateCount = states[1] != nullptr ? 2 : 1;
+        size_t stateBytes[2] = {0, 0};
+        void* mappings[2] = {nullptr, nullptr};
+        ErrorCode code = NO_ERROR;
+        for (int i = 0; i < stateCount; ++i) {
+            stateBytes[i] = static_cast<size_t>(states[i]->elementSize());
+            auto fd = MNNOpenFile(paths[i].c_str(), MNN_FILE_READ);
+            if (fd == INVALID_FILE) {
+                MNN_ERROR("CPULinearAttention: Failed to open prefix cache file: %s\n", paths[i].c_str());
+                code = INPUT_DATA_ERROR;
+                break;
             }
-            // Load recurrent state (.v file); absent for stateless short_conv layers
-            if (mStateCache->mRecurrentState.get() != nullptr) {
-                auto vfd = MNNOpenFile(pathv.c_str(), MNN_FILE_READ);
-                if (vfd != INVALID_FILE) {
-                    size_t vSize = MNNGetFileSize(vfd);
-                    if (vSize > 0 && vSize != INVALID_SIZE) {
-                        void* vMap = MNNMmapFile(vfd, vSize, true);
-                        if (vMap != nullptr) {
-                            ::memcpy(mStateCache->mRecurrentState->host<int8_t>(), vMap, vSize);
-                            MNNUnmapFile(vMap, vSize);
-                        }
-                    }
-                    MNNCloseFile(vfd);
-                } else {
-                    MNN_PRINT("CPULinearAttention: Failed to open prefix cache file: %s\n", pathv.c_str());
-                }
+            const size_t fileBytes = MNNGetFileSize(fd);
+            if (fileBytes != stateBytes[i]) {
+                MNN_ERROR("CPULinearAttention: prefix cache size mismatch: %s, actual=%zu expected=%zu\n",
+                          paths[i].c_str(), fileBytes, stateBytes[i]);
+                MNNCloseFile(fd);
+                code = INPUT_DATA_ERROR;
+                break;
             }
+            mappings[i] = MNNMmapFile(fd, stateBytes[i], true);
+            MNNCloseFile(fd);
+            if (mappings[i] == nullptr) {
+                MNN_ERROR("CPULinearAttention: Failed to map prefix cache file: %s\n", paths[i].c_str());
+                code = INPUT_DATA_ERROR;
+                break;
+            }
+        }
+        // Do not replace either live state unless the complete layer can be restored.
+        for (int i = 0; i < stateCount; ++i) {
+            if (mappings[i] != nullptr) {
+                if (code == NO_ERROR) {
+                    ::memcpy(states[i]->host<int8_t>(), mappings[i], stateBytes[i]);
+                }
+                MNNUnmapFile(mappings[i], stateBytes[i]);
+            }
+        }
+        if (code != NO_ERROR) {
+            return code;
         }
     }
 
