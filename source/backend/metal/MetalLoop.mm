@@ -161,7 +161,7 @@ kernel void loop_matmul(device T* uOutput [[buffer(0)]], const device T* uInputA
             if (X0 + x >= e) continue;
             T outVal = value[x][y];
 #ifdef HAS_BIAS
-            outVal += uInputC[offset.w + (Y0 + y) * uConstant.stride_c.z + (X0 + x) * uConstant.stride_c.x];
+            outVal += uInputC[offset.w + uConstant.stride_c.w + (Y0 + y) * uConstant.stride_c.z + (X0 + x) * uConstant.stride_c.x];
 #endif
             uOutput[offset.x + uConstant.stride_o.w + (X0 + x) * uConstant.stride_o.x + (Y0 + y) * uConstant.stride_o.z] = outVal;
         }
@@ -264,6 +264,10 @@ public:
         param->stride_a[3] = cmd->view()->GetAs<View>(1)->offset();
         param->stride_b[3] = cmd->view()->GetAs<View>(2)->offset();
         if (mHasBias) {
+            auto CStride = cmd->view()->GetAs<View>(3)->stride()->data();
+            for (int i=0; i<3; ++i) {
+                param->stride_c[i] = CStride[i];
+            }
             param->stride_c[3] = cmd->view()->GetAs<View>(3)->offset();
         }
         ::memcpy(param->step, cmd->steps()->data(), cmd->steps()->size() * sizeof(int));

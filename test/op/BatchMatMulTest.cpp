@@ -390,6 +390,60 @@ public:
                 }
             }
         }
+        // batched matmul with 1d bias (exercises metalloop metalbatchmatmul stride_c)
+        {
+            std::unique_ptr<MNN::OpT> op(new MNN::OpT);
+            op->type                = MNN::OpType_MatMul;
+            op->main.type           = MNN::OpParameter_MatMul;
+            op->main.value          = new MNN::MatMulT;
+            auto matmulParam        = op->main.AsMatMul();
+            matmulParam->transposeA = false;
+            matmulParam->transposeB = false;
+
+            int batch = 2;
+            h = 5;
+            l = 6;
+            e = 7;
+            auto x0   = _Input({batch, h, l}, NHWC, halide_type_of<float>());
+            auto x1   = _Input({batch, l, e}, NHWC, halide_type_of<float>());
+            auto bias = _Input({e}, NHWC, halide_type_of<float>());
+            auto x0Ptr   = x0->writeMap<float>();
+            auto x1Ptr   = x1->writeMap<float>();
+            auto biasPtr = bias->writeMap<float>();
+            for (int b = 0; b < batch; ++b) {
+                fillFloat(x0Ptr + b * h * l, h, l, FP32Converter[precision], (float)(b + 1));
+                fillFloat(x1Ptr + b * l * e, l, e, FP32Converter[precision], (float)(b + 2));
+            }
+            for (int x = 0; x < e; ++x) {
+                biasPtr[x] = FP32Converter[precision]((float)(x + 1) * 0.25f);
+            }
+            auto y    = Variable::create(Expr::create(op.get(), {x0, x1, bias}));
+            auto yPtr = y->readMap<float>();
+            if (nullptr == yPtr) {
+                FUNC_PRINT(1);
+                return false;
+            }
+            auto functor = FP32Converter[precision];
+            for (int b = 0; b < batch; ++b) {
+                const float* A = x0Ptr + b * h * l;
+                const float* B = x1Ptr + b * l * e;
+                const float* C = yPtr + b * h * e;
+                for (int r = 0; r < h; ++r) {
+                    for (int c = 0; c < e; ++c) {
+                        float expected = 0.0f;
+                        for (int k = 0; k < l; ++k) {
+                            expected += functor(A[r * l + k]) * functor(B[k * e + c]);
+                        }
+                        expected = functor(expected + functor(biasPtr[c]));
+                        float computed = C[r * e + c];
+                        if (fabsf(expected - computed) > 0.01f * (1.0f + fabsf(expected))) {
+                            MNN_PRINT("Batched MatMul bias mismatch b=%d r=%d c=%d: %f -> %f\n", b, r, c, expected, computed);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
         return true;
     }
 };
