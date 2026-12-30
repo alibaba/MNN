@@ -26,6 +26,7 @@ static flatbuffers::Offset<Op> makeInterp(flatbuffers::FlatBufferBuilder& builde
     intp3DB.add_heightOffset(info->heightOffset);
     intp3DB.add_widthOffset(info->widthOffset);
     intp3DB.add_depthOffset(info->depthOffset);
+    intp3DB.add_excludeOutside(info->excludeOutside);
     auto offsetInterp3D = intp3DB.Finish().Union();
     OpBuilder opB(builder);
     opB.add_type(type);

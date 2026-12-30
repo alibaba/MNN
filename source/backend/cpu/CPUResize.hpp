@@ -220,6 +220,192 @@ public:
         }
     }
 
+    static inline void computeCubicWeightsExcluded(float t, int idx, int inSize, int pos[4], float w[4]) {
+        const float t_a = 1.0f + t;
+        const float t_d = 2.0f - t;
+        const float om  = 1.0f - t;
+        w[0] = 3.0f - 6.0f * t_a + 5.0f * 0.75f * t_a * t_a - 0.75f * t_a * t_a * t_a;
+        w[1] = 1.0f - 2.25f * t * t + 1.25f * t * t * t;
+        w[2] = 1.0f - 2.25f * om * om + 1.25f * om * om * om;
+        w[3] = 3.0f - 6.0f * t_d + 5.0f * 0.75f * t_d * t_d - 0.75f * t_d * t_d * t_d;
+        const int raw[4] = {idx - 1, idx, idx + 1, idx + 2};
+        float sum = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            if (raw[k] < 0 || raw[k] >= inSize) {
+                w[k] = 0.0f;
+            } else {
+                sum += w[k];
+            }
+            pos[k] = CLAMP(raw[k], 0, inSize - 1);
+        }
+        if (sum != 0.0f) {
+            const float inv = 1.0f / sum;
+            for (int k = 0; k < 4; ++k) {
+                w[k] *= inv;
+            }
+        }
+    }
+
+    template<typename T>
+    void CPUResizeCubicExcludeOutsideC4(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs,
+                                        float xFactor, float yFactor, float wOffset, float hOffset,
+                                        int8_t* inputQuantZero, int8_t* outputQuantZero, ssize_t minValue, ssize_t maxValue) {
+        auto input = inputs[0];
+        auto output = outputs[0];
+        const int batches      = input->batch();
+        const int inBatchSize  = input->stride(0);
+        const int outBatchSize = output->stride(0);
+        const int inW          = input->width();
+        const int inH          = input->height();
+        const int N            = input->channel();
+        const int outW         = output->width();
+        const int outH         = output->height();
+        const int pack         = 16 / (int)sizeof(T);
+        const int depthQuad    = UP_DIV(N, pack);
+
+        AutoStorage<int> linePosition(4 * outW);
+        AutoStorage<float> lineWeights(4 * outW);
+        auto _linePosition = linePosition.get();
+        auto _lineWeights  = lineWeights.get();
+
+        for (int dx = 0; dx < outW; ++dx) {
+            float x = (float)dx * xFactor + wOffset;
+            int xInt = (int)floor(x);
+            computeCubicWeightsExcluded(x - (float)xInt, xInt, inW, _linePosition + 4 * dx, _lineWeights + 4 * dx);
+        }
+
+        for (int b = 0; b < batches; ++b) {
+            MNN_CONCURRENCY_BEGIN(n, depthQuad);
+            {
+                int yUsed[4]  = {0, 0, 0, 0};
+                int yCache[4] = {-1, -1, -1, -1};
+
+                AutoStorage<float> lineBuffer(4 * pack * outW);
+                auto _lineBuffer              = lineBuffer.get();
+                auto _line0                   = _lineBuffer + pack * outW * 0;
+                auto _line1                   = _lineBuffer + pack * outW * 1;
+                auto _line2                   = _lineBuffer + pack * outW * 2;
+                auto _line3                   = _lineBuffer + pack * outW * 3;
+                float* yCacheLine[4]          = {_line0, _line1, _line2, _line3};
+                float* const yCacheStorage[4] = {_line0, _line1, _line2, _line3};
+                auto bottomData = reinterpret_cast<const T*>(input->host<uint8_t>()) + b * inBatchSize + (int)n * pack * inW * inH;
+                auto topData    = reinterpret_cast<T*>(output->host<uint8_t>()) + b * outBatchSize + (int)n * pack * outW * outH;
+                for (int dy = 0; dy < outH; dy++) {
+                    float y  = (float)dy * yFactor + hOffset;
+                    int yInt = (int)floor(y);
+                    int yp[4];
+                    float wy[4];
+                    computeCubicWeightsExcluded(y - (float)yInt, yInt, inH, yp, wy);
+                    for (int j = 0; j < 4; ++j) {
+                        yUsed[j] = 0;
+                    }
+                    for (int j = 0; j < 4; ++j) {
+                        if (wy[j] == 0.0f) {
+                            continue;
+                        }
+                        int find = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            if (yp[j] == yCache[k]) {
+                                yUsed[k]      = 1;
+                                yCacheLine[j] = yCacheStorage[k];
+                                find          = 1;
+                                break;
+                            }
+                        }
+                        if (!find) {
+                            const T* bottomY0 = bottomData + yp[j] * inW * pack;
+                            for (int k = 0; k < 4; ++k) {
+                                if (!yUsed[k]) {
+                                    yCache[k]     = yp[j];
+                                    yUsed[k]      = 1;
+                                    yCacheLine[j] = yCacheStorage[k];
+                                    if (sizeof(T) == 4) {
+                                        const float* srcF = reinterpret_cast<const float*>(bottomY0);
+                                        for (int dx = 0; dx < outW; ++dx) {
+                                            const float* wx = _lineWeights + 4 * dx;
+                                            const int* px   = _linePosition + 4 * dx;
+                                            Vec4 val = Vec4::load(srcF + 4 * px[0]) * wx[0]
+                                                     + Vec4::load(srcF + 4 * px[1]) * wx[1]
+                                                     + Vec4::load(srcF + 4 * px[2]) * wx[2]
+                                                     + Vec4::load(srcF + 4 * px[3]) * wx[3];
+                                            Vec4::save(yCacheLine[j] + 4 * dx, val);
+                                        }
+                                    } else {
+                                        using Vec16 = Math::Vec<float, 16>;
+#ifdef MNN_USE_SSE
+                                        Vec16 zeroPointV(128 + (*inputQuantZero));
+                                        const uint8_t* srcPtr = reinterpret_cast<const uint8_t*>(bottomY0);
+#else
+                                        Vec16 zeroPointV(*inputQuantZero);
+                                        const int8_t* srcPtr = reinterpret_cast<const int8_t*>(bottomY0);
+#endif
+                                        for (int dx = 0; dx < outW; ++dx) {
+                                            const float* wx = _lineWeights + 4 * dx;
+                                            const int* px   = _linePosition + 4 * dx;
+                                            auto a = Vec16::load(srcPtr + 16 * px[0]) - zeroPointV;
+                                            auto b0 = Vec16::load(srcPtr + 16 * px[1]) - zeroPointV;
+                                            auto c = Vec16::load(srcPtr + 16 * px[2]) - zeroPointV;
+                                            auto d = Vec16::load(srcPtr + 16 * px[3]) - zeroPointV;
+                                            auto val16 = a * wx[0] + b0 * wx[1] + c * wx[2] + d * wx[3];
+                                            Vec16::save(yCacheLine[j] + 16 * dx, val16);
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    auto topY = topData + outW * pack * dy;
+                    if (sizeof(T) == 4) {
+                        float* dstF = reinterpret_cast<float*>(topY);
+                        for (int dx = 0; dx < outW; ++dx) {
+                            Vec4 sum(0.0f);
+                            for (int j = 0; j < 4; ++j) {
+                                if (wy[j] != 0.0f) {
+                                    sum = sum + Vec4::load(yCacheLine[j] + 4 * dx) * wy[j];
+                                }
+                            }
+                            Vec4::save(dstF + 4 * dx, sum);
+                        }
+                    } else {
+                        using Vec16 = Math::Vec<float, 16>;
+#ifdef MNN_USE_SSE
+                        uint8_t* dstPtr = reinterpret_cast<uint8_t*>(topY);
+                        int offset = 128 + (*outputQuantZero);
+                        int minVal = 128 + (int)minValue;
+                        int maxVal = 128 + (int)maxValue;
+#else
+                        int8_t* dstPtr = reinterpret_cast<int8_t*>(topY);
+                        int offset = *outputQuantZero;
+                        int minVal = (int)minValue;
+                        int maxVal = (int)maxValue;
+#endif
+                        for (int dx = 0; dx < outW; ++dx) {
+                            Vec16 sum(0.0f);
+                            for (int j = 0; j < 4; ++j) {
+                                if (wy[j] != 0.0f) {
+                                    sum = sum + Vec16::load(yCacheLine[j] + 16 * dx) * wy[j];
+                                }
+                            }
+                            for (int j = 0; j < 16; ++j) {
+                                int val = (int)roundf(sum[j]) + offset;
+                                if (val > maxVal) {
+                                    val = maxVal;
+                                }
+                                if (val < minVal) {
+                                    val = minVal;
+                                }
+                                *(dstPtr + 16 * dx + j) = val;
+                            }
+                        }
+                    }
+                }
+            }
+            MNN_CONCURRENCY_END();
+        }
+    }
+
     template<typename T>
     void CPUResizeNearestneighborRoundC4(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, float wScale, float hScale, float wOffset, float hOffset) {
         auto input = inputs[0];

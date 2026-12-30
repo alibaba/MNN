@@ -271,7 +271,50 @@ public:
     }
 };
 
+class InterpExcludeOutsideTest : public MNNTestCase {
+public:
+    virtual ~InterpExcludeOutsideTest() = default;
+    virtual bool run(int precision) {
+        auto runCase = [&](bool excludeOutside, const std::vector<float>& expectedOutput) -> bool {
+            auto input = _Input({1, 1, 4, 4}, NCHW);
+            auto inputPtr = input->writeMap<float>();
+            for (int i = 0; i < 16; ++i) {
+                inputPtr[i] = static_cast<float>(i + 1);
+            }
+            input->unMap();
+            input = _Convert(input, NC4HW4);
+
+            std::unique_ptr<MNN::OpT> op(new MNN::OpT);
+            op->type = MNN::OpType_Interp;
+            op->main.type = MNN::OpParameter_Interp;
+            auto* param = new MNN::InterpT;
+            param->resizeType = 3;
+            param->cubicCoeffA = -0.75f;
+            param->ctm = MNN::CoordinateTransformationMode_HalfPixels;
+            param->halfPixelCenters = true;
+            param->excludeOutside = excludeOutside;
+            op->main.value = param;
+
+            int sizesData[4] = {1, 1, 2, 2};
+            auto sizesVar = _Const(sizesData, {4}, NCHW, halide_type_of<int32_t>());
+            auto output = Variable::create(Expr::create(op.get(), {input, sizesVar}));
+            output = _Convert(output, NCHW);
+            auto gotOutput = output->readMap<float>();
+            if (!checkVector<float>(gotOutput, expectedOutput.data(), 4, 0.001f)) {
+                MNN_ERROR("InterpExcludeOutsideTest (excludeOutside=%d) failed!\n", (int)excludeOutside);
+                return false;
+            }
+            return true;
+        };
+
+        const std::vector<float> expectedInclude = {3.03125f, 5.21875f, 11.78125f, 13.96875f};
+        const std::vector<float> expectedExclude = {2.8571432f, 5.1142855f, 11.8857155f, 14.1428585f};
+        return runCase(false, expectedInclude) && runCase(true, expectedExclude);
+    }
+};
+
 MNNTestSuiteRegister(ResizeTest, "op/resize");
 MNNTestSuiteRegister(InterpTest, "op/Interp");
 MNNTestSuiteRegister(Interp2DTest, "op/Interp2D");
 MNNTestSuiteRegister(InterpInt8Test, "op/InterpInt8");
+MNNTestSuiteRegister(InterpExcludeOutsideTest, "op/InterpExcludeOutside");

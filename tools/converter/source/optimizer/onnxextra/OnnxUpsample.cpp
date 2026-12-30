@@ -112,6 +112,7 @@ public:
         auto extraParam = op->main_as_Extra();
         const int attrSize = extraParam->attr()->size();
         float cubicFactor = -0.75f;
+        int excludeOutside = 0;
         for (int i = 0; i < attrSize; ++i) {
             auto attr = extraParam->attr()->GetAs<Attribute>(i);
             const auto& key = attr->key()->str();
@@ -123,6 +124,8 @@ public:
                 nearestMode = attr->s()->str();
             } else if (key == "cubic_coeff_a") {
                 cubicFactor = attr->f();
+            } else if (key == "exclude_outside") {
+                excludeOutside = attr->i();
             }
         }
 
@@ -150,6 +153,7 @@ public:
             MNN_ERROR("Unsupported Upsample mode! ==> %s, use bilinear instead\n", resizeMode.c_str());
             resizeParam->resizeType = 2;
         }
+        resizeParam->excludeOutside = (excludeOutside != 0);
         // For compability of old mnn
         resizeParam->alignCorners = (coordMode == "align_corners");
         resizeParam->halfPixelCenters = (coordMode == "half_pixel");
