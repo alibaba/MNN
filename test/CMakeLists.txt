@@ -43,6 +43,12 @@ set_property(SOURCE ${CMAKE_CURRENT_LIST_DIR}/backend/cpu/RVVAbsMaxTest.cpp APPE
   COMPILE_DEFINITIONS MNN_TEST_RVV_ENABLED=$<BOOL:${MNN_USE_RVV}>)
 set_property(SOURCE ${CMAKE_CURRENT_LIST_DIR}/backend/cpu/RVVConvRunLineDepthwiseTest.cpp APPEND PROPERTY
   COMPILE_DEFINITIONS MNN_TEST_RVV_ENABLED=$<BOOL:${MNN_USE_RVV}>)
+if (TARGET MNNRVV AND MNN_RVV_TORQ_TILE AND NOT MNN_BUILD_SHARED_LIBS)
+  set_property(SOURCE
+    ${CMAKE_CURRENT_LIST_DIR}/backend/cpu/RVVConvRunLineDepthwiseTest.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/ReductionTest.cpp
+    APPEND PROPERTY COMPILE_DEFINITIONS MNN_TEST_TORQ_TILE_ENABLED)
+endif()
 target_link_libraries(run_test.out ${MNN_DEPS})
 if (MSVC)
   target_compile_options(run_test.out PRIVATE /bigobj)

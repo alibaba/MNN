@@ -17,7 +17,7 @@
 namespace MNN {
 
 void MNNRvvInitializeFastPathFunctions(CoreFunctions* core) {
-    MNNRvvInitPackedNorm(core);
+    MNNRvvInitializeCommonFunctions(core);
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
     static constexpr CPUExtension extension(nullptr, MNNRvvCreateAttentionExecution);
 #else

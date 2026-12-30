@@ -576,6 +576,8 @@ struct CoreFunctions {
     void (*MNN2BitcopyFast)(uint8_t* dstO, const uint8_t* srcO, int size, int stride, int ds);
     void (*MNN1BitcopyFast)(uint8_t* dstO, const uint8_t* srcO, int size, int stride, int ds);
     void (*MNNAccumulateSequenceNumber)(float* dst, const float* src, int size);
+    // Reduce a contiguous [rows, columns] FP32 matrix into a separate row of sums or means.
+    void (*MNNReduceColumns)(const float* src, float* dst, size_t columns, size_t rows, bool mean) = nullptr;
 
     // Attention & Transformer Fuse
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE

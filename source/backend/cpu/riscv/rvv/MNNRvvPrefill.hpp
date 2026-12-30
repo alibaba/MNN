@@ -14,6 +14,7 @@
 namespace MNN {
 constexpr int kRvvGatedDeltaChunk = 16;
 constexpr int kRvvGatedDeltaHeadDim = 128;
+void MNNRvvInitializeCommonFunctions(CoreFunctions* core);
 void MNNRvvInitPackedNorm(CoreFunctions* core);
 class Tensor;
 class CPUBackend;

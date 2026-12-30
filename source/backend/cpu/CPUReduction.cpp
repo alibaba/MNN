@@ -72,10 +72,17 @@ public:
 protected:
     virtual void onReduce(const float* src, float* dst, int inside, int outside, int axisSize) const override {
         auto numberThread = ((CPUBackend*)backend())->threadNumber();
+        const auto core = static_cast<CPUBackend*>(backend())->functions();
+        const auto reduceColumns =
+            core->bytes == sizeof(float) && src != dst && axisSize > 0 && inside > 1 ? core->MNNReduceColumns : nullptr;
         MNN_CONCURRENCY_BEGIN(tId, numberThread) {
             for (int oi = tId; oi < outside; oi+=numberThread) {
                 auto srcOutSide = src + oi * axisSize * inside;
                 auto dstOutSide = dst + oi * inside;
+                if (reduceColumns) {
+                    reduceColumns(srcOutSide, dstOutSide, inside, axisSize, true);
+                    continue;
+                }
                 if (inside % 4 == 0) {
                     ::memcpy(dstOutSide, srcOutSide, inside * sizeof(float));
                     for (int a = 1; a < axisSize; ++a) {
@@ -130,10 +137,16 @@ protected:
     virtual void onReduce(const float* src, float* dst, int inside, int outside, int axisSize) const override {
         auto numberThread = ((CPUBackend*)backend())->threadNumber();
         auto core = static_cast<CPUBackend*>(backend())->functions();
+        const auto reduceColumns =
+            core->bytes == sizeof(float) && src != dst && axisSize > 0 && inside > 1 ? core->MNNReduceColumns : nullptr;
         MNN_CONCURRENCY_BEGIN(tId, numberThread) {
             for (int oi = tId; oi < outside; oi+=numberThread) {
                 auto srcOutSide = src + oi * axisSize * inside;
                 auto dstOutSide = dst + oi * inside;
+                if (reduceColumns) {
+                    reduceColumns(srcOutSide, dstOutSide, inside, axisSize, false);
+                    continue;
+                }
                 if (inside == 1) {
                     float summer = 0.0f;
                     core->MNNAccumulateSequenceNumber(&summer, srcOutSide, axisSize);
