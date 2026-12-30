@@ -23,59 +23,6 @@
 #include <unistd.h>
 #endif
 
-using MNN::Transformer::stripThinkBlocks;
-
-class PromptCacheStripThinkTest : public MNNTestCase {
-public:
-    virtual ~PromptCacheStripThinkTest() = default;
-    virtual bool run(int precision) {
-        // Test 1: basic strip
-        {
-            std::string text = "Hello <think>reasoning here</think> world";
-            stripThinkBlocks(text);
-            MNNTEST_ASSERT(text == "Hello  world");
-        }
-        // Test 2: multiple blocks
-        {
-            std::string text = "<think>a</think>mid<think>b</think>end";
-            stripThinkBlocks(text);
-            MNNTEST_ASSERT(text == "midend");
-        }
-        // Test 3: no tags
-        {
-            std::string text = "no tags here";
-            stripThinkBlocks(text);
-            MNNTEST_ASSERT(text == "no tags here");
-        }
-        // Test 4: trailing newlines after </think>
-        {
-            std::string text = "before<think>x</think>\n\nafter";
-            stripThinkBlocks(text);
-            MNNTEST_ASSERT(text == "beforeafter");
-        }
-        // Test 5: unclosed <think> (no </think>)
-        {
-            std::string text = "before<think>unclosed";
-            stripThinkBlocks(text);
-            MNNTEST_ASSERT(text == "before<think>unclosed");
-        }
-        // Test 6: empty string
-        {
-            std::string text = "";
-            stripThinkBlocks(text);
-            MNNTEST_ASSERT(text == "");
-        }
-        // Test 7: trailing \r\n mix
-        {
-            std::string text = "a<think>b</think>\r\nc";
-            stripThinkBlocks(text);
-            MNNTEST_ASSERT(text == "ac");
-        }
-        return true;
-    }
-};
-MNNTestSuiteRegister(PromptCacheStripThinkTest, "op/prompt_cache");
-
 class EditedPromptCacheTest : public MNNTestCase {
 public:
     bool run(int precision) override {
@@ -88,7 +35,8 @@ public:
         const std::vector<int> history = {1, 2, 3, 4, 5, 99}; // 99 was sampled but has no KV entry.
         MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 3, 4, 5, 99, 6}, meta) == 5);
         MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 3, 4, 5, 6}, meta) == 5);
-        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 3, 4, 7, 6}, meta) == 0);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 3, 4, 7, 6}, meta) == 4);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 3, 4, 5}, meta) == 4);
         meta.erase(1, 2); // Eagle may retain the same rows without editing the transcript.
         MNNTEST_ASSERT(!meta.hasHistoryEdit());
         MNNTEST_ASSERT(matchPromptPrefix(history, {1, 4, 5}, meta) == 0);
@@ -101,6 +49,7 @@ public:
         MNNTEST_ASSERT(matchPromptPrefix({1, 2}, {1, 4, 5, 6}, meta) == 0);
         queueHistoryEdit(meta, 2, 5);
         MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 7}, meta) == 2);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 7, 8}, meta) == 1);
         MNN::SequenceStatePolicy::Step step;
         MNNTEST_ASSERT(meta.analyze(step) == MNN::SequenceStateError::None);
         MNNTEST_ASSERT(historyReplayPrefix(step, false) == 2);
@@ -118,7 +67,7 @@ public:
         MNNTEST_ASSERT(!hasRawErase(meta));
         MNNTEST_ASSERT(!meta.hasHistoryEdit());
         MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 3, 4, 5, 99, 6}, meta) == 5);
-        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 3, 4, 7, 99, 6}, meta) == 0);
+        MNNTEST_ASSERT(matchPromptPrefix(history, {1, 2, 3, 4, 7, 99, 6}, meta) == 4);
         queueHistoryEdit(meta, 1, 3);
         MNNTEST_ASSERT(meta.analyze(step) == MNN::SequenceStateError::None);
         MNNTEST_ASSERT(step.unchangedPrefixLen == 1 && step.reserves.size() == 1);

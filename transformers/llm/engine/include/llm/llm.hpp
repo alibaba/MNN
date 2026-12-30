@@ -224,10 +224,7 @@ public:
     std::vector<int> generate(MNN::Express::VARP input_embeds, int max_tokens = -1);
     bool stoped();
     bool reuse_kv();
-    // Prompt cache: call after decode completes to sync the cached text with the
-    // full conversation (including assistant response). Optional — the cache
-    // self-updates after generate(), but this allows callers with post-processed
-    // response text (e.g. deleteThinkPart) to provide a more accurate version.
+    // Deprecated no-op: the prompt cache matches the tokens KV holds and needs no sync.
     virtual void syncPromptCache(const ChatMessages& chat_prompts);
     // config function
     std::string dump_config();
@@ -319,8 +316,8 @@ protected:
     std::vector<Express::VARP> forwardVec(MNN::Express::VARP input_embeds);
     std::vector<Express::VARP> forwardVec(MNN::Express::VARP input_embeds, bool validateLogits);
     bool hasPendingHistoryErase() const;
-    // Validates the evaluated prefix and drops sampled tokens that have no KV entry.
-    virtual bool preparePromptCache(const std::string& prompt);
+    // Number of leading KV tokens that equal the prompt tokens and can stay; 0 re-prefills everything.
+    virtual size_t preparePromptCache(const std::string& prompt, const std::vector<int>& tokens);
     virtual bool prepareHistoryReplay(const std::vector<int>& input_ids) { return true; }
 private:
     std::shared_ptr<Generation> mGenerationStrategy;
@@ -353,9 +350,6 @@ private:
     bool replayPendingSuffix(std::vector<int>* prefill = nullptr, bool needLogits = false);
     std::vector<int> generateTokens(const std::vector<int>& input_ids, int max_tokens, size_t promptLength);
     void replayRecurrentHistory(const ModuleContext& context, size_t begin, size_t end, int acceptedLength);
-    // Prompt cache state
-    std::string mCachedPromptText;
-    void updateCachedPromptText(const ChatMessages& chat_prompts, size_t history_before);
 };
 
 // Embedding start
