@@ -72,7 +72,7 @@ static void unpackC4Token(const uint8_t* src, uint8_t* dst, int token, int seqLe
 // Iterating channel blocks outermost keeps the source reads unit-stride, and the partial
 // cache lines written for consecutive channel blocks coalesce in L1/L2.
 static void transposeC4ToRows(float* dst, const float* src, int seqLen, int channel, int t0, int t1) {
-    constexpr int kGroup = 16; // 16 channel blocks = 64 floats = one cache line per token row
+    constexpr int kGroup = 16; // 16 C4 blocks = 256 bytes per token row
     const int blocks = channel / 4;
     for (int cb = 0; cb < blocks; cb += kGroup) {
         const int cbEnd = std::min(blocks, cb + kGroup);
@@ -271,7 +271,10 @@ ErrorCode CPURoPE::onExecute(const std::vector<Tensor*>& inputs, const std::vect
 
             auto applyOne = [&](const uint8_t* inPtr, uint8_t* outPtr, int heads,
                                 const std::shared_ptr<CPULayerNorm::Resource>& norm, uint8_t* tmpC4,
-                                uint8_t* floatScratch) {
+                                uint8_t* floatScratchBase) {
+                auto* floatScratch = floatScratchBase
+                    ? floatScratchBase + static_cast<size_t>(tId) * heads * headDim * sizeof(float)
+                    : nullptr;
                 const uint8_t* srcPtr = outPtr;
                 if (!fastTranspose) {
                     unpackC4Token(inPtr, tmpC4, i, seqLen, heads * headDim, core->bytes, core->pack);
@@ -295,11 +298,11 @@ ErrorCode CPURoPE::onExecute(const std::vector<Tensor*>& inputs, const std::vect
             applyOne(static_cast<const uint8_t*>(Q->host<void>()),
                      static_cast<uint8_t*>(QOutput->host<void>()) + i * numHead * headDim * core->bytes, numHead,
                      mQNorm, static_cast<uint8_t*>(mTmpQC4.ptr()) + tId * numHead * headDim * core->bytes,
-                     static_cast<uint8_t*>(mTmpQFloat.ptr()) + tId * numHead * headDim * sizeof(float));
+                     static_cast<uint8_t*>(mTmpQFloat.ptr()));
             applyOne(static_cast<const uint8_t*>(K->host<void>()),
                      static_cast<uint8_t*>(KOutput->host<void>()) + i * kvnumHead * headDim * core->bytes, kvnumHead,
                      mKNorm, static_cast<uint8_t*>(mTmpKC4.ptr()) + tId * kvnumHead * headDim * core->bytes,
-                     static_cast<uint8_t*>(mTmpKFloat.ptr()) + tId * kvnumHead * headDim * sizeof(float));
+                     static_cast<uint8_t*>(mTmpKFloat.ptr()));
         }
     }
     MNN_CONCURRENCY_END();
