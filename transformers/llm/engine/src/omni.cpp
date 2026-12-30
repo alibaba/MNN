@@ -3538,6 +3538,9 @@ bool Talker::load() {
         return false;
     }
     initRuntime();
+    if (mConfig->use_mmap()) {
+        mRuntimeManager->setExternalPath(mConfig->weightMmapPath(true), MNN::Interpreter::EXTERNAL_WEIGHT_DIR);
+    }
     mSeqLenIndex = 1;
     if (isQwen3TTSTalker(mConfig)) {
         // Stateless auxiliary graphs use the configured device without the talker's model context.

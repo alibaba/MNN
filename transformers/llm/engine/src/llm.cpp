@@ -331,7 +331,7 @@ void Llm::setRuntimeHint(std::shared_ptr<Express::Executor::RuntimeManager> &rtg
     auto cachePath = mConfig->prefix_cache_path();
     rtg->setExternalPath(cachePath, MNN::Interpreter::EXTERNAL_PATH_PREFIXCACHE_DIR);
     if (!mapStaticWeights && mConfig->use_mmap()) {
-        rtg->setExternalPath(tmpPath, MNN::Interpreter::EXTERNAL_WEIGHT_DIR);
+        rtg->setExternalPath(mConfig->weightMmapPath(false), MNN::Interpreter::EXTERNAL_WEIGHT_DIR);
     }
     // set npu model dir
     rtg->setExternalPath(mConfig->npu_model_dir(), MNN::Interpreter::EXTERNAL_NPU_FILE_DIR);
