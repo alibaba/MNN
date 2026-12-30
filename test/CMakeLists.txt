@@ -76,6 +76,11 @@ endif()
 target_include_directories(run_test.out PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/
     ${CMAKE_CURRENT_LIST_DIR}/../transformers/llm/engine/src/)
+if (MNN_BUILD_LLM AND MNN_SEP_BUILD AND TARGET llm)
+  # The sampler and attention mask cases in test/llm are guarded by MNN_BUILD_LLM and call into libllm.
+  target_compile_definitions(run_test.out PRIVATE MNN_BUILD_LLM)
+  target_link_libraries(run_test.out llm)
+endif()
 if (APPLE)
   find_library(FOUNDATION Foundation REQUIRED)
   target_link_libraries(run_test.out ${FOUNDATION})
