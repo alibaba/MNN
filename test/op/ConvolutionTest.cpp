@@ -1187,7 +1187,26 @@ public:
     }
 };
 
+class ConvolutionBatchK3S1P1Test : public ConvolutionCommonTest {
+public:
+    virtual ~ConvolutionBatchK3S1P1Test() = default;
+    virtual bool run(int precision) {
+        // batch > 1, oc >= 16 (oc_4 >= 4), ic < 16 and spatial > 16 so metal
+        // bypasses winograd and allows tuning to select convk3s1d1p1_w2z4.
+        for (int oc : {16, 32}) {
+            for (int size : {32, 64}) {
+                if (!ConvolutionCommonTest().test(MNN_FORWARD_CPU, "CPU", "Conv2D batch k3s1p1", 2, 8, oc, size, size,
+                                                  PadMode_CAFFE, 1, 1, 3, 3, 1, 1, 1, precision)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+
 MNNTestSuiteRegister(ConvolutionTestOnCPU, "op/convolution/conv2d");
+MNNTestSuiteRegister(ConvolutionBatchK3S1P1Test, "op/convolution/conv2d_batch_k3s1p1");
 MNNTestSuiteRegister(Convolution1x1AsymmetricPadTest, "op/convolution/conv2d_1x1_asymmetric_pad");
 MNNTestSuiteRegister(ConvolutionInt8Test, "op/convolution/weighti8i4conv2d");
 MNNTestSuiteRegister(ConvolutionGemvLeavesTest, "op/convolution/gemv_leaves");

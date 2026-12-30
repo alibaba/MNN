@@ -167,21 +167,21 @@ kernel void convk3s1d1p1_w2z4(const device ftype4 *in         [[buffer(0)]],
     }
 
     if (valids[0]) {
-        z_out += cst.output_size;
+        z_out += cst.output_size * cst.batch;
         *z_out = activate(ftype4(result1 + FLOAT4(biasTerms[uz[1]])), cst.activation);
         if(valid_x) {
             *(z_out+1) = activate(ftype4(result5 + FLOAT4(biasTerms[uz[1]])), cst.activation);
         }
     }
     if (valids[1]) {
-        z_out += cst.output_size;
+        z_out += cst.output_size * cst.batch;
         *z_out = activate(ftype4(result2 + FLOAT4(biasTerms[uz[2]])), cst.activation);
         if(valid_x) {
             *(z_out+1) = activate(ftype4(result6 + FLOAT4(biasTerms[uz[2]])), cst.activation);
         }
     }
     if (valids[2]) {
-        z_out += cst.output_size;
+        z_out += cst.output_size * cst.batch;
         *z_out = activate(ftype4(result3 + FLOAT4(biasTerms[uz[3]])), cst.activation);
         if(valid_x) {
             *(z_out+1) = activate(ftype4(result7 + FLOAT4(biasTerms[uz[3]])), cst.activation);
