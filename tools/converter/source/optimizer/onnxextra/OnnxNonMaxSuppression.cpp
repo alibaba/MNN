@@ -57,6 +57,23 @@ public:
             }
         }
         
+        // Both the per-class and dynamic NMS paths expect [y1, x1, y2, x2] corners.
+        auto attrs = op->main_as_Extra()->attr();
+        if (nullptr != attrs) {
+            for (int i = 0; i < attrs->size(); ++i) {
+                auto attr = attrs->GetAs<Attribute>(i);
+                if (attr->key()->str() == "center_point_box" && attr->i() == 1) {
+                    auto boxes = _Split(inputs[0], {4}, 2); // [x_center, y_center, width, height]
+                    auto half = _Scalar<float>(0.5f);
+                    auto halfWidth = _Multiply(boxes[2], half);
+                    auto halfHeight = _Multiply(boxes[3], half);
+                    inputs[0] = _Concat({_Subtract(boxes[1], halfHeight), _Subtract(boxes[0], halfWidth),
+                                         _Add(boxes[1], halfHeight), _Add(boxes[0], halfWidth)}, 2);
+                    break;
+                }
+            }
+        }
+
         if (!oldSupport) {
             MNN_ERROR("Shape of NonMaxSupression's input is unknown. Please confirm version of MNN engine is new enough and use V3 Module API to run it correctly\n");
             std::unique_ptr<OpT> nms(new OpT);
