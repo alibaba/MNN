@@ -7,6 +7,7 @@
 //
 #include <riscv_vector.h>
 #include "MNNSpacemitIme2Half.hpp"
+#include "MNNSpacemitIme2W4OutputTail.hpp"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -57,6 +58,7 @@ namespace {
 using MNNSpacemitIme2GemmI8I4 = size_t (*)(size_t, const uint8_t*, const uint8_t*, const uint8_t*, float*, size_t,
                                            size_t, size_t, size_t);
 static constexpr size_t MNN_IME2_Q8_BLOCK_BYTES = sizeof(float) + sizeof(int16_t) + 32;
+static constexpr size_t kIme2WorkerCount = 8;
 
 static thread_local bool gMNNSpacemitIme2BlockInputScale = false;
 static thread_local bool gMNNSpacemitIme2PackedAInput = false;
@@ -1445,10 +1447,9 @@ private:
     }
 
     static std::vector<std::shared_ptr<MNNSpacemitIme2Worker>> createWorkers() {
-        constexpr int count = 8;
         std::vector<std::shared_ptr<MNNSpacemitIme2Worker>> workers;
-        workers.reserve(count);
-        for (int i = 0; i < count; ++i) {
+        workers.reserve(kIme2WorkerCount);
+        for (size_t i = 0; i < kIme2WorkerCount; ++i) {
             workers.emplace_back(std::shared_ptr<MNNSpacemitIme2Worker>(new MNNSpacemitIme2Worker(i)));
         }
         return workers;
@@ -1617,10 +1618,9 @@ private:
     }
 
     static std::vector<std::shared_ptr<MNNSpacemitIme2SpinWorker>> createWorkers() {
-        constexpr int count = 8;
         std::vector<std::shared_ptr<MNNSpacemitIme2SpinWorker>> workers;
-        workers.reserve(count);
-        for (int i = 0; i < count; ++i) {
+        workers.reserve(kIme2WorkerCount);
+        for (size_t i = 0; i < kIme2WorkerCount; ++i) {
             workers.emplace_back(std::shared_ptr<MNNSpacemitIme2SpinWorker>(new MNNSpacemitIme2SpinWorker(i)));
         }
         return workers;
@@ -2760,6 +2760,9 @@ struct MNNIme2LinearResource {
     // well-defined, and a different weight is rejected instead of rebinding.
     std::atomic<uintptr_t> weightAddress{0};
 
+#ifdef MNN_LOW_MEMORY
+    MNNIme2BPackCache<int8_t> packedBTail;
+#endif
     MNNIme2BPackCache<uint8_t> packedB;
     MNNIme2BPackCache<uint8_t> packedBAllBlocks;
     MNNIme2BPackCache<uint8_t> packedBHpAllBlocks;
@@ -3877,6 +3880,175 @@ extern "C" int MNNSpacemitIme2PackAHpStridedRowsWithSum(uint8_t* dst, float* src
     }
     return 1;
 }
+
+#ifdef MNN_LOW_MEMORY
+extern "C" void MNNSpacemitIme2GemmI8Tile_8x8(const int8_t* a, const int8_t* b, int32_t* dot, size_t depthQuads,
+                                              size_t rows);
+
+static constexpr size_t kMaxTailWeightCacheBytes = 20 * 1024 * 1024;
+
+struct MNNIme2TailPlan {
+    size_t pairs;
+    size_t packedStride;
+    size_t workers;
+    size_t aBytes;
+    size_t workerBytes;
+    bool splitGroups;
+};
+
+static MNNIme2TailPlan MNNIme2PlanTail(size_t depthQuads, size_t groups, size_t blocks, size_t rows, int threads) {
+    if (!groups || !blocks || rows < 4 || threads < 1 || depthQuads < 2 || depthQuads > 128 ||
+        (depthQuads & (depthQuads - 1)) || blocks > SIZE_MAX / depthQuads / 32 / rows) {
+        return {};
+    }
+    const size_t quads = blocks * depthQuads;
+    const size_t pairs = groups / 2 + groups % 2;
+    const size_t packedStride = depthQuads * 128 + 16 * sizeof(float);
+    // Bound the extra cache per projection, including padding and FP32 metadata.
+    // Larger projections use W4 GEMM with register unpacking and no expanded weights.
+    if (quads % 16 || pairs > kMaxTailWeightCacheBytes / blocks / packedStride) {
+        return {};
+    }
+    const size_t tiles = (rows + 7) / 8;
+    const size_t available = std::min<size_t>(threads, kIme2WorkerCount);
+    // Split output channels when there are too few row tiles to balance the workers.
+    const bool splitGroups = tiles < 2 * available && available > 1;
+    const size_t workers = std::min(available, splitGroups ? pairs : tiles);
+    const size_t tileRows = std::min<size_t>(8, rows);
+    const size_t aBytes = tileRows * quads * 16;
+    const size_t workerBytes = aBytes + tileRows * blocks * sizeof(float);
+    if (workerBytes > SIZE_MAX / workers) {
+        return {};
+    }
+    return {pairs, packedStride, workers, aBytes, workerBytes, splitGroups};
+}
+
+size_t MNNSpacemitIme2LinearTailWorkspaceBytes(size_t depthQuads, size_t groups, size_t blocks, size_t rows, int threads) {
+    const auto plan = MNNIme2PlanTail(depthQuads, groups, blocks, rows, threads);
+    return plan.workers * plan.workerBytes;
+}
+
+extern "C" int MNNSpacemitIme2LinearTailGemmC4(int8_t* dst, const int8_t* input, const int8_t* weight,
+                                              size_t depthQuads, size_t dstStep, size_t groups,
+                                              const QuanPostTreatParameters* post, size_t rows, int threads,
+                                              void* context, uint8_t* workspace, size_t workspaceBytes) {
+    // Match the original batch kernel's FP32 multiply/add order. The generic
+    // W4 post-processing path has a different rounding contract.
+    if (!context || !dst || !input || !weight || !post || post->useInt8 || !post->inputScale || post->inputBias ||
+        post->weightQuantInfoMode || MNNSpacemitIme2UseDecodeBiasPost(post) || !post->biasFloat || !post->fp32minmax ||
+        post->blockNum <= 0 || rows < 4 || rows > dstStep / (4 * sizeof(float)) || groups > SIZE_MAX / dstStep) {
+        return 0;
+    }
+    const size_t blocks = post->blockNum;
+    const auto plan = MNNIme2PlanTail(depthQuads, groups, blocks, rows, threads);
+    if (!plan.workers || !workspace || workspaceBytes < plan.workers * plan.workerBytes) {
+        return 0;
+    }
+    const size_t pairs = plan.pairs;
+    const size_t packedStride = plan.packedStride;
+    const size_t workers = plan.workers;
+    const bool splitGroups = plan.splitGroups;
+    // Each quantization block keeps its original FP32 scale and offset.
+    const auto resolved = MNNIme2ResolveLinearResource(context, weight);
+    const MNNIme2BPackKey key = {depthQuads, groups, blocks, false, false};
+    const size_t weightStride = depthQuads * 32 + 8 * sizeof(float);
+    auto expanded = MNNIme2GetOrCreateLinearCache<int8_t>(resolved, key, &MNNIme2LinearResource::packedBTail, [&]() {
+        // Pair two C4 groups per instruction. A missing final C4 stays zero.
+        auto data = std::make_shared<std::vector<int8_t>>(pairs * blocks * packedStride, 0);
+        const size_t vl = __riscv_vsetvl_e8m1(16);
+        for (size_t g = 0; g < groups; ++g) {
+            for (size_t b = 0; b < blocks; ++b) {
+                const auto src = reinterpret_cast<const uint8_t*>(weight + (g * blocks + b) * weightStride);
+                auto tile = data->data() + ((g / 2) * blocks + b) * packedStride;
+                for (size_t k = 0; k < depthQuads; ++k) {
+                    auto dest = reinterpret_cast<uint8_t*>(tile + k * 128 + (g % 2) * 64);
+                    for (int p = 0; p < 2; ++p) {
+                        auto bytes = __riscv_vle8_v_u8m1(src + k * 32 + p * 16, vl);
+                        __riscv_vse8_v_u8m1(dest + p * 16, __riscv_vsrl_vx_u8m1(bytes, 4, vl), vl);
+                        __riscv_vse8_v_u8m1(dest + (p + 2) * 16, __riscv_vand_vx_u8m1(bytes, 15, vl), vl);
+                    }
+                }
+                auto meta = tile + depthQuads * 128 + (g % 2) * 4 * sizeof(float);
+                std::memcpy(meta, src + depthQuads * 32, 4 * sizeof(float));
+                std::memcpy(meta + 8 * sizeof(float), src + depthQuads * 32 + 4 * sizeof(float), 4 * sizeof(float));
+            }
+        }
+        return data;
+    });
+
+    const bool needClamp = !MNNRvvFp32MinMaxIsFullRange(post->fp32minmax[0], post->fp32minmax[1]);
+    std::atomic<bool> supported{true};
+    auto run = [&](size_t worker) {
+        if (__riscv_vlenb() != 128) {
+            supported.store(false, std::memory_order_relaxed);
+            return;
+        }
+        auto a = reinterpret_cast<int8_t*>(workspace + worker * plan.workerBytes);
+        auto inputSums = reinterpret_cast<float*>(a + plan.aBytes);
+        const size_t pairBegin = splitGroups ? pairs * worker / workers : 0;
+        const size_t pairEnd = splitGroups ? pairs * (worker + 1) / workers : pairs;
+        const size_t rowStep = splitGroups ? 8 : workers * 8;
+        for (size_t base = splitGroups ? 0 : worker * 8; base < rows; base += rowStep) {
+            const size_t m = std::min<size_t>(8, rows - base);
+            for (size_t r = 0; r < m; ++r) {
+                const size_t row = base + r;
+                for (size_t b = 0; b < blocks; ++b) {
+                    int sum = 0;
+                    for (size_t k = b * depthQuads; k < (b + 1) * depthQuads; ++k) {
+                        auto quad = a + (k * m + r) * 16;
+                        for (size_t c = 0; c < 4; ++c) {
+                            std::memcpy(quad + c * 4, input + ((k * 4 + c) * rows + row) * 4, 4);
+                        }
+                        for (size_t c = 0; c < 16; ++c) {
+                            sum += quad[c];
+                        }
+                    }
+                    inputSums[b * m + r] = static_cast<float>(sum) * post->inputScale[row];
+                }
+            }
+            for (size_t pair = pairBegin; pair < pairEnd; ++pair) {
+                const size_t group = pair * 2;
+                const size_t vl = __riscv_vsetvl_e32m1(group + 1 < groups ? 8 : 4);
+                float partial[8][8] = {};
+                for (size_t b = 0; b < blocks; ++b) {
+                    alignas(128) int32_t dot[64];
+                    const auto tile = expanded->data() + (pair * blocks + b) * packedStride;
+                    MNNSpacemitIme2GemmI8Tile_8x8(a + b * depthQuads * m * 16, tile, dot, depthQuads, m);
+                    const auto meta = reinterpret_cast<const float*>(tile + depthQuads * 128);
+                    const auto scale = __riscv_vle32_v_f32m1(meta, vl);
+                    const auto offset = __riscv_vle32_v_f32m1(meta + 8, vl);
+                    for (size_t r = 0; r < m; ++r) {
+                        auto v = __riscv_vfcvt_f_x_v_f32m1(__riscv_vle32_v_i32m1(dot + r * 8, vl), vl);
+                        v = __riscv_vfmul_vv_f32m1(v, scale, vl);
+                        v = __riscv_vfmul_vf_f32m1(v, post->inputScale[base + r], vl);
+                        v = __riscv_vfmacc_vf_f32m1(v, inputSums[b * m + r], offset, vl);
+                        v = __riscv_vfadd_vv_f32m1(__riscv_vle32_v_f32m1(partial[r], vl), v, vl);
+                        __riscv_vse32_v_f32m1(partial[r], v, vl);
+                    }
+                }
+                const auto bias = __riscv_vle32_v_f32m1(post->biasFloat + group * 4, vl);
+                for (size_t r = 0; r < m; ++r) {
+                    auto v = __riscv_vfadd_vv_f32m1(__riscv_vle32_v_f32m1(partial[r], vl), bias, vl);
+                    if (needClamp) {
+                        v = __riscv_vfmax_vf_f32m1(v, post->fp32minmax[0], vl);
+                        v = __riscv_vfmin_vf_f32m1(v, post->fp32minmax[1], vl);
+                    }
+                    auto out = dst + group * dstStep + (base + r) * 4 * sizeof(float);
+                    __riscv_vse32_v_f32m1(reinterpret_cast<float*>(out), v, 4);
+                    if (group + 1 < groups) {
+                        const auto upper = __riscv_vslidedown_vx_f32m1(v, 4, 4);
+                        __riscv_vse32_v_f32m1(reinterpret_cast<float*>(out + dstStep), upper, 4);
+                    }
+                }
+            }
+        }
+    };
+    const auto completed = MNNSpacemitIme2RunTcmTasks(
+        workers, [](size_t i, void*, size_t, void* ctx) { (*static_cast<decltype(run)*>(ctx))(i); }, &run);
+    return completed == workers && supported.load(std::memory_order_relaxed);
+}
+
+#endif
 
 extern "C" int MNNSpacemitIme2LinearPackedAGemm(int8_t* dst, const uint8_t* packedA, const int8_t* weight,
                                                 size_t srcDepthQuad, size_t dstStep, size_t dstDepthQuad,

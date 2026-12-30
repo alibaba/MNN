@@ -570,6 +570,7 @@ public:
 
     bool expert_offload() const { return config_.value("expert_offload", false); }
     bool use_mmap() const { return diskCacheEnabled() && config_.value("use_mmap", false); }
+    std::string weightMmapPath(bool talker) const;
     bool use_cached_mmap() const { return diskCacheEnabled() && config_.value("use_cached_mmap", true); }
     int mmap_size() const {
         return config_.value("mmap_size", 1024);

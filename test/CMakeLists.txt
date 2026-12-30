@@ -49,6 +49,10 @@ if (TARGET MNNRVV AND MNN_RVV_TORQ_TILE AND NOT MNN_BUILD_SHARED_LIBS)
     ${CMAKE_CURRENT_LIST_DIR}/op/ReductionTest.cpp
     APPEND PROPERTY COMPILE_DEFINITIONS MNN_TEST_TORQ_TILE_ENABLED)
 endif()
+if(TARGET MNNSpacemitIme2 AND MNN_LOW_MEMORY)
+  set_property(SOURCE ${CMAKE_CURRENT_LIST_DIR}/op/ConvolutionTest.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS MNN_TEST_SPACEMIT_IME2_GEMM)
+endif()
 target_link_libraries(run_test.out ${MNN_DEPS})
 if (MSVC)
   target_compile_options(run_test.out PRIVATE /bigobj)

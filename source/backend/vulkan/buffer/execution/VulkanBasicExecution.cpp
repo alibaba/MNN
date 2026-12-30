@@ -34,12 +34,25 @@ ErrorCode VulkanBasicExecutionDirect::onExecute(const std::vector<Tensor *> &inp
     if (NO_ERROR != code) {
         return code;
     }
+    if (mEncoder->encodeOnExecute()) {
+        code = encode(inputs, outputs);
+        if (NO_ERROR != code) {
+            return code;
+        }
+    }
     extra->pushCommand(mCmdBuffer->get());
     return NO_ERROR;
 }
 
 
 ErrorCode VulkanBasicExecutionDirect::onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
+    if (mEncoder->encodeOnExecute()) {
+        return mEncoder->onResize(inputs, outputs);
+    }
+    return encode(inputs, outputs);
+}
+
+ErrorCode VulkanBasicExecutionDirect::encode(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
     auto vkBn = static_cast<VulkanBackend*>(backend());
     vkBn->invalidateNxQuantCache();
     mCmdBuffer->begin(0);
@@ -61,7 +74,6 @@ ErrorCode VulkanBasicExecutionDirect::onResize(const std::vector<Tensor *> &inpu
     mCmdBuffer->end();
     return code;
 }
-
 
 VulkanBasicExecutionInDirect::VulkanBasicExecutionInDirect(std::shared_ptr<VulkanBasicExecution> encoder) : Execution(encoder->backend()) {
     mEncoder = encoder;

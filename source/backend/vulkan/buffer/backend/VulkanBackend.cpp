@@ -246,10 +246,6 @@ ErrorCode VulkanBackend::_recordSegments(const std::vector<Command*>& commands) 
             seal();
             invalidateNxQuantCache();
         }
-        const bool separate = op->mEncoder->needsSeparateSegment(cmd->workInputs);
-        if (separate) {
-            seal();
-        }
         if (!segment) {
             segment.reset(getPool().allocBuffer());
             segment->begin(0);
@@ -261,7 +257,7 @@ ErrorCode VulkanBackend::_recordSegments(const std::vector<Command*>& commands) 
         }
         last = op;
         previous = cmd->execution;
-        if (++count >= kIndirectSegmentOpLimit || separate) {
+        if (++count >= kIndirectSegmentOpLimit) {
             seal();
         }
     }
@@ -416,7 +412,9 @@ Execution* VulkanBackend::onCreate(const std::vector<Tensor*>& inputs, const std
     originExecution->setName(EnumNameOpType(op->type()));
 #endif
 
-    if (mDirect) {
+    // Execute-time encoders own their command buffer. In batch mode this also
+    // ends the preceding segment before onBeforeExecute can flush a cache copy.
+    if (mDirect || originExecution->encodeOnExecute()) {
         return new VulkanBasicExecutionDirect(originExecution);
     }
     return new VulkanBasicExecutionInDirect(originExecution);
@@ -424,6 +422,11 @@ Execution* VulkanBackend::onCreate(const std::vector<Tensor*>& inputs, const std
 
 void VulkanBackend::onExecuteBegin() const {
     invalidateNxQuantCache();
+#ifdef ENABLE_VULKAN_TIME_PROFILE
+    if (mTimeProfiler) {
+        mTimeProfiler->markDynamicScopes();
+    }
+#endif
 }
 
 void VulkanBackend::onExecuteEnd() const {
@@ -443,6 +446,7 @@ void VulkanBackend::onExecuteEnd() const {
         MNN_PRINT("Total time calculated by CPU is %6.2f ms.\n", totalTime);
         MNN_PRINT("\n================ Vulkan Time Profiling (End) ================\n");
 #endif
+        mTimeProfiler->resetDynamicScopes();
     }
 #else
     _finish();

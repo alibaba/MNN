@@ -243,6 +243,21 @@ std::unique_ptr<WeightStreamingPolicy> LlmConfig::openWeightStreaming(
 }
 #endif
 
+std::string LlmConfig::weightMmapPath(bool talker) const {
+    auto path = tmp_path();
+    if (path.empty() || !has_talker() || !is_visual()) {
+        return path;
+    }
+    // The two executors number their weight files independently. Neither can
+    // trust the old shared directory, even if it has a completed sync marker.
+    path = MNNFilePathConcat(path, talker ? "talker" : "thinker");
+    if (!MNNCreateDir(path.c_str())) {
+        MNN_ERROR("Cannot create weight mmap directory '%s'\n", path.c_str());
+        return {};
+    }
+    return path;
+}
+
 Express::Module* LlmConfig::loadModule(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs,
                                        const std::string& path,
                                        const std::shared_ptr<Express::Executor::RuntimeManager>& runtimeManager,

@@ -888,6 +888,57 @@ public:
     }
 };
 
+#ifdef MNN_TEST_SPACEMIT_IME2_GEMM
+class ConvolutionIme2W4OutputTailTest : public MNNTestCase {
+public:
+    bool run(int) override {
+        MNNTEST_CPU_ONLY();
+        constexpr int depth = 512, rows = 17;
+        auto input = _Input({1, depth, 1, rows}, NCHW);
+        auto x = input->writeMap<float>();
+        for (int k = 0; k < depth; ++k) {
+            for (int r = 0; r < rows; ++r) {
+                // Keep the activation scale exactly one in every K32 group.
+                x[k * rows + r] = k % 32 == 0 ? 127 : k % 32 == 1 ? -127 : (k * 11 + r * 3) % 29 - 14;
+            }
+        }
+        for (int n = 516; n < 544; n += 4) {
+            std::vector<float> weights(n * depth), scale(n), bias(n);
+            for (int c = 0; c < n; ++c) {
+                scale[c] = (c % 2 + 1) * 0.125f;
+                bias[c] = (c % 7 - 3) * 0.25f;
+                for (int k = 0; k < depth; ++k) {
+                    weights[c * depth + k] = ((c * 3 + k * 7) % 15 - 7) * scale[c];
+                }
+            }
+            auto projection = _HybridConv(weights, bias, scale, input, {depth, n}, {1, 1}, VALID, {1, 1}, {1, 1}, 1,
+                                          {0, 0}, false, false, 4, false);
+            auto output = _Convert(projection, NCHW);
+            const auto actual = output->readMap<float>();
+            if (!actual) {
+                return false;
+            }
+            for (int c = 0; c < n; ++c) {
+                for (int r = 0; r < rows; ++r) {
+                    int dot = 0;
+                    for (int k = 0; k < depth; ++k) {
+                        dot += static_cast<int>(x[k * rows + r]) * ((c * 3 + k * 7) % 15 - 7);
+                    }
+                    const float expected = dot * scale[c] + bias[c];
+                    if (actual[c * rows + r] != expected) {
+                        MNN_ERROR("W4 tail N=%d channel=%d row=%d: %g vs %g\n", n, c, r, actual[c * rows + r],
+                                  expected);
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(ConvolutionIme2W4OutputTailTest, "op/convolution/ime2_w4_output_tail");
+#endif
+
 using DenseConvolutionSpeedTest = ConvolutionSpeedTest<ConvolutionCommonTest>;
 class ConvolutionSpeedTestOnCPU : public DenseConvolutionSpeedTest {
 public:

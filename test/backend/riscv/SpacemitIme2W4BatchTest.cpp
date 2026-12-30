@@ -8,6 +8,7 @@
 #ifdef MNN_TEST_SPACEMIT_IME2_GEMM
 #include "MNNTestSuite.h"
 #include "backend/cpu/compute/Int8FunctionsOpt.h"
+#include "backend/cpu/riscv/spacemit_ime2/MNNSpacemitIme2W4OutputTail.hpp"
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -119,4 +120,17 @@ public:
 };
 } // namespace
 MNNTestSuiteRegister(SpacemitIme2W4BatchTest, "backend/riscv/ime2/w4_batch");
+
+#ifdef MNN_LOW_MEMORY
+class SpacemitIme2W4TailBudgetTest : public MNNTestCase {
+public:
+    bool run(int) override {
+        MNNTEST_CPU_ONLY();
+        // 8,191 C4 groups round up to 4,096 pairs and exactly 20 MiB; 8,193 need one more pair.
+        return MNNSpacemitIme2LinearTailWorkspaceBytes(2, 8191, 16, 8, 4) != 0 &&
+               MNNSpacemitIme2LinearTailWorkspaceBytes(2, 8193, 16, 8, 4) == 0;
+    }
+};
+MNNTestSuiteRegister(SpacemitIme2W4TailBudgetTest, "backend/riscv/ime2/w4_tail_cache_budget");
+#endif
 #endif
