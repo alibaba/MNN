@@ -3,7 +3,7 @@
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
     <LinearLayout
-        android:id="@+id/bottom_navigation"
+        android:id="@+id/bottom_navigation_container"
         android:layout_width="match_parent"
         android:layout_height="56dp"
         android:orientation="horizontal"

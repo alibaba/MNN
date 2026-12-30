@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.preference.PreferenceManager
 import com.alibaba.mls.api.download.DownloadPersistentData
+import com.alibaba.mls.api.source.ModelSources
 import com.alibaba.mnnllm.android.mainsettings.MainSettings
 import com.alibaba.mnnllm.android.utils.AppUtils
 import com.google.gson.Gson
@@ -63,10 +64,13 @@ object ModelRepository {
     private const val NETWORK_URL_PROD = "https://meta.alicdn.com/data/mnn/apis/model_market.json"
     private const val NETWORK_URL_DEV = "https://meta.alicdn.com/data/mnn/apis/model_market_dev.json"
     private const val CACHE_FILE_NAME = "model_market_cache.json"
+    private const val SNAPSHOT_FILE_NAME = "model_market_snapshot.json"
     private const val CACHE_TIMESTAMP_KEY = "model_market_cache_timestamp"
     private const val CACHE_VALID_DURATION = 1 * 60 * 60 * 1000L 
     private const val KEY_ALLOW_NETWORK_MARKET_DATA = "debug_allow_network_market_data"
     private const val KEY_MARKET_ENV = "debug_market_data_environment"
+    // API-discovered catalogs always outrank the curated CDN index (version "22" etc.).
+    private const val API_CATALOG_VERSION = "99999"
     
     private fun isAllowNetwork(context: Context): Boolean {
         return com.alibaba.mnnllm.android.utils.PreferenceUtils.getBoolean(context, KEY_ALLOW_NETWORK_MARKET_DATA, true)
@@ -125,6 +129,7 @@ object ModelRepository {
             
             // Try to get data from network first (only once per app lifecycle)
             if (!isNetworkRequestAttempted) {
+                applyApiCatalog(assetsData)?.let { return@withContext it }
                 val networkData = fetchFromNetwork()
                 if (networkData != null) {
                     // Compare versions
@@ -192,6 +197,40 @@ object ModelRepository {
         }
     }
 
+    private suspend fun applyApiCatalog(
+        labelsSource: ModelMarketData?, emitPartial: (suspend (ModelMarketConfig) -> Unit)? = null
+    ): ModelMarketConfig? {
+        val composed = composeFromApis(labelsSource, emitPartial?.let { emit -> { emit(convertToConfig(it)) } }) ?: return null
+        return convertToConfig(composed).also {
+            cachedModelMarketData = it; saveCacheToFile(composed); isNetworkRequestAttempted = true
+            Log.i(TAG, "Applied API catalog: version=${composed.version}, models=${composed.models.size}")
+        }
+    }
+
+    private suspend fun composeFromApis(
+        labelsSource: ModelMarketData?, emitPartial: (suspend (ModelMarketData) -> Unit)? = null
+    ): ModelMarketData? {
+        if (!isAllowNetwork(context)) return null
+        val cdnData = labelsSource ?: fetchFromNetwork() ?: loadFromCache()
+        val labels = cdnData?.let { it.models + it.ttsModels.orEmpty() + it.asrModels.orEmpty() + it.libs.orEmpty() }
+        fun composePayload(discovered: List<ModelMarketItem>): ModelMarketData {
+            val names = discovered.mapTo(HashSet()) { it.modelName }
+            return ModelMarketData(
+                API_CATALOG_VERSION, cdnData?.tagTranslations ?: emptyMap(), cdnData?.quickFilterTags ?: emptyList(),
+                cdnData?.vendorOrder, discovered + cdnData?.models.orEmpty().filter { it.modelName !in names },
+                cdnData?.ttsModels, cdnData?.asrModels, cdnData?.libs
+            )
+        }
+        val discovered = RemoteModelCatalog.fetchCatalog(httpClient, labels, onPartial = emitPartial?.let { emit ->
+            { partial ->
+                try { composePayload(partial).also { saveCacheToFile(it); emit(it) } }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { Log.w(TAG, "composeFromApis partial emit failed", e) }
+            }
+        }) ?: return null
+        return composePayload(discovered)
+    }
+
     private suspend fun fetchFromNetwork(): ModelMarketData? = withContext(Dispatchers.IO) {
         // If not allowed to use network, skip network and use assets
         if (!isAllowNetwork(context)) {
@@ -210,14 +249,14 @@ object ModelRepository {
                 .addHeader("Expires", "0")
                 .build()
 
-            val response = httpClient.newCall(request).execute()
-            
-            if (response.isSuccessful) {
-                val jsonString = response.body?.string()
-                if (!jsonString.isNullOrEmpty()) {
-                    val data = gson.fromJson(jsonString, ModelMarketData::class.java)
-                    Log.i(TAG, "fetchFromNetwork success: url=$requestUrl, version=${data.version}")
-                    return@withContext data
+            httpClient.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    val jsonString = response.body?.string()
+                    if (!jsonString.isNullOrEmpty()) {
+                        val data = gson.fromJson(jsonString, ModelMarketData::class.java)
+                        Log.i(TAG, "fetchFromNetwork success: url=$requestUrl, version=${data.version}")
+                        return@withContext data
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -226,13 +265,11 @@ object ModelRepository {
         return@withContext null
     }
 
-    /**
-     * Force refresh market data from network and update cache.
-     * Will still prefer assets if network version is older than assets.
-     */
-    suspend fun refreshFromNetwork(): ModelMarketConfig? = withContext(Dispatchers.IO) {
+    /** Force refresh market data from network, preferring live hub APIs with CDN fallback. */
+    suspend fun refreshFromNetwork(emitPartial: (suspend (ModelMarketConfig) -> Unit)? = null): ModelMarketConfig? = withContext(Dispatchers.IO) {
         try {
             val assetsData = loadFromAssets()
+            applyApiCatalog(assetsData, emitPartial)?.let { return@withContext it }
             val networkData = fetchFromNetwork()
             if (networkData != null) {
                 if (assetsData != null) {
@@ -348,16 +385,28 @@ object ModelRepository {
             val cacheFile = File(context.filesDir, CACHE_FILE_NAME)
             val jsonString = gson.toJson(data)
             cacheFile.writeText(jsonString)
-            
+
+            runCatching { File(context.filesDir, SNAPSHOT_FILE_NAME).writeText(gson.toJson(RemoteModelCatalog.snapshot())) }
+                .onFailure { Log.w(TAG, "Failed to persist catalog snapshot", it) }
+
             // Save timestamp
             val sharedPrefs = PreferenceManager.getDefaultSharedPreferences(context)
             sharedPrefs.edit()
                 .putLong(CACHE_TIMESTAMP_KEY, System.currentTimeMillis())
                 .apply()
-            
+
         } catch (e: Exception) {
             Log.e(TAG, "Failed to save cache", e)
         }
+    }
+
+    private fun restoreSnapshotFromDisk() {
+        runCatching {
+            val file = File(context.filesDir, SNAPSHOT_FILE_NAME).takeIf { it.exists() } ?: return
+            val type = object : com.google.gson.reflect.TypeToken<Map<String, RemoteModelCatalog.SnapshotEntry>>() {}.type
+            val entries: Map<String, RemoteModelCatalog.SnapshotEntry> = gson.fromJson(file.readText(), type) ?: return
+            RemoteModelCatalog.restoreSnapshot(entries)
+        }.onFailure { Log.w(TAG, "Failed to restore catalog snapshot", it) }
     }
 
 
@@ -367,7 +416,7 @@ object ModelRepository {
         
         
         return@withContext models.filter { 
-            if (!it.sources.containsKey(selectedSource)) {
+            if (it.sources.isEmpty()) {
                 return@filter false
             }
             if (!isAppVersionSupported(currentAppVersion, it.minAppVersion)) {
@@ -379,9 +428,10 @@ object ModelRepository {
             }
             true
         }.onEach { item ->
-            item.currentSource = selectedSource
-            item.currentRepoPath = item.sources[selectedSource]!!
-            item.modelId = "$selectedSource/${item.sources[selectedSource]!!}"
+            val (source, repoPath) = listOf(selectedSource, ModelSources.sourceModelScope, ModelSources.sourceHuffingFace)
+                .firstNotNullOfOrNull { key -> item.sources[key]?.let { key to it } }
+                ?: item.sources.entries.first().let { it.key to it.value }
+            item.currentSource = source; item.currentRepoPath = repoPath; item.modelId = "$source/$repoPath"
             
             // Save file_size to DownloadPersistentData if available
             if (item.fileSize > 0) {
@@ -541,8 +591,12 @@ object ModelRepository {
             try {
                 _loadingStateFlow.value = LoadingState.LOADING_NETWORK
                 Log.i(TAG, "background refresh started: env=${getMarketEnvironment(context)}, url=${getMarketNetworkUrl(context)}")
-                
-                val networkConfig = refreshFromNetwork()
+
+                restoreSnapshotFromDisk()
+                val networkConfig = refreshFromNetwork(emitPartial = { partial ->
+                    _marketDataFlow.value = partial; TagMapper.initializeFromConfig(partial); buildCacheFromData(partial)
+                    Log.i(TAG, "background refresh partial: models=${partial.llmModels.size}")
+                })
                 
                 if (networkConfig != null) {
                     _marketDataFlow.value = networkConfig

@@ -41,12 +41,24 @@ TTSGenerator::TTSGenerator(const std::string &tts_generator_model_path, const st
 
 std::vector<int16_t> TTSGenerator::Process(const phone_data &g2p_data_, const std::vector<std::vector<float>> &cn_bert, const std::vector<std::vector<float>> &en_bert)
 {
+    if (!executor_ || !rtmgr_ || !module_) {
+        return {};
+    }
     ExecutorScope scope(executor_);
     std::vector<VARP> inputs(5);
     auto phones = std::get<0>(g2p_data_);
     auto tones = std::get<1>(g2p_data_);
     auto lang_ids = std::get<2>(g2p_data_);
     int token_num = phones.size();
+    if (token_num <= 0 || static_cast<int>(tones.size()) < token_num || static_cast<int>(lang_ids.size()) < token_num ||
+        static_cast<int>(cn_bert.size()) < token_num) {
+        return {};
+    }
+    for (int j = 0; j < token_num; ++j) {
+        if (static_cast<int>(cn_bert[j].size()) < bert_feature_dim_) {
+            return {};
+        }
+    }
     PLOG(PDEBUG, "generator phones(size=" + std::to_string(phones.size()) + "):" + ConcatIntList(phones, "|"));
     PLOG(PDEBUG, "generator tones(size=" + std::to_string(tones.size()) + "):" + ConcatIntList(tones, "|"));
     PLOG(PDEBUG, "generator lang_ids(size=" + std::to_string(lang_ids.size()) + "):" + ConcatIntList(lang_ids, "|"));
@@ -92,7 +104,13 @@ std::vector<int16_t> TTSGenerator::Process(const phone_data &g2p_data_, const st
     MNN_PRINT("### tts forward memory increase : %f \n", mem_1 - mem_0);
 
     // 获取输出
+    if (outputs.empty() || outputs[0].get() == nullptr || outputs[0]->getInfo() == nullptr) {
+        return {};
+    }
     auto output_ptr = outputs[0]->readMap<float>();
+    if (output_ptr == nullptr) {
+        return {};
+    }
     int output_size = outputs[0]->getInfo()->size;
     std::vector<float> ret(output_size);
     float *tmp_ptr = (float *)output_ptr;

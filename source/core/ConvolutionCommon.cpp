@@ -27,7 +27,9 @@ static inline void *MNNMemoryAllocAlignZeroAlign(size_t size) {
 
 static int ReadBlobDim(BaseLoader* myfile, unsigned int* shape, int shapeBufCnt, bool useInt32) {
     uint8_t uSize = 0;
-    myfile->read((char*)&uSize, 1);
+    if (!myfile->read((char*)&uSize, 1)) {
+        return 0;
+    }
     if (uSize > 4) {
         printf("Read shape error!\n");
         return 0;
@@ -37,10 +39,14 @@ static int ReadBlobDim(BaseLoader* myfile, unsigned int* shape, int shapeBufCnt,
         copyLength = shapeBufCnt;
     }
     if (useInt32) {
-        myfile->read((char*)shape, sizeof(unsigned int) * copyLength);
+        if (!myfile->read((char*)shape, sizeof(unsigned int) * copyLength)) {
+            return 0;
+        }
     } else {
         uint16_t shape_i16[32] = {0};
-        myfile->read((char*)shape_i16, sizeof(uint16_t) * copyLength);
+        if (!myfile->read((char*)shape_i16, sizeof(uint16_t) * copyLength)) {
+            return 0;
+        }
         for (int i = 0; i < copyLength; ++i) {
             shape[i] = shape_i16[i];
         }
@@ -248,15 +254,20 @@ static int8_t* ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int
 
         // sample
         uint32_t sampleCnt = 0;
-        s->read((char*)&sampleCnt, 1);
+        if (!s->read((char*)&sampleCnt, 1)) {
+            break;
+        }
         if (sampleCnt == 0) {
             sampleCnt = 256;
         }
         result->weightMap.resize(sampleCnt);
         auto samples = result->weightMap.data();
-        if (samples == nullptr)
+        if (samples == nullptr) {
             break;
-        s->read((char*)samples, sampleCnt);
+        }
+        if (!s->read((char*)samples, sampleCnt)) {
+            break;
+        }
         SimpleRank(samples, sampleCnt, 1);
         uint32_t idxBitsCnt = atLestBitsCnt(sampleCnt);
         idxBitsCnt = idxBitsCnt < 1 ? 1 : idxBitsCnt;
@@ -282,7 +293,12 @@ static int8_t* ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int
             }
             break;
         }
-        s->read((char*)idxBuf, idxBufSize);
+        if (!s->read((char*)idxBuf, idxBufSize)) {
+            if (directSet) {
+                idxBuf = nullptr;
+            }
+            break;
+        }
         if (linear) {
             result->originBits = idxBitsCnt;
         }
@@ -407,8 +423,9 @@ static int8_t* ReadQuanData_c(BaseLoader* s, size_t* len, ConvolutionCommon::Int
         }
     } while (0);
 
-    if (idxBuf != nullptr)
+    if (idxBuf != nullptr) {
         MNNMemoryFreeAlign(idxBuf);
+    }
 
     return blob;
 }
@@ -468,7 +485,7 @@ static bool MeasureQuanHead(const uint8_t* head, size_t bytes, int64_t count, bo
 #endif
 
 static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float* alpha_ptr, size_t alpha_size, ConvolutionCommon::Int8Common* result, const IDSTQuan* quan, bool forceQuant, bool forceFloat, void* outputPtr) {
-    unsigned int shape[32];
+    unsigned int shape[32] = {0};
     uint32_t ucMapSize = 0;
     bool useInt32 = quan->shapeInt32();
     PSIMPLE_SET setWeight = CreateSimpleSet(256);
@@ -476,8 +493,8 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
         return nullptr;
     }
     std::shared_ptr<unsigned int> __autoReleaseSetWeight(nullptr, [setWeight](void *) { DestorySimpleSet(setWeight); });
-    unsigned int nnz;
-    unsigned char iIdxNeedBits;
+    unsigned int nnz = 0;
+    unsigned char iIdxNeedBits = 0;
     int8_t *blob = nullptr;
     // 1. weights blob shape(unsigned int32)
     int ShapeDim = ReadBlobDim(myfile, shape, 32, useInt32);
@@ -500,8 +517,9 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
     } else {
         blob = (int8_t *)MNNMemoryAllocAlignZeroAlign((size_t)Size);
     }
-    if (blob == nullptr)
+    if (blob == nullptr) {
         return nullptr;
+    }
     auto freeBlob = [&]() {
         if (!canSetOutputPtr && blob != nullptr) {
             MNNMemoryFreeAlign(blob);
@@ -552,7 +570,7 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
     result->weightMap.resize(ucMapSize);
     // 6. valueset(signed char * valueset_size)
     for (uint32_t i = 0; i < ucMapSize; i++) {
-        int8_t tmp;
+        int8_t tmp = 0;
         if (!myfile->read((char*)&tmp, 1)) {
             freeBlob();
             return nullptr;
@@ -924,7 +942,7 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
             buffer_size = quan->buffer()->size();
             buffer_ptr = quan->buffer()->data();
         }
-        if (alphaIsFp16) {
+        if (alphaIsFp16 && nullptr != quan->alphaFp16()) {
             alpha_size = quan->alphaFp16()->size();
             result->alphaSize = alpha_size;
             result->alphaIsFp16 = true;
@@ -988,13 +1006,18 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
         return result;
     }
 
-    std::unique_ptr<MemoryLoader> originBuffer(new MemoryLoader((unsigned char*)buffer_ptr, buffer_size));
-    if (1 == quan->type() && weightLength == 0) {
-        buffer = IDSTDecoder::ReadQuanData_c(originBuffer.get(), &weightLength, result.get(), quan->shapeInt32(),
-                                             quan->has_scaleInt(), forceInt8, forceFloat, weightPtr, allocWeight);
+    if (!useCachedMmap && weightLength == 0 && (nullptr == buffer_ptr || 0 == buffer_size)) {
+        return nullptr;
     }
-    if (2 == quan->type()) {
-        buffer = IDSTDecoder::ReadSparseQuanData_c(originBuffer.get(), &weightLength, alpha_ptr, alpha_size, result.get(), quan, forceInt8, forceFloat, weightPtr);
+    if ((1 == quan->type() || 2 == quan->type()) && weightLength == 0) {
+        std::unique_ptr<MemoryLoader> originBuffer(new MemoryLoader((unsigned char*)buffer_ptr, buffer_size));
+        if (1 == quan->type()) {
+            buffer = IDSTDecoder::ReadQuanData_c(originBuffer.get(), &weightLength, result.get(), quan->shapeInt32(),
+                                                 quan->has_scaleInt(), forceInt8, forceFloat, weightPtr, allocWeight);
+        } else {
+            buffer = IDSTDecoder::ReadSparseQuanData_c(originBuffer.get(), &weightLength, alpha_ptr, alpha_size,
+                                                       result.get(), quan, forceInt8, forceFloat, weightPtr);
+        }
     }
     // read fp16 data
     if (3 == quan->type()) {
@@ -1004,6 +1027,9 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
                 result->weightFloat.set((float *)weightPtr, false);
             } else {
                 result->weightFloat.reset((int)weightLength);
+            }
+            if (nullptr == result->weightFloat.get()) {
+                return nullptr;
             }
             return result;
         }
@@ -1028,12 +1054,17 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
     // weight int8 only
     if (4 == quan->type()) {
         weightLength = buffer_size;
-        if(weightPtr != nullptr) {
-            result->weight.set((int8_t *)weightPtr, false);
-        } else {
-            result->weight.reset((int)weightLength);
+        if (!useCachedMmap) {
+            if (weightPtr != nullptr) {
+                result->weight.set((int8_t*)weightPtr, false);
+            } else {
+                result->weight.reset((int)weightLength);
+            }
+            if (nullptr == result->weight.get()) {
+                return nullptr;
+            }
+            ::memcpy(result->weight.get(), buffer_ptr, weightLength);
         }
-        ::memcpy(result->weight.get(), buffer_ptr, weightLength);
     }
 
     bool oldType4 = (quan->type() == 4 && quan->aMin() == 0 && std::abs(quan->quantScale()) < 1e-6);
@@ -1076,6 +1107,9 @@ std::shared_ptr<ConvolutionCommon::Int8Common> ConvolutionCommon::load(const Op*
         }
         // forceFloat needs fp32 alpha; lazy-fill from alphaHalf if disk was fp16.
         auto alphaF = result->getAlphaFloat();
+        if (outputCount <= 0 || nullptr == alphaF || (!useCachedMmap && nullptr == result->weight.get())) {
+            return nullptr;
+        }
         int partWeightSize = (int)weightLength / outputCount;
         for (int o = 0; o < outputCount; ++o) {
             float min = 0.0f;

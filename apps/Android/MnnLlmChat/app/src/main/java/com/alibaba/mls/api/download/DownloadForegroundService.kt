@@ -136,16 +136,36 @@ class DownloadForegroundService : Service() {
         enterForeground()
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
+    override fun onTimeout(startId: Int) {
+        handleForegroundTimeout(startId, 0)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleForegroundTimeout(startId, fgsType)
+    }
+
+    private fun handleForegroundTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground service timeout startId=$startId fgsType=$fgsType")
         instance = null
-        Log.d(TAG, "onDestroy")
+        DownloadForegroundServiceManager.onServiceTimeout()
+        stopForegroundCompat()
+        stopSelf()
+    }
+
+    private fun stopForegroundCompat() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
             @Suppress("DEPRECATION")
             stopForeground(true)
         }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        instance = null
+        Log.d(TAG, "onDestroy")
+        stopForegroundCompat()
     }
 
     override fun onBind(intent: Intent): IBinder? {

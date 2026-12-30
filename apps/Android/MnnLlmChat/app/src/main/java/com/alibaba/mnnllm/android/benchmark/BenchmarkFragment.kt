@@ -17,6 +17,7 @@ import androidx.lifecycle.lifecycleScope
 import java.io.FileOutputStream
 import com.alibaba.mnnllm.android.R
 import com.alibaba.mnnllm.android.databinding.FragmentBenchmarkBinding
+import com.alibaba.mnnllm.android.hexagon.HexagonModule
 import com.alibaba.mnnllm.android.modelist.ModelListManager
 import com.alibaba.mnnllm.android.chat.SelectModelFragment
 import com.jaredrummler.android.device.DeviceName
@@ -56,7 +57,8 @@ class BenchmarkFragment : Fragment(), BenchmarkContract.View {
         
         // Initialize presenter
         presenter = BenchmarkPresenter(requireContext(), this, lifecycleScope)
-        
+
+        binding.backendHexagon.visibility = if (HexagonModule.deviceSupported(requireContext())) View.VISIBLE else View.GONE
         setupClickListeners()
         presenter?.onCreate()
     }
@@ -129,7 +131,9 @@ class BenchmarkFragment : Fragment(), BenchmarkContract.View {
     }
 
     override fun showToast(message: String) {
-        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        val ctx = context ?: return
+        if (!isAdded) return
+        Toast.makeText(ctx, message, Toast.LENGTH_SHORT).show()
     }
 
     override fun showStopConfirmationDialog() {
@@ -145,23 +149,24 @@ class BenchmarkFragment : Fragment(), BenchmarkContract.View {
 
     override fun updateModelSelector(models: List<ModelItemWrapper>) {
         availableModels = models
-        
+        val ctx = context ?: return
+
         // Update the new UI elements
         if (models.isEmpty()) {
-            _binding?.modelSelectorTitle?.text = requireContext().getString(R.string.no_models_available)
-            _binding?.modelSelectorStatus?.text = requireContext().getString(R.string.please_download_model)
+            _binding?.modelSelectorTitle?.text = ctx.getString(R.string.no_models_available)
+            _binding?.modelSelectorStatus?.text = ctx.getString(R.string.please_download_model)
             _binding?.modelAvatar?.setModelName("")
             _binding?.modelTagsLayout?.setTags(emptyList())
         } else {
-            _binding?.modelSelectorTitle?.text = requireContext().getString(R.string.select_model_title)
-            _binding?.modelSelectorStatus?.text = requireContext().getString(R.string.click_to_select_model)
+            _binding?.modelSelectorTitle?.text = ctx.getString(R.string.select_model_title)
+            _binding?.modelSelectorStatus?.text = ctx.getString(R.string.click_to_select_model)
             _binding?.modelAvatar?.setModelName("")
             _binding?.modelTagsLayout?.setTags(emptyList())
         }
-        
+
         // Keep the autocomplete for compatibility
         _binding?.modelSelectorAutocomplete?.apply {
-            setText(getString(R.string.select_model_title))
+            setText(ctx.getString(R.string.select_model_title))
             isFocusable = false
             isClickable = true
         }
@@ -169,10 +174,11 @@ class BenchmarkFragment : Fragment(), BenchmarkContract.View {
 
     override fun setSelectedModel(modelWrapper: ModelItemWrapper) {
         selectedModelWrapper = modelWrapper
-        
+        val ctx = context ?: return
+
         // Update the new UI elements with model information
         val modelItem = modelWrapper.modelItem
-        val modelName = modelItem.modelName ?: modelItem.modelId ?: getString(R.string.unknown_model)
+        val modelName = modelItem.modelName ?: modelItem.modelId ?: ctx.getString(R.string.unknown_model)
         
         // Set model title and avatar
         _binding?.modelSelectorTitle?.text = modelName
@@ -438,6 +444,7 @@ class BenchmarkFragment : Fragment(), BenchmarkContract.View {
             binding.measureEnergySwitch.isEnabled = enabled
             binding.backendCpu.isEnabled = enabled
             binding.backendOpencl.isEnabled = enabled
+            binding.backendHexagon.isEnabled = enabled
             binding.root.keepScreenOn = !enabled
             binding.modelSelectorLayout.alpha = if (enabled) 1.0f else 0.6f
         }
@@ -681,7 +688,11 @@ class BenchmarkFragment : Fragment(), BenchmarkContract.View {
     }
     
     override fun getSelectedBackend(): String {
-        return if (_binding?.backendOpencl?.isChecked == true) "opencl" else "cpu"
+        return when {
+            _binding?.backendHexagon?.isChecked == true -> "hexagon"
+            _binding?.backendOpencl?.isChecked == true -> "opencl"
+            else -> "cpu"
+        }
     }
 
     override fun isEnergyMeasurementEnabled() = _binding?.measureEnergySwitch?.isChecked == true

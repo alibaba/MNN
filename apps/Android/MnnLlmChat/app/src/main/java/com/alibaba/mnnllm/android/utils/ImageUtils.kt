@@ -2,7 +2,9 @@ package com.alibaba.mnnllm.android.utils
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.graphics.*
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -10,12 +12,20 @@ import android.provider.MediaStore
 import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
+import android.widget.ImageView
 import android.widget.Toast
+import androidx.annotation.CheckResult
+import androidx.annotation.WorkerThread
+import androidx.exifinterface.media.ExifInterface
+import androidx.lifecycle.*
 import com.alibaba.mnnllm.android.R
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.nio.file.*
+import kotlinx.coroutines.*
 
 object ImageUtils {
     private const val TAG = "ImageUtils"
@@ -46,22 +56,20 @@ object ImageUtils {
     }
 
     fun shareImage(context: Context, imageUri: Uri) {
-        val shareUri = if (imageUri.scheme == "file") {
-            androidx.core.content.FileProvider.getUriForFile(
-                context,
-                context.packageName + ".fileprovider",
-                File(imageUri.path!!)
-            )
-        } else {
-            imageUri
+        try {
+            val shareUri = if (imageUri.scheme == "file") {
+                val path = imageUri.path ?: return
+                androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(path))
+            } else imageUri
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/*"
+                putExtra(Intent.EXTRA_STREAM, shareUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(shareIntent, context.getString(R.string.share_image)))
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to share image", e)
         }
-
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "image/*"
-            putExtra(Intent.EXTRA_STREAM, shareUri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(shareIntent, context.getString(R.string.share_image)))
     }
 
     fun saveImageToGallery(context: Context, imageUri: Uri): Boolean {
@@ -83,136 +91,172 @@ object ImageUtils {
             ?: return false
 
         return try {
-            // For file:// URI, use FileInputStream for better compatibility
-            if (imageUri.scheme == "file") {
-                val filePath = imageUri.path
-                if (filePath != null) {
-                    File(filePath).inputStream().use { inputStream ->
-                        resolver.openOutputStream(galleryUri)?.use { outputStream ->
-                            inputStream.copyTo(outputStream)
-                        }
-                    }
-                } else {
-                    return false
-                }
+            val input = if (imageUri.scheme == "file") {
+                val filePath = imageUri.path ?: return false
+                File(filePath).inputStream()
             } else {
-                // For content:// and other URIs, use ContentResolver
-                resolver.openInputStream(imageUri)?.use { inputStream ->
-                    resolver.openOutputStream(galleryUri)?.use { outputStream ->
-                        inputStream.copyTo(outputStream)
-                    }
-                }
+                resolver.openInputStream(imageUri)
+            } ?: return false
+            input.use { inputStream ->
+                resolver.openOutputStream(galleryUri)?.use { inputStream.copyTo(it) } ?: return false
             }
-
-            // Mark as not pending if on Android Q+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 contentValues.clear()
                 contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 resolver.update(galleryUri, contentValues, null, null)
             }
-
             true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to save image to gallery", e)
-            // Delete the failed entry
-            try {
-                resolver.delete(galleryUri, null, null)
-            } catch (deleteException: Exception) {
-                Log.e(TAG, "Failed to delete partial image", deleteException)
-            }
+            try { resolver.delete(galleryUri, null, null) } catch (_: Exception) {}
             false
         }
     }
 
-    /**
-     * Resizes and compresses an image file to reduce its size and memory footprint.
-     * Performs rotation based on EXIF metadata.
-     *
-     * @param file The image file to compress. This file will be overwritten with the compressed version.
-     * @param maxDimension The maximum allowed width or height for the output image. Defaults to 1024px.
-     * @param quality The JPEG compression quality level (0 to 100). Default is 80.
-     */
-    fun compressImageFile(file: java.io.File, maxDimension: Int = 1024, quality: Int = 80) {
+    const val ATTACHMENT_MAX_DIMENSION = 1024
+    const val FULLSCREEN_MAX_DIMENSION = 2048
+    const val PREVIEW_MAX_DIMENSION = 512
+    private val imageWorkLock = Any()
+
+    internal fun calculateInSampleSize(width: Int, height: Int, maxDimension: Int, maxPixels: Long): Int? {
+        if (width <= 0 || height <= 0 || maxDimension <= 0 || maxPixels <= 0) return null
+        var sample = 1
+        while (true) {
+            val w = (width.toLong() + sample - 1) / sample
+            val h = (height.toLong() + sample - 1) / sample
+            if (w <= maxDimension && h <= maxDimension && w * h <= maxPixels) return sample
+            if (sample >= (1 shl 30)) return null
+            sample *= 2
+        }
+    }
+
+    @WorkerThread
+    internal fun decodeBitmap(
+        context: Context, uri: Uri, maxDimension: Int, maxPixels: Long = maxDimension.toLong() * maxDimension
+    ): Bitmap? = synchronized(imageWorkLock) {
+        decodeBitmap(maxDimension, maxPixels) { context.contentResolver.openInputStream(uri) ?: throw IOException("Cannot open image") }
+    }
+
+    private fun decodeBitmap(maxDimension: Int, maxPixels: Long, open: () -> InputStream): Bitmap? {
+        var decoded: Bitmap? = null; var transformed: Bitmap? = null
         try {
-            // Step 1: Decode only dimensions to calculate scaling factor without loading full bitmap into memory
-            val options = android.graphics.BitmapFactory.Options().apply {
-                inJustDecodeBounds = true
+            val limit = maxDimension.coerceAtMost(FULLSCREEN_MAX_DIMENSION)
+            val pixels = maxPixels.coerceAtMost(limit.toLong() * limit)
+            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            open().use { BitmapFactory.decodeStream(it, null, options) }
+            val sample = calculateInSampleSize(options.outWidth, options.outHeight, limit, pixels) ?: return null
+            val orientation = try {
+                open().use { ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL) }
+            } catch (_: IOException) { ExifInterface.ORIENTATION_NORMAL }
+            options.apply {
+                inJustDecodeBounds = false; inSampleSize = sample; inScaled = false
+                inPreferredConfig = Bitmap.Config.ARGB_8888; inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
             }
-            android.graphics.BitmapFactory.decodeFile(file.absolutePath, options)
-
-            // Calculate inSampleSize: a power-of-two scaling done during decoding
-            var inSampleSize = 1
-            if (options.outHeight > maxDimension || options.outWidth > maxDimension) {
-                val halfHeight = options.outHeight / 2
-                val halfWidth = options.outWidth / 2
-                while (halfHeight / inSampleSize >= maxDimension && halfWidth / inSampleSize >= maxDimension) {
-                    inSampleSize *= 2
+            open().use { decoded = BitmapFactory.decodeStream(it, null, options) }
+            val bitmap = decoded ?: return null
+            if (calculateInSampleSize(bitmap.width, bitmap.height, limit, pixels) != 1) return null
+            val matrix = Matrix().apply {
+                when (orientation) {
+                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> setScale(-1f, 1f)
+                    ExifInterface.ORIENTATION_ROTATE_180 -> setRotate(180f)
+                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> setScale(1f, -1f)
+                    ExifInterface.ORIENTATION_TRANSPOSE -> { setRotate(90f); postScale(-1f, 1f) }
+                    ExifInterface.ORIENTATION_ROTATE_90 -> setRotate(90f)
+                    ExifInterface.ORIENTATION_TRANSVERSE -> { setRotate(270f); postScale(-1f, 1f) }
+                    ExifInterface.ORIENTATION_ROTATE_270 -> setRotate(270f)
                 }
             }
-
-            // Step 2: Decode the bitmap with calculated scale
-            options.inJustDecodeBounds = false
-            options.inSampleSize = inSampleSize
-            val bitmap = android.graphics.BitmapFactory.decodeFile(file.absolutePath, options) ?: return
-
-            // Step 3: Handle orientation using EXIF data
-            val exif = try {
-                android.media.ExifInterface(file.absolutePath)
-            } catch (e: Exception) {
-                null
-            }
-            val orientation = exif?.getAttributeInt(
-                android.media.ExifInterface.TAG_ORIENTATION,
-                android.media.ExifInterface.ORIENTATION_UNDEFINED
-            ) ?: android.media.ExifInterface.ORIENTATION_UNDEFINED
-
-            val matrix = android.graphics.Matrix()
-            // Map EXIF orientation to degrees of rotation
-            when (orientation) {
-                android.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-                android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-                android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-            }
-
-            // Step 4: Optimization - Combine precise scaling and rotation into a single operation
-            // This avoids creating intermediate bitmaps for rotation then scaling separately.
-            val finalBitmap = if (bitmap.width > maxDimension || bitmap.height > maxDimension || !matrix.isIdentity) {
-                // Calculate precise scale to fit within maxDimension
-                val ratio = bitmap.width.toFloat() / bitmap.height.toFloat()
-                val targetWidth: Int
-                val targetHeight: Int
-                if (ratio > 1) {
-                    targetWidth = maxDimension
-                    targetHeight = (maxDimension / ratio).toInt()
-                } else {
-                    targetHeight = maxDimension
-                    targetWidth = (maxDimension * ratio).toInt()
-                }
-
-                // Add scaling to the transformation matrix
-                val scaleWidth = targetWidth.toFloat() / bitmap.width
-                val scaleHeight = targetHeight.toFloat() / bitmap.height
-                matrix.postScale(scaleWidth, scaleHeight)
-
-                // Create final bitmap with combined transformation
-                android.graphics.Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-            } else {
-                bitmap
-            }
-
-            // Step 5: Save the compressed bitmap back to the original file
-            java.io.FileOutputStream(file).use { out ->
-                finalBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, quality, out)
-            }
-
-            // Step 6: Memory Cleanup
-            if (finalBitmap != bitmap) {
-                finalBitmap.recycle()
-            }
-            bitmap.recycle()
-            Log.d(TAG, "Image successfully compressed: ${file.length() / 1024} KB")
+            val result = if (matrix.isIdentity) bitmap else Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+            transformed = result
+            if (result !== bitmap) bitmap.recycle()
+            decoded = null; transformed = null
+            return result
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to compress image due to exception", e)
+            if (e !is IOException && e !is SecurityException && e !is IllegalArgumentException) throw e
+            Log.w(TAG, "Cannot decode image", e)
+        } catch (_: OutOfMemoryError) { Log.w(TAG, "Insufficient memory for bounded image decode") }
+        finally { if (transformed !== decoded) transformed?.recycle(); decoded?.recycle() }
+        return null
+    }
+
+    @WorkerThread @CheckResult
+    fun createImageAttachment(context: Context, uri: Uri, directory: File): File? = synchronized(imageWorkLock) {
+        try {
+            if (!directory.canonicalPath.startsWith(context.filesDir.canonicalPath + File.separator)) return null
+            if (!directory.isDirectory && !directory.mkdirs()) return null
+            val bitmap = decodeBitmap(context, uri, ATTACHMENT_MAX_DIMENSION) ?: return null
+            try { writeDerivedImage(bitmap, directory, 80) } finally { bitmap.recycle() }
+        } catch (e: Exception) {
+            if (e !is IOException && e !is SecurityException) throw e
+            Log.w(TAG, "Cannot create image attachment", e); null
+        }
+    }
+
+    private fun writeDerivedImage(bitmap: Bitmap, directory: File, quality: Int): File? {
+        var output: File? = null; var complete = false
+        try {
+            if (quality !in 0..100) return null
+            val file = File.createTempFile("image_", ".jpg", directory).also { output = it }
+            FileOutputStream(file).use { if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality, it)) return null }
+            if (file.length() == 0L) return null
+            complete = true; return file
+        } catch (e: Exception) {
+            if (e !is IOException && e !is SecurityException && e !is IllegalArgumentException) throw e
+            Log.w(TAG, "Cannot write derived image", e)
+        } catch (_: OutOfMemoryError) { Log.w(TAG, "Insufficient memory for image encoding") }
+        finally { if (!complete) output?.delete() }
+        return null
+    }
+
+    @WorkerThread @CheckResult
+    fun compressImageFile(file: File, maxDimension: Int = ATTACHMENT_MAX_DIMENSION, quality: Int = 80): Boolean = synchronized(imageWorkLock) {
+        var derived: File? = null
+        try {
+            val bitmap = decodeBitmap(maxDimension, maxDimension.toLong() * maxDimension) { file.inputStream() } ?: return false
+            derived = try { writeDerivedImage(bitmap, file.absoluteFile.parentFile ?: return false, quality) } finally { bitmap.recycle() }
+            val output = derived ?: return false
+            try { Files.move(output.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING) }
+            catch (_: AtomicMoveNotSupportedException) { Files.move(output.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING) }
+            true
+        } catch (e: Exception) {
+            if (e !is IOException && e !is SecurityException) throw e
+            Log.w(TAG, "Cannot replace captured image", e); false
+        } finally { derived?.delete() }
+    }
+
+    internal class ImageRequest(
+        private val imageView: ImageView, private val maxDimension: Int,
+        private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+        private val decode: (Context, Uri, Int) -> Bitmap? = { context, uri, limit -> decodeBitmap(context, uri, limit) }
+    ) : View.OnAttachStateChangeListener {
+        private var uri: Uri? = null; private var job: Job? = null; private var generation = 0L
+        init { imageView.addOnAttachStateChangeListener(this) }
+        fun bind(uri: Uri) { clear(); this.uri = uri; if (imageView.isAttachedToWindow) load() }
+        fun clear() { uri = null; cancel() }
+        private fun cancel() { generation++; job?.cancel(); job = null; imageView.setImageDrawable(null) }
+        private fun load() {
+            val source = uri ?: return
+            val owner = imageView.findViewTreeLifecycleOwner() ?: findLifecycleOwner(imageView.context) ?: return
+            if (owner.lifecycle.currentState == Lifecycle.State.DESTROYED) return
+            val token = generation; val context = imageView.context.applicationContext
+            job = owner.lifecycleScope.launch {
+                var bitmap: Bitmap? = null
+                try {
+                    withContext(dispatcher) { synchronized(imageWorkLock) { ensureActive(); bitmap = decode(context, source, maxDimension) } }
+                    ensureActive()
+                    if (token == generation && imageView.isAttachedToWindow) { imageView.setImageBitmap(bitmap); bitmap = null }
+                } finally { bitmap?.recycle() }
+            }
+        }
+        override fun onViewAttachedToWindow(view: View) = load()
+        override fun onViewDetachedFromWindow(view: View) = cancel()
+        private fun findLifecycleOwner(context: Context): LifecycleOwner? {
+            var cur = context
+            while (cur !is LifecycleOwner) {
+                if (cur !is ContextWrapper || cur.baseContext === cur) return null
+                cur = cur.baseContext
+            }
+            return cur
         }
     }
 }

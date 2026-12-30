@@ -536,7 +536,7 @@ class VoiceChatPresenter(
             Log.w(TAG, "TTS Service not ready, skipping synthesis for text: $text")
             return null
         }
-        return service.process(text, 0)
+        return withContext(Dispatchers.IO) { service.process(text, 0) }
     }
 
     fun stop() {

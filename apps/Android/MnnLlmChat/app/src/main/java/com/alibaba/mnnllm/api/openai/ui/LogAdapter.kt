@@ -26,7 +26,10 @@ class LogAdapter : RecyclerView.Adapter<LogAdapter.LogViewHolder>() {
     )
     
     class LogViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
-        val textView: TextView = itemView.findViewById(R.id.text_log_item)
+        val textView: TextView = itemView.findViewById<TextView>(R.id.text_log_item).apply {
+            breakStrategy = android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE
+            hyphenationFrequency = android.text.Layout.HYPHENATION_FREQUENCY_NONE
+        }
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): LogViewHolder {
@@ -37,7 +40,11 @@ class LogAdapter : RecyclerView.Adapter<LogAdapter.LogViewHolder>() {
     
     override fun onBindViewHolder(holder: LogViewHolder, position: Int) {
         val entry = logEntries[position]
-        holder.textView.text = entry.message
+        holder.textView.text = if (entry.message.length > MAX_DISPLAY_CHARS) {
+            entry.message.substring(0, MAX_DISPLAY_CHARS) + "\n… [truncated]"
+        } else {
+            entry.message
+        }
         
         // Set click event
         if (entry.clickableInfo != null) {
@@ -168,4 +175,8 @@ class LogAdapter : RecyclerView.Adapter<LogAdapter.LogViewHolder>() {
     }
     
     fun getAllLogs(): List<String> = logEntries.map { it.message }
+
+    companion object {
+        private const val MAX_DISPLAY_CHARS = 2000
+    }
 }

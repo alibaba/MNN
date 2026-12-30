@@ -62,11 +62,11 @@ class ModelItemHolderTagDisplayTest {
 
         assertTrue(
             "Expected Think tag, actual=$renderedTags",
-            renderedTags.any { it == "Think" || it == "深度思考" }
+            renderedTags.contains(activity.getString(R.string.model_tag_think))
         )
         assertTrue(
             "Expected Vision tag, actual=$renderedTags",
-            renderedTags.any { it == "Vision" || it == "图像理解" }
+            renderedTags.contains(activity.getString(R.string.model_tag_vision))
         )
     }
 }

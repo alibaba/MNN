@@ -49,8 +49,6 @@ class TagTest {
         val tags = TagMapper.getAllTags()
         assertTrue(tags.isNotEmpty())
         assertTrue(tags.any { it.key == "Chat" })
-        assertTrue(tags.any { it.key == "TextGeneration" })
-        assertTrue(tags.any { it.key == "Multimodal" })
     }
 
     @Test

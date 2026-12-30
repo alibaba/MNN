@@ -135,7 +135,7 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
     int key_dim = mNumKHeads * dk;
     int val_dim = mNumVHeads * dv;
     int gqa_factor = (mNumVHeads > mNumKHeads) ? (mNumVHeads / mNumKHeads) : 1;
-    float qScale = 1.0f / sqrt((float)dk);
+    float qScale = (dk > 0) ? (1.0f / sqrt((float)dk)) : 0.0f;
     int convChannels = mAttentionType == "short_conv" ? mHeadVDim : convDim;
     bool needRecurrentState = mAttentionType != "short_conv";
 
@@ -222,12 +222,11 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
 
     // Build kernels
     std::set<std::string> buildOptions;
-    int local_size = 16;
-    buildOptions.emplace("-DLOCAL_SIZE=" + std::to_string(local_size));
-    buildOptions.emplace("-DK_SIZE=" + std::to_string(dk));
     addLinearAttentionLayoutOptions(inputs, outputs, buildOptions, mGateFold);
 
     if (mAttentionType == "short_conv") {
+        // Isolate short_conv kernels so unused gated_delta_rule/l2_norm [K_SIZE] locals are not compiled.
+        buildOptions.emplace("-DSHORT_CONV");
         int total = batch * mHeadVDim * seqLen;
         mKernelShortConv = runtime->buildKernel("linear_attention_buf", "linear_attn_short_conv_nosilu", buildOptions,
                                                 mOpenCLBackend->getPrecision());
@@ -313,6 +312,10 @@ ErrorCode LinearAttentionBufExecution::onResize(const std::vector<Tensor*>& inpu
         mOpenCLBackend->endRecord(mRecording);
         return NO_ERROR;
     }
+
+    int local_size = 16;
+    buildOptions.emplace("-DLOCAL_SIZE=" + std::to_string(local_size));
+    buildOptions.emplace("-DK_SIZE=" + std::to_string(dk));
 
     // Kernel 1: Conv1D + SiLU
     mKernelConvSilu = runtime->buildKernel("linear_attention_buf", "linear_attn_conv_silu", buildOptions,
@@ -472,7 +475,7 @@ ErrorCode LinearAttentionBufExecution::onResizeChunkedPrefill(const std::vector<
     int convStateSize = K_conv - 1;
     int key_dim = mNumKHeads * dk;
     int gqa_factor = (mNumVHeads > mNumKHeads) ? (mNumVHeads / mNumKHeads) : 1;
-    float qScale = 1.0f / sqrt((float)dk);
+    float qScale = (dk > 0) ? (1.0f / sqrt((float)dk)) : 0.0f;
 
     auto runtime = mOpenCLBackend->getOpenCLRuntime();
     int bytesPerElement = mOpenCLBackend->fpBytes();

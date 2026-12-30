@@ -42,6 +42,8 @@ class AsrService(
 
     companion object {
         const val TAG = "AsrService"
+        // Serialize libsherpa-mnn-jni calls so concurrent threads cannot race on MNN's global executor allocator.
+        private val SHERPA_GLOBAL_LOCK = Any()
     }
 
     private val initComplete = CompletableDeferred<Boolean>()
@@ -93,9 +95,11 @@ class AsrService(
                 1.5f,
                 "", ""
             )
-        }!!
+        } ?: throw IllegalStateException("Invalid ASR model config in $actualModelDir")
         CoroutineScope(Dispatchers.IO).async {
-            recognizer = OnlineRecognizer(null, config)
+            recognizer = synchronized(SHERPA_GLOBAL_LOCK) {
+                OnlineRecognizer(null, config)
+            }
         }.await()
         isLoaded = true
         initComplete.complete(true)
@@ -146,70 +150,85 @@ class AsrService(
 
     private fun processSamples() {
         Log.i(TAG, "processing samples")
-        val stream = recognizer!!.createStream("")
+        val rec = recognizer ?: return
+        val record = audioRecord ?: return
+        val stream = synchronized(SHERPA_GLOBAL_LOCK) { rec.createStream("") }
         val interval = 0.1 // i.e., 100 ms
         val bufferSize = (interval * sampleRateInHz).toInt() // in samples
         val buffer = ShortArray(bufferSize)
 
-        while (isRecording.get() && audioRecord != null) {
-            val ret = audioRecord!!.read(buffer, 0, buffer.size)
-            if (ret > 0) {
-                // If muted, replace the buffer content with zeros (silence) to prevent ASR from processing audio
-                if (isMuted.get()) {
-                    buffer.fill(0)
+        try {
+            while (isRecording.get()) {
+                val ret = try {
+                    record.read(buffer, 0, buffer.size)
+                } catch (e: IllegalStateException) {
+                    Log.w(TAG, "AudioRecord read interrupted", e)
+                    break
                 }
-                chunkCount.incrementAndGet()
-                val samples = FloatArray(ret) { i -> buffer[i] / 32768.0f }
-                utteranceAudioTimeSec += ret.toDouble() / sampleRateInHz
-                val tStartProc = System.nanoTime()
-                val tAcceptStart = tStartProc
-                stream.acceptWaveform(samples, sampleRateInHz)
-                val tAcceptEnd = System.nanoTime()
-                acceptTimeNs.addAndGet(tAcceptEnd - tAcceptStart)
-                while (recognizer!!.isReady(stream)) {
-                    val tDecodeStart = System.nanoTime()
-                    recognizer!!.decode(stream)
-                    val tDecodeEnd = System.nanoTime()
-                    decodeTimeNs.addAndGet(tDecodeEnd - tDecodeStart)
-                    decodeCount.incrementAndGet()
-                }
-                val tEndProc = System.nanoTime()
-                utteranceProcTimeNs += (tEndProc - tStartProc)
-
-                val isEndpoint = recognizer!!.isEndpoint(stream)
-                var text = recognizer!!.getResult(stream).text
-                // Check if any speech is detected in the current stream to trigger early interruption
-                if (text.isNotBlank()) {
-                    onSpeechDetected?.invoke()
-                }
-
-                if (isEndpoint && recognizer!!.config.modelConfig.paraformer.encoder.isNotEmpty()) {
-                    val tailPaddings = FloatArray((0.8 * sampleRateInHz).toInt())
-                    stream.acceptWaveform(tailPaddings, sampleRateInHz)
-                    while (recognizer!!.isReady(stream)) {
-                        recognizer!!.decode(stream)
+                if (ret > 0) {
+                    // If muted, replace the buffer content with zeros (silence) to prevent ASR from processing audio
+                    if (isMuted.get()) {
+                        buffer.fill(0)
                     }
-                    text = recognizer!!.getResult(stream).text
-                }
-
-                if (isEndpoint) {
-                    val T_proc = utteranceProcTimeNs / 1_000_000_000.0
-                    val T_audio = utteranceAudioTimeSec
-                    val rtf = if (T_audio > 0) T_proc / T_audio else 0.0
-                    totalRtf += rtf
-                    utteranceCount += 1
-//                    Log.i(TAG, "Utterance RTF = ${"%.3f".format(rtf)} over ${"%.2f".format(T_audio)}s audio")
-                    recognizer!!.reset(stream)
-                    if (text.isNotEmpty()) {
-                        onRecognizeText?.invoke(text)
-                        Log.d(TAG, "recognize text: $text")
+                    chunkCount.incrementAndGet()
+                    val samples = FloatArray(ret) { i -> buffer[i] / 32768.0f }
+                    utteranceAudioTimeSec += ret.toDouble() / sampleRateInHz
+                    val tStartProc = System.nanoTime()
+                    val tAcceptStart = tStartProc
+                    synchronized(SHERPA_GLOBAL_LOCK) {
+                        stream.acceptWaveform(samples, sampleRateInHz)
                     }
-                    utteranceProcTimeNs = 0
-                    utteranceAudioTimeSec = 0.0
+                    val tAcceptEnd = System.nanoTime()
+                    acceptTimeNs.addAndGet(tAcceptEnd - tAcceptStart)
+                    while (synchronized(SHERPA_GLOBAL_LOCK) { rec.isReady(stream) }) {
+                        val tDecodeStart = System.nanoTime()
+                        synchronized(SHERPA_GLOBAL_LOCK) { rec.decode(stream) }
+                        val tDecodeEnd = System.nanoTime()
+                        decodeTimeNs.addAndGet(tDecodeEnd - tDecodeStart)
+                        decodeCount.incrementAndGet()
+                    }
+                    val tEndProc = System.nanoTime()
+                    utteranceProcTimeNs += (tEndProc - tStartProc)
+
+                    val isEndpoint = synchronized(SHERPA_GLOBAL_LOCK) { rec.isEndpoint(stream) }
+                    var text = synchronized(SHERPA_GLOBAL_LOCK) { rec.getResult(stream).text }
+                    // Check if any speech is detected in the current stream to trigger early interruption
+                    if (text.isNotBlank()) {
+                        onSpeechDetected?.invoke()
+                    }
+
+                    if (isEndpoint && rec.config.modelConfig.paraformer.encoder.isNotEmpty()) {
+                        val tailPaddings = FloatArray((0.8 * sampleRateInHz).toInt())
+                        synchronized(SHERPA_GLOBAL_LOCK) {
+                            stream.acceptWaveform(tailPaddings, sampleRateInHz)
+                            while (rec.isReady(stream)) {
+                                rec.decode(stream)
+                            }
+                            text = rec.getResult(stream).text
+                        }
+                    }
+
+                    if (isEndpoint) {
+                        val T_proc = utteranceProcTimeNs / 1_000_000_000.0
+                        val T_audio = utteranceAudioTimeSec
+                        val rtf = if (T_audio > 0) T_proc / T_audio else 0.0
+                        totalRtf += rtf
+                        utteranceCount += 1
+                        synchronized(SHERPA_GLOBAL_LOCK) { rec.reset(stream) }
+                        if (text.isNotEmpty()) {
+                            onRecognizeText?.invoke(text)
+                            Log.d(TAG, "recognize text: $text")
+                        }
+                        utteranceProcTimeNs = 0
+                        utteranceAudioTimeSec = 0.0
+                    }
                 }
             }
+        } finally {
+            synchronized(SHERPA_GLOBAL_LOCK) {
+                stream.release()
+            }
         }
-        stream.release()
         val totalChunks = chunkCount.get().takeIf { it > 0 } ?: 1
         val totalDecodes = decodeCount.get().takeIf { it > 0 } ?: 1
         val avgAcceptMs = acceptTimeNs.get() / totalChunks / 1_000_000.0
@@ -235,12 +254,16 @@ class AsrService(
             return
         }
         isRecording.set(false)
-        if (audioRecord != null) {
-            audioRecord!!.stop()
-            audioRecord!!.release()
-            audioRecord = null
-            Log.i(TAG, "Stopped recording")
+        val record = audioRecord
+        val thread = recordingThread
+        audioRecord = null
+        recordingThread = null
+        runCatching { record?.stop() }
+        if (thread != null && Thread.currentThread() !== thread) {
+            runCatching { thread.join(500) }
         }
+        runCatching { record?.release() }
+        Log.i(TAG, "Stopped recording")
     }
 
     fun startRecord() {

@@ -12,6 +12,7 @@ import com.alibaba.mnnllm.android.utils.TimberConfig
 import timber.log.Timber
 import android.content.Context
 import com.jaredrummler.android.device.DeviceName
+import com.alibaba.mnnllm.android.hexagon.HexagonModule
 import com.alibaba.mnnllm.android.modelist.ModelListManager
 import com.alibaba.mnnllm.android.privacy.PrivacyPolicyManager
 import com.google.firebase.crashlytics.FirebaseCrashlytics
@@ -39,6 +40,9 @@ class MnnLlmApplication : Application() {
         ModelDownloadManager.getInstance(this).setProgressCallbackIntervalMs(500L)
 
         StethoInitializer.initialize(this)
+        if (HexagonModule.deviceSupported(this)) {
+            HexagonModule.prepare(this)
+        }
     }
 
     fun applyCrashReportingConsent() {
@@ -59,6 +63,10 @@ class MnnLlmApplication : Application() {
 
         fun getAppContext(): Context {
             return instance.applicationContext
+        }
+
+        fun getAppContextOrNull(): Context? {
+            return if (::instance.isInitialized) instance.applicationContext else null
         }
         
         /**

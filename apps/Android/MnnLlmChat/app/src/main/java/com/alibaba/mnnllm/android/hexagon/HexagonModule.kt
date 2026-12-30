@@ -6,6 +6,7 @@ import android.content.Context
 import android.os.Build
 import android.system.Os
 import android.util.Log
+import com.alibaba.mnnllm.android.BuildConfig
 import java.io.File
 
 /**
@@ -19,20 +20,52 @@ import java.io.File
  * DSP skeleton (libMNN_htpops_skelV*.so). Both are packaged into the app native library dir, so we
  * only need to point ADSP_LIBRARY_PATH / LD_LIBRARY_PATH at it before a DSP session is opened.
  */
+// Pure SoC/build gating and FastRPC env path helpers for Hexagon HTP (kept host-testable).
+internal object HexagonSocPolicy {
+    private val sSupportedSoc = mapOf("SM8850" to "V81", "SM8750" to "V79", "SM8650" to "V75", "SM8550" to "V73")
+
+    fun normalizeSoc(soc: String?): String? {
+        val upper = soc?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: return null
+        if (upper in sSupportedSoc) return upper
+        val base = upper.substringBefore('-')
+        if (base in sSupportedSoc) return base
+        if (base.endsWith("P")) {
+            val withoutP = base.dropLast(1)
+            if (withoutP in sSupportedSoc) return withoutP
+        }
+        return upper
+    }
+
+    fun archFor(soc: String?): String? = normalizeSoc(soc)?.let(sSupportedSoc::get)
+
+    fun parseAllowedSocs(raw: String): Set<String> =
+        raw.split(",").map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
+
+    fun isAllowedByBuild(soc: String, allowed: Set<String>): Boolean {
+        if (allowed.isEmpty()) return true
+        val upper = soc.trim().uppercase()
+        val normalized = normalizeSoc(soc)
+        return upper in allowed || (normalized != null && normalized in allowed)
+    }
+
+    /** Ensures [dir] is the first entry in a [separator]-delimited search path without dropping existing entries. */
+    fun prependSearchPath(existing: String?, dir: String, separator: Char): String {
+        val cleanDir = dir.trim()
+        if (cleanDir.isEmpty()) return existing.orEmpty()
+        val parts = existing.orEmpty().split(separator).map { it.trim() }.filter { it.isNotEmpty() && it != cleanDir }
+        return (listOf(cleanDir) + parts).joinToString(separator.toString())
+    }
+}
+
 object HexagonModule {
     private const val TAG = "HexagonModule"
     private const val STUB_LIB = "libMNN_htpops.so"
-
-    @Volatile
-    private var prepared = false
+    private const val SKEL_LIB_PREFIX = "libMNN_htpops_skel"
+    private const val SKEL_LIB_SUFFIX = ".so"
 
     // SOC_MODEL -> Hexagon arch. The HTP backend needs FP16 HMX, i.e. Hexagon v73+ (8 Gen2+).
-    private val sSupportedSoc = hashMapOf<String, String>().apply {
-        put("SM8850", "V81")
-        put("SM8750", "V79")
-        put("SM8650", "V75")
-        put("SM8550", "V73")
-    }
+    private val sAllowedSocs: Set<String> = HexagonSocPolicy.parseAllowedSocs(BuildConfig.HEXAGON_ALLOWED_SOCS)
+    private fun currentArch(): String? = getSocModel()?.takeIf { HexagonSocPolicy.isAllowedByBuild(it, sAllowedSocs) }?.let(HexagonSocPolicy::archFor)
 
     private fun getSocModel(): String? {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -44,37 +77,39 @@ object HexagonModule {
 
     private fun nativeLibDir(context: Context): String = context.applicationInfo.nativeLibraryDir
 
-    /**
-     * Whether the Hexagon backend can be offered on this device: a supported SoC and the FastRPC
-     * stub actually packaged into the APK.
-     */
+    /** Checks SoC eligibility plus packaged FastRPC stub and arch-specific DSP skeleton. */
     fun deviceSupported(context: Context): Boolean {
-        val soc = getSocModel()
-        if (soc == null || !sSupportedSoc.containsKey(soc)) {
-            return false
-        }
-        val stub = File(nativeLibDir(context), STUB_LIB)
-        if (!stub.exists()) {
-            Log.w(TAG, "SoC $soc supported but $STUB_LIB not packaged, Hexagon disabled")
+        val soc = getSocModel() ?: return false
+        val arch = currentArch() ?: return false.also { Log.i(TAG, "SoC $soc not eligible for Hexagon in this build ($sAllowedSocs), disabled") }
+        val libDir = nativeLibDir(context)
+        val skelName = "$SKEL_LIB_PREFIX$arch$SKEL_LIB_SUFFIX"
+        if (!File(libDir, STUB_LIB).exists() || !File(libDir, skelName).exists()) {
+            Log.w(TAG, "SoC $soc ($arch) missing $STUB_LIB or $skelName, Hexagon disabled")
             return false
         }
         return true
     }
 
     /**
-     * Point FastRPC at the packaged stub/skel. Safe to call more than once; only takes effect the
-     * first time. Must run before the model that uses the hexagon backend is loaded.
+     * Ensures FastRPC and linker search paths include the packaged stub/skel ahead of other entries.
+     * Re-checks the live env vars so switching to QNN and back cannot leave a stale path.
      */
     fun prepare(context: Context): Boolean {
-        if (prepared) {
-            return true
-        }
         val path = nativeLibDir(context)
         return try {
-            Os.setenv("ADSP_LIBRARY_PATH", path, true)
-            Os.setenv("LD_LIBRARY_PATH", path, true)
-            prepared = true
-            Log.i(TAG, "Hexagon lib path ready: $path (soc=${getSocModel()})")
+            val curAdsp = Os.getenv("ADSP_LIBRARY_PATH")
+            val newAdsp = HexagonSocPolicy.prependSearchPath(curAdsp, path, ';')
+            if (newAdsp != curAdsp) {
+                Os.setenv("ADSP_LIBRARY_PATH", newAdsp, true)
+            }
+            val curLd = Os.getenv("LD_LIBRARY_PATH")
+            val newLd = HexagonSocPolicy.prependSearchPath(curLd, path, ':')
+            if (newLd != curLd) {
+                Os.setenv("LD_LIBRARY_PATH", newLd, true)
+            }
+            if (newAdsp != curAdsp || newLd != curLd) {
+                Log.i(TAG, "Hexagon lib path ready: $path (soc=${getSocModel()})")
+            }
             true
         } catch (e: Throwable) {
             Log.e(TAG, "Hexagon prepare setenv failed", e)

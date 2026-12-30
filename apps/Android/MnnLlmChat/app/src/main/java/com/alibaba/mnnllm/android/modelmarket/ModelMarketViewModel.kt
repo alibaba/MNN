@@ -17,14 +17,19 @@ import com.alibaba.mnnllm.android.model.ModelTypeUtils
 import com.alibaba.mnnllm.android.chat.model.ChatDataManager
 import com.alibaba.mnnllm.android.download.DownloadForegroundServiceManager
 import com.alibaba.mnnllm.android.modelmarket.ModelMarketCache
+import com.alibaba.mnnllm.android.modelist.ModelDeletionHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 class ModelMarketViewModel(application: Application) : AndroidViewModel(application), DownloadListener {
 
     companion object {
         private const val TAG = "ModelMarketViewModel"
+
+        @JvmStatic
+        internal fun isPinnedModel(item: ModelMarketItem): Boolean = item.modelName.startsWith("MNN-Pocket", ignoreCase = true)
     }
 
     private val downloadManager = ModelDownloadManager.getInstance(application)
@@ -69,9 +74,10 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
     private fun applyCurrentFilters() {
         var filteredList = allModels
 
-        if (currentFilterState.tagKeys.isNotEmpty()) {
+        val selectedTagKeys = TagMapper.getCapabilityTags(currentFilterState.tagKeys).map { it.key }
+        if (selectedTagKeys.isNotEmpty()) {
             filteredList = filteredList.filter { wrapper ->
-                currentFilterState.tagKeys.all { tagKey -> 
+                selectedTagKeys.all { tagKey ->
                     wrapper.modelMarketItem.structuredTags.any { it.key == tagKey }
                 }
             }
@@ -79,7 +85,7 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
 
         if (currentFilterState.vendors.isNotEmpty()) {
             filteredList = filteredList.filter { wrapper ->
-                currentFilterState.vendors.contains(wrapper.modelMarketItem.vendor)
+                currentFilterState.vendors.contains(wrapper.modelMarketItem.displayVendor)
             }
         }
 
@@ -130,53 +136,49 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
             }
         }
 
+        filteredList = filteredList.sortedBy { if (isPinnedModel(it.modelMarketItem)) 0 else 1 }
+
         _models.postValue(filteredList)
     }
 
+    private var loadJob: kotlinx.coroutines.Job? = null
+
     fun loadModels() {
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             try {
-                // Set loading state
-                _isLoading.postValue(true)
                 _loadError.postValue(null)
-                
-                // Get pre-processed config with all models
-                val config = ModelRepository.getModelMarketData()
-                modelMarketConfig = config
-                
-                if (config == null) {
-                    // Handle case where data couldn't be loaded
-                    _isLoading.postValue(false)
-                    _loadError.postValue("Failed to load model data")
-                    return@launch
-                }
-                
-                // Initialize TagMapper with config
-                TagMapper.initializeFromConfig(config)
-                
-                // Use pre-processed models directly from config
-                val marketItems = config.llmModels
-                allModels = marketItems.map {
-                    val downloadInfo = downloadManager.getDownloadInfo(it.modelId)
-                    // If download hasn't started and we have file size in metadata, use it
-                    if (downloadInfo.totalSize == 0L && it.fileSize > 0) {
-                        downloadInfo.totalSize = it.fileSize
+
+                if (allModels.isEmpty()) {
+                    val cached = withContext(Dispatchers.IO) { ModelRepository.loadCachedOrAssets() }
+                    if (cached != null) {
+                        applyConfig(cached)
+                    } else {
+                        _isLoading.postValue(true)
                     }
-                    Log.d(TAG, "Model: ${it.modelName}, modelId: ${it.modelId} initial downloadState: ${downloadInfo.downloadState}")
-                    ModelMarketItemWrapper(it, downloadInfo)
-                }
-                Log.d(TAG, "allModels: ${allModels.size} models loaded")
-                
-                // Clear loading state
-                _isLoading.postValue(false)
-                applyCurrentFilters()
-                
+                } else _isLoading.postValue(false)
+                ModelRepository.subscribeToMarketData().collect(::applyConfig)
             } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 Log.e(TAG, "Failed to load models", e)
                 _isLoading.postValue(false)
                 _loadError.postValue("Loading failed: ${e.message}")
             }
         }
+    }
+
+    private suspend fun applyConfig(config: ModelMarketConfig) {
+        modelMarketConfig = config; TagMapper.initializeFromConfig(config)
+        val modelsWithInfo = withContext(Dispatchers.IO) {
+            config.llmModels.map { item ->
+                val info = downloadManager.getDownloadInfo(item.modelId)
+                if (info.totalSize == 0L && item.fileSize > 0) info.totalSize = item.fileSize
+                ModelMarketItemWrapper(item, info)
+            }
+        }
+        allModels = modelsWithInfo
+        Log.d(TAG, "applyConfig: ${allModels.size} models, version=${config.version}")
+        _isLoading.postValue(false); applyCurrentFilters()
     }
 
 
@@ -203,8 +205,11 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun deleteModel(item: ModelMarketItem) {
-        viewModelScope.launch {
-            downloadManager.deleteModel(item.modelId)
+        viewModelScope.launch(Dispatchers.IO) {
+            if (item.modelId?.startsWith("local/") == true) {
+                val r = ModelDeletionHelper.deleteModelWithCleanup(getApplication(), item.modelId)
+                if (!r.modelDeleted) Log.w(TAG, "Local model deletion failed: ${r.errors.joinToString()}")
+            } else downloadManager.deleteModel(item.modelId)
         }
     }
 
@@ -213,7 +218,9 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun getAvailableVendors(): List<String> {
-        val availableVendors = allModels.map { it.modelMarketItem.vendor }.distinct()
+        val availableVendors = allModels.map { it.modelMarketItem.displayVendor }
+            .filter { it.isNotBlank() }
+            .distinct()
         val vendorOrder = modelMarketConfig?.vendorOrder ?: emptyList()
         
         // Sort vendors according to the custom order, with unlisted vendors at the end
@@ -232,6 +239,7 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
 
     fun getAvailableTags(): List<Tag> {
         return allModels.flatMap { it.modelMarketItem.structuredTags }
+            .filter { it.key.isNotBlank() }
             .distinctBy { it.key }
             .sortedBy { it.getDisplayText() }
     }
@@ -261,11 +269,26 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
     // Utility to write market config JSON after download
 
     // DownloadListener implementation - reusing logic from ModelListPresenter
-    override fun onDownloadTotalSize(modelId: String, totalSize: Long) {
-        mainHandler.post {
-            allModels.find { it.modelMarketItem.modelId == modelId }?.let { updateDownloadInfo(modelId, downloadManager.getDownloadInfo(it.modelMarketItem.modelId)) }
-            _itemUpdate.value = modelId
+    private fun refreshModelDownloadInfoAsync(
+        modelId: String,
+        onComplete: ((String?) -> Unit)? = null
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = allModels.find { it.modelMarketItem.modelId == modelId }
+            val info = existing?.let { downloadManager.getDownloadInfo(it.modelMarketItem.modelId) }
+            val modelName = existing?.modelMarketItem?.modelName
+            mainHandler.post {
+                if (info != null) {
+                    updateDownloadInfo(modelId, info)
+                }
+                _itemUpdate.value = modelId
+                onComplete?.invoke(modelName)
+            }
         }
+    }
+
+    override fun onDownloadTotalSize(modelId: String, totalSize: Long) {
+        refreshModelDownloadInfoAsync(modelId)
     }
 
     override fun onDownloadHasUpdate(modelId: String, downloadInfo: DownloadInfo) {
@@ -278,12 +301,10 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
     override fun onDownloadStart(modelId: String) {
         lastDownloadProgressStage.remove(modelId)
         lastUpdateTimeMap.remove(modelId)
-        mainHandler.post {
-            allModels.find { it.modelMarketItem.modelId == modelId }?.let { updateDownloadInfo(modelId, downloadManager.getDownloadInfo(it.modelMarketItem.modelId)) }
-            _itemUpdate.value = modelId
+        refreshModelDownloadInfoAsync(modelId) { modelName ->
             DownloadForegroundServiceManager.onDownloadStateChanged(
                 modelId = modelId,
-                modelName = resolveModelName(modelId),
+                modelName = modelName ?: resolveModelName(modelId),
                 isDownloading = true
             )
         }
@@ -291,19 +312,10 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
 
     override fun onDownloadFailed(modelId: String, e: Exception) {
         Log.d(TAG, "[onDownloadFailed] Received for modelId: $modelId, error: ${e.message}")
-        mainHandler.post {
-            val wrapper = allModels.find { it.modelMarketItem.modelId == modelId }
-            if (wrapper != null) {
-                Log.d(TAG, "[onDownloadFailed] Found wrapper for $modelId. Updating info.")
-                updateDownloadInfo(modelId, downloadManager.getDownloadInfo(wrapper.modelMarketItem.modelId))
-                _itemUpdate.value = modelId
-                Log.d(TAG, "[onDownloadFailed] Fired _itemUpdate for $modelId.")
-            } else {
-                Log.e(TAG, "[onDownloadFailed] Could not find wrapper for modelId: $modelId")
-            }
+        refreshModelDownloadInfoAsync(modelId) { modelName ->
             DownloadForegroundServiceManager.onDownloadStateChanged(
                 modelId = modelId,
-                modelName = resolveModelName(modelId),
+                modelName = modelName ?: resolveModelName(modelId),
                 isDownloading = false
             )
         }
@@ -347,16 +359,10 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
 
     override fun onDownloadFinished(modelId: String, path: String) {
         recordDiffusionModelTypeIfNeeded(modelId, path)
-        mainHandler.post {
-            allModels.find { it.modelMarketItem.modelId == modelId }?.let {
-                updateDownloadInfo(modelId, downloadManager.getDownloadInfo(it.modelMarketItem.modelId))
-                // Note: Market config write is now handled automatically by ModelMarketCache
-                // which subscribes to ModelRepository changes
-            }
-            _itemUpdate.value = modelId
+        refreshModelDownloadInfoAsync(modelId) { modelName ->
             DownloadForegroundServiceManager.onDownloadStateChanged(
                 modelId = modelId,
-                modelName = resolveModelName(modelId),
+                modelName = modelName ?: resolveModelName(modelId),
                 isDownloading = false
             )
         }
@@ -389,24 +395,20 @@ class ModelMarketViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     override fun onDownloadPaused(modelId: String) {
-        mainHandler.post {
-            allModels.find { it.modelMarketItem.modelId == modelId }?.let { updateDownloadInfo(modelId, downloadManager.getDownloadInfo(it.modelMarketItem.modelId)) }
-            _itemUpdate.value = modelId
+        refreshModelDownloadInfoAsync(modelId) { modelName ->
             DownloadForegroundServiceManager.onDownloadStateChanged(
                 modelId = modelId,
-                modelName = resolveModelName(modelId),
+                modelName = modelName ?: resolveModelName(modelId),
                 isDownloading = false
             )
         }
     }
 
     override fun onDownloadFileRemoved(modelId: String) {
-        mainHandler.post {
-            allModels.find { it.modelMarketItem.modelId == modelId }?.let { updateDownloadInfo(modelId, downloadManager.getDownloadInfo(it.modelMarketItem.modelId)) }
-            _itemUpdate.value = modelId
+        refreshModelDownloadInfoAsync(modelId) { modelName ->
             DownloadForegroundServiceManager.onDownloadStateChanged(
                 modelId = modelId,
-                modelName = resolveModelName(modelId),
+                modelName = modelName ?: resolveModelName(modelId),
                 isDownloading = false
             )
         }

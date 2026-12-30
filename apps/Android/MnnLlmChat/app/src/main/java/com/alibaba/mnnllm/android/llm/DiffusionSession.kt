@@ -3,150 +3,65 @@
 
 package com.alibaba.mnnllm.android.llm
 
-import android.util.Log
 import com.alibaba.mnnllm.android.chat.model.ChatDataItem
 import com.alibaba.mnnllm.android.llm.ChatService.Companion.provide
-import com.alibaba.mnnllm.android.llm.LlmSession.Companion.TAG
 
 class DiffusionSession(
     private val modelId: String,
     override var sessionId: String,
     private val configPath: String,
     private var savedHistory: List<ChatDataItem>? = null
-): ChatSession{
+) : ChatSession {
     override var supportOmni: Boolean = false
-    private var nativePtr: Long = 0
     override val debugInfo: String = ""
-    @Volatile
-    private var releaseRequested = false
-    @Volatile
-    private var generating = false
-    
-    override fun load() {
-        nativePtr = initNative(
-            configPath,
-            DiffusionLoadConfigResolver.buildExtraConfigJson(modelId, configPath)
-        )
-        Log.d(TAG, "DiffusionSession load nativePtr=$nativePtr configPath=$configPath")
-        if (releaseRequested) {
-            release()
-        }
-    }
+    private val lifecycle = SessionLifecycle(this)
+
+    override fun load() = lifecycle.load(
+        onInit = { initNative(configPath, DiffusionLoadConfigResolver.buildExtraConfigJson(modelId, configPath)) },
+        releaseNative = ::releaseNative
+    )
 
     override fun generate(
         prompt: String,
         params: Map<String, Any>,
         progressListener: GenerateProgressListener
     ): HashMap<String, Any> {
-        synchronized(this) {
-            Log.d(TAG, "MNN_DEBUG submit$prompt")
-            if (nativePtr == 0L) {
-                Log.e(TAG, "Diffusion nativePtr is 0, cannot generate")
-                return hashMapOf<String, Any>(
-                    "error" to true,
-                    "message" to "Native diffusion session not initialized"
-                )
-            }
-            generating = true
-            val output = params["output"] as String
-            val iterNum = params["iterNum"] as Int
-            val randomSeed = params["randomSeed"] as Int
-            val nativeResult = submitDiffusionNative(
-                nativePtr,
-                prompt,
-                output,
-                iterNum,
-                randomSeed,
-                progressListener
-            )
-            val result: HashMap<String, Any> = nativeResult ?: hashMapOf<String, Any>(
-                "error" to true,
-                "message" to "Native diffusion returned null"
-            )
-            generating = false
-            if (releaseRequested) {
-                releaseInner()
-            }
-            return result
+        val output = params["output"] as? String
+            ?: return hashMapOf<String, Any>("error" to true, "message" to "Missing output path")
+        val iterNum = (params["iterNum"] as? Number)?.toInt() ?: 20
+        val randomSeed = (params["randomSeed"] as? Number)?.toInt() ?: 42
+        return lifecycle.withOperation(::releaseNative) { ptr ->
+            val result = submitDiffusionNative(ptr, prompt, output, iterNum, randomSeed, progressListener)
+                ?: hashMapOf<String, Any>("error" to true, "message" to "Native diffusion returned null", "session_invalid" to true)
+            if (result["session_invalid"] == true || result["error"] == true) lifecycle.markReleaseRequested()
+            result
         }
     }
 
-    private fun releaseInner() {
-        if (nativePtr != 0L) {
-            releaseNative(nativePtr)
-            nativePtr = 0
-            provide().removeSession(sessionId)
-            (this as Object).notifyAll()
-        }
+    override fun reset(): String = lifecycle.synchronizedIdle {
+        sessionId = System.currentTimeMillis().toString()
+        provide().updateSessionId(this)
+        sessionId
     }
 
+    override fun release() = lifecycle.release(::releaseNative)
+
+    override fun setKeepHistory(keepHistory: Boolean) {}
+    override fun setEnableAudioOutput(enable: Boolean) {}
+    override fun getHistory(): List<ChatDataItem>? = savedHistory
+    override fun setHistory(history: List<ChatDataItem>?) { savedHistory = history }
+    override fun updateThinking(thinking: Boolean) {}
 
     private external fun submitDiffusionNative(
-        instanceId: Long,
-        input: String,
-        outputPath: String,
-        iterNum: Int,
-        randomSeed: Int,
+        instanceId: Long, input: String, outputPath: String, iterNum: Int, randomSeed: Int,
         progressListener: GenerateProgressListener
     ): HashMap<String, Any>?
-
-    private fun generateNewSessionId(): String {
-        this.sessionId = System.currentTimeMillis().toString()
-        return this.sessionId
-    }
-
-    override fun reset(): String {
-        return generateNewSessionId()
-    }
-
-    override fun release() {
-        synchronized(this) {
-            Log.d(TAG, "MNN_DEBUG release nativePtr: $nativePtr generating: $generating")
-            if (!generating) {
-                releaseInner()
-            } else {
-                releaseRequested = true
-            }
-        }
-    }
-
-    override fun setKeepHistory(keepHistory: Boolean) {
-        // Diffusion models don't use keepHistory for generation, but we still store it for UI
-        // The history is managed by the UI layer, not the native layer
-    }
-
-    override fun setEnableAudioOutput(enable: Boolean) {
-        // Diffusion models don't support audio output
-    }
-
-    override fun getHistory(): List<ChatDataItem>? {
-        Log.d(TAG, "getHistory: returning ${savedHistory?.size ?: 0} items")
-        return savedHistory
-    }
-
-    override fun setHistory(history: List<ChatDataItem>?) {
-        Log.d(TAG, "setHistory: setting ${history?.size ?: 0} items")
-        savedHistory = history
-    }
-
-    override fun updateThinking(thinking: Boolean) {
-    }
-
-
-    private external fun initNative(
-        configPath: String,
-        extraConfig:String
-    ): Long
-
+    private external fun initNative(configPath: String, extraConfig: String): Long
     private external fun resetNative(instanceId: Long)
-
     private external fun releaseNative(instanceId: Long)
 
     companion object {
         const val TAG: String = "DiffusionSession"
-
-        init {
-            System.loadLibrary("mnnllmapp")
-        }
+        init { System.loadLibrary("mnnllmapp") }
     }
 }

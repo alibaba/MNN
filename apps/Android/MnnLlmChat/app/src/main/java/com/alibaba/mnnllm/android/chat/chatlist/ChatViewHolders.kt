@@ -43,6 +43,7 @@ object ChatViewHolders {
     const val HEADER: Int = 0
     const val ASSISTANT: Int = 1
     const val USER: Int = 2
+    const val THINKING_COMPLETE_WITHOUT_TIMING: Long = -2L
 
     class HeaderViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val viewTime: TextView = itemView.findViewById(R.id.tv_date)
@@ -56,7 +57,7 @@ object ChatViewHolders {
         OnLongClickListener {
         val audioLayout: View =
             itemView.findViewById(R.id.layout_audio)
-        val viewText: TextView = itemView.findViewById(R.id.tv_chat_text)
+        val viewText: TextView = itemView.findViewById(R.id.tv_user_chat_text)
 
         val chatImagesRecycler: RecyclerView =
             itemView.findViewById(R.id.rv_chat_images)
@@ -138,7 +139,7 @@ object ChatViewHolders {
 
         override fun onLongClick(v: View?): Boolean {
             val isAudio = (v?.id == R.id.layout_audio)
-            val isText = (v?.id == R.id.tv_chat_text)
+            val isText = (v?.id == R.id.tv_user_chat_text)
             val popupMenu = PopupMenu(v!!.context, viewText)
             val inflater = popupMenu.menuInflater
             inflater.inflate(R.menu.chat_context_menu_user, popupMenu.menu)
@@ -385,9 +386,13 @@ object ChatViewHolders {
             } else {
                 View.VISIBLE
             }
-            textThinkingHeader.text = if (data.thinkingFinishedTime >= 0)
-                textThinkingHeader.resources.getString(R.string.r1_think_complete_template, (data.thinkingFinishedTime / 1000).toString())
-            else textThinkingHeader.resources.getString(R.string.r1_thinking_message)
+            textThinkingHeader.text = when {
+                data.thinkingFinishedTime == THINKING_COMPLETE_WITHOUT_TIMING ->
+                    context.getString(R.string.agent_thinking_complete)
+                data.thinkingFinishedTime >= 0 ->
+                    context.getString(R.string.r1_think_complete_template, (data.thinkingFinishedTime / 1000).toString())
+                else -> context.getString(R.string.r1_thinking_message)
+            }
             if (showThinking && !TextUtils.isEmpty(data.thinkingText)) {
                 val thinkingText = data.thinkingText!!
                 thinkingContainer.visibility = View.VISIBLE

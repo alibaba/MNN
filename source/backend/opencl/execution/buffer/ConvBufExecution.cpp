@@ -232,6 +232,10 @@ ConvBufExecution::ConvBufExecution(const std::vector<Tensor*>& inputs, const std
             weightSize = quanCommon->weightFloat.size();
         }
         if (mFilterDataPtr == nullptr) {
+            if (nullptr == conv2dParams->weight()) {
+                mValid = false;
+                return;
+            }
             mFilterDataPtr = conv2dParams->weight()->data();
             weightSize = conv2dParams->weight()->size();
         }

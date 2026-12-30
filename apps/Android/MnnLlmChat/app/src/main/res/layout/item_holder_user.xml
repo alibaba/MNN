@@ -36,7 +36,7 @@
         android:background="?attr/selectableItemBackgroundBorderless" />
 
     <TextView
-        android:id="@+id/tv_chat_text"
+        android:id="@+id/tv_user_chat_text"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginBottom="@dimen/space10"

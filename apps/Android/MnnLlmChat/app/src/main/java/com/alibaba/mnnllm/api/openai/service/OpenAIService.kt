@@ -154,8 +154,39 @@ class OpenAIService : Service() {
 
     
 
+    override fun onTimeout(startId: Int) {
+        handleForegroundTimeout(startId, 0)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleForegroundTimeout(startId, fgsType)
+    }
+
+    private fun handleForegroundTimeout(startId: Int, fgsType: Int) {
+        Timber.tag(TAG).w("Foreground service timeout startId=%d fgsType=%d", startId, fgsType)
+        isServiceRunning = false
+        stopForegroundCompat()
+        stopSelf()
+    }
+
+    private fun stopForegroundCompat() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                Timber.tag(TAG).d("Foreground service stopped (API >= TIRAMISU)")
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+                Timber.tag(TAG).d("Foreground service stopped (legacy API)")
+            }
+        } catch (e: Exception) {
+            Timber.tag(TAG).e(e, "Failed to stop foreground service")
+        }
+    }
+
     override fun onDestroy() {
         Timber.tag(TAG).i("Service is being destroyed")
+        isServiceRunning = false
         serviceScope.cancel()
         cleanup()
         if (activeInstance == this) {
@@ -176,6 +207,7 @@ class OpenAIService : Service() {
 
     /** * cleanupserviceresource * * includingstopforegroundserviceandcleanupcoordinatorresource*/
     private fun cleanup() {
+        stopForegroundCompat()
         try {
             coordinator.cleanup()
             Timber.tag(TAG).d("Coordinator cleanup completed")
@@ -185,22 +217,15 @@ class OpenAIService : Service() {
         
         //clearglobalmodelID
         CurrentModelManager.clearCurrentModelId()
-        ServiceLocator.getLlmRuntimeController().releaseSession()
-
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                Timber.tag(TAG).d("Foreground service stopped (API >= TIRAMISU)")
-            } else {
-                @Suppress("DEPRECATION")
-                stopForeground(true)
-                Timber.tag(TAG).d("Foreground service stopped (legacy API)")
+        // Release off main thread so onDestroy never misses Android's FGS stop deadline.
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching {
+                ServiceLocator.getLlmRuntimeController().releaseSession()
+            }.onFailure { e ->
+                Timber.tag(TAG).e(e, "Failed to release session during cleanup")
             }
-        } catch (e: Exception) {
-            Timber.tag(TAG).e(e, "Failed to stop foreground service")
-        } finally {
-            Timber.tag(TAG).i("Service cleanup completed")
         }
+        Timber.tag(TAG).i("Service cleanup completed")
     }
     fun updateNotification(contentTitle: String, contentText: String) {
         coordinator.updateNotification(contentTitle, contentText)
