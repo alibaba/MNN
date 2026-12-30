@@ -27,7 +27,12 @@ static auto gRegister = []() {
         if (nullptr == inputExpr->get()) {
             return false;
         }
+        const bool isOnnx = Global<modelConfig>::Get()->model == modelConfig::ONNX;
         if (inputExpr->get()->type() == OpType_Reshape) {
+            // A reshape can change which elements share a channel.
+            if (isOnnx) {
+                return false;
+            }
             inputExpr = inputExpr->inputs()[0]->expr().first;
         }
         if (!inputExpr->get() || inputExpr->get()->main_type() != OpParameter_Convolution2D || inputExpr->outputs().size() != 1) {
@@ -43,10 +48,17 @@ static auto gRegister = []() {
         if (nullptr == biasInfo || nullptr == biasPtr) {
             return false;
         }
-        auto paraent     = inputExpr->inputs();
         auto outputCount = inputExpr->get()->main_as_Convolution2D()->common()->outputCount();
         if (biasInfo->size != outputCount) {
             return false;
+        }
+        if (isOnnx) {
+            // ONNX Add aligns trailing dimensions. For NCHW, [C] indexes width.
+            const auto& dims = biasInfo->dim;
+            if (outputCount == 1) {
+                return dims.size() <= 4;
+            }
+            return (dims.size() == 3 || dims.size() == 4) && dims[dims.size() - 3] == outputCount;
         }
         return true;
     };
