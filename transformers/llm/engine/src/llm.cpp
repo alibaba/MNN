@@ -214,23 +214,7 @@ std::string Llm::dump_config() {
 }
 
 void Llm::setChatTemplate() {
-    if (!mTokenizer) {
-        return;
-    }
-    if (!mConfig->config_.contains("jinja")) {
-        // Older Qwen2.5-VL exports declare ChatML per role instead of embedding a tokenizer template.
-        const auto& config = mConfig->config_;
-        if (mTokenizer->chat_template().empty() && mConfig->is_visual() && mConfig->bos().empty() &&
-            config.value("system_prompt_template", "") == "<|im_start|>system\n%s<|im_end|>\n" &&
-            config.value("user_prompt_template", "") == "<|im_start|>user\n%s<|im_end|>\n" &&
-            config.value("assistant_prompt_template", "") == "<|im_start|>assistant\n%s<|im_end|>\n") {
-            mTokenizer->set_chat_template(
-                "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
-                "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
-                "<|im_end|>");
-        }
-        return;
-    }
+    if (!mTokenizer || !mConfig->config_.contains("jinja")) return;
     auto jinja = mConfig->config_["jinja"];
 
     auto context = ujson::json::object();
