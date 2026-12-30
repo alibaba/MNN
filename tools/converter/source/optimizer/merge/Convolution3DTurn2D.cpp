@@ -27,6 +27,20 @@ static EXPRP _transformConv3DWithConv2D(EXPRP expr) {
     auto kernelW = common->kernels[2];
     auto inputChannel = common->inputCount;
     auto outputChannel = common->outputCount;
+    int padDepthBegin = common->pads[0];
+    int padDepthEnd = common->pads[3];
+    if (common->padMode == PadMode_SAME) {
+        auto inputInfo = input->getInfo();
+        if (inputInfo != nullptr && inputInfo->dim.size() == 5 && inputInfo->dim[2] > 0) {
+            const int inputDepth = inputInfo->dim[2];
+            const int strideDepth = common->strides[0];
+            const int kernelDepth = (kernelD - 1) * common->dilates[0] + 1;
+            const int outputDepth = (inputDepth + strideDepth - 1) / strideDepth;
+            const int totalPad = std::max((outputDepth - 1) * strideDepth + kernelDepth - inputDepth, 0);
+            padDepthBegin = totalPad / 2;
+            padDepthEnd = totalPad - padDepthBegin;
+        }
+    }
     auto kdv = _Unsqueeze(_Scalar<int>(kernelD), {0});
     auto w = _Slice(sx, _Unsqueeze(_Scalar<int32_t>(4), {0}), one);
     auto h = _Slice(sx, _Unsqueeze(_Scalar<int32_t>(3), {0}), one);
@@ -34,7 +48,7 @@ static EXPRP _transformConv3DWithConv2D(EXPRP expr) {
     auto ic = _Slice(sx, _Unsqueeze(_Scalar<int32_t>(1), {0}), one);
     auto b = _Slice(sx, _Unsqueeze(_Scalar<int32_t>(0), {0}), one);
     auto im2colinput = _Reshape(input, _Concat({one, b*ic, d, w*h}, 0));
-    auto im2coloutput = _Im2Col(im2colinput, {1, kernelD}, {1, common->dilates[0]}, {common->pads[0], 0, common->pads[3], 0}, {1, common->strides[0]});
+    auto im2coloutput = _Im2Col(im2colinput, {1, kernelD}, {1, common->dilates[0]}, {padDepthBegin, 0, padDepthEnd, 0}, {1, common->strides[0]});
     // Reshape and Unpack
     std::vector<VARP> convInputs;
     {
