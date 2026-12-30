@@ -468,11 +468,12 @@ void MNNTranspose16Bit(int16_t* dstO, const int16_t* srcO, int32_t* dim) {
 #define EXP_APPROX_MAX_INPUT vdupq_n_f32(88.0f)
 #define EXP_APPROX_LN2         vdupq_n_f32(0.69314718056f)  // ln(2)
 #define EXP_APPROX_LN2_INV     vdupq_n_f32(1.44269504089f)   // 1/ln(2)
-// Fourth-order polynomial approximation coefficients of exp(r):
+// Fourth-order minimax polynomial of exp(r) for |r| <= ln(2)/2. c1 = c0 = 1 keeps exp(x) - 1 accurate near 0.
+// Largest relative error: 5.3e-6
 // P(x) = c4*x^4 + c3*x^3 + c2*x^2 + c1*x + c0
-#define EXP_APPROX_C4          vdupq_n_f32(0.0416624f)
-#define EXP_APPROX_C3          vdupq_n_f32(0.166665f)
-#define EXP_APPROX_C2          vdupq_n_f32(0.500000f)
+#define EXP_APPROX_C4          vdupq_n_f32(0.0412736498f)
+#define EXP_APPROX_C3          vdupq_n_f32(0.167535499f)
+#define EXP_APPROX_C2          vdupq_n_f32(0.500051677f)
 #define EXP_APPROX_C1          vdupq_n_f32(1.0f)
 #define EXP_APPROX_C0          vdupq_n_f32(1.0f)
 

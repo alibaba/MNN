@@ -647,6 +647,19 @@ public:
                     {4}, {4})) {
             return false;
         }
+#if defined(__aarch64__) || defined(__x86_64__) || defined(_M_X64)
+        // The polynomial error of the vector kernel is largest close to -ln(2)/2.
+        if (MNNTestSuite::get()->pStaus.forwardType == MNN_FORWARD_CPU &&
+            precision <= MNN::BackendConfig::Precision_High) {
+            if (!test<float, float>(_Exp, "ExpAccuracyTest", 1e-5,
+                                    {-0.346f, -0.34f, -0.33f, -0.32f, -0.31f, -0.3f, -0.2f, -0.1f},
+                                    {0.707512f, 0.711770f, 0.718924f, 0.726149f, 0.733447f, 0.740818f, 0.818731f,
+                                     0.904837f},
+                                    {8}, {8})) {
+                return false;
+            }
+        }
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
         // Verify the scalar tail matches the 8-lane SIMD path (round-to-nearest-even).
         if (MNNTestSuite::get()->pStaus.forwardType == MNN_FORWARD_CPU &&
