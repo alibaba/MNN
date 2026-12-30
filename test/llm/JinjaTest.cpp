@@ -177,3 +177,17 @@ class JinjaFirstLastTest : public MNNTestCase {
 };
 
 MNNTestSuiteRegister(JinjaFirstLastTest, "llm/jinja_first_last");
+
+class JinjaCommentWhitespaceTest : public MNNTestCase {
+    bool run(int precision) override {
+        auto context = jinja::json::object();
+        // lstrip_blocks and trim_blocks apply to comments as they do to {% %} tags.
+        MNNTEST_ASSERT(jinja::Template("line1\n    {# note #}\n    line2").render(context) == "line1\n    line2");
+        MNNTEST_ASSERT(jinja::Template("{# header #}\nbody").render(context) == "body");
+        MNNTEST_ASSERT(jinja::Template("x {# inline #} y").render(context) == "x  y");
+        MNNTEST_ASSERT(jinja::Template("a\n  {#- trimmed -#}\n  b").render(context) == "ab");
+        return true;
+    }
+};
+
+MNNTestSuiteRegister(JinjaCommentWhitespaceTest, "llm/jinja_comment_whitespace");
