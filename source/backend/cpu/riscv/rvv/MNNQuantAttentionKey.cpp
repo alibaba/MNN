@@ -46,7 +46,8 @@ void MNNQuantAttentionKey_RVV(int8_t* dst, const float* source, float* sumKeyPtr
     const int32_t weightStride2 = lP * hP;
     const int32_t packedWeightStride1 = weightStride1 + 2 * 4 * hP;
 
-    if (seqLen > 1) {
+    // All cached keys must share the same shift, even for a one-token first chunk.
+    if (pastLength == 0) {
         for (int s = 0; s < seqLen; ++s) {
             const float* keySrc = source + s * kvNumHead * headDim + kvHeadIdx * headDim;
             size_t d = 0;

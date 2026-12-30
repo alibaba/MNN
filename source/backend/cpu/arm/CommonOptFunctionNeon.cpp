@@ -138,8 +138,8 @@ void MNNQuantAttentionKey(int8_t* dst, const float* source, float* sumKeyPtr, fl
 
     int8_t tempBuffer[8];
 
-    if (seqLen > 1) {
-        // get max
+    // All cached keys must share the same shift, even for a one-token first chunk.
+    if (pastLength == 0) {
         for (int s = 0; s < seqLen; ++s) {
             const float* keySrc = source + s * kvNumHead * headDim + kvHeadIdx * headDim;
             int d = 0;

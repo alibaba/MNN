@@ -2793,8 +2793,8 @@ static void MNNQuantAttentionKeyFP16(int8_t* dst, const float* source, float* su
     int8_t tempBuffer[8];
     float32x4_t neg128Vec = vdupq_n_f32(-128.0f);
 
-    // Get max: [1, headDim]
-    if (seqLen > 1) {
+    // All cached keys must share the same shift, even for a one-token first chunk.
+    if (pastLength == 0) {
         for (int s = 0; s < seqLen; ++s) {
             const FLOAT16* keySrc = sourceFp16 + s * kvNumHead * headDim + kvHeadIdx * headDim;
             int d = 0;

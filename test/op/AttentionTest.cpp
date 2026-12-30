@@ -2018,6 +2018,30 @@ private:
         return t;
     }
 
+    // Constant rows are exactly representable. With Q=1, two zero keys
+    // followed by two unit keys give logits [0, 0, 4, 4] at the last query.
+    bool checkInt8KeyChunks(int chunk) {
+        auto module = _makeAttentionModule(9, false, false, 1);
+        attentionSequence().currentLength = 0;
+        attentionSequence().clearErases();
+        auto q = _Const(1.0f, {1, chunk, 4, 16}, NCHW);
+        for (int i = 0; i < 4; i += chunk) {
+            attentionSequence().setAppend(chunk);
+            auto kv = _Const(i < 2 ? 0.0f : 1.0f, {1, chunk, 2, 16}, NCHW);
+            auto out = module->onForward({q, kv, kv, scalarMask()})[0];
+            auto data = out->readMap<float>();
+            attentionSequence().sync();
+            if (i + chunk == 4) {
+                float got = data[(chunk - 1) * 4 * 16];
+                if (!(fabsf(got - 1.0f / (1.0f + expf(-4.0f))) < 0.01f)) {
+                    MNN_ERROR("INT8 key chunk=%d: expected 0.982014, got %f\n", chunk, got);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     // float-KV configs: compare every decode step against the scalar fp32 reference.
     bool runAgainstReference(int hint, int numThread, int prefill, int steps, const char* tag) {
         const int total = prefill + steps;
@@ -2230,6 +2254,9 @@ public:
             return false;
         }
 
+        if (!checkInt8KeyChunks(2) || !checkInt8KeyChunks(1)) {
+            return false;
+        }
         // K-int8 KV cache: wide block is gated separately, use the flash on/off differential.
         if (!runFlashOnOffDiff(1, 1, 2040, 10, "quantK t1 kv crossing 2048"))
             return false;
