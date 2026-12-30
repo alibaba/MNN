@@ -40,6 +40,37 @@ static EXPRP is_gqa(EXPRP& x) {
     return y;
 }
 
+// Attention takes [batch, sequence, heads, head_dim]. Q and V move heads
+// before sequence, while K also swaps the matrix axes for Q @ K^T.
+static bool isAttentionTranspose(const EXPRP& expr, bool swapMatrixAxes = false) {
+    if (!helpers::IsTranspose(expr)) {
+        return false;
+    }
+    const int* order = nullptr;
+    if (expr->get()->type() == OpType_Permute) {
+        auto param = expr->get()->main_as_Permute();
+        if (!param || !param->dims() || param->dims()->size() != 4) {
+            return false;
+        }
+        order = param->dims()->data();
+    } else {
+        if (expr->inputs().size() != 2) {
+            return false;
+        }
+        auto perm = expr->inputs()[1];
+        if (!helpers::IsConstant(perm->expr().first)) {
+            return false;
+        }
+        auto info = perm->getInfo();
+        if (!info || info->size != 4 || info->type != halide_type_of<int>()) {
+            return false;
+        }
+        order = perm->readMap<int>();
+    }
+    return order && order[0] == 0 && order[1] == 2 &&
+           order[2] == (swapMatrixAxes ? 3 : 1) && order[3] == (swapMatrixAxes ? 1 : 3);
+}
+
 FuseAttention::FuseAttention() {
     auto match = [this](EXPRP expr) -> bool {
         auto config = Global<modelConfig>::Get();
@@ -52,7 +83,7 @@ FuseAttention::FuseAttention() {
         }
 
         expr = expr->inputs().at(0)->expr().first;
-        if (!helpers::IsTranspose(expr)) {
+        if (!isAttentionTranspose(expr)) {
             return false;
         }
 
@@ -62,10 +93,14 @@ FuseAttention::FuseAttention() {
         if (!helpers::IsMatMul(matmul)) {
             return false;
         }
+        auto context = matmul->get()->main_as_MatMul();
+        if (!context || context->transposeA()) {
+            return false;
+        }
         y = matmul->inputs().at(1)->expr().first;
         y = is_gqa(y);
         // transpose
-        if (!helpers::IsTranspose(y)) {
+        if (!isAttentionTranspose(y, context->transposeB())) {
             return false;
         }
         // concat
@@ -134,9 +169,13 @@ FuseAttention::FuseAttention() {
         if (!helpers::IsMatMul(x)) {
             return false;
         }
-        // transpose
+        auto scores = x->get()->main_as_MatMul();
+        if (!scores) {
+            return false;
+        }
+        // Account for transposes already represented by MatMul flags.
         z = x->inputs().at(0)->expr().first;
-        if (!helpers::IsTranspose(z)) {
+        if (!isAttentionTranspose(z, scores->transposeA())) {
             return false;
         }
         // query
@@ -145,7 +184,7 @@ FuseAttention::FuseAttention() {
         y = x->inputs().at(1)->expr().first;
         // transpose
         y = is_gqa(y);
-        if (!helpers::IsTranspose(y)) {
+        if (!isAttentionTranspose(y, !scores->transposeB())) {
             return false;
         }
         if (!kvcache) {
@@ -187,8 +226,34 @@ FuseAttention::FuseAttention() {
         }
         auto attention_expr = Variable::create(Expr::create(attention.get(), inputs, 1));
 
-        attention_expr->setName(expr->name());
-        Expr::replace(expr, attention_expr->expr().first);
+        // Attention returns [B, S, H*D]. Only zeros after B and S need
+        // the original [B, S, H, D] dimensions for Reshape's copy semantics.
+        auto reshapeInputs = expr->inputs();
+        const int* dims = nullptr;
+        int rank = 0;
+        if (reshapeInputs.size() == 2) {
+            auto shape = reshapeInputs[1];
+            if (helpers::IsConstant(shape->expr().first)) {
+                auto info = shape->getInfo();
+                if (info && info->type == halide_type_of<int>()) {
+                    dims = shape->readMap<int>();
+                    rank = info->size;
+                }
+            }
+        } else if (auto param = expr->get()->main_as_Reshape()) {
+            if (param->dims()) {
+                dims = param->dims()->data();
+                rank = param->dims()->size();
+            }
+        }
+        bool restoreHeads = !dims;
+        for (int i = 2; dims && i < rank; ++i) {
+            restoreHeads |= dims[i] == 0;
+        }
+        reshapeInputs[0] = restoreHeads ? _Reshape(attention_expr, _Shape(query, true)) : attention_expr;
+        auto result = Expr::create(std::unique_ptr<OpT>(expr->get()->UnPack()), reshapeInputs);
+        result->setName(expr->name());
+        Expr::replace(expr, result);
         return true /*modified*/;
     };
     TemplateMerge::getInstance("Merge").insertTemplate("FuseAttention", match, fold);
