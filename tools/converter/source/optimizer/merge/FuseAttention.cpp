@@ -153,6 +153,7 @@ FuseAttention::FuseAttention() {
             has_sinks = false;
         }
         // mask
+        VARP maskSource;
         if (helpers::IsSelect(x)) {
             // Only a hard exclusion can be expressed as a score-independent additive mask.
             auto fill = x->inputs().at(2);
@@ -167,13 +168,44 @@ FuseAttention::FuseAttention() {
             if (!value || *value != -std::numeric_limits<float>::infinity()) {
                 return false;
             }
-            mask = _Select(x->inputs().at(0), _Scalar<float>(0.0f), fill);
+            maskSource = x->inputs().at(0);
+            mask = _Select(maskSource, _Scalar<float>(0.0f), fill);
             x = x->inputs().at(1)->expr().first;
         } else if (helpers::IsBinaryAdd(x)) {
             mask = x->inputs().at(1);
+            maskSource = mask;
             x = x->inputs().at(0)->expr().first;
         } else {
             return false;
+        }
+
+        // Dense Attention masks are shared across batches and heads. A single
+        // key row also needs broadcasting over queries before it can be used.
+        // A comparison with a scalar preserves the other operand's shape
+        // even when dynamic dimensions prevent shape inference.
+        auto producer = maskSource->expr().first;
+        if (helpers::IsBinaryOp(producer)) {
+            for (int i = 0; i < 2; ++i) {
+                auto operand = producer->inputs()[i];
+                if (helpers::IsConstant(operand->expr().first)) {
+                    auto info = operand->getInfo();
+                    if (info && info->dim.empty()) {
+                        maskSource = producer->inputs()[1 - i];
+                        break;
+                    }
+                }
+            }
+        }
+        if (auto info = maskSource->getInfo()) {
+            const auto& dims = info->dim;
+            for (size_t i = 0; i + 2 < dims.size(); ++i) {
+                if (dims[i] != 1) {
+                    return false;
+                }
+            }
+            if (dims.size() == 1 || (dims.size() >= 2 && dims[dims.size() - 2] == 1)) {
+                return false;
+            }
         }
 
         // div
