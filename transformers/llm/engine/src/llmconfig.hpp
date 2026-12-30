@@ -212,6 +212,9 @@ public:
         }
         // using config's base_dir
         base_dir_ = config_.value("base_dir", base_dir_);
+        if (!base_dir_.empty() && base_dir_.back() != '/' && base_dir_.back() != '\\') {
+            base_dir_ += '/';
+        }
         // load llm_config for model info
         LlmResources::Resource modelConfig;
         modelConfig.path = llm_config();
