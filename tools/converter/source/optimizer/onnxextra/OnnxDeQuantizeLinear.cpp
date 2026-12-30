@@ -55,14 +55,14 @@ public:
 
         auto dataType = halide_type_int;
         VARP zeropoint = _Const(0.f);
-        if (inputs.size() > 2) {
+        const bool hasZeroPoint = inputs.size() > 2 && nullptr != inputs[2];
+        if (hasZeroPoint) {
             if (inputs[2]->getInfo()) {
                 dataType = static_cast<halide_type_code_t>(inputs[2]->getInfo()->type.code);
             }
             zeropoint = _Cast<float>(inputs[2]);
-
         }
-        
+
         std::vector<int32_t> inputDim = {};
         if (input->getInfo()) {
             inputDim = input->getInfo()->dim;
@@ -83,11 +83,11 @@ public:
         }
         // Int8ToFloat expects packed data, but graph inputs and Gather outputs can be row-major.
         if (input->getInfo() && input->getInfo()->type.bits == 8 && input->readMap<int8_t>() == nullptr) {
-            // FloatToInt8 stores uint8 values as signed bytes. Shift the DQ zero point into the same range.
+            // The DQ zero point can be omitted or differ from Q. Only the storage offset comes from Q.
             auto producer = input->expr().first->get();
-            auto zeroInfo = inputs.size() > 2 ? inputs[2]->getInfo() : nullptr;
-            if (producer && producer->type() == OpType_FloatToInt8 && zeroInfo &&
-                zeroInfo->type == halide_type_of<uint8_t>()) {
+            auto quant =
+                producer && producer->type() == OpType_FloatToInt8 ? producer->main_as_QuantizedFloatParam() : nullptr;
+            if (quant && quant->outputDataType() == DataType_DT_UINT8) {
                 zeropoint = zeropoint - _Const(128.f);
             }
             auto scaleInfo = scale->getInfo();
@@ -111,7 +111,7 @@ public:
                 std::vector<int> paramShape(inputDim.size(), 1);
                 paramShape[axis] = -1;
                 scale = _Reshape(scale, paramShape);
-                if (inputs.size() > 2) {
+                if (hasZeroPoint) {
                     zeropoint = _Reshape(zeropoint, paramShape);
                 }
             }

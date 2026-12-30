@@ -104,18 +104,35 @@ class ConvertOutputFailureTest(unittest.TestCase):
         self.assert_writable_output_and_cpu_inference()
 
     def test_uint8_qdq_conv_and_cpu_inference(self):
+        for q_zero, dq_zero in [(128, 128), (0, 0), (None, 0), (0, None), (None, None)]:
+            with self.subTest(q_zero=q_zero, dq_zero=dq_zero):
+                self.check_qdq_conv(TensorProto.UINT8, q_zero, dq_zero)
+
+    def test_int8_qdq_conv_without_dq_zero_point(self):
+        self.check_qdq_conv(TensorProto.INT8, 0, None)
+
+    def check_qdq_conv(self, dtype, q_zero, dq_zero):
         shape = [1, 4, 4, 4]
         identity = [int(i == j) for i in range(4) for j in range(4)]
+        initializers = [
+            helper.make_tensor("scale", TensorProto.FLOAT, [], [0.125]),
+            helper.make_tensor("weight", TensorProto.FLOAT, [4, 4, 1, 1], identity),
+        ]
+
+        def zero_input(name, value):
+            if value is None:
+                return []
+            initializers.append(helper.make_tensor(name, dtype, [], [value]))
+            return [name]
+
         graph = helper.make_graph(
-            [helper.make_node("QuantizeLinear", ["input", "scale", "zero"], ["q"]),
-             helper.make_node("DequantizeLinear", ["q", "scale", "zero"], ["dq"]),
+            [helper.make_node("QuantizeLinear", ["input", "scale"] + zero_input("qz", q_zero), ["q"]),
+             helper.make_node("DequantizeLinear", ["q", "scale"] + zero_input("dz", dq_zero), ["dq"]),
              helper.make_node("Conv", ["dq", "weight"], ["output"], kernel_shape=[1, 1])],
-            "uint8_qdq_conv",
+            "qdq_conv",
             [helper.make_tensor_value_info("input", TensorProto.FLOAT, shape)],
             [helper.make_tensor_value_info("output", TensorProto.FLOAT, shape)],
-            [helper.make_tensor("scale", TensorProto.FLOAT, [], [0.125]),
-             helper.make_tensor("zero", TensorProto.UINT8, [], [128]),
-             helper.make_tensor("weight", TensorProto.FLOAT, [4, 4, 1, 1], identity)],
+            initializers,
         )
         model = helper.make_model(
             graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=8
@@ -127,7 +144,9 @@ class ConvertOutputFailureTest(unittest.TestCase):
             "inputs": [{"name": "input", "shape": shape}], "outputs": ["output"],
         }))
         # The inputs lie exactly on the quantization grid and the Conv is identity.
-        values = " ".join(str(i * 0.125) for i in range(64))
+        # With both zero points omitted, exercise codes above the int8 limit.
+        start = 128 if q_zero is None and dq_zero is None else 0
+        values = " ".join(str((start + i) * 0.125) for i in range(64))
         (self.workdir / "input.txt").write_text(values)
         (self.workdir / "output.txt").write_text(values)
         self.assert_cpu_inference(self.workdir / "qdq.mnn")

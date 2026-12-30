@@ -9,11 +9,12 @@
 #include <MNN/expr/Expr.hpp>
 #include "MNN_generated.h"
 #include "OnnxExtraManager.hpp"
+#include "onnx.pb.h"
 
 namespace MNN {
 namespace Express {
 
-static VARP _Float2Int8(VARP x, VARP scale, VARP zero) {
+static VARP _Float2Int8(VARP x, VARP scale, VARP zero, DataType outputType) {
     int size = 1;
     if (scale->getInfo()->size > 1) {
         size = scale->getInfo()->size;
@@ -22,10 +23,17 @@ static VARP _Float2Int8(VARP x, VARP scale, VARP zero) {
     op->type = OpType_FloatToInt8;
     op->main.type = OpParameter_QuantizedFloatParam;
     op->main.value = new QuantizedFloatParamT;
-    op->main.AsQuantizedFloatParam()->tensorScale.resize(size);
-    op->main.AsQuantizedFloatParam()->floatzeros.resize(size);
-    ::memcpy(op->main.AsQuantizedFloatParam()->tensorScale.data(), scale->readMap<float>(), size * sizeof(float));
-    ::memcpy(op->main.AsQuantizedFloatParam()->floatzeros.data(), zero->readMap<float>(), size * sizeof(float));
+    auto param = op->main.AsQuantizedFloatParam();
+    // Keep the ONNX element type for DequantizeLinear. FloatToInt8 stores both types as signed bytes.
+    param->outputDataType = outputType;
+    auto scales = scale->readMap<float>();
+    param->tensorScale.assign(scales, scales + size);
+    auto zeros = zero->readMap<float>();
+    if (zero->getInfo()->size == 1) {
+        param->floatzeros.assign(size, zeros[0]);
+    } else {
+        param->floatzeros.assign(zeros, zeros + size);
+    }
     return Variable::create(Expr::create(op.get(), {x}));
 }
 
@@ -42,20 +50,26 @@ public:
         }
         auto input = inputs[0];
         auto scale = inputs[1];
-        auto dataType = halide_type_int;
+        // Without y_zero_point or output_dtype, ONNX specifies uint8 with zero point 0.
+        auto outputType = DataType_DT_UINT8;
         VARP zeropoint = _Const(0.f);
-        auto offset = _Const(0.f);
-        if (inputs.size() > 2) {
+        if (inputs.size() > 2 && nullptr != inputs[2]) {
             zeropoint = _Cast<float>(inputs[2]);
-            if (inputs[2]->getInfo()) {
-                dataType = static_cast<halide_type_code_t>(inputs[2]->getInfo()->type.code);
+            auto info = inputs[2]->getInfo();
+            outputType = info && info->type.code == halide_type_uint ? DataType_DT_UINT8 : DataType_DT_INT8;
+        } else if (auto attrs = op->main_as_Extra()->attr()) {
+            for (auto attr : *attrs) {
+                if (attr->key()->str() == "output_dtype" && attr->i() != onnx::TensorProto_DataType_UNDEFINED) {
+                    outputType = attr->i() == onnx::TensorProto_DataType_UINT8 ? DataType_DT_UINT8 : DataType_DT_INT8;
+                    break;
+                }
             }
         }
-        if (dataType == halide_type_uint) {
-            offset = _Const(128.f);
+        if (outputType == DataType_DT_UINT8) {
+            zeropoint = zeropoint - _Const(128.f);
         }
         MNN_ASSERT(scale->readMap<float>() != nullptr);
-        auto newvar = _Float2Int8(input, _Reciprocal(scale), zeropoint - offset);
+        auto newvar = _Float2Int8(input, _Reciprocal(scale), zeropoint, outputType);
         newvar->expr().first->setName(expr->name());
         return newvar->expr().first;
     }
