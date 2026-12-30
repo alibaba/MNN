@@ -84,6 +84,9 @@ FuseLayerNormV2::FuseLayerNormV2() {
         if (!success) {
             return false;
         }
+        if (!helpers::ReductionBroadcastsOverAxes(variance, variance_axis)) {
+            return false;
+        }
         EXPRP square_diff   = variance->inputs().at(0)->expr().first;
         if (!helpers::IsBinarySquaredDifference(square_diff)) {
             return false;
@@ -111,6 +114,9 @@ FuseLayerNormV2::FuseLayerNormV2() {
             if (mean_axis[i] != variance_axis[i]) {
                 return false;
             }
+        }
+        if (!helpers::ReductionBroadcastsOverAxes(mean, mean_axis)) {
+            return false;
         }
         EXPRP beta  = sub->inputs().at(0)->expr().first;
         EXPRP mul_2 = sub->inputs().at(1)->expr().first;
