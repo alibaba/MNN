@@ -18,6 +18,7 @@
 #include <MNN/MNNDefine.h>
 #include "HexagonRuntime.hpp"
 #include "HexagonBackend.hpp"
+#include "HexagonWeightCache.hpp"
 #include "dsprpc_interface.h"
 #include "dsp_op_name.h"
 #include "htp_ops_embedded_host.h"
@@ -1625,7 +1626,7 @@ float HexagonRuntime::onGetMemoryInMB() {
     return staticMemoryInMB + dynamicMemoryInMB + commandMemoryInMB + weightInMB + lazyWeightInMB;
 }
 
-HexagonRuntime::HexagonRuntime(const Backend::Info& info) {
+HexagonRuntime::HexagonRuntime(const Backend::Info& info) : mWeightCache(new HexagonWeightCache()) {
     mLib = getOrCreateHexagonLib();
     auto context = mLib.get();
     if (!acquireDspSession(context)) {
@@ -1859,6 +1860,7 @@ HexagonRuntime::~HexagonRuntime() {
 
     mDynamicBuffer.release();
     mDynamicBuffer.root.reset();
+    mWeightCache.reset();
     mWeightWorkers.reset();
     releaseWeightMaps(); // before the allocators die: retained maps reference their pool buffers
     mLazyWeightAlloc.reset();
@@ -2050,6 +2052,16 @@ void HexagonRuntime::parallelFor(int count, int chunkSize, const std::function<v
         }
     }
     mWeightWorkers->run(count, effChunk, fn, effectiveThreads);
+}
+
+HexagonWeightCache* HexagonRuntime::weightCache() const {
+    return mWeightCache.get();
+}
+
+void HexagonRuntime::flushWeightCache() const {
+    if (mWeightCache) {
+        mWeightCache->flush();
+    }
 }
 
 void HexagonRuntime::onGabageCollect(int level) {

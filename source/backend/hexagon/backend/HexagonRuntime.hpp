@@ -20,6 +20,7 @@ namespace MNN {
 // HexagonRuntime; the last runtime destruction releases libcdsprpc.so.
 // (defined in HexagonRuntime.cpp)
 struct HexagonContext;
+class HexagonWeightCache;
 struct HexagonBuffer {
 public:
     void* ptr;
@@ -106,6 +107,8 @@ public:
     // Runs fn(begin, end) across [0, count) using a lazily created CPU worker pool.
     // maxThreads <= 0 uses the runtime default (up to 8 threads).
     void parallelFor(int count, int chunkSize, const std::function<void(int, int)>& fn, int maxThreads = 0) const;
+    HexagonWeightCache* weightCache() const;
+    void flushWeightCache() const;
 #ifdef MNN_HEXAGON_ASAN
     bool asanCheckAllBuffers(const char* tag) const;
 #endif
@@ -150,6 +153,7 @@ private:
     struct WeightWorkerPool;
     mutable std::mutex mWeightWorkersMutex;
     mutable std::unique_ptr<WeightWorkerPool> mWeightWorkers;
+    std::unique_ptr<HexagonWeightCache> mWeightCache;
     mutable DSPCommandGroup* mCommandGroup = nullptr;
     mutable int mCommandGroupCount = 0;
     mutable int mCommandSerial = 1;

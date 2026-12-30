@@ -8,16 +8,13 @@
 #include <cmath>
 #include <thread>
 #include <vector>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <functional>
 #include <string>
-#include "core/MNNFileUtils.h"
 #include "HexagonConvolution.hpp"
 #include "HexagonSharedGather.hpp"
 #include "HexagonBackend.hpp"
 #include "HexagonRuntime.hpp"
+#include "HexagonWeightCache.hpp"
 #include "core/Macro.h"
 #include "core/TensorUtils.hpp"
 #include "backend/hexagon/htp-ops-lib/include/dsp/ops.h"
@@ -1412,31 +1409,35 @@ struct HexagonWeightCacheHeader {
 static constexpr uint32_t kHexagonWeightCacheMagic = 0x32575848; // "HXW2"
 static constexpr uint32_t kHexagonWeightCacheVersion = 2;
 
-static std::string hexagonWeightCachePath(const std::string& dir, const Op* op, const Convolution2D* conv2d) {
-    std::string key = op->name() != nullptr ? op->name()->str() : std::string();
+static std::string hexagonWeightCacheKey(const Op* op, const Convolution2D* conv2d) {
+    std::string key = "conv|";
+    if (op->name() != nullptr) {
+        key += op->name()->str();
+    }
     key += "|" + std::to_string(conv2d->common()->inputCount()) + "x" + std::to_string(conv2d->common()->outputCount());
     if (conv2d->external() != nullptr) {
         for (auto v : *conv2d->external()) {
             key += "|" + std::to_string(v);
         }
     }
-    char name[64];
-    snprintf(name, sizeof(name), "hexagon_w_%016zx.bin", std::hash<std::string>()(key));
-    return MNNFilePathConcat(dir, name);
+    return key;
 }
 
-static bool hexagonWeightCacheRead(const std::string& path, HexagonWeightCacheHeader& header, int expectIc,
-                                   int expectOc, int hvxArch, BufferAllocator* alloc, MemChunk& chunk) {
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
+static bool hexagonWeightCacheRead(HexagonWeightCache* cache, const std::string& dir, const std::string& key,
+                                   HexagonWeightCacheHeader& header, int expectIc, int expectOc, int hvxArch,
+                                   BufferAllocator* alloc, MemChunk& chunk) {
+    if (cache == nullptr) {
         return false;
     }
-    bool ok = ::pread(fd, &header, sizeof(header), 0) == (ssize_t)sizeof(header) &&
-              header.magic == kHexagonWeightCacheMagic && header.version == kHexagonWeightCacheVersion &&
-              header.hvxArch == hvxArch && header.oc == expectOc && (expectIc == 0 || header.ic == expectIc) &&
-              header.ic > 0 && header.oc > 0 && header.blocks > 0 && (header.kind == 1 || header.kind == 2) &&
-              header.bytes > 0;
-    if (ok) {
+    auto preparePayload = [&](uint64_t payloadBytes, uint8_t*& dst1, uint64_t& len1, uint8_t*& dst2,
+                              uint64_t& len2) -> bool {
+        bool ok = header.magic == kHexagonWeightCacheMagic && header.version == kHexagonWeightCacheVersion &&
+                  header.hvxArch == hvxArch && header.oc == expectOc && (expectIc == 0 || header.ic == expectIc) &&
+                  header.ic > 0 && header.oc > 0 && header.blocks > 0 && (header.kind == 1 || header.kind == 2) &&
+                  header.bytes > 0 && payloadBytes == header.bytes;
+        if (!ok) {
+            return false;
+        }
         const int icP = UP_DIV(header.ic, 32);
         const int ocP = UP_DIV(header.oc, 32);
         uint64_t expectedBytes = 0;
@@ -1452,59 +1453,38 @@ static bool hexagonWeightCacheRead(const std::string& path, HexagonWeightCacheHe
             expectedBytes = (uint64_t)icP * ocP * 32 * 16 +
                             (uint64_t)ocP * header.blocks * scaleUnit * sizeof(int16_t) + packedScaleSize;
         }
-        ok = ok && header.bytes == expectedBytes;
-    }
-    if (ok) {
-        struct stat st;
-        ok = ::fstat(fd, &st) == 0 && (uint64_t)st.st_size == sizeof(header) + header.bytes;
-    }
-    if (ok) {
-        chunk = alloc->alloc((size_t)header.bytes);
-        ok = chunk.first != nullptr;
-        if (ok) {
-            uint8_t* dst = (uint8_t*)HexagonBackend::getPtr(chunk);
-            size_t done = 0;
-            while (ok && done < header.bytes) {
-                const ssize_t n = ::pread(fd, dst + done, (size_t)header.bytes - done, (off_t)(sizeof(header) + done));
-                ok = n > 0;
-                done += ok ? (size_t)n : 0;
-            }
-            if (!ok) {
-                alloc->free(chunk);
-                chunk = MemChunk();
-            }
+        if (!ok || header.bytes != expectedBytes) {
+            return false;
         }
+        chunk = alloc->alloc((size_t)header.bytes);
+        if (chunk.first == nullptr) {
+            return false;
+        }
+        dst1 = (uint8_t*)HexagonBackend::getPtr(chunk);
+        if (dst1 == nullptr) {
+            return false;
+        }
+        len1 = header.bytes;
+        dst2 = nullptr;
+        len2 = 0;
+        return true;
+    };
+    if (!cache->read(dir, key, &header, sizeof(header), preparePayload)) {
+        if (chunk.first != nullptr) {
+            alloc->free(chunk);
+            chunk = MemChunk();
+        }
+        return false;
     }
-    ::close(fd);
-    return ok;
+    return true;
 }
 
-static void hexagonWeightCacheWrite(const std::string& path, const HexagonWeightCacheHeader& header, const void* data) {
-    char suffix[64];
-    std::snprintf(suffix, sizeof(suffix), ".tmp.%ld.%llu", (long)::getpid(),
-                  (unsigned long long)std::hash<std::thread::id>{}(std::this_thread::get_id()));
-    const std::string tmp = path + suffix;
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) {
+static void hexagonWeightCacheWrite(HexagonWeightCache* cache, const std::string& dir, const std::string& key,
+                                    const HexagonWeightCacheHeader& header, const void* data) {
+    if (cache == nullptr) {
         return;
     }
-    bool ok = ::write(fd, &header, sizeof(header)) == (ssize_t)sizeof(header);
-    size_t done = 0;
-    while (ok && done < header.bytes) {
-        const ssize_t n = ::write(fd, (const uint8_t*)data + done, (size_t)header.bytes - done);
-        ok = n > 0;
-        done += ok ? (size_t)n : 0;
-    }
-    // Flush before the rename, not after: the rename's metadata can reach storage ahead of the data
-    // blocks, leaving a file whose name and st_size both check out while part of its contents is a zero
-    // page. The reader only validates the header and the size, so it would take that file as a hit.
-    ok = ok && ::fsync(fd) == 0;
-    ok = (::close(fd) == 0) && ok;
-    if (ok) {
-        ::rename(tmp.c_str(), path.c_str());
-    } else {
-        ::unlink(tmp.c_str());
-    }
+    cache->write(dir, key, &header, sizeof(header), data, header.bytes);
 }
 
 std::shared_ptr<HexagonConvolution::Resource> HexagonConvolution::makeResource(Backend* backend, const Op* op) {
@@ -1546,13 +1526,15 @@ std::shared_ptr<HexagonConvolution::Resource> HexagonConvolution::makeResource(B
     }
     const auto convRuntime = static_cast<const HexagonRuntime*>(backend->getRuntime());
     const int convHvxArch = convRuntime != nullptr ? convRuntime->info().hvxArch : 0;
-    std::string weightCachePath;
-    if (useInt4W4A16 && !backend->getRuntime()->hint().weightMemoryPath.empty()) {
-        weightCachePath = hexagonWeightCachePath(backend->getRuntime()->hint().weightMemoryPath, op, conv2d);
+    const std::string& weightCacheDir = backend->getRuntime()->hint().weightMemoryPath;
+    std::string weightCacheKey;
+    if (useInt4W4A16 && convRuntime != nullptr && !weightCacheDir.empty()) {
+        weightCacheKey = hexagonWeightCacheKey(op, conv2d);
         HexagonWeightCacheHeader header;
         MemChunk chunk;
         auto cacheAlloc = static_cast<HexagonBackend*>(backend)->getAllocator(2);
-        if (hexagonWeightCacheRead(weightCachePath, header, ic, oc, convHvxArch, cacheAlloc, chunk)) {
+        if (hexagonWeightCacheRead(convRuntime->weightCache(), weightCacheDir, weightCacheKey, header, ic, oc,
+                                   convHvxArch, cacheAlloc, chunk)) {
             std::shared_ptr<Resource> res(new Resource);
             res->allocator = cacheAlloc;
             res->hasBias = hasNonZeroBias(originBias, std::min(oc, originBiasSize));
@@ -1775,7 +1757,7 @@ std::shared_ptr<HexagonConvolution::Resource> HexagonConvolution::makeResource(B
         if (res->int4Weight.first != nullptr || res->useGemvI8) {
             int4Success = true;
             res->useInt4W4A16 = true;
-            if (!weightCachePath.empty()) {
+            if (!weightCacheKey.empty() && convRuntime != nullptr) {
                 HexagonWeightCacheHeader header;
                 ::memset(&header, 0, sizeof(header));
                 header.magic = kHexagonWeightCacheMagic;
@@ -1790,7 +1772,8 @@ std::shared_ptr<HexagonConvolution::Resource> HexagonConvolution::makeResource(B
                 header.bytes = res->useGemvI8
                                    ? (uint64_t)((size_t)icP * ocP * 512 + (size_t)ocP * int4ScaleBlockNum * 128)
                                    : (uint64_t)int4WeightSize;
-                hexagonWeightCacheWrite(weightCachePath, header, HexagonBackend::getPtr(blob));
+                hexagonWeightCacheWrite(convRuntime->weightCache(), weightCacheDir, weightCacheKey, header,
+                                        HexagonBackend::getPtr(blob));
             }
         }
     }

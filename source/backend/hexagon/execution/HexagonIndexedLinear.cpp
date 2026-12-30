@@ -4,23 +4,20 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
 #include <functional>
 #include <string>
 #include <sys/stat.h>
-#include <unistd.h>
 #include <vector>
 
 #include "HexagonBackend.hpp"
 #include "HexagonConvolution.hpp"
 #include "HexagonRuntime.hpp"
+#include "HexagonWeightCache.hpp"
 #include "MNN_generated.h"
 #include "core/IndexedLinearCommon.hpp"
-#include "core/MNNFileUtils.h"
 #include "core/TensorUtils.hpp"
 #include "htp_command.h"
 
@@ -65,8 +62,8 @@ static constexpr int kHexagonIndexedLinearMaxExperts = 256;
 static constexpr int kHexagonIndexedLinearMaxChannels = 2048;
 static constexpr int kHexagonIndexedLinearMaxRows = 16384;
 
-static std::string hexagonMoeWeightCachePath(const std::string& dir, const Op* op, int experts, int inputChannels,
-                                             int outputChannels, int fuseSilu) {
+static std::string hexagonMoeWeightCacheKey(const Op* op, int experts, int inputChannels, int outputChannels,
+                                            int fuseSilu) {
     auto param = op->main_as_IndexedLinearParam();
     if (param == nullptr || param->linears() == nullptr || (int)param->linears()->size() != experts) {
         return std::string();
@@ -88,7 +85,10 @@ static std::string hexagonMoeWeightCachePath(const std::string& dir, const Op* o
     const long long mtimeSec = (long long)st.st_mtime;
     const long long mtimeNsec = 0;
 #endif
-    std::string key = op->name() != nullptr ? op->name()->str() : std::string();
+    std::string key = "moe|";
+    if (op->name() != nullptr) {
+        key += op->name()->str();
+    }
     key += "|" + op->externalPath()->str() + "|st:" + std::to_string((long long)st.st_size) + ":" +
            std::to_string((long long)st.st_ino) + ":" + std::to_string(mtimeSec) + ":" + std::to_string(mtimeNsec);
     key += "|" + std::to_string(experts) + "|" + std::to_string(inputChannels) + "x" + std::to_string(outputChannels) +
@@ -96,7 +96,7 @@ static std::string hexagonMoeWeightCachePath(const std::string& dir, const Op* o
     uint64_t inlineBiasHash = 1469598103934665603ULL;
     for (auto linear : *param->linears()) {
         // Only cache externally stored weights + scales so distinct layers with inline weights/scales
-        // and identical shapes/empty names can never alias the same cache file.
+        // and identical shapes/empty names can never alias the same cache entry.
         auto quan = linear != nullptr ? linear->quanParameter() : nullptr;
         if (linear == nullptr || quan == nullptr || quan->buffer() != nullptr || linear->external() == nullptr ||
             linear->external()->size() < 3 || linear->external()->Get(1) <= 0 || linear->external()->Get(2) <= 0) {
@@ -117,127 +117,87 @@ static std::string hexagonMoeWeightCachePath(const std::string& dir, const Op* o
         }
     }
     key += "|bh:" + std::to_string(inlineBiasHash);
-    char name[64];
-    std::snprintf(name, sizeof(name), "hexagon_moe_%016zx.bin", std::hash<std::string>()(key));
-    return MNNFilePathConcat(dir, name);
+    return key;
 }
 
-static bool preadExact(int fd, uint8_t* dst, uint64_t bytes, uint64_t offset) {
-    uint64_t done = 0;
-    while (done < bytes) {
-        const ssize_t n = ::pread(fd, dst + done, (size_t)(bytes - done), (off_t)(offset + done));
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        if (n == 0) {
-            return false;
-        }
-        done += (uint64_t)n;
-    }
-    return true;
-}
-
-static bool writeExact(int fd, const uint8_t* src, uint64_t bytes) {
-    uint64_t done = 0;
-    while (done < bytes) {
-        const ssize_t n = ::write(fd, src + done, (size_t)(bytes - done));
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        if (n == 0) {
-            return false;
-        }
-        done += (uint64_t)n;
-    }
-    return true;
-}
-
-static bool hexagonMoeWeightCacheRead(const std::string& path, HexagonMoeWeightCacheHeader& header, int experts,
-                                      int inputChannels, int outputChannels, int fuseSilu, int hvxArch,
-                                      BufferAllocator* alloc, MemChunk& weightsChunk, MemChunk& biasChunk) {
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
+static bool hexagonMoeWeightCacheRead(HexagonWeightCache* cache, const std::string& dir, const std::string& key,
+                                      HexagonMoeWeightCacheHeader& header, int experts, int inputChannels,
+                                      int outputChannels, int fuseSilu, int hvxArch, BufferAllocator* alloc,
+                                      MemChunk& weightsChunk, MemChunk& biasChunk) {
+    if (cache == nullptr) {
         return false;
     }
     const int icP = inputChannels / 32;
     const int ocP = UP_DIV(outputChannels, 32);
     const int expectBiasStride = ocP * 32 * (int)sizeof(int16_t) + 64;
-    bool ok = preadExact(fd, reinterpret_cast<uint8_t*>(&header), sizeof(header), 0) &&
-              header.magic == kHexagonMoeWeightCacheMagic && header.version == kHexagonMoeWeightCacheVersion &&
-              header.hvxArch == hvxArch && header.experts == experts && header.inputChannels == inputChannels &&
-              header.outputChannels == outputChannels && header.fuseSilu == fuseSilu && header.groups > 1 &&
-              (inputChannels % header.groups) == 0 && (icP % header.groups) == 0 &&
-              (header.asymmetric == 0 || header.asymmetric == 1) && (header.hasBias == 0 || header.hasBias == 1);
-    if (ok) {
+    auto preparePayload = [&](uint64_t payloadBytes, uint8_t*& dst1, uint64_t& len1, uint8_t*& dst2,
+                              uint64_t& len2) -> bool {
+        bool ok = header.magic == kHexagonMoeWeightCacheMagic && header.version == kHexagonMoeWeightCacheVersion &&
+                  header.hvxArch == hvxArch && header.experts == experts && header.inputChannels == inputChannels &&
+                  header.outputChannels == outputChannels && header.fuseSilu == fuseSilu && header.groups > 1 &&
+                  (inputChannels % header.groups) == 0 && (icP % header.groups) == 0 &&
+                  (header.asymmetric == 0 || header.asymmetric == 1) && (header.hasBias == 0 || header.hasBias == 1);
+        if (!ok) {
+            return false;
+        }
         const uint64_t expectBankStride = (uint64_t)icP * ocP * 512 + (uint64_t)ocP * header.groups * 128;
         const uint64_t expectWeightBytes = (uint64_t)experts * expectBankStride;
         const uint64_t expectBiasBytes = header.hasBias ? (uint64_t)experts * expectBiasStride : 0;
         ok = expectBankStride <= (uint64_t)INT_MAX && expectWeightBytes <= (uint64_t)INT_MAX &&
              expectBiasBytes <= (uint64_t)INT_MAX && (uint64_t)header.bankStride == expectBankStride &&
              header.biasStride == expectBiasStride && header.weightBytes == expectWeightBytes &&
-             header.biasBytes == expectBiasBytes;
-    }
-    if (ok) {
-        struct stat st;
-        ok = ::fstat(fd, &st) == 0 && (uint64_t)st.st_size == sizeof(header) + header.weightBytes + header.biasBytes;
-    }
-    if (ok) {
-        weightsChunk = alloc->alloc((size_t)header.weightBytes);
-        ok = weightsChunk.first != nullptr;
-        if (ok) {
-            uint8_t* wDst = HexagonBackend::getPtr(weightsChunk);
-            ok = wDst != nullptr && preadExact(fd, wDst, header.weightBytes, sizeof(header));
-        }
-        if (ok && header.hasBias) {
-            biasChunk = alloc->alloc((size_t)header.biasBytes);
-            ok = biasChunk.first != nullptr;
-            if (ok) {
-                uint8_t* bDst = HexagonBackend::getPtr(biasChunk);
-                ok = bDst != nullptr && preadExact(fd, bDst, header.biasBytes, sizeof(header) + header.weightBytes);
-            }
-        }
+             header.biasBytes == expectBiasBytes && payloadBytes == header.weightBytes + header.biasBytes;
         if (!ok) {
-            if (biasChunk.first != nullptr) {
-                alloc->free(biasChunk);
-                biasChunk = MemChunk();
-            }
-            if (weightsChunk.first != nullptr) {
-                alloc->free(weightsChunk);
-                weightsChunk = MemChunk();
-            }
+            return false;
         }
+        weightsChunk = alloc->alloc((size_t)header.weightBytes);
+        if (weightsChunk.first == nullptr) {
+            return false;
+        }
+        dst1 = HexagonBackend::getPtr(weightsChunk);
+        if (dst1 == nullptr) {
+            return false;
+        }
+        len1 = header.weightBytes;
+        if (header.hasBias) {
+            biasChunk = alloc->alloc((size_t)header.biasBytes);
+            if (biasChunk.first == nullptr) {
+                return false;
+            }
+            dst2 = HexagonBackend::getPtr(biasChunk);
+            if (dst2 == nullptr) {
+                return false;
+            }
+            len2 = header.biasBytes;
+        } else {
+            dst2 = nullptr;
+            len2 = 0;
+        }
+        return true;
+    };
+    if (!cache->read(dir, key, &header, sizeof(header), preparePayload)) {
+        if (biasChunk.first != nullptr) {
+            alloc->free(biasChunk);
+            biasChunk = MemChunk();
+        }
+        if (weightsChunk.first != nullptr) {
+            alloc->free(weightsChunk);
+            weightsChunk = MemChunk();
+        }
+        return false;
     }
-    ::close(fd);
-    return ok;
+    return true;
 }
 
-static void hexagonMoeWeightCacheWrite(const std::string& path, const HexagonMoeWeightCacheHeader& header,
-                                       const void* weightData, const void* biasData) {
-    static std::atomic<uint64_t> tmpSeq{0};
-    const uint64_t seq = tmpSeq.fetch_add(1, std::memory_order_relaxed);
-    const std::string tmp =
-        path + ".tmp." + std::to_string((long)::getpid()) + "." + std::to_string((unsigned long long)seq);
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
-    if (fd < 0) {
+static void hexagonMoeWeightCacheWrite(HexagonWeightCache* cache, const std::string& dir, const std::string& key,
+                                       const HexagonMoeWeightCacheHeader& header, const void* weightData,
+                                       const void* biasData) {
+    if (cache == nullptr) {
         return;
     }
-    bool ok = writeExact(fd, reinterpret_cast<const uint8_t*>(&header), sizeof(header)) &&
-              writeExact(fd, reinterpret_cast<const uint8_t*>(weightData), header.weightBytes);
-    if (ok && header.hasBias && biasData != nullptr && header.biasBytes > 0) {
-        ok = writeExact(fd, reinterpret_cast<const uint8_t*>(biasData), header.biasBytes);
-    }
-    // Flush data blocks before atomic rename so a power cut cannot leave a header-valid zero-filled file.
-    ok = ok && ::fsync(fd) == 0;
-    ok = (::close(fd) == 0) && ok;
-    if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0) {
-        ::unlink(tmp.c_str());
-    }
+    const void* data2 = (header.hasBias && biasData != nullptr && header.biasBytes > 0) ? biasData : nullptr;
+    const uint64_t len2 = data2 != nullptr ? header.biasBytes : 0;
+    cache->write(dir, key, &header, sizeof(header), weightData, header.weightBytes, data2, len2);
 }
 
 struct HexagonIndexedLinear::Resource {
@@ -381,16 +341,17 @@ ErrorCode HexagonIndexedLinear::pack(const Op* op) {
     const int outputChannels = res.outputChannels;
     const int hvxArch = runtime != nullptr ? runtime->info().hvxArch : 0;
 
-    std::string weightCachePath;
-    if (runtime != nullptr && !runtime->hint().weightMemoryPath.empty()) {
-        weightCachePath = hexagonMoeWeightCachePath(runtime->hint().weightMemoryPath, op, experts, inputChannels,
-                                                    outputChannels, res.fuseSilu);
+    std::string weightCacheKey;
+    const std::string weightCacheDir = runtime != nullptr ? runtime->hint().weightMemoryPath : std::string();
+    if (runtime != nullptr && !weightCacheDir.empty()) {
+        weightCacheKey = hexagonMoeWeightCacheKey(op, experts, inputChannels, outputChannels, res.fuseSilu);
         HexagonMoeWeightCacheHeader header;
         MemChunk cachedWeights;
         MemChunk cachedBias;
-        if (!weightCachePath.empty() &&
-            hexagonMoeWeightCacheRead(weightCachePath, header, experts, inputChannels, outputChannels, res.fuseSilu,
-                                      hvxArch, res.allocator, cachedWeights, cachedBias)) {
+        if (!weightCacheKey.empty() &&
+            hexagonMoeWeightCacheRead(runtime->weightCache(), weightCacheDir, weightCacheKey, header, experts,
+                                      inputChannels, outputChannels, res.fuseSilu, hvxArch, res.allocator,
+                                      cachedWeights, cachedBias)) {
             res.groups = header.groups;
             res.groupSize = inputChannels / header.groups;
             res.weightStride = header.bankStride;
@@ -559,7 +520,7 @@ ErrorCode HexagonIndexedLinear::pack(const Op* op) {
     if (res.hasBias) {
         hexBackend->markHostInput(res.bias, (int)totalBiasBytes);
     }
-    if (!weightCachePath.empty()) {
+    if (!weightCacheKey.empty() && runtime != nullptr) {
         HexagonMoeWeightCacheHeader header;
         ::memset(&header, 0, sizeof(header));
         header.magic = kHexagonMoeWeightCacheMagic;
@@ -576,7 +537,7 @@ ErrorCode HexagonIndexedLinear::pack(const Op* op) {
         header.hasBias = res.hasBias ? 1 : 0;
         header.weightBytes = totalWeightBytes;
         header.biasBytes = totalBiasBytes;
-        hexagonMoeWeightCacheWrite(weightCachePath, header, weightPtr, biasPtr);
+        hexagonMoeWeightCacheWrite(runtime->weightCache(), weightCacheDir, weightCacheKey, header, weightPtr, biasPtr);
     }
     return NO_ERROR;
 }
