@@ -9,6 +9,7 @@
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 #include "MNNTestSuite.h"
+#include "MNN_generated.h"
 #include "TestUtils.h"
 using namespace MNN::Express;
 class ResizeTest : public MNNTestCase {
@@ -170,6 +171,29 @@ public:
     }
 };
 
+class InterpCubicCoeffTest : public MNNTestCase {
+public:
+    virtual bool run(int precision) {
+        std::unique_ptr<MNN::OpT> op(new MNN::OpT);
+        op->type = MNN::OpType_Interp;
+        op->main.type = MNN::OpParameter_Interp;
+        auto param = new MNN::InterpT;
+        op->main.value = param;
+        param->resizeType = 3;
+        param->outputWidth = 8;
+        param->outputHeight = 1;
+        param->ctm = MNN::CoordinateTransformationMode_Asymmetric;
+        param->cubicCoeffA = -0.5f;
+
+        const float data[] = {16.0f, 0.0f, 0.0f, 32.0f};
+        const float expected[] = {16.0f, 8.0f, 0.0f, -3.0f, 0.0f, 16.0f, 32.0f, 34.0f};
+        auto input = _Input({1, 1, 1, 4}, NCHW);
+        memcpy(input->writeMap<float>(), data, sizeof(data));
+        auto output = Variable::create(Expr::create(op.get(), {_Convert(input, NC4HW4)}));
+        return checkVector<float>(_Convert(output, NCHW)->readMap<float>(), expected, 8, 0.01);
+    }
+};
+
 class InterpInt8Test : public MNNTestCase {
 public:
     virtual ~InterpInt8Test() = default;
@@ -273,5 +297,6 @@ public:
 
 MNNTestSuiteRegister(ResizeTest, "op/resize");
 MNNTestSuiteRegister(InterpTest, "op/Interp");
+MNNTestSuiteRegister(InterpCubicCoeffTest, "op/InterpCubicCoeff");
 MNNTestSuiteRegister(Interp2DTest, "op/Interp2D");
 MNNTestSuiteRegister(InterpInt8Test, "op/InterpInt8");

@@ -26,16 +26,17 @@ static Vec4 CubicInterpolation(Vec4& A, Vec4& B, Vec4& C, Vec4& D, float t) {
     return ((a * t + b) * t + c) * t + d;
 }
 
-// F = -0.75
-template<typename T, int pack>
-static Vec<T, pack> CubicInterpolation2(Vec<T, pack>& A, Vec<T, pack>& B, Vec<T, pack>& C, Vec<T, pack>& D, float t) {
-    float b0 = 1.0f - 2.25f * t * t + 1.25f * t * t * t;
-    float c0 = 1.0f - 2.25f * (1.0f - t) * (1.0f - t) + 1.25 * (1.0f - t) * (1.0f - t) * (1.0f - t);
+// F is the cubic coefficient
+template <typename T, int pack>
+static Vec<T, pack> CubicInterpolation2(Vec<T, pack>& A, Vec<T, pack>& B, Vec<T, pack>& C, Vec<T, pack>& D, float t,
+                                        float F = -0.75f) {
+    float b0 = 1.0f - (F + 3.0f) * t * t + (F + 2.0f) * t * t * t;
+    float c0 = 1.0f - (F + 3.0f) * (1.0f - t) * (1.0f - t) + (F + 2.0) * (1.0f - t) * (1.0f - t) * (1.0f - t);
     auto t_a = 1.0f + t;
     auto t_d = 2.0f - t;
-    auto a0 = 3.0f - 6.0f * (t_a) + 5.0f * 0.75 * t_a * t_a - 0.75f * t_a * t_a * t_a;
-    auto d0 = 3.0f - 6.0f * (t_d) + 5.0f * 0.75 * t_d * t_d - 0.75f * t_d * t_d * t_d;
-    
+    auto a0 = -4.0f * F + 8.0f * F * t_a - 5.0 * F * t_a * t_a + F * t_a * t_a * t_a;
+    auto d0 = -4.0f * F + 8.0f * F * t_d - 5.0 * F * t_d * t_d + F * t_d * t_d * t_d;
+
     return A * a0 + B * b0 + C * c0 + D * d0;
 }
 
@@ -63,26 +64,27 @@ void CPUBilinearLineC4(float* dst, const float* A, const float* B, const float* 
     }
 }
 
-void MNNCubicSampleC4(const float* src, float* dst, int32_t* position, const float* factor, int8_t* zeroPoint, size_t number) {
+void MNNCubicSampleC4(const float* src, float* dst, int32_t* position, const float* factor, int8_t* zeroPoint,
+                      size_t number, float cubicCoeff) {
     for (int i = 0; i < number; ++i) {
         float f = factor[i];
         auto A        = Vec4::load(src + 4 * position[4 * i + 0]);
         auto B        = Vec4::load(src + 4 * position[4 * i + 1]);
         auto C        = Vec4::load(src + 4 * position[4 * i + 2]);
         auto D        = Vec4::load(src + 4 * position[4 * i + 3]);
-        Vec4::save(dst + 4 * i, CubicInterpolation2(A, B, C, D, f));
+        Vec4::save(dst + 4 * i, CubicInterpolation2(A, B, C, D, f, cubicCoeff));
     }
 }
 
-void MNNCubicLineC4(float* dst, const float* A, const float* B, const float* C, const float* D, float* t, int8_t* zeroPoint,
-                    size_t number, ssize_t minValue, ssize_t maxValue) {
+void MNNCubicLineC4(float* dst, const float* A, const float* B, const float* C, const float* D, float* t,
+                    int8_t* zeroPoint, size_t number, ssize_t minValue, ssize_t maxValue, float cubicCoeff) {
     float f = *t;
     for (int i = 0; i < number; ++i) {
         auto a = Vec4::load(A + 4 * i);
         auto b = Vec4::load(B + 4 * i);
         auto c = Vec4::load(C + 4 * i);
         auto d = Vec4::load(D + 4 * i);
-        Vec4::save(dst + 4 * i, CubicInterpolation2<float, 4>(a, b, c, d, f));
+        Vec4::save(dst + 4 * i, CubicInterpolation2<float, 4>(a, b, c, d, f, cubicCoeff));
     }
 }
 

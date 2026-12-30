@@ -19,9 +19,10 @@
 extern "C" {
 #endif
 
-void MNNCubicSampleC4(const float* src, float* dst, int32_t* position, const float* factor, int8_t* zeroPoint, size_t number);
-void MNNCubicLineC4(float* dst, const float* A, const float* B, const float* C, const float* D, float* t, int8_t* zeroPoint, 
-                    size_t number, ssize_t minValue, ssize_t maxValue);
+void MNNCubicSampleC4(const float* src, float* dst, int32_t* position, const float* factor, int8_t* zeroPoint,
+                      size_t number, float cubicCoeff);
+void MNNCubicLineC4(float* dst, const float* A, const float* B, const float* C, const float* D, float* t,
+                    int8_t* zeroPoint, size_t number, ssize_t minValue, ssize_t maxValue, float cubicCoeff);
 void CPUBilinearSampleC4(const float* src, float* dst, const int32_t* position, const float* factor, int8_t* zeroPoint, size_t number);
 void CPUBilinearLineC4(float* dst, const float* A, const float* B, const float* t, int8_t* zeroPoint, size_t number);
 void MNNCubicSampleC16(const int8_t* src, float* dst, int32_t* position, const float* factor, int8_t* zeroPoint, size_t number);
