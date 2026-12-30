@@ -100,7 +100,9 @@ public:
             weight = _Reshape(inputs[2], weightShape);
             temp = temp * weight;
         }
-        auto output = _ReduceSum(mask * _Negative(temp), {1}, false);
+        // Multiplication by zero would turn a masked -inf log probability into NaN.
+        auto selected = _Select(_Cast<int>(mask), _Negative(temp), _Scalar<float>(0.0f));
+        auto output = _ReduceSum(selected, {1}, false);
         if (reduction == "sum") {
             output = _ReduceSum(output);
         } else if (reduction == "mean") {
