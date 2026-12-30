@@ -5694,7 +5694,7 @@ void MNNSpacemitIme2GemmInt8AddBiasScaleW8OnWorker(int8_t* dst, const int8_t* sr
     auto gemm = gemmW8WithTile<W8RvvTile>;
     // Bound the depth so -128 * -128 cannot overflow INT32.
     constexpr size_t maxDepthQuads = INT32_MAX / (GEMM_INT8_SRC_UNIT * 128 * 128);
-    if (realCount > 0 && realCount <= 8 && srcDepthQuad > 0 && srcDepthQuad <= maxDepthQuads) {
+    if (realCount > 0 && realCount <= 8 && srcDepthQuad > 0 && srcDepthQuad <= maxDepthQuads && __riscv_vlenb() == 128) {
         gemm = realCount == 1 && srcDepthQuad % 2 == 0 ? gemmW8WithTile<W8ImeSingleRowTile>
                                                        : gemmW8WithTile<W8ImeGenericTile>;
     }
