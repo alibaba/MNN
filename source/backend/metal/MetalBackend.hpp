@@ -452,7 +452,7 @@ public:
 
     void commit() const;
     void commit_net() const;
-    void wait(int traceSite = -1) const;
+    void wait(int traceSite = -1, bool ownOnly = false) const;
     // wait only for this backend's own in-flight command buffer (see member note)
     void waitOwnInflight() const;
 #ifdef MNN_EXPERT_STREAMING
