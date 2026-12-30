@@ -6,6 +6,7 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 
+#include <algorithm>
 #include <limits>
 #include "ConvertUtils.hpp"
 #include "GeometryConvUtils.hpp"
@@ -73,9 +74,16 @@ public:
         auto ic    = input->channel();
         auto iw    = input->width();
         auto ih    = input->height();
-        auto pads  = std::make_pair(pl, pt);
         auto ow    = (iw + pl + pr - kw) / sw + 1;
         auto oh    = (ih + pt + pb - kh) / sh + 1;
+        if (common->padMode() == PadMode_SAME) {
+            // Same rule as ConvolutionSizeComputer: output = ceil(input / stride), the extra pad goes to the end.
+            ow = (iw + sw - 1) / sw;
+            oh = (ih + sh - 1) / sh;
+            pl = std::max((ow - 1) * sw + (kw - 1) * dw + 1 - iw, 0) / 2;
+            pt = std::max((oh - 1) * sh + (kh - 1) * dh + 1 - ih, 0) / 2;
+        }
+        auto pads  = std::make_pair(pl, pt);
         auto tmpT = GeometryConvUtils::im2Col(output, input, ic, kh, kw, batch, oh, ow, ih, iw, sh, sw, dh, dw, pads);
         if (nullptr != tmpT) {
             res.extras.emplace_back(tmpT);

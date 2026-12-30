@@ -60,10 +60,26 @@ static EXPRP _transformConv3D(EXPRP expr) {
     common->strides = {1, 1, 1};
     const int attrSize = extraParam->attr()->size();
     std::vector<int> outputPadding;
+    bool autoPadOverridePads = false;
+    MNN::PadMode autoPadMode = MNN::PadMode_CAFFE;
     for (int i = 0; i < attrSize; ++i) {
         auto attr       = extraParam->attr()->GetAs<Attribute>(i);
         const auto& key = attr->key()->str();
-        if (key == "dilations") {
+        if (key == "auto_pad") {
+            const auto& autoPad = attr->s()->str();
+            if (autoPad == "NOTSET") {
+                common->padMode = MNN::PadMode_CAFFE;
+            } else if (autoPad == "SAME_UPPER" || autoPad == "SAME_LOWER") {
+                autoPadMode = MNN::PadMode_SAME;
+                autoPadOverridePads = true;
+            } else if (autoPad == "VALID") {
+                autoPadMode = MNN::PadMode_VALID;
+                autoPadOverridePads = true;
+            } else {
+                MNN_ERROR("Conv3D auto_pad not support %s\n", autoPad.c_str());
+                return nullptr;
+            }
+        } else if (key == "dilations") {
             auto values     = attr->list()->i()->data();
             common->dilates = std::vector<int>({values[0], values[1], values[2]});
         } else if (key == "group") {
@@ -92,6 +108,12 @@ static EXPRP _transformConv3D(EXPRP expr) {
         }
     }
     common->outPads = outputPadding;
+    if (autoPadOverridePads) {
+        // ONNX spec: explicit pads are ignored when auto_pad is SAME_* or VALID, regardless of attribute order.
+        // For SAME, the real pads are derived later from the shapes (Convolution3DTurn2D / GeometryConv3D).
+        common->padMode = autoPadMode;
+        common->pads    = {0, 0, 0, 0, 0, 0};
+    }
 
     common->relu = common->relu6 = false;
     if (isDeconv) {

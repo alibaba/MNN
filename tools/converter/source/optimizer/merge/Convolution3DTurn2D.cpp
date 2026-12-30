@@ -7,6 +7,7 @@
 //
 
 #include "../TemplateMerge.hpp"
+#include <algorithm>
 #include <MNN/expr/ExprCreator.hpp>
 #include "MNN_generated.h"
 
@@ -34,7 +35,27 @@ static EXPRP _transformConv3DWithConv2D(EXPRP expr) {
     auto ic = _Slice(sx, _Unsqueeze(_Scalar<int32_t>(1), {0}), one);
     auto b = _Slice(sx, _Unsqueeze(_Scalar<int32_t>(0), {0}), one);
     auto im2colinput = _Reshape(input, _Concat({one, b*ic, d, w*h}, 0));
-    auto im2coloutput = _Im2Col(im2colinput, {1, kernelD}, {1, common->dilates[0]}, {common->pads[0], 0, common->pads[3], 0}, {1, common->strides[0]});
+    VARP im2coloutput;
+    if (common->padMode == PadMode_SAME) {
+        // The depth pad depends on the runtime depth, let Im2Col derive it from padMode.
+        std::unique_ptr<OpT> im2colOp(new OpT);
+        im2colOp->type       = OpType_Im2Col;
+        im2colOp->main.type  = OpParameter_Convolution2D;
+        im2colOp->main.value = new Convolution2DT;
+        auto im2colCommon    = new Convolution2DCommonT;
+        im2colOp->main.AsConvolution2D()->common.reset(im2colCommon);
+        im2colCommon->pads    = {0, 0, 0, 0};
+        im2colCommon->padMode = PadMode_SAME;
+        im2colCommon->kernelX = 1;
+        im2colCommon->kernelY = kernelD;
+        im2colCommon->dilateX = 1;
+        im2colCommon->dilateY = common->dilates[0];
+        im2colCommon->strideX = 1;
+        im2colCommon->strideY = common->strides[0];
+        im2coloutput = Variable::create(Expr::create(im2colOp.get(), {im2colinput}));
+    } else {
+        im2coloutput = _Im2Col(im2colinput, {1, kernelD}, {1, common->dilates[0]}, {common->pads[0], 0, common->pads[3], 0}, {1, common->strides[0]});
+    }
     // Reshape and Unpack
     std::vector<VARP> convInputs;
     {
@@ -210,9 +231,18 @@ static EXPRP _transformConvTranspose3DWithDeconvolution(EXPRP expr) {
     if (!common->outPads.empty()) {
         outputPad = common->outPads[0];
     }
-    auto outputD = (d - _Scalar<int>(1)) * _Scalar<int>(common->strides[0]) + _Scalar<int>(common->dilates[0] * (common->kernels[0]-1) + 1 - common->pads[0] - common->pads[3] + outputPad);
+    int padDBegin = common->pads[0];
+    int padDEnd   = common->pads[3];
+    VARP outputD  = (d - _Scalar<int>(1)) * _Scalar<int>(common->strides[0]) + _Scalar<int>(common->dilates[0] * (common->kernels[0]-1) + 1 - common->pads[0] - common->pads[3] + outputPad);
+    if (common->padMode == PadMode_SAME) {
+        // Output depth is input * stride, so the total depth pad is static: derive it here (extra pad at the end).
+        const int totalPadD = std::max(common->dilates[0] * (common->kernels[0] - 1) + 1 - common->strides[0], 0);
+        padDBegin = totalPadD / 2;
+        padDEnd   = totalPadD - padDBegin;
+        outputD   = d * _Scalar<int>(common->strides[0]);
+    }
     auto outputHW = _Concat({outputD, oh * ow}, 0);
-    auto col2ImOutput = _Col2Im(col2ImInput, outputHW, {1, kernelD}, {1, common->dilates[0]}, {common->pads[0], 0, common->pads[3], 0}, {1, common->strides[0]});
+    auto col2ImOutput = _Col2Im(col2ImInput, outputHW, {1, kernelD}, {1, common->dilates[0]}, {padDBegin, 0, padDEnd, 0}, {1, common->strides[0]});
     col2ImOutput->setName(expr->name() + "_col2imoutput");
     auto output = _Reshape(col2ImOutput, _Concat({b, oc, negone, oh, ow}, 0));
 

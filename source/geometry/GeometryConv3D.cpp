@@ -13,6 +13,14 @@
 
 namespace MNN {
 #ifdef MNN_SUPPORT_DEPRECATED_OPV2
+// PadMode_SAME carries no explicit pads: derive the begin pad of one spatial dim from the shapes.
+// smallLength is the output length for Conv and the input length for ConvTranspose (bigLength is the other one).
+// The extra pad of an odd total goes to the end (SAME_UPPER), SAME_LOWER is not distinguished.
+static int _samePadBegin(int smallLength, int bigLength, int stride, int dilate, int kernel) {
+    const int totalPad = (smallLength - 1) * stride + (kernel - 1) * dilate + 1 - bigLength;
+    return totalPad > 0 ? totalPad / 2 : 0;
+}
+
 class GeometryConv3D : public GeometryComputer {
 public:
     virtual bool onCompute(const Op* op, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs, Context& context, CommandBuffer& res) const override {
@@ -30,9 +38,14 @@ public:
         const int kernelDepth = kernels->Get(0), kernelHeight = kernels->Get(1), kernelWidth = kernels->Get(2);
         const int strideDepth = strides->Get(0), strideHeight = strides->Get(1), strideWidth = strides->Get(2);
         const int dialteDepth = dialtes->Get(0), dialteHeight = dialtes->Get(1), dialteWidth = dialtes->Get(2);
-        const int padDepth = pads->Get(0), padHeight = pads->Get(1), padWidth = pads->Get(2);
         const int outputDepth = output->length(2), outputHeight = output->length(3), outputWidth = output->length(4);
         const int inputDepth = input->length(2), inputHeight = input->length(3), inputWidth = input->length(4);
+        int padDepth = pads->Get(0), padHeight = pads->Get(1), padWidth = pads->Get(2);
+        if (common->padMode() == PadMode_SAME) {
+            padDepth  = _samePadBegin(outputDepth, inputDepth, strideDepth, dialteDepth, kernelDepth);
+            padHeight = _samePadBegin(outputHeight, inputHeight, strideHeight, dialteHeight, kernelHeight);
+            padWidth  = _samePadBegin(outputWidth, inputWidth, strideWidth, dialteWidth, kernelWidth);
+        }
         const int inputChannel = input->length(1), batch = input->length(0), outputChannel = output->length(1);
 
         auto weightTensor = context.allocConst(op, {static_cast<int>(weightData->size())}, halide_type_of<float>());
@@ -150,9 +163,14 @@ public:
         const int kernelDepth = kernels->Get(0), kernelHeight = kernels->Get(1), kernelWidth = kernels->Get(2);
         const int strideDepth = strides->Get(0), strideHeight = strides->Get(1), strideWidth = strides->Get(2);
         const int dialteDepth = dialtes->Get(0), dialteHeight = dialtes->Get(1), dialteWidth = dialtes->Get(2);
-        const int padDepth = pads->Get(0), padHeight = pads->Get(1), padWidth = pads->Get(2);
         const int outputDepth = output->length(2), outputHeight = output->length(3), outputWidth = output->length(4);
         const int inputDepth = input->length(2), inputHeight = input->length(3), inputWidth = input->length(4);
+        int padDepth = pads->Get(0), padHeight = pads->Get(1), padWidth = pads->Get(2);
+        if (common->padMode() == PadMode_SAME) {
+            padDepth  = _samePadBegin(inputDepth, outputDepth, strideDepth, dialteDepth, kernelDepth);
+            padHeight = _samePadBegin(inputHeight, outputHeight, strideHeight, dialteHeight, kernelHeight);
+            padWidth  = _samePadBegin(inputWidth, outputWidth, strideWidth, dialteWidth, kernelWidth);
+        }
         const int inputChannel = input->length(1), batch = input->length(0), outputChannel = output->length(1);
 
         auto weightTensor = context.allocConst(op, {static_cast<int>(weightData->size())}, halide_type_of<float>());
