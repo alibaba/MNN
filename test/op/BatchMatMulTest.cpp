@@ -444,6 +444,53 @@ public:
                 }
             }
         }
+        // long-k batched matmul float accumulation check on metal (fp16 storage, fp32 compute)
+        if (MNNTestSuite::get()->pStaus.forwardType == MNN_FORWARD_METAL) {
+            std::unique_ptr<MNN::OpT> op(new MNN::OpT);
+            op->type       = MNN::OpType_BatchMatMul;
+            op->main.type  = MNN::OpParameter_BatchMatMulParam;
+            op->main.value = new MNN::BatchMatMulParamT;
+            auto param     = op->main.AsBatchMatMulParam();
+            param->adjX    = false;
+            param->adjY    = false;
+
+            int batch = 2;
+            h = 4;
+            l = 512;
+            e = 4;
+            auto x0    = _Input({batch, h, l}, NHWC, halide_type_of<float>());
+            auto x1    = _Input({batch, l, e}, NHWC, halide_type_of<float>());
+            auto x0Ptr = x0->writeMap<float>();
+            auto x1Ptr = x1->writeMap<float>();
+            auto functor = FP32Converter[precision];
+            const float smallVal = functor(0.0004f);
+            for (int b = 0; b < batch; ++b) {
+                for (int r = 0; r < h; ++r) {
+                    float* row = x0Ptr + (b * h + r) * l;
+                    row[0] = functor(1.0f);
+                    for (int k = 1; k < l; ++k) {
+                        row[k] = smallVal;
+                    }
+                }
+                for (int k = 0; k < l * e; ++k) {
+                    x1Ptr[b * l * e + k] = functor(1.0f);
+                }
+            }
+            auto y    = Variable::create(Expr::create(op.get(), {x0, x1}));
+            auto yPtr = y->readMap<float>();
+            if (nullptr == yPtr) {
+                FUNC_PRINT(1);
+                return false;
+            }
+            const float expected = functor(1.0f + (float)(l - 1) * smallVal);
+            for (int i = 0; i < batch * h * e; ++i) {
+                float diff = fabsf(expected - yPtr[i]);
+                if (diff / fabsf(expected) > 0.01f) {
+                    MNN_PRINT("Long-K BatchMatMul accumulation mismatch idx=%d: %f -> %f\n", i, expected, yPtr[i]);
+                    return false;
+                }
+            }
+        }
         return true;
     }
 };

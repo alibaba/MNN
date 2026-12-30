@@ -80,10 +80,10 @@ kernel void loop_matmul(device T* uOutput [[buffer(0)]], const device T* uInputA
 
     int4 offset = index * uConstant._step;
 
-    T value[4][4];
+    float value[4][4];
     for (int y = 0; y < 4; ++y) {
         for (int x = 0; x < 4; ++x) {
-            value[x][y] = T(0.0);
+            value[x][y] = 0.0f;
         }
     }
 
@@ -103,17 +103,17 @@ kernel void loop_matmul(device T* uOutput [[buffer(0)]], const device T* uInputA
 
     if (safe) {
         for (int i = 0; i < l; i++) {
-            T a[4];
-            T b[4];
+            float a[4];
+            float b[4];
             int a_base = aOffset0 + i * uConstant.stride_a.y;
             int b_base = bOffset0 + i * uConstant.stride_b.y;
 
             for(int x = 0; x < 4; ++x) {
-                a[x] = uInputA[a_base + a_idx[x]];
+                a[x] = float(uInputA[a_base + a_idx[x]]);
             }
 
             for(int y = 0; y < 4; ++y) {
-                b[y] = uInputB[b_base + b_idx[y]];
+                b[y] = float(uInputB[b_base + b_idx[y]]);
             }
 
             for(int y = 0; y < 4; ++y) {
@@ -124,26 +124,26 @@ kernel void loop_matmul(device T* uOutput [[buffer(0)]], const device T* uInputA
         }
     } else {
         for (int i = 0; i < l; i++) {
-            T a[4];
-            T b[4];
+            float a[4];
+            float b[4];
             int a_base = aOffset0 + i * uConstant.stride_a.y;
             int b_base = bOffset0 + i * uConstant.stride_b.y;
 
-            // Load A with boundary check
+            // load a with boundary check
             for(int x = 0; x < 4; ++x) {
                 if (X0 + x < e) {
-                    a[x] = uInputA[a_base + a_idx[x]];
+                    a[x] = float(uInputA[a_base + a_idx[x]]);
                 } else {
-                    a[x] = T(0.0);
+                    a[x] = 0.0f;
                 }
             }
 
-            // Load B with boundary check
+            // load b with boundary check
             for(int y = 0; y < 4; ++y) {
                 if (Y0 + y < h) {
-                    b[y] = uInputB[b_base + b_idx[y]];
+                    b[y] = float(uInputB[b_base + b_idx[y]]);
                 } else {
-                    b[y] = T(0.0);
+                    b[y] = 0.0f;
                 }
             }
 
@@ -159,11 +159,11 @@ kernel void loop_matmul(device T* uOutput [[buffer(0)]], const device T* uInputA
         if (Y0 + y >= h) continue;
         for (int x = 0; x < 4; ++x) {
             if (X0 + x >= e) continue;
-            T outVal = value[x][y];
+            float outVal = value[x][y];
 #ifdef HAS_BIAS
-            outVal += uInputC[offset.w + uConstant.stride_c.w + (Y0 + y) * uConstant.stride_c.z + (X0 + x) * uConstant.stride_c.x];
+            outVal += float(uInputC[offset.w + uConstant.stride_c.w + (Y0 + y) * uConstant.stride_c.z + (X0 + x) * uConstant.stride_c.x]);
 #endif
-            uOutput[offset.x + uConstant.stride_o.w + (X0 + x) * uConstant.stride_o.x + (Y0 + y) * uConstant.stride_o.z] = outVal;
+            uOutput[offset.x + uConstant.stride_o.w + (X0 + x) * uConstant.stride_o.x + (Y0 + y) * uConstant.stride_o.z] = T(outVal);
         }
     }
 }
