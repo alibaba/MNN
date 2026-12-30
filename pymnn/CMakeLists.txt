@@ -1,6 +1,6 @@
 # The CMakeLists.txt be used for PC (Windows, Mac, Linux) and Android
 
-cmake_minimum_required(VERSION 3.4.1)
+cmake_minimum_required(VERSION 3.5)
 project(mnnpybridge)
 
 # python_path / numpy_path / mnn_path
