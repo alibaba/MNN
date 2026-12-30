@@ -1720,15 +1720,14 @@ void MetalBackend::onCopyBuffer(const Tensor *src, const Tensor *dst, id<MTLComp
 
     if (!src->buffer().host && dst->buffer().host) {
         auto device = (id<MTLBuffer>)((MetalRuntimeAllocator::MetalBufferAlloc *)src->deviceId())->getBuffer();
-#if defined(MNN_EXPERT_STREAMING) && defined(__aarch64__)
-        // Down already joined its producer. Widen small shared outputs directly
-        // instead of submitting and waiting for a standalone conversion kernel.
-        if (mExpertExecutor && dataTypeDiff && !formatDiff && !encoder && !_commandBuffer && !mDroppedCommand &&
-            TensorUtils::getDescribeOrigin(src)->getBackend() == this && device.storageMode == MTLStorageModeShared &&
-            src->getType() == halide_type_of<float>() && dst->getType() == halide_type_of<float>() &&
-            dst->usize() <= 64 * 1024 && src->usize() == dst->usize() &&
-            mLastOwnCommandBuffer.status == MTLCommandBufferStatusCompleted && !mRuntime->runFailed()) {
-            wait(1); // Clear the completed fence just as for a direct byte copy.
+#ifdef __aarch64__
+        // Widen small outputs on the CPU, which saves a second command buffer and its wait. Above 1 MB
+        // the GPU copy stays, because it is faster there when the caller runs on an efficiency core.
+        if (dataTypeDiff && !formatDiff && !encoder && TensorUtils::getDescribeOrigin(src)->getBackend() == this &&
+            device.storageMode == MTLStorageModeShared && src->getType() == halide_type_of<float>() &&
+            dst->getType() == halide_type_of<float>() && dst->usize() <= 1024 * 1024 && src->usize() == dst->usize()) {
+            commit();
+            wait(1, true);
             const auto offset = TensorUtils::getDescribeOrigin(src)->offset;
             auto input = reinterpret_cast<const __fp16*>(static_cast<const uint8_t*>(device.contents) + offset);
             auto output = dst->host<float>();
@@ -2076,7 +2075,7 @@ bool MetalBackend::waitCommandBuffer(id<MTLCommandBuffer> buffer) const {
 }
 #endif
 
-void MetalBackend::wait(int traceSite) const {
+void MetalBackend::wait(int traceSite, bool ownOnly) const {
     // Clones share the runtime, but can submit to different queues. Retain the
     // fence under the lock and never block a submitter while waiting for the GPU.
     id<MTLCommandBuffer> buffer = nil;
@@ -2084,10 +2083,11 @@ void MetalBackend::wait(int traceSite) const {
         std::lock_guard<std::mutex> lock(mRuntime->mWaitingMutex);
         buffer = mRuntime->_waiting;
 #ifdef MNN_EXPERT_STREAMING
-        if (traceSite != 0 && mExpertExecutor && mLastOwnCommandBuffer) {
+        ownOnly = ownOnly || (traceSite != 0 && mExpertExecutor);
+#endif
+        if (ownOnly && mLastOwnCommandBuffer) {
             buffer = mLastOwnCommandBuffer;
         }
-#endif
     }
     auto clearWaiting = [&]() {
         std::lock_guard<std::mutex> lock(mRuntime->mWaitingMutex);
