@@ -21,6 +21,7 @@
 #include "core/Macro.h"
 
 #include "MNNSpacemitIme2Half.hpp"
+#include "MNNSpacemitIme2W4OutputTail.hpp"
 
 extern void MNNSpacemitIme2GemmInt8AddBiasScaleW4(int8_t*, const int8_t*, const int8_t*, size_t, size_t, size_t,
                                                   const QuanPostTreatParameters*, size_t);
@@ -514,6 +515,17 @@ DenseConvInt8TiledExecutor* SpacemitIme2ConvInt8Executor::createClone(Backend* b
     return new SpacemitIme2ConvInt8Executor(bn, op, *this);
 }
 
+ErrorCode SpacemitIme2ConvInt8Executor::onResize(const std::vector<Tensor*>& inputs,
+                                                const std::vector<Tensor*>& outputs) {
+    mTailWorkspace = {};
+    const auto code = DenseConvInt8TiledExecutor::onResize(inputs, outputs);
+    // Keep the workspace live while the base executor plans its quantized input and scales.
+    if (!mTailWorkspace.invalid()) {
+        static_cast<CPUBackend*>(backend())->getBufferAllocator()->free(mTailWorkspace);
+    }
+    return code;
+}
+
 bool SpacemitIme2ConvInt8Executor::onSetupLinearFastPath(const std::vector<Tensor*>& inputs,
                                                          const std::vector<Tensor*>& outputs) {
     mHalfWorkspace = {};
@@ -554,12 +566,13 @@ bool SpacemitIme2ConvInt8Executor::onSetupLinearFastPath(const std::vector<Tenso
         outputs[0]->channel() > 0 && outputs[0]->channel() % 32 == 0) {
         MNNRvvRegisterHalfConv(backend(), this);
     }
+
+    const bool supportedWidth = dstDepthQuad % 8 == 0 || narrow || outputs[0]->channel() % 4 == 0;
     if (mResourceInt8->mWeightBits != 4 || !mResourceInt8->mDynamicQuant || !mUseBatchQuan || !mIm2ColBasedInt8 ||
         mMixedKernel || mOnlineReorderWeightSme || m4BitPtq || !mLinear1x1 || dynamicQuantOption == 2 ||
         inputBlockNum != 1 || realCount <= static_cast<size_t>(dstXUnit) ||
         realCount != static_cast<size_t>(inputPlane) || dstBytes != 4 || gcore->bytes != 4 || gcore->pack != 4 ||
-        srcDepthQuad == 0 || srcDepthQuad % 2 != 0 || dstDepthQuad == 0 ||
-        (dstDepthQuad % 8 != 0 && !narrow) || threadCount <= 0 ||
+        srcDepthQuad == 0 || srcDepthQuad % 2 != 0 || dstDepthQuad == 0 || !supportedWidth || threadCount <= 0 ||
         mBlockNum <= 0 || srcUnit != 16 ||
         mIm2ColParamter.kernelCountUnit != static_cast<int>(srcDepthQuad) * mBlockNum ||
         mIm2ColParamter.kernelCountUnit * srcUnit != inputChannels) {
@@ -576,6 +589,19 @@ bool SpacemitIme2ConvInt8Executor::onSetupLinearFastPath(const std::vector<Tenso
     } else {
         const size_t countN = dstDepthQuad * static_cast<size_t>(gcore->pack);
         const size_t kBlocks = (srcDepthQuad / 2) * static_cast<size_t>(mBlockNum);
+        if (dstDepthQuad % 8 != 0) {
+            if (countN < kSpacemitIme2MinOutputChannels) {
+                return false;
+            }
+            mTailWorkspaceBytes = MNNSpacemitIme2LinearTailWorkspaceBytes(srcDepthQuad, dstDepthQuad, mBlockNum,
+                                                                         realCount, threadCount);
+            if (mTailWorkspaceBytes == 0) {
+                return false;
+            }
+            mTailWorkspace = static_cast<CPUBackend*>(backend())->getBufferAllocator()->alloc(mTailWorkspaceBytes);
+            mUseBatchSymQuantGemm = !mTailWorkspace.invalid();
+            return mUseBatchSymQuantGemm;
+        }
         mUsePrefill = countN >= kSpacemitIme2MinOutputChannels && kBlocks >= kSpacemitIme2MinKBlocks && kBlocks % 8 == 0;
     }
 #if defined(__riscv_zvfh)
@@ -597,6 +623,24 @@ bool SpacemitIme2ConvInt8Executor::onSetupLinearFastPath(const std::vector<Tenso
     }
 #endif
     return mUseNarrowPrefill || mUsePrefill;
+}
+
+bool SpacemitIme2ConvInt8Executor::tryBatchSymQuantGemm(Tensor* output, const int8_t* input, const float* inputScale,
+                                                       size_t rows) {
+    if (!mLinearResource->ready()) {
+        return false;
+    }
+    QuanPostTreatParameters post = {};
+    post.useInt8 = 0;
+    post.blockNum = mBlockNum;
+    post.biasFloat = mResourceInt8->mOriginBias->host<float>();
+    post.inputScale = inputScale;
+    post.fp32minmax = mResourceInt8->mReluThreshold.data();
+    const size_t depthQuads = mIm2ColParamter.kernelCountUnit / mBlockNum;
+    const int threads = static_cast<CPUBackend*>(backend())->threadNumber();
+    return MNNSpacemitIme2LinearTailGemmC4(output->host<int8_t>(), input, mResourceInt8->mWeightInt8->host<int8_t>(),
+                                         depthQuads, rows * 4 * sizeof(float), output->channel() / 4, &post, rows,
+                                         threads, mLinearResource->context(), mTailWorkspace.ptr(), mTailWorkspaceBytes);
 }
 
 ErrorCode SpacemitIme2ConvInt8Executor::onExecute(const std::vector<Tensor*>& inputs,

@@ -73,6 +73,9 @@ protected:
                                WeightReorderComplete weightReorderComplete);
     DenseConvInt8TiledExecutor(Backend* backend, const Op* op, const DenseConvInt8TiledExecutor& exe);
     virtual bool onSetupLinearFastPath(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs);
+    virtual bool tryBatchSymQuantGemm(Tensor*, const int8_t*, const float*, size_t) {
+        return false;
+    }
     virtual DenseConvInt8TiledExecutor* createClone(Backend* bn, const Op* op) const;
 
     using GemmKernel = decltype(CoreInt8Functions::Int8GemmKernel);
@@ -121,6 +124,7 @@ protected:
     // for 4Bit Ptq model
     bool m4BitPtq = false;
     bool mMixedKernel = false;
+    bool mUseBatchSymQuantGemm = false;
     MatmulRelatedFunctions mRelatedFunctions;
     MatmulRelatedFunctions mArm82Functions;
 };
