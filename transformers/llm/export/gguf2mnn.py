@@ -450,7 +450,12 @@ def convert(args):
             weight = weight.astype(numpy.uint16)
             with open(embedding_file, 'wb') as f:
                 f.write(weight.tobytes())
-        elif weight.tensor_type == constants.GGMLQuantizationType.Q8_0 or weight.tensor_type == constants.GGMLQuantizationType.Q4_0 or weight.tensor_type == constants.GGMLQuantizationType.Q4_1:
+        elif weight.tensor_type in (
+            constants.GGMLQuantizationType.Q8_0,
+            constants.GGMLQuantizationType.Q4_0,
+            constants.GGMLQuantizationType.Q4_1,
+            constants.GGMLQuantizationType.Q4_K,
+        ):
             mnn_weight_offset, conv, can_tie_embedding, block_size, quant_bit, header_len = write_external_weight(weight, mnn_weight_file, mnn_weight_offset, scale_bit=args.scale_bit)
             external = conv['external']
             weight_offset = external[0] + header_len
