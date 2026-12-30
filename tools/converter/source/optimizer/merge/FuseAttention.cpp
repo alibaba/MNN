@@ -40,6 +40,36 @@ static EXPRP is_gqa(EXPRP& x) {
     return y;
 }
 
+// Fused Attention emits [batch, sequence, heads * head_dim]. The final
+// reshape can only flatten heads in that order after this permutation.
+static bool isAttentionOutputTranspose(const EXPRP& expr) {
+    if (!helpers::IsTranspose(expr)) {
+        return false;
+    }
+    const int* order = nullptr;
+    if (expr->get()->type() == OpType_Permute) {
+        auto param = expr->get()->main_as_Permute();
+        if (!param || !param->dims() || param->dims()->size() != 4) {
+            return false;
+        }
+        order = param->dims()->data();
+    } else {
+        if (expr->inputs().size() != 2) {
+            return false;
+        }
+        auto perm = expr->inputs()[1];
+        if (!helpers::IsConstant(perm->expr().first)) {
+            return false;
+        }
+        auto info = perm->getInfo();
+        if (!info || info->size != 4 || info->type != halide_type_of<int>()) {
+            return false;
+        }
+        order = perm->readMap<int>();
+    }
+    return order && order[0] == 0 && order[1] == 2 && order[2] == 1 && order[3] == 3;
+}
+
 FuseAttention::FuseAttention() {
     auto match = [this](EXPRP expr) -> bool {
         auto config = Global<modelConfig>::Get();
@@ -52,7 +82,7 @@ FuseAttention::FuseAttention() {
         }
 
         expr = expr->inputs().at(0)->expr().first;
-        if (!helpers::IsTranspose(expr)) {
+        if (!isAttentionOutputTranspose(expr)) {
             return false;
         }
 
