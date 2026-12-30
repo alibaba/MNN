@@ -40,9 +40,9 @@ static EXPRP is_gqa(EXPRP& x) {
     return y;
 }
 
-// Fused Attention emits [batch, sequence, heads * head_dim]. The final
-// reshape can only flatten heads in that order after this permutation.
-static bool isAttentionOutputTranspose(const EXPRP& expr) {
+// Attention takes [batch, sequence, heads, head_dim]. Q and V move heads
+// before sequence, while K also swaps the matrix axes for Q @ K^T.
+static bool isAttentionTranspose(const EXPRP& expr, bool swapMatrixAxes = false) {
     if (!helpers::IsTranspose(expr)) {
         return false;
     }
@@ -67,7 +67,8 @@ static bool isAttentionOutputTranspose(const EXPRP& expr) {
         }
         order = perm->readMap<int>();
     }
-    return order && order[0] == 0 && order[1] == 2 && order[2] == 1 && order[3] == 3;
+    return order && order[0] == 0 && order[1] == 2 &&
+           order[2] == (swapMatrixAxes ? 3 : 1) && order[3] == (swapMatrixAxes ? 1 : 3);
 }
 
 FuseAttention::FuseAttention() {
@@ -82,7 +83,7 @@ FuseAttention::FuseAttention() {
         }
 
         expr = expr->inputs().at(0)->expr().first;
-        if (!isAttentionOutputTranspose(expr)) {
+        if (!isAttentionTranspose(expr)) {
             return false;
         }
 
@@ -92,10 +93,14 @@ FuseAttention::FuseAttention() {
         if (!helpers::IsMatMul(matmul)) {
             return false;
         }
+        auto context = matmul->get()->main_as_MatMul();
+        if (!context || context->transposeA()) {
+            return false;
+        }
         y = matmul->inputs().at(1)->expr().first;
         y = is_gqa(y);
         // transpose
-        if (!helpers::IsTranspose(y)) {
+        if (!isAttentionTranspose(y, context->transposeB())) {
             return false;
         }
         // concat
@@ -164,9 +169,13 @@ FuseAttention::FuseAttention() {
         if (!helpers::IsMatMul(x)) {
             return false;
         }
-        // transpose
+        auto scores = x->get()->main_as_MatMul();
+        if (!scores) {
+            return false;
+        }
+        // Account for transposes already represented by MatMul flags.
         z = x->inputs().at(0)->expr().first;
-        if (!helpers::IsTranspose(z)) {
+        if (!isAttentionTranspose(z, scores->transposeA())) {
             return false;
         }
         // query
@@ -175,7 +184,7 @@ FuseAttention::FuseAttention() {
         y = x->inputs().at(1)->expr().first;
         // transpose
         y = is_gqa(y);
-        if (!helpers::IsTranspose(y)) {
+        if (!isAttentionTranspose(y, !scores->transposeB())) {
             return false;
         }
         if (!kvcache) {
