@@ -79,6 +79,7 @@ static const uint64_t kInvalidSessionHandle = (uint64_t)-1;
 static pthread_mutex_t gSessionMutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t gSessionHandle = (uint64_t)-1;
 static int gSessionRefCount = 0;
+static int gMemfdOpenFailed = 0;
 
 static const char* kSkelFallback = "libMNN_htpops_skel.so";
 static const char* kUriPrefix = "file:///";
@@ -246,7 +247,7 @@ int mnn_htp_open_dsp_session(int domain_id, int unsigned_pd_enabled) {
 
     int opened = 0;
     uint64_t opened_handle = kInvalidSessionHandle;
-    {
+    if (!gMemfdOpenFailed) {
         int memfd = htp_skel_bundle_prepare_memfd(expected_skel_arch);
         if (memfd >= 0) {
             char mem_uri[128];
@@ -262,6 +263,7 @@ int mnn_htp_open_dsp_session(int domain_id, int unsigned_pd_enabled) {
                 if (err == MNN_AEE_SUCCESS) {
                     opened = 1;
                 } else {
+                    gMemfdOpenFailed = 1;
                     HTP_LOG("[MNN::Hexagon] memfd skel open failed (0x%08x), falling back to disk cache\n",
                             (unsigned int)err);
                     opened_handle = kInvalidSessionHandle;

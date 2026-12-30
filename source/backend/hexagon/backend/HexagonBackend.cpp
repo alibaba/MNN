@@ -128,6 +128,7 @@ HexagonBackend::HexagonBackend(const Backend::Info& info, const Runtime* runtime
 }
 
 HexagonBackend::~HexagonBackend() {
+    mRuntime->flushWeightCache();
     flushCommand();
     for (auto& entry : mUploadStaging) {
         entry.second->cmd.reset();
@@ -213,6 +214,7 @@ void HexagonBackend::onResizeBegin() {
 }
 
 ErrorCode HexagonBackend::onResizeEnd() {
+    mRuntime->flushWeightCache();
     if (mRuntime->dspFailed()) {
         MNN_ERROR("[HexagonBackend] DSP submission failed earlier; aborting resize\n");
         return CALL_BACK_STOP;
@@ -539,6 +541,7 @@ Backend::MemObj* HexagonBackend::onAcquire(const Tensor* tensor, StorageType sto
 }
 
 bool HexagonBackend::onClearBuffer() {
+    mRuntime->flushWeightCache();
     flushCommand();
 #ifdef MNN_HEXAGON_ASAN
     asanClearDynamicTensorGuards();
