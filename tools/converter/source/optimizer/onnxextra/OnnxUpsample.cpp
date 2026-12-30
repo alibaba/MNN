@@ -65,7 +65,10 @@ public:
         interpParam->widthScale = 1.0f;
         interpParam->heightScale = 1.0f;
         if (scalesSize >= 2 && scalesSize <= 4) {
-            MNN_THROW_CHECK(scaleDataPtr[1] == 1.0f, "MNN NOT SUPPORT Upsamle along with channle");
+            if (scaleDataPtr[1] != 1.0f) {
+                MNN_ERROR("ONNX Upsample does not support channel-axis scaling\n");
+                return nullptr;
+            }
             if (scalesSize >= 3) {
                 interpParam->heightScale = scaleDataPtr[2];
             }
