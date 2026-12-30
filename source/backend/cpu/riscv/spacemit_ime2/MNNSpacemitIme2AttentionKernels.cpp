@@ -611,8 +611,8 @@ MNNSpacemitIme2FlashAttentionFp32C4PairBaseline(float* dst, const float* query, 
     float maximum[pairCount][queryTile];
     float sum[pairCount][queryTile];
 #if defined(MNN_USE_SPACEMIT_IME2)
-    // Reuse K across query blocks and the two Q heads; retain the original layouts for diagonal RVV blocks.
-    const size_t keyElements = (kvBlockNums - 1) * halfTile;
+    // Reuse K across query blocks and the two Q heads.
+    const size_t keyElements = kvBlockNums * halfTile;
     void* packed = nullptr;
     if (seqLen >= 4 * queryTile) {
         const size_t bytes = (keyElements + pairCount * halfTile) * sizeof(uint16_t);
@@ -632,7 +632,7 @@ MNNSpacemitIme2FlashAttentionFp32C4PairBaseline(float* dst, const float* query, 
         MNNRvvFlashPackK(key16 + block * halfTile, key + (kvBase / 4) * headDim * 4, headDim);
         MNNRvvFlashPackV(value16 + block * halfTile, value + block * headDim * kvTile, headDim);
 #if defined(MNN_USE_SPACEMIT_IME2)
-        if (imeKey && kvBase + kvTile < seqLen) {
+        if (imeKey) {
             keyShift[block] = fp16InputShift(key16 + block * halfTile);
             if (keyShift[block] >= 0) {
                 packOrderedKey(imeKey + block * halfTile, key16 + block * halfTile);
@@ -647,7 +647,7 @@ MNNSpacemitIme2FlashAttentionFp32C4PairBaseline(float* dst, const float* query, 
             MNNRvvFlashPackQ(query16 + head * halfTile, query + head * headDim + queryBase * numHeads * headDim,
                              numHeads * headDim, queryTile, headDim, scale);
 #if defined(MNN_USE_SPACEMIT_IME2)
-            if (imeQuery && queryBase > 0) {
+            if (imeQuery) {
                 queryShift[head] = fp16InputShift(query16 + head * halfTile);
                 if (queryShift[head] >= 0) {
                     packQuery(imeQuery + head * halfTile, query16 + head * halfTile);
@@ -669,9 +669,10 @@ MNNSpacemitIme2FlashAttentionFp32C4PairBaseline(float* dst, const float* query, 
             const int block = kvBase / kvTile;
             for (int head = 0; head < pairCount; ++head) {
 #if defined(MNN_USE_SPACEMIT_IME2)
-                if (imeKey && kvBase < queryBase && queryShift[head] >= 0 && keyShift[block] >= 0) {
+                if (imeKey && queryShift[head] >= 0 && keyShift[block] >= 0) {
                     MNNSpacemitIme2FlashQKBlock(score, imeQuery + head * halfTile, imeKey + block * halfTile,
                                                 queryShift[head] + keyShift[block]);
+                    // Softmax clears the masked lanes that PV reads from a diagonal tile.
                     MNNRvvFlashSoftmaxPV(value16 + block * halfTile, score, output + head * queryTile * headDim,
                                          maximum[head], sum[head], queryBase, kvBase, headDim);
                     continue;
