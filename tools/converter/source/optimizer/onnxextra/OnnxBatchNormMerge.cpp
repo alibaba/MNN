@@ -254,12 +254,11 @@ class OnnxLpNormTransform : public OnnxExtraManager::Transform {
             MNN_ERROR("Onnx's LpNormalization only support attr p is 1 or 2");
             return nullptr;
         }
-        VARP res;
-        if (p == 1) {
-            res = input / _ReduceSumMutable(_Abs(input), _Scalar<int>(axis), true);
-        } else {
-            res = input * _Rsqrt(_ReduceSumMutable(input * input, _Scalar<int>(axis), true));
-        }
+        auto values = p == 1 ? _Abs(input) : input * input;
+        auto sum = _ReduceSumMutable(values, _Scalar<int>(axis), true);
+        // A zero vector must stay zero. Leave small nonzero norms unchanged.
+        auto safeSum = _Select(_Equal(sum, _Scalar<float>(0.0f)), _Scalar<float>(1.0f), sum);
+        auto res = p == 1 ? input / safeSum : input * _Rsqrt(safeSum);
         res->setName(expr->name());
         return res->expr().first;
     }
