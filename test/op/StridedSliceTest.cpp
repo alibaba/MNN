@@ -9,6 +9,7 @@
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 #include "MNNTestSuite.h"
+#include "MNN_generated.h"
 #include "TestUtils.h"
 
 using namespace MNN::Express;
@@ -230,6 +231,48 @@ public:
                                 0.01)) {
             MNN_ERROR("stridedslice rank-4 reverse first axis test failed!\n");
             return false;
+        }
+        // 15. begin below -dim clamps to 0, x[:, -13:3]
+        begin = _Input({2}, NCHW);
+        end = _Input({2}, NCHW);
+        strided = _Input({2}, NCHW);
+        const int begin_data15[] = {0, -13};
+        memcpy(begin->writeMap<int>(), begin_data15, 2 * sizeof(int));
+        const int end_data15[] = {2, 3};
+        memcpy(end->writeMap<int>(), end_data15, 2 * sizeof(int));
+        const int stride_data15[] = {1, 1};
+        memcpy(strided->writeMap<int>(), stride_data15, 2 * sizeof(int));
+        auto output_15 = _StridedSlice(input, begin, end, strided, 0, 0, 0, 0, 0);
+        const std::vector<int> expectedShape_15 = {2, 3};
+        const std::vector<float> expectedOutput_15 = {0, 1, 2, 10, 11, 12};
+        if (!checkVector<int>(output_15->getInfo()->dim.data(), expectedShape_15.data(), expectedShape_15.size(), 0) ||
+            !checkVector<float>(output_15->readMap<float>(), expectedOutput_15.data(), expectedOutput_15.size(),
+                                0.01)) {
+            MNN_ERROR("stridedslice begin < -dim test failed!\n");
+            return false;
+        }
+        // 16. same slice in the ONNX form (starts, ends, axes), which normalizes negative starts once already
+        {
+            auto starts = _Input({1}, NCHW, halide_type_of<int>());
+            auto ends = _Input({1}, NCHW, halide_type_of<int>());
+            auto axes = _Input({1}, NCHW, halide_type_of<int>());
+            starts->writeMap<int>()[0] = -13;
+            ends->writeMap<int>()[0] = 3;
+            axes->writeMap<int>()[0] = 1;
+            std::unique_ptr<MNN::OpT> sliceOp(new MNN::OpT);
+            sliceOp->type = MNN::OpType_StridedSlice;
+            sliceOp->main.type = MNN::OpParameter_StridedSliceParam;
+            auto param = new MNN::StridedSliceParamT;
+            param->fromType = 1;
+            sliceOp->main.value = param;
+            auto output_16 = Variable::create(Expr::create(sliceOp.get(), {input, starts, ends, axes}));
+            if (!checkVector<int>(output_16->getInfo()->dim.data(), expectedShape_15.data(), expectedShape_15.size(),
+                                  0) ||
+                !checkVector<float>(output_16->readMap<float>(), expectedOutput_15.data(), expectedOutput_15.size(),
+                                    0.01)) {
+                MNN_ERROR("stridedslice onnx start < -dim test failed!\n");
+                return false;
+            }
         }
         return true;
     }
