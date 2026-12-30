@@ -486,6 +486,15 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor*>& inputs, const s
             mResource->mConvGemmOptLevel = 0;
         }
     }
+    if (mResource->mConvGemmOptLevel != 1) {
+        // Sticky downgrade: clear stale gemm-path kernels/resources so onExecute
+        // cannot run kernels bound to buffers from a previous shape.
+        mPreKernel.reset();
+        mPostKernel.reset();
+        mStrassenComputor.reset();
+        mConvGemmInpTensor.reset();
+        mConvGemmOutTensor.reset();
+    }
 
     if (mResource->mConvGemmOptLevel == 1) {
         int area = height * width;
@@ -1000,7 +1009,7 @@ ErrorCode ConvBufExecution::onExecute(const std::vector<Tensor*>& inputs, const 
         }
     }
 #ifdef ENABLE_OPENCL_TIME_PROFILER
-    if (mPreKernel) {
+    if (mResource->mConvGemmOptLevel == 1 && mPreKernel) {
         cl::Event event0;
         runKernel2D(mPreKernel, mPreGlobalWorkSize, mPreLocalWorkSize, mOpenCLBackend->getOpenCLRuntime(), &event0);
         mOpenCLBackend->getOpenCLRuntime()->pushEvent({"ConvBuf2D-gemm2-0", event0});
@@ -1047,7 +1056,7 @@ ErrorCode ConvBufExecution::onExecute(const std::vector<Tensor*>& inputs, const 
             mOpenCLBackend->getOpenCLRuntime()->pushEvent({name.c_str(), event});
         }
     }
-    if (mPostKernel) {
+    if (mResource->mConvGemmOptLevel == 1 && mPostKernel) {
         cl::Event event2;
         runKernel2D(mPostKernel, mPostGlobalWorkSize, mPostLocalWorkSize, mOpenCLBackend->getOpenCLRuntime(), &event2);
         mOpenCLBackend->getOpenCLRuntime()->pushEvent({"ConvBuf2D-gemm2-2", event2});
@@ -1060,7 +1069,7 @@ ErrorCode ConvBufExecution::onExecute(const std::vector<Tensor*>& inputs, const 
 #endif
         return NO_ERROR;
     }
-    if (mPreKernel) {
+    if (mResource->mConvGemmOptLevel == 1 && mPreKernel) {
         runKernel2D(mPreKernel, mPreGlobalWorkSize, mPreLocalWorkSize, mOpenCLBackend->getOpenCLRuntime());
     }
     if (mResource->mConvGemmOptLevel == 1) {
@@ -1074,7 +1083,7 @@ ErrorCode ConvBufExecution::onExecute(const std::vector<Tensor*>& inputs, const 
             }
         }
     }
-    if (mPostKernel) {
+    if (mResource->mConvGemmOptLevel == 1 && mPostKernel) {
         runKernel2D(mPostKernel, mPostGlobalWorkSize, mPostLocalWorkSize, mOpenCLBackend->getOpenCLRuntime());
     }
 #endif
