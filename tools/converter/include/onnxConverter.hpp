@@ -18,6 +18,7 @@
  * @param MNN net
  */
 int onnx2MNNNet(const std::string inputModel, const std::string bizCode,
-                std::unique_ptr<MNN::NetT>& netT, MNN::OpT* meta, std::vector<std::string>& inputNames);
+                std::unique_ptr<MNN::NetT>& netT, MNN::OpT* meta, std::vector<std::string>& inputNames,
+                bool useGeluApproximation = true);
 
 #endif // ONNXCONVERTER_HPP
