@@ -6,6 +6,7 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 #include <unordered_map>
+#include <limits>
 
 #include "../TemplateMerge.hpp"
 #include "MNN/expr/ExprCreator.hpp"
@@ -128,6 +129,11 @@ FuseAttention::FuseAttention() {
         if (!helpers::IsSoftmax(x)) {
             return false;
         }
+        // Fused attention normalizes [B, H, Q, K] over keys only.
+        auto axis = x->get()->main_as_Axis();
+        if (!axis || (axis->axis() != -1 && axis->axis() != 3)) {
+            return false;
+        }
         x = x->inputs().at(0)->expr().first;
         // sinks pre
         if (helpers::IsBinarySub(x)) {
@@ -148,7 +154,20 @@ FuseAttention::FuseAttention() {
         }
         // mask
         if (helpers::IsSelect(x)) {
-            mask = x->inputs().at(0);
+            // Only a hard exclusion can be expressed as a score-independent additive mask.
+            auto fill = x->inputs().at(2);
+            if (!helpers::IsConstant(fill->expr().first)) {
+                return false;
+            }
+            auto info = fill->getInfo();
+            if (!info || info->type != halide_type_of<float>() || info->size != 1 || info->dim.size() > 4) {
+                return false;
+            }
+            const float* value = fill->readMap<float>();
+            if (!value || *value != -std::numeric_limits<float>::infinity()) {
+                return false;
+            }
+            mask = _Select(x->inputs().at(0), _Scalar<float>(0.0f), fill);
             x = x->inputs().at(1)->expr().first;
         } else if (helpers::IsBinaryAdd(x)) {
             mask = x->inputs().at(1);
