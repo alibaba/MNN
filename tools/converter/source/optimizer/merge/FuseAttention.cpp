@@ -36,8 +36,30 @@ static EXPRP is_gqa(EXPRP& x) {
     if (!helpers::IsUnsqueeze(y)) {
         return x;
     }
-    y = y->inputs().at(0)->expr().first;
-    return y;
+    // Fused GQA repeats each KV head contiguously (0,0,1,1). Expanding
+    // before the head axis instead tiles the whole head list (0,1,0,1).
+    const int* axis = nullptr;
+    if (y->inputs().size() == 2) {
+        auto axes = y->inputs()[1];
+        if (!helpers::IsConstant(axes->expr().first)) {
+            return x;
+        }
+        auto info = axes->getInfo();
+        if (!info || info->size != 1 || info->type != halide_type_of<int>()) {
+            return x;
+        }
+        axis = axes->readMap<int>();
+    } else {
+        auto param = y->get()->main_as_SqueezeParam();
+        if (param && param->squeezeDims() && param->squeezeDims()->size() == 1) {
+            axis = param->squeezeDims()->data();
+        }
+    }
+    // Unsqueeze produces [B, Hkv, 1, ..., ...] from a rank-four transpose.
+    if (!axis || (*axis != 2 && *axis != -3)) {
+        return x;
+    }
+    return y->inputs().at(0)->expr().first;
 }
 
 // Attention takes [batch, sequence, heads, head_dim]. Q and V move heads
