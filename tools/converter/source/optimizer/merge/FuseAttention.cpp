@@ -5,6 +5,7 @@
 //  Created by MNN on 2024/03/18.
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
+#include <cmath>
 #include <unordered_map>
 
 #include "../TemplateMerge.hpp"
@@ -20,6 +21,7 @@ public:
     FuseAttention();
 private:
     VARP query, key, value, mask, sinks;
+    float queryScale;
     bool kvcache;
     bool has_sinks;
 };
@@ -157,13 +159,27 @@ FuseAttention::FuseAttention() {
             return false;
         }
 
-        // div
+        // Score scaling
         if (helpers::IsCast(x)) {
             x = x->inputs().at(0)->expr().first;
         }
-        if (!helpers::IsBinaryOp(x)) {
+        const bool divide = helpers::IsBinaryRealDiv(x);
+        if (!divide && !helpers::IsBinaryMul(x)) {
             return false;
         }
+        auto scale = x->inputs().at(1);
+        if (!helpers::IsConstant(scale->expr().first)) {
+            return false;
+        }
+        auto info = scale->getInfo();
+        if (!info || info->type != halide_type_of<float>() || info->size != 1 || info->dim.size() > 4) {
+            return false;
+        }
+        auto factor = scale->readMap<float>();
+        if (!factor || !std::isfinite(*factor) || (divide && *factor == 0.0f)) {
+            return false;
+        }
+        const float scoreScale = divide ? 1.0f / *factor : *factor;
         // q @ k
         x = x->inputs().at(0)->expr().first;
         if (!helpers::IsMatMul(x)) {
@@ -180,6 +196,17 @@ FuseAttention::FuseAttention() {
         }
         // query
         query = z->inputs().at(0);
+        auto queryInfo = query->getInfo();
+        if (!queryInfo || queryInfo->dim.size() != 4 || queryInfo->dim[3] <= 0) {
+            return false;
+        }
+        // Attention already scales QK by 1/sqrt(D). Compensate on Q before
+        // the dot product, leaving the mask and cached keys unchanged.
+        const float defaultScale = 1.0f / std::sqrt(static_cast<float>(queryInfo->dim[3]));
+        queryScale = scoreScale / defaultScale;
+        if (!std::isfinite(queryScale)) {
+            return false;
+        }
 
         y = x->inputs().at(1)->expr().first;
         // transpose
@@ -220,7 +247,8 @@ FuseAttention::FuseAttention() {
         param->kv_cache       = kvcache;
         attention->main.value = param;
 
-        VARPS inputs = {query, key, value, mask};
+        auto scaledQuery = queryScale == 1.0f ? query : query * _Scalar<float>(queryScale);
+        VARPS inputs = {scaledQuery, key, value, mask};
         if (has_sinks) {
             inputs.push_back(sinks);
         }
