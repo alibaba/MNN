@@ -93,6 +93,17 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
+Function tools are supported for text messages with `tool_choice: "auto"` (default)
+or `"none"`, using a model whose Jinja chat template supports tools. Qwen JSON
+`<tool_call>` blocks and Qwen3.5 XML-style function blocks are converted to OpenAI
+`message.tool_calls`, with JSON-string arguments and `finish_reason: "tool_calls"`.
+Return the assistant message unchanged, followed by a `role: "tool"` message with
+the matching `tool_call_id`, to continue the conversation. The client executes tools.
+
+Tool-enabled `stream: true` responses buffer generation and send complete
+`delta.tool_calls` entries, a finish chunk, and `[DONE]`. Forced tool choice (`"required"` or a named
+function) and multimodal content in tool requests return HTTP 400.
+Tool selection with `"auto"` depends on the model.
 
 ### Anthropic-compatible (`/v1/messages`)
 
@@ -130,7 +141,7 @@ The OpenAI and Anthropic chat routes accept text and base64 PNG/JPEG images when
 OpenAI uses `image_url` data URLs; Anthropic uses base64 `image` source blocks. Remote image URLs, audio and video are
 not supported. The maximum request size is 16 MiB and each decoded image is limited to 16 million pixels.
 
-Both chat APIs reject tool definitions and tool-call history with HTTP 400.
+The Anthropic endpoint rejects tool definitions and tool-call history with HTTP 400.
 
 Requests may set `temperature` (0 selects greedy decoding), `top_p`, and `top_k`; these overrides apply only to that
 request. Positive temperatures must be at least 0.00001; when `top_p` or `top_k` is supplied without `temperature`,

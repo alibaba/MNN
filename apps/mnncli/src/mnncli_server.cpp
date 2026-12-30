@@ -5,6 +5,7 @@
 #include "mnncli_server.hpp"
 #include "chat_page.hpp"
 #include "omni.hpp"
+#include "tool_call_utils.hpp"
 #include <atomic>
 #include <climits>
 #include <cmath>
@@ -36,6 +37,8 @@ struct Request {
     json sampler = json::object();
     bool stream = false;
     bool include_usage = false;
+    json tools = json::array();
+    bool thinking = false;
     int max_tokens = -1;
 };
 
@@ -195,6 +198,47 @@ bool validMediaReferences(const MultimodalPrompt& prompt) {
     return true;
 }
 
+// Called under llm_mutex_ while rendering. Do not retain tools across requests.
+bool renderToolPrompt(Llm* llm, const json& body, Request& request, std::string& error) {
+    json normalized;
+    if (!toolcall::prepare(body, normalized, request.tools, error)) {
+        return false;
+    }
+    if (!llm->has_chat_template()) {
+        error = "Tool calling requires a chat template";
+        return false;
+    }
+    auto config = json::parse(llm->dump_config());
+    const auto& context = config["jinja"]["context"];
+    const auto previous = context.contains("tools") ? context["tools"] : json::array();
+    auto toolConfig = [](const json& tools) {
+        return json({{"jinja", {{"context", {{"tools", tools}}}}}}).dump();
+    };
+    struct RestoreTools {
+        Llm* llm;
+        std::string config;
+        ~RestoreTools() { llm->set_config(config); }
+    } restore{llm, toolConfig(previous)};
+    if (!llm->set_config(toolConfig(request.tools))) {
+        error = "Could not configure tool context";
+        return false;
+    }
+    MNN::Transformer::ChatMessages messages;
+    for (const auto& message : normalized) {
+        messages.emplace_back("json", message.dump());
+    }
+    auto& prompt = request.prompt.prompt_template;
+    prompt = llm->apply_chat_template(messages);
+    const auto start = prompt.rfind("<think>");
+    const auto end = prompt.rfind("</think>");
+    request.thinking = start != std::string::npos && (end == std::string::npos || start > end);
+    if (prompt.empty() || !validMediaReferences(request.prompt)) {
+        error = "Invalid tool prompt or raw media references";
+        return false;
+    }
+    return true;
+}
+
 bool parseRequest(Llm* llm, const json& body, const std::string& model, bool anthropic, bool vision, Request& request,
                   std::string& error) {
     if (!body.is_object()) {
@@ -222,7 +266,6 @@ bool parseRequest(Llm* llm, const json& body, const std::string& model, bool ant
                                  "service_tier",
                                  "thinking",
                                  "output_config",
-                                 "tool_choice",
                                  "parallel_tool_calls",
                                  "functions",
                                  "function_call"};
@@ -232,10 +275,9 @@ bool parseRequest(Llm* llm, const json& body, const std::string& model, bool ant
             return false;
         }
     }
-    if (body.contains("tools") && !body["tools"].is_null() && (!body["tools"].is_array() || !body["tools"].empty())) {
-        error = "Tool calling is not supported";
-        return false;
-    }
+    bool toolRequest = (body.contains("tools") && !body["tools"].is_null() &&
+                        (!body["tools"].is_array() || !body["tools"].empty())) ||
+                       (body.contains("tool_choice") && !body["tool_choice"].is_null());
     for (const auto* field : {"temperature", "top_p"}) {
         if (body.contains(field) && !body[field].is_null()) {
             if (!body[field].is_number()) {
@@ -320,6 +362,19 @@ bool parseRequest(Llm* llm, const json& body, const std::string& model, bool ant
     if (!body.contains("messages") || !body["messages"].is_array() || body["messages"].empty()) {
         error = "messages must be a non-empty array";
         return false;
+    }
+    for (const auto& message : body["messages"]) {
+        if (message.is_object() && ((message.contains("role") && message["role"] == "tool") ||
+                                    (message.contains("tool_calls") && !message["tool_calls"].is_null()))) {
+            toolRequest = true;
+        }
+    }
+    if (toolRequest) {
+        if (anthropic) {
+            error = "Tool calling is only supported on the OpenAI chat endpoint";
+            return false;
+        }
+        return renderToolPrompt(llm, body, request, error);
     }
     for (const auto& message : body["messages"]) {
         if (!message.is_object() || !message.contains("role") || !message["role"].is_string() ||
@@ -601,13 +656,21 @@ bool MnncliServer::Start(Llm* llm, const std::string& model, const std::string& 
                     {"stop_sequence", nullptr},
                     {"usage", {{"input_tokens", result.prompt_tokens}, {"output_tokens", result.completion_tokens}}}};
             } else {
+                json message = {{"role", "assistant"}, {"content", text}};
+                if (!request.tools.empty() &&
+                    !toolcall::parse(text, request.tools, id, message, error, request.thinking)) {
+                    sendError(res, 500, error, false);
+                    return;
+                }
                 response = {{"id", id},
                             {"object", "chat.completion"},
                             {"created", timestamp},
                             {"model", model},
                             {"choices", json::array({{{"index", 0},
-                                                      {"message", {{"role", "assistant"}, {"content", text}}},
-                                                      {"finish_reason", finishReason(result, false)}}})},
+                                                      {"message", message},
+                                                      {"finish_reason", message.contains("tool_calls")
+                                                                            ? "tool_calls"
+                                                                            : finishReason(result, false)}}})},
                             {"usage",
                              {{"prompt_tokens", result.prompt_tokens},
                               {"completion_tokens", result.completion_tokens},
@@ -649,6 +712,7 @@ bool MnncliServer::Start(Llm* llm, const std::string& model, const std::string& 
                            {"index", 0},
                            {"content_block", {{"type", "text"}, {"text", ""}}}});
             };
+            std::string buffered;
             auto result = generate(
                 llm, request, defaults,
                 [&](const std::string& text) {
@@ -657,8 +721,11 @@ bool MnncliServer::Start(Llm* llm, const std::string& model, const std::string& 
                                   {{"type", "content_block_delta"},
                                    {"index", 0},
                                    {"delta", {{"type", "text_delta"}, {"text", text}}}});
-                    else
+                    else if (!request.tools.empty()) {
+                        buffered += text;
+                    } else {
                         openaiChunk({{"content", text}}, nullptr);
+                    }
                 },
                 ready);
             if (!successful(result)) {
@@ -674,7 +741,26 @@ bool MnncliServer::Start(Llm* llm, const std::string& model, const std::string& 
                      {"usage", {{"input_tokens", result.prompt_tokens}, {"output_tokens", result.completion_tokens}}}});
                 sendEvent(sink, "message_stop", {{"type", "message_stop"}});
             } else {
-                openaiChunk(json::object(), finishReason(result, false));
+                bool called = false;
+                if (!request.tools.empty()) {
+                    json delta;
+                    std::string parseError;
+                    if (!toolcall::parse(buffered, request.tools, id, delta, parseError, request.thinking)) {
+                        sendEvent(sink, "", {{"error", {{"type", "api_error"}, {"message", parseError}}}});
+                        sink.done();
+                        return true;
+                    }
+                    delta.erase("role");
+                    called = delta.contains("tool_calls");
+                    if (called) {
+                        int index = 0;
+                        for (auto& call : delta["tool_calls"]) {
+                            call["index"] = index++;
+                        }
+                    }
+                    openaiChunk(delta, nullptr);
+                }
+                openaiChunk(json::object(), called ? "tool_calls" : finishReason(result, false));
                 if (request.include_usage) {
                     sendEvent(sink, "",
                               {{"id", id},
