@@ -46,7 +46,11 @@ __global__ void DequantizeInt8Weight(
     const int col = blockIdx.x * blockDim.x + threadIdx.x; // input channel
     const int row = blockIdx.y * blockDim.y + threadIdx.y; // output channel
 
-    if (row < oc && col < ic) {
+    if (row < oc && col < ic_p) {
+        if (col >= ic) {
+            dequantized_kernel[row * ic_p + col] = (dT)0.0f;
+            return;
+        }
         // 计算量化参数的索引
         const int num_quan_groups_per_channel = (quanC > 0) ? (quanC / oc) : 1;
         const int ic_per_group = (num_quan_groups_per_channel > 0) ? (ic / num_quan_groups_per_channel) : ic;
@@ -97,7 +101,7 @@ __global__ void DequantizeInt4Weight(
     const int out_base = row * ic_p + col;
 
     // Process 8 bytes = 16 int4 values, write as half2 pairs
-    half result[16];
+    half result[16] = {};
     #pragma unroll
     for (int j = 0; j < 4; j++) {
         const int kk = col + j * 2;
@@ -125,12 +129,12 @@ __global__ void DequantizeInt4Weight(
     if (col + 8 <= ic) {
         *reinterpret_cast<float4*>(output + out_base) = *reinterpret_cast<float4*>(result);
     } else {
-        for (int i = 0; i < 8 && col + i < ic; i++) output[out_base + i] = (dT)result[i];
+        for (int i = 0; i < 8 && col + i < ic_p; i++) output[out_base + i] = (dT)result[i];
     }
     if (col + 16 <= ic) {
         *reinterpret_cast<float4*>(output + out_base + 8) = *reinterpret_cast<float4*>(result + 8);
-    } else if (col + 8 < ic) {
-        for (int i = 8; i < 16 && col + i < ic; i++) output[out_base + i] = (dT)result[i];
+    } else if (col + 8 < ic_p) {
+        for (int i = 8; i < 16 && col + i < ic_p; i++) output[out_base + i] = (dT)result[i];
     }
 }
 
@@ -1925,17 +1929,7 @@ ErrorCode ConvFpAIntBExecution::onResize(const std::vector<Tensor*> &inputs, con
     mNeedIm2Col = !(mIsConv1x1S1D1P0 && (mFp16Infer || mFp32Infer));
 
     auto pool = static_cast<CUDABackend*>(backend())->getBufferPool();
-    if(mNeedIm2Col) {
-        size_t im2colBytes = 2;
-        // Only when fp32 Im2Col convert to fp32, Fp16Fp32Mix Im2Col convert to fp16
-        if(mFp32Infer) {
-            im2colBytes = 4;
-        }
-        auto buffer = pool->alloc(im2colBytes * (size_t)mGemmInfo.elh[0] * (size_t)mGemmInfo.elhPad[1]);
-        if (nullptr == buffer.first) { MNN_ERROR("CUDA alloc failed\n"); return OUT_OF_MEMORY; }
-        mIm2ColBuffer = (void*)((uint8_t*)buffer.first + buffer.second);
-        pool->free(buffer);
-    }
+    mIm2ColBuffer = nullptr;
 
     const char* denseCacheLowEnv = std::getenv("MNN_CUDA_LOW_MEMORY_GEMM");
     const bool cacheResourceEligible = denseCacheRequested &&
@@ -2148,6 +2142,13 @@ ErrorCode ConvFpAIntBExecution::onResize(const std::vector<Tensor*> &inputs, con
     // retain their own backend arenas.
     if (!mFp32Infer) {
         if (mIsConv1x1S1D1P0) {
+            decltype(pool->alloc(0)) im2colBuffer = {};
+            if (mNeedIm2Col) {
+                const size_t im2colBytes = 2;
+                im2colBuffer = pool->alloc(im2colBytes * (size_t)mGemmInfo.elh[0] * (size_t)mGemmInfo.elhPad[1]);
+                if (nullptr == im2colBuffer.first) { MNN_ERROR("CUDA alloc failed\n"); return OUT_OF_MEMORY; }
+                mIm2ColBuffer = (void*)((uint8_t*)im2colBuffer.first + im2colBuffer.second);
+            }
             std::vector<int> dequantShape = {mGemmInfo.elhPad[2], mGemmInfo.elhPad[1]}; // Shape: [oc_p, ic_p]
             if (mFp16Infer || mFp16Fp32MixInfer) {
                 mDequantFilterTensor.reset(Tensor::createDevice<int16_t>(dequantShape));
@@ -2155,6 +2156,10 @@ ErrorCode ConvFpAIntBExecution::onResize(const std::vector<Tensor*> &inputs, con
                 mDequantFilterTensor.reset(Tensor::createDevice<float>(dequantShape));
             }
             if (!backend()->onAcquireBuffer(mDequantFilterTensor.get(), Backend::DYNAMIC)) {
+                if (im2colBuffer.first) {
+                    pool->free(im2colBuffer);
+                    mIm2ColBuffer = nullptr;
+                }
                 return OUT_OF_MEMORY;
             }
             mNeedRuntimeDequant = true;
@@ -2180,6 +2185,9 @@ ErrorCode ConvFpAIntBExecution::onResize(const std::vector<Tensor*> &inputs, con
             }
             // GEMM scratch is live alongside the dequantized weights during execution.
             backend()->onReleaseBuffer(mDequantFilterTensor.get(), Backend::DYNAMIC);
+            if (im2colBuffer.first) {
+                pool->free(im2colBuffer);
+            }
             return code;
         }
     }
@@ -2480,35 +2488,19 @@ ErrorCode ConvFpAIntBExecution::onExecute(const std::vector<Tensor*> &inputs, co
                     // Prefill/batched GEMM path: CUTLASS with dequantized FP16 weights
                     if (mNeedRuntimeDequant) {
                         // Runtime dequantization: dequant INT4→FP16 into DYNAMIC buffer before CUTLASS
-                        if (mResource->mIsWeightInt4) {
-                            int threads_per_row = UP_DIV(icp, 16);
-                            dim3 dq_block(min(threads_per_row, 256));
-                            dim3 dq_grid(oc, UP_DIV(threads_per_row, (int)dq_block.x));
-                            if (mFp16Infer) {
-                                DequantizeInt4Weight<half, half><<<dq_grid, dq_block>>>(
-                                    (const uint8_t*)mResource->mFilter, (half*)mDequantFilter,
-                                    (const half*)mResource->mScale, (const half*)mResource->mOffset,
-                                    oc, ic, icp, mResource->mQuanC);
-                            } else if (mFp16Fp32MixInfer) {
-                                DequantizeInt4Weight<float, half><<<dq_grid, dq_block>>>(
-                                    (const uint8_t*)mResource->mFilter, (half*)mDequantFilter,
-                                    (const float*)mResource->mScale, (const float*)mResource->mOffset,
-                                    oc, ic, icp, mResource->mQuanC);
-                            }
-                        } else {
-                            dim3 threads(32, 32);
-                            dim3 blocks(UP_DIV(ic, threads.x), UP_DIV(oc, threads.y));
-                            if (mFp16Infer) {
-                                DequantizeInt8Weight<half, half><<<blocks, threads>>>(
-                                    (const int8_t*)mResource->mFilter, (half*)mDequantFilter,
-                                    (const half*)mResource->mScale, (const half*)mResource->mOffset,
-                                    oc, ic, icp, mResource->mQuanC);
-                            } else if (mFp16Fp32MixInfer) {
-                                DequantizeInt8Weight<float, half><<<blocks, threads>>>(
-                                    (const int8_t*)mResource->mFilter, (half*)mDequantFilter,
-                                    (const float*)mResource->mScale, (const float*)mResource->mOffset,
-                                    oc, ic, icp, mResource->mQuanC);
-                            }
+                        int threads_per_row = UP_DIV(icp, 16);
+                        dim3 dq_block(min(threads_per_row, 256));
+                        dim3 dq_grid(oc, UP_DIV(threads_per_row, (int)dq_block.x));
+                        if (mFp16Infer) {
+                            DequantizeInt4Weight<half, half><<<dq_grid, dq_block>>>(
+                                (const uint8_t*)mResource->mFilter, (half*)mDequantFilter,
+                                (const half*)mResource->mScale, (const half*)mResource->mOffset,
+                                oc, ic, icp, mResource->mQuanC);
+                        } else if (mFp16Fp32MixInfer) {
+                            DequantizeInt4Weight<float, half><<<dq_grid, dq_block>>>(
+                                (const uint8_t*)mResource->mFilter, (half*)mDequantFilter,
+                                (const float*)mResource->mScale, (const float*)mResource->mOffset,
+                                oc, ic, icp, mResource->mQuanC);
                         }
                         if (mDequantIsStatic) {
                             // Publish ready only after the original dequantization has
@@ -2531,7 +2523,7 @@ ErrorCode ConvFpAIntBExecution::onExecute(const std::vector<Tensor*> &inputs, co
                         }
                     }
                     if (mFp16Fp32MixInfer) {
-                        size_t maxCount = mGemmInfo.elh[0] * mGemmInfo.elhPad[1];
+                        size_t maxCount = (size_t)mGemmInfo.elh[0] * (size_t)mGemmInfo.elhPad[1];
                         callFloat2Half(input_addr, mIm2ColBuffer, maxCount, runtime);
                     }
                     auto code = runCutlassGemmFunc();
@@ -2616,8 +2608,23 @@ ErrorCode ConvFpAIntBExecution::onExecute(const std::vector<Tensor*> &inputs, co
                     }
                 } else {
                     // Prefill path: CUTLASS GEMM with dequantized FP16 weights
+                    if (mNeedRuntimeDequant) {
+                        dim3 threads(32, 32);
+                        dim3 blocks(UP_DIV(icp, threads.x), UP_DIV(oc, threads.y));
+                        if (mFp16Infer) {
+                            DequantizeInt8Weight<half, half><<<blocks, threads>>>(
+                                (const int8_t*)mResource->mFilter, (half*)mDequantFilter,
+                                (const half*)mResource->mScale, (const half*)mResource->mOffset,
+                                oc, ic, icp, mResource->mQuanC);
+                        } else if (mFp16Fp32MixInfer) {
+                            DequantizeInt8Weight<float, half><<<blocks, threads>>>(
+                                (const int8_t*)mResource->mFilter, (half*)mDequantFilter,
+                                (const float*)mResource->mScale, (const float*)mResource->mOffset,
+                                oc, ic, icp, mResource->mQuanC);
+                        }
+                    }
                     if (mFp16Fp32MixInfer) {
-                        size_t maxCount = mGemmInfo.elh[0] * mGemmInfo.elhPad[1];
+                        size_t maxCount = (size_t)mGemmInfo.elh[0] * (size_t)mGemmInfo.elhPad[1];
                         callFloat2Half(input_addr, mIm2ColBuffer, maxCount, runtime);
                     }
                     auto code = runCutlassGemmFunc();

@@ -2092,12 +2092,13 @@ class Decoder(torch.nn.Module):
         if 'mlp' in mapper and hasattr(self.mlp, 'experts'):
             self.mlp = Mlp(self.mlp, mapper, layer_id, config.model_type)
 
-        if hasattr(self.mlp, 'gate_up_proj') and config.model_type in ('glm', 'glm4'):
-            self.mlp = GatedMlp(self.mlp.gate_up_proj, self.mlp.down_proj, self.mlp.activation_fn, config)
-        elif config.model_type == 'granitemoehybrid':
-            if getattr(decoder, 'mamba', None) is not None or getattr(decoder, 'block_sparse_moe', None) is not None:
-                raise ValueError(f'Layer {layer_id}: Granite Mamba and MoE layers are not supported')
-            self.mlp = GatedMlp(self.mlp.input_linear, self.mlp.output_linear, self.mlp.activation, config)
+        if hasattr(self, 'mlp'):
+            if hasattr(self.mlp, 'gate_up_proj') and config.model_type in ('glm', 'glm4'):
+                self.mlp = GatedMlp(self.mlp.gate_up_proj, self.mlp.down_proj, self.mlp.activation_fn, config)
+            elif config.model_type == 'granitemoehybrid':
+                if getattr(decoder, 'mamba', None) is not None or getattr(decoder, 'block_sparse_moe', None) is not None:
+                    raise ValueError(f'Layer {layer_id}: Granite Mamba and MoE layers are not supported')
+                self.mlp = GatedMlp(self.mlp.input_linear, self.mlp.output_linear, self.mlp.activation, config)
 
         # Dense SwiGLU gate/up stays spelled out (gate/up Linears + SILU + MUL);
         # MNNConvert's FuseTransformerC4 folds the pair into one act_silu_mul
