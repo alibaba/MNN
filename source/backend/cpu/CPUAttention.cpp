@@ -474,10 +474,9 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
     const int maskElems = hasMask ? mask->elementSize() : 0;
     const bool scalarCausalSentinel = IsAttentionMaskCausalSentinel(hasMask, maskDims);
     const bool isBidirectional = IsAttentionMaskBidirectionalSentinel(hasMask, maskDims, maskElems);
-    // A one-element mask is causal only when kv_cache=true.
+    // Sinks seed the softmax denominator without changing which keys are visible.
     const bool isLowerTriangular = IsAttentionMaskCausal(hasMask, maskDims, mKVCache);
     const bool noElementMask = scalarCausalSentinel || isBidirectional;
-    bool useMaskInSoftmax = (isLowerTriangular && sinksPtr == nullptr);
     const bool directC4Output = outputC4 && mHeadDim % mPack == 0;
     // Decode GQA batch: QK/QKV tile rows become the group's query heads (seqLen == 1, causal),
     // heads sharing one KV head are partitioned to the same thread
@@ -1033,7 +1032,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                     int loop_e = qRows / eP;
                     int remain = qRows % eP;
                     // Skip eP tiles whose rows are all masked; softmax memsets them without reading src
-                    int eStart = useMaskInSoftmax ? (rowStart / eP) : 0;
+                    int eStart = isLowerTriangular ? (rowStart / eP) : 0;
                     auto qStride0 = ROUND_UP(mHeadDim, lP) * eP * mBytes;
                     size_t shapeParameters[7] = {(size_t)eP * lP * mBytes,
                                                  ROUND_UP((size_t)mHeadDim, lP),
@@ -1108,7 +1107,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                         }
                     }
                     gcore->MNNSoftmax(qkSoftmax, (float*)qkPacked, runningMax, runningSum, diffScale, qRows,
-                                      curKvBlockSize, i * mKvBlockSize, kvValidOffset, mPack, useMaskInSoftmax);
+                                      curKvBlockSize, i * mKvBlockSize, kvValidOffset, mPack, isLowerTriangular);
                 }
                 // 3. qk @ v
                 auto qkStride0 = ROUND_UP(curKvBlockSize, lP) * eP * mBytes;
