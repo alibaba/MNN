@@ -73,6 +73,7 @@ static NSString *kernelForType(UnaryOpOperation type) {
         op_case(FLOOR, floor);
         op_case(CEIL, ceil);
         op_case(ROUND, round);
+        op_case(ROUND_EVEN, rint);
         op_case(SQUARE, square);
         op_case(SQRT, sqrt);
         op_case(RSQRT, rsqrt);

@@ -59,6 +59,7 @@
         "ATANH",
         "LOG1P",
         "ROUND",
+        "ROUND_EVEN",
         "HARDSWISH",
         "GELU",
         "SILU"

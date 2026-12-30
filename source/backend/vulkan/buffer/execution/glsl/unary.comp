@@ -101,6 +101,9 @@ void main()
 #ifdef ROUND
         value = round(value);
 #endif
+#ifdef ROUND_EVEN
+        value = roundEven(value);
+#endif
 #ifdef RELU
         bvec4 lessZero = bvec4(lessThan(value, FLOAT4(0.0)));
         FLOAT4 dataTemp = value * FLOAT4(uConstant.slope.x);

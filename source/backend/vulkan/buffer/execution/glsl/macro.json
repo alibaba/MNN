@@ -149,6 +149,7 @@
             "ATANH",
             "LOG1P",
             "ROUND",
+            "ROUND_EVEN",
             "RELU",
             "CLAMP",
             "HARDSWISH",
