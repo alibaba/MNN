@@ -163,9 +163,7 @@ struct UnaryAtanh {
 };
 template <typename T>
 struct UnaryRound {
-    T operator()(const T &x) const {
-        return (T)roundf((T)(x));
-    }
+    T operator()(const T& x) const { return (T)nearbyintf((T)(x)); }
 };
 
 template <typename T>
