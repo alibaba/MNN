@@ -37,6 +37,20 @@ public:
             for (int i = 0; i < info->attr()->size(); ++i) {
                 const auto attr          = info->attr()->GetAs<Attribute>(i);
                 const auto attributeName = attr->key()->str();
+                if (attributeName == "auto_pad") {
+                    const auto& autoPad = attr->s()->str();
+                    if (autoPad == "NOTSET") {
+                        pool->padType = MNN::PoolPadType_CAFFE;
+                    } else if (autoPad == "SAME_UPPER" || autoPad == "SAME_LOWER") {
+                        pool->padType = MNN::PoolPadType_SAME;
+                    } else if (autoPad == "VALID") {
+                        pool->padType = MNN::PoolPadType_VALID;
+                    } else {
+                        MNN_ERROR("Pool3D auto_pad not support %s\n", autoPad.c_str());
+                        return false;
+                    }
+                    continue;
+                }
                 auto list                = attr->list();
                 if (nullptr == list || nullptr == list->i()) {
                     continue;
@@ -53,6 +67,10 @@ public:
                 } else if (attributeName == "pads") {
                     pool->pads = vec;
                 }
+            }
+            // ONNX spec: explicit pads are ignored when auto_pad is not NOTSET, regardless of attribute order.
+            if (pool->padType != MNN::PoolPadType_CAFFE) {
+                pool->pads = {0, 0, 0};
             }
         }
         dstOp->type       = MNN::OpType_Pooling3D;
