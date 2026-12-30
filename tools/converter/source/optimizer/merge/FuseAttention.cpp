@@ -226,8 +226,34 @@ FuseAttention::FuseAttention() {
         }
         auto attention_expr = Variable::create(Expr::create(attention.get(), inputs, 1));
 
-        attention_expr->setName(expr->name());
-        Expr::replace(expr, attention_expr->expr().first);
+        // Attention returns [B, S, H*D]. Only zeros after B and S need
+        // the original [B, S, H, D] dimensions for Reshape's copy semantics.
+        auto reshapeInputs = expr->inputs();
+        const int* dims = nullptr;
+        int rank = 0;
+        if (reshapeInputs.size() == 2) {
+            auto shape = reshapeInputs[1];
+            if (helpers::IsConstant(shape->expr().first)) {
+                auto info = shape->getInfo();
+                if (info && info->type == halide_type_of<int>()) {
+                    dims = shape->readMap<int>();
+                    rank = info->size;
+                }
+            }
+        } else if (auto param = expr->get()->main_as_Reshape()) {
+            if (param->dims()) {
+                dims = param->dims()->data();
+                rank = param->dims()->size();
+            }
+        }
+        bool restoreHeads = !dims;
+        for (int i = 2; dims && i < rank; ++i) {
+            restoreHeads |= dims[i] == 0;
+        }
+        reshapeInputs[0] = restoreHeads ? _Reshape(attention_expr, _Shape(query, true)) : attention_expr;
+        auto result = Expr::create(std::unique_ptr<OpT>(expr->get()->UnPack()), reshapeInputs);
+        result->setName(expr->name());
+        Expr::replace(expr, result);
         return true /*modified*/;
     };
     TemplateMerge::getInstance("Merge").insertTemplate("FuseAttention", match, fold);
