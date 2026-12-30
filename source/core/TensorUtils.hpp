@@ -83,15 +83,12 @@ struct Tensor::InsideDescribe {
         COMPUTE_SHAPE_STAGE = 1 << 2,
         CONTENT_NOT_CHANGE = 1 << 3,
     };
-    /** extra tensor info container */
-    struct NativeInsideDescribe {
-    public:
+    /** extra tensor info that is copied when an output gets its own describe */
+    struct NativeDescribeContent {
         /** dimension format */
         MNN_DATA_FORMAT dimensionFormat = MNN_DATA_FORMAT_NC4HW4;
         MemoryType memoryType = MEMORY_BACKEND;
         std::weak_ptr<Command> rasterCommand;
-        /** for DEVICE tensor only. */
-        int useCount = 0;
         Usage usage = NORMAL;
         std::vector<Region> regions;
         halide_dimension_t dims[MNN_MAX_TENSOR_DIM];
@@ -102,9 +99,6 @@ struct Tensor::InsideDescribe {
         bool applyQuant = false;
         bool isMutable = true;
         bool overlap = false; // Only used by strideSliceWrite now
-        // Storage group planned by Pipeline: a view points at its root, a root points at itself.
-        // Only Raster outputs become views; backends must not re-home any member.
-        Tensor* storageRoot = nullptr;
         int index = -1;
         int group = 0;
 		int channel_pack_num = 4;
@@ -114,6 +108,14 @@ struct Tensor::InsideDescribe {
         uint32_t stageMask = 0;
         // Use for shared memory
         SharedPtr<Backend::MemObj> mSharedMem;
+    };
+    /** extra tensor info container */
+    struct NativeInsideDescribe : public NativeDescribeContent {
+        /** for DEVICE tensor only. Written by each pipeline that uses the tensor. */
+        int useCount = 0;
+        // Storage group planned by Pipeline: a view points at its root, a root points at itself.
+        // Only Raster outputs become views; backends must not re-home any member.
+        Tensor* storageRoot = nullptr;
     };
     std::shared_ptr<NativeInsideDescribe> mContent;
     SharedPtr<Backend::MemObj> mem;
