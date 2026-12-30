@@ -6,6 +6,7 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 
+#include <cmath>
 #include <unordered_map>
 
 #include "../TemplateMerge.hpp"
@@ -46,8 +47,7 @@ bool IsTanh(EXPRP expr) {
     return false;
 }
 
-
-static bool scalarEquals(VARP v, float expected) {
+static bool matchesScalar(VARP v, float expected, float tolerance = 0.0f) {
     if (!helpers::IsConstant(v->expr().first)) {
         return false;
     }
@@ -56,7 +56,7 @@ static bool scalarEquals(VARP v, float expected) {
         return false;
     }
     auto value = v->readMap<float>();
-    return value != nullptr && *value == expected;
+    return value != nullptr && std::fabs(*value - expected) <= tolerance;
 }
 
 FuseGeLu::FuseGeLu() {
@@ -64,11 +64,11 @@ FuseGeLu::FuseGeLu() {
         if (!expr->get() || !helpers::IsBinaryMul(expr)) {
             return false;
         }
-        auto select = [](EXPRP op, float coefficient) -> VARP {
-            if (scalarEquals(op->inputs().at(0), coefficient)) {
+        auto select = [](EXPRP op, float coefficient, float tolerance) -> VARP {
+            if (matchesScalar(op->inputs().at(0), coefficient, tolerance)) {
                 return op->inputs().at(1);
             }
-            if (scalarEquals(op->inputs().at(1), coefficient)) {
+            if (matchesScalar(op->inputs().at(1), coefficient, tolerance)) {
                 return op->inputs().at(0);
             }
             return nullptr;
@@ -76,24 +76,42 @@ FuseGeLu::FuseGeLu() {
         for (int i = 0; i < 2; ++i) {
             auto outer = expr->inputs().at(i);
             auto half = expr->inputs().at(1 - i)->expr().first;
-            if (!helpers::IsBinaryMul(half)) continue;
-            auto sum = select(half, 0.5f);
-            if (!sum.get() || !helpers::IsBinaryAdd(sum->expr().first)) continue;
-            auto tanh = select(sum->expr().first, 1.0f);
-            if (!tanh.get() || !IsTanh(tanh->expr().first)) continue;
+            if (!helpers::IsBinaryMul(half)) {
+                continue;
+            }
+            auto sum = select(half, 0.5f, 0.0f);
+            if (!sum.get() || !helpers::IsBinaryAdd(sum->expr().first)) {
+                continue;
+            }
+            auto tanh = select(sum->expr().first, 1.0f, 0.0f);
+            if (!tanh.get() || !IsTanh(tanh->expr().first)) {
+                continue;
+            }
             auto scaled = tanh->expr().first->inputs().at(0)->expr().first;
-            if (!helpers::IsBinaryMul(scaled)) continue;
-            auto polynomial = select(scaled, 0.7978845608028654f);
-            if (!polynomial.get() || !helpers::IsBinaryAdd(polynomial->expr().first)) continue;
+            if (!helpers::IsBinaryMul(scaled)) {
+                continue;
+            }
+            auto polynomial = select(scaled, 0.7978845608028654f, 1e-6f);
+            if (!polynomial.get() || !helpers::IsBinaryAdd(polynomial->expr().first)) {
+                continue;
+            }
             auto terms = polynomial->expr().first->inputs();
             for (int j = 0; j < 2; ++j) {
-                if (terms.at(j).get() != outer.get()) continue;
+                if (terms.at(j).get() != outer.get()) {
+                    continue;
+                }
                 auto term = terms.at(1 - j)->expr().first;
-                if (!helpers::IsBinaryMul(term)) continue;
-                auto cube = select(term, 0.044715f);
-                if (!cube.get() || !IsBinaryPow(cube->expr().first)) continue;
+                if (!helpers::IsBinaryMul(term)) {
+                    continue;
+                }
+                auto cube = select(term, 0.044715f, 1e-6f);
+                if (!cube.get() || !IsBinaryPow(cube->expr().first)) {
+                    continue;
+                }
                 auto args = cube->expr().first->inputs();
-                if (args.at(0).get() != outer.get() || !scalarEquals(args.at(1), 3.f)) continue;
+                if (args.at(0).get() != outer.get() || !matchesScalar(args.at(1), 3.f)) {
+                    continue;
+                }
                 gelu_inputs_ = outer;
                 return true;
             }
