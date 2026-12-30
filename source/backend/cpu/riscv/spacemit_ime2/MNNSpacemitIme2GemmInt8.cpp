@@ -361,8 +361,10 @@ static inline void MNNSpacemitIme2ClearWorker(size_t index) {
 }
 
 static inline void MNNSpacemitIme2Relax() {
-#if defined(__riscv)
+#if defined(__riscv_zihintpause)
     asm volatile("pause" ::: "memory");
+#elif defined(__riscv)
+    asm volatile(".insn i 0x0f, 0, x0, x0, 0x010" ::: "memory");
 #else
     std::this_thread::yield();
 #endif

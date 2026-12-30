@@ -3155,8 +3155,10 @@ public:
         const int savedHeadDim = HeadDim;
         mPrecision = precision;
         bool pass = true;
-        constexpr float tolAbs = 5.0e-4f;
-        constexpr float tolRel = 2.0e-3f;
+        const bool isFp16 = (precision == MNN::BackendConfig::Precision_Low);
+        const bool isBf16 = (precision == MNN::BackendConfig::Precision_Low_BF16);
+        const float tolAbs = isBf16 ? 5.0e-2f : (isFp16 ? 1.0e-2f : 5.0e-4f);
+        const float tolRel = isBf16 ? 5.0e-2f : (isFp16 ? 2.0e-2f : 2.0e-3f);
         pass &= runPrefillCase(16, 8, 128, 1, 513, 8, true, tolAbs, tolRel, "fa out c4 random", PrefillInput::Random);
         const auto prefixReference = expected_result;
         // Causal outputs depend only on the visible prefix, so reuse the longest scalar reference.
@@ -3175,6 +3177,12 @@ public:
             {PrefillInput::OddHeadFallback, "fa out c4 odd head fallback"},
         };
         for (const auto& testCase : cases) {
+            if ((isFp16 || isBf16) &&
+                (testCase.input == PrefillInput::EvenHeadFallback || testCase.input == PrefillInput::OddHeadFallback)) {
+                // Mixed-head fallback constructs an FP32 Q spanning 2^-24..64 to verify FP32->FP16 dynamic-range fallback;
+                // under low-precision backends Q is quantized to FP16/BF16 before attention runs.
+                continue;
+            }
             pass &= runPrefillCase(16, 8, 128, 1, 256, 8, true, tolAbs, tolRel, testCase.name, testCase.input);
         }
         NumHead = savedNumHead;
