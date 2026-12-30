@@ -2459,4 +2459,32 @@ extern "C" __attribute__((aligned(64))) size_t MNNSpacemitIme2GemmI8I4Local(size
     return 1;
 }
 
+#ifdef MNN_LOW_MEMORY
+// A[depth][rows][16], B[depth][8][16], both INT8. Output is INT32 [8][8].
+extern "C" void MNNSpacemitIme2GemmI8Tile_8x8(const int8_t* a, const int8_t* b, int32_t* out, size_t blocks,
+                                              size_t rows) {
+    const size_t aStride = rows * 16;
+    asm volatile(
+        "vsetvli t0, zero, e32, m2, ta, ma\n\t"
+        "vmv.v.i v16, 0\n\t"
+        "vsetvli t0, zero, e8, m1, ta, ma\n\t"
+        "vmv.v.i v2, 0\n\t"
+        "1:\n\t"
+        "vsetvli t0, %[stride], e8, m1, tu, ma\n\t"
+        "vle8.v v2, (%[a])\n\t"
+        "vl1re8.v v8, (%[b])\n\t"
+        "vsetvli t0, zero, e32, m1, ta, ma\n\t"
+        ".word 0xe281382b\n\t" // smt.vmadot v16, v2, v8, i8
+        "add %[a], %[a], %[stride]\n\t"
+        "addi %[b], %[b], 128\n\t"
+        "addi %[blocks], %[blocks], -1\n\t"
+        "bnez %[blocks], 1b\n\t"
+        "vsetvli t0, zero, e32, m2, ta, ma\n\t"
+        "vse32.v v16, (%[out])"
+        : [a] "+&r"(a), [b] "+&r"(b), [blocks] "+&r"(blocks)
+        : [out] "r"(out), [stride] "r"(aStride)
+        : "t0", "v2", "v8", "v16", "v17", "vl", "vtype", "memory");
+}
+#endif
+
 #endif // defined(MNN_USE_SPACEMIT_IME2)

@@ -1244,6 +1244,7 @@ ErrorCode DenseConvInt8TiledExecutor::onResize(const std::vector<Tensor*>& input
     }
     // Initialize.
     mUseBatchQuan = false;
+    mUseBatchSymQuantGemm = false;
     mIm2ColBasedInt8 = true;
     m4BitPtq = false;
     if (mResourceInt8->mDynamicQuant == false && mResourceInt8->mWeightBits == 4) {
@@ -2243,9 +2244,6 @@ ErrorCode DenseConvInt8TiledExecutor::onExecute(const std::vector<Tensor*>& inpu
     int inputPlane = batch * input->width() * input->height();
 
     auto im2colPtr = mTempIm2ColBuffer->host<int8_t>();
-    if (SRC_UNIT > PackUnit) {
-        memset(im2colPtr, 0, mTempIm2ColBuffer->size());
-    }
     auto weightDataPtr = mResourceInt8->mWeightInt8->host<int8_t>();
     auto srcKernelSumPtr = (int8_t*)mTempSrcSum.ptr();
     auto im2colSrc = input->host<uint8_t>();
@@ -2391,6 +2389,10 @@ ErrorCode DenseConvInt8TiledExecutor::onExecute(const std::vector<Tensor*>& inpu
             if (dynamicOption != 2) {
                 BatchSymDynamicQuant(input->host<uint8_t>(), inputZeroPoint, mBatchQuantInfo->host<uint8_t>(), icDiv4,
                                      inputPlane, PackUnit, availthreads, mQuantInput->host<int8_t>(), 0);
+                if (mUseBatchSymQuantGemm &&
+                    tryBatchSymQuantGemm(output, mQuantInput->host<int8_t>(), mBatchQuantInfo->host<float>(), inputPlane)) {
+                    return NO_ERROR;
+                }
             } else {
                 BatchAsyDynamicQuant(input->host<uint8_t>(), inputZeroPoint, mBatchQuantInfo->host<uint8_t>(), icDiv4,
                                      inputPlane, PackUnit, availthreads, mQuantInput->host<int8_t>(),
@@ -2477,6 +2479,9 @@ ErrorCode DenseConvInt8TiledExecutor::onExecute(const std::vector<Tensor*>& inpu
         weightDataPtr = (int8_t*)mWeight4Prefill.ptr();
     }
 #endif
+    if (SRC_UNIT > PackUnit) {
+        memset(im2colPtr, 0, mTempIm2ColBuffer->size());
+    }
     if (mResourceInt8->mWeightBits == 4) {
         weightBytes = 0.5;
         weightStepY /= 2;
