@@ -352,32 +352,26 @@ public:
         return config_.value("delegate", "");
     }
     std::string backend_type(bool mllm = false) const {
-        if (mllm) return mllm_config_.value("backend_type", "cpu");
-        return config_.value("backend_type", "cpu");
+        return backendValue("backend_type", "cpu", mllm);
     }
 
     int thread_num(bool mllm = false) const {
-        if (mllm) return mllm_config_.value("thread_num", 4);
-        return config_.value("thread_num", 4);
+        return backendValue("thread_num", 4, mllm);
     }
 
     std::string precision(bool mllm = false) const {
-        if (mllm) return mllm_config_.value("precision", "low");
-        return config_.value("precision", "low");
+        return backendValue("precision", "low", mllm);
     }
     std::string power(bool mllm = false) const {
-        if (mllm) return mllm_config_.value("power", "normal");
-        return config_.value("power", "normal");
+        return backendValue("power", "normal", mllm);
     }
 
     std::string memory(bool mllm = false) const {
-        if (mllm) return mllm_config_.value("memory", "low");
-        return config_.value("memory", "low");
+        return backendValue("memory", "low", mllm);
     }
 
     bool use_fp8_compute(bool mllm = false) const {
-        if (mllm) return mllm_config_.value("use_fp8_compute", false);
-        return config_.value("use_fp8_compute", false);
+        return backendValue("use_fp8_compute", false, mllm);
     }
     // backend config end >
 
@@ -892,6 +886,22 @@ public:
     // ========= dflash config end ===============
 
     // speculative decoding config end >
+
+private:
+    template <typename T>
+    T backendValue(const std::string& key, const T& defaultValue, bool mllm) const {
+        if (mllm && mllm_config_.is_object() && mllm_config_.contains(key)) {
+            return mllm_config_.value(key, defaultValue);
+        }
+        return config_.value(key, defaultValue);
+    }
+
+    std::string backendValue(const std::string& key, const char* defaultValue, bool mllm) const {
+        if (mllm && mllm_config_.is_object() && mllm_config_.contains(key)) {
+            return mllm_config_.value(key, defaultValue);
+        }
+        return config_.value(key, defaultValue);
+    }
 };
 } // Transformer
 } // MNN
