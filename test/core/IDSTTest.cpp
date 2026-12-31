@@ -127,3 +127,33 @@ public:
     }
 };
 MNNTestSuiteRegister(IDSTFp16MetadataTest, "core/idst/fp16_metadata");
+
+class IDSTSparseWeightTest : public MNNTestCase {
+public:
+    virtual bool run(int precision) {
+        const int kernelSize = 4096, kernelNum = 8;
+        std::vector<float> weights(kernelSize * kernelNum, 0.f);
+        std::vector<int8_t> codes(weights.size(), 0);
+        std::vector<float> scale(kernelNum, 0.25f);
+        // Sparse weights with more than 128 distinct quantized values.
+        for (int i = 0; i < codes.size(); i += 16) {
+            codes[i] = (i / 16) % 255 - 127;
+            weights[i] = codes[i] * scale[i / kernelSize];
+        }
+        OpT opT;
+        opT.type = OpType_Convolution;
+        opT.main.type = OpParameter_Convolution2D;
+        opT.main.value = new Convolution2DT;
+        auto conv = opT.main.AsConvolution2D();
+        conv->quanParameter = IDSTEncoder::encode(weights.data(), scale, kernelSize, kernelNum, false, nullptr, -127);
+        MNNTEST_ASSERT(conv->quanParameter->type == 2);
+        flatbuffers::FlatBufferBuilder builder;
+        builder.Finish(Op::Pack(builder, &opT));
+        auto op = flatbuffers::GetRoot<Op>(builder.GetBufferPointer());
+        auto decoded = ConvolutionCommon::load(op, nullptr, false, true);
+        MNNTEST_ASSERT(decoded && decoded->weight.get() && decoded->weight.size() == codes.size());
+        MNNTEST_ASSERT(0 == ::memcmp(decoded->weight.get(), codes.data(), codes.size()));
+        return true;
+    }
+};
+MNNTestSuiteRegister(IDSTSparseWeightTest, "core/idst/sparse_weight");
