@@ -6,6 +6,7 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 
+#include <cstdint>
 #include <random>
 #include "backend/cpu/CPURandomUniform.hpp"
 #include "core/Macro.h"
@@ -13,6 +14,12 @@
 #include "MNN_generated.h"
 
 namespace MNN {
+static std::mt19937 makeSeededGenerator(int seed, int seed2) {
+    // Use the two seed values, rather than their boolean OR.
+    std::seed_seq seeds{static_cast<std::uint32_t>(seed), static_cast<std::uint32_t>(seed2)};
+    return std::mt19937(seeds);
+}
+
 CPURandomUniform::CPURandomUniform(Backend *b, const MNN::Op *op) : MNN::Execution(b) {
     auto param = op->main_as_RandomUniform();
     mLow = param->low();
@@ -53,7 +60,7 @@ ErrorCode CPURandomUniform::onExecute(const std::vector<Tensor*>& inputs, const 
     if (dtype.code == halide_type_float) {
         auto outputPtr = output->host<float>();
         if (seed || seed1) {
-            std::mt19937 generator(seed || seed1);
+            auto generator = makeSeededGenerator(seed, seed1);
             for (int i = 0; i < size; i++) {
                 outputPtr[i] = distribution(generator);
             }
@@ -66,7 +73,7 @@ ErrorCode CPURandomUniform::onExecute(const std::vector<Tensor*>& inputs, const 
     } else if (dtype.code == halide_type_int && dtype.bits == 32) {
         auto outputPtr = output->host<int32_t>();
         if (seed || seed1) {
-            std::mt19937 generator(seed || seed1);
+            auto generator = makeSeededGenerator(seed, seed1);
             for (int i = 0; i < size; i++) {
                 outputPtr[i] = static_cast<int32_t>(distribution(generator));
             }
@@ -79,7 +86,7 @@ ErrorCode CPURandomUniform::onExecute(const std::vector<Tensor*>& inputs, const 
     } else if (dtype.code == halide_type_uint && dtype.bits == 8) {
         auto outputPtr = output->host<uint8_t>();
         if (seed || seed1) {
-            std::mt19937 generator(seed || seed1);
+            auto generator = makeSeededGenerator(seed, seed1);
             for (int i = 0; i < size; i++) {
                 outputPtr[i] = static_cast<uint8_t>(distribution(generator));
             }
@@ -93,7 +100,7 @@ ErrorCode CPURandomUniform::onExecute(const std::vector<Tensor*>& inputs, const 
         // Fallback: treat as float (original behavior)
         auto outputPtr = output->host<float>();
         if (seed || seed1) {
-            std::mt19937 generator(seed || seed1);
+            auto generator = makeSeededGenerator(seed, seed1);
             for (int i = 0; i < size; i++) {
                 outputPtr[i] = distribution(generator);
             }
@@ -121,7 +128,7 @@ ErrorCode CPURandomNormal::onExecute(const std::vector<Tensor*>& inputs, const s
     int seed = mSeed;
     int seed1 = mSeed2;
     if (seed || seed1) {
-        std::mt19937 generator(seed || seed1);
+        auto generator = makeSeededGenerator(seed, seed1);
         for (int i = 0; i < size; i++) {
             outputPtr[i] = distribution(generator);
         }
