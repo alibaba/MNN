@@ -38,6 +38,11 @@ void CastOnnx::run(MNN::OpT *dstOp, const onnx::NodeProto *onnxNode,
     if (castTo == onnx::TensorProto_DataType_FLOAT16) {
         castParam->dstT = MNN::DataType_DT_FLOAT;
     }
+    if (castTo == onnx::TensorProto_DataType_BOOL) {
+        // Keep the boolean cast so non-zero values become true; DT_INT32 would
+        // only reinterpret the values.
+        castParam->dstT = MNN::DataType_DT_BOOL;
+    }
     dstOp->main.value = castParam.release();
 }
 
