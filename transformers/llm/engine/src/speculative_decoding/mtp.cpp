@@ -14,10 +14,14 @@ namespace MNN {
 namespace Transformer {
 
 MtpGeneration::MtpGeneration(Llm* llm, std::shared_ptr<LlmContext> context, std::shared_ptr<LlmConfig> config) : Generation(llm, context) {
-    // do nothing
+    mQwen35 = config->config_.value("qwen35_mtp", false);
 }
     
 bool MtpGeneration::load(Module::Config module_config) {
+    if (mQwen35 && (mLlm->mDraftLength != 1 || mLlm->mConfig->sampler_type() != "greedy")) {
+        MNN_ERROR("Qwen3.5 MTP requires one prediction head and greedy sampling.\n");
+        return false;
+    }
     auto mtp_path = mLlm->mConfig->mtp_model();
     
     std::vector<std::string> inputNames{"input_embed", "hidden_states", "attention_mask", \
@@ -129,10 +133,19 @@ bool MtpGeneration::advance(const GenerationParams& param, VARP next, int end, V
 VARP MtpGeneration::forwardMtp(VARP shifted, VARP hidden, int start) {
     const int length = shifted->getInfo()->dim[0];
     const int end = start + length;
-    hidden = _Reshape(hidden, shifted->getInfo()->dim);
-    auto positions = _Input({1, length}, NCHW, halide_type_of<int>());
+    const auto& config = mLlm->mConfig;
+    const int axes = mQwen35 && config->is_mrope() ? config->mrope_axes() : 1;
+    if (axes <= 0) {
+        return nullptr;
+    }
+    // The text-only NextN head uses the same absolute position on every M-RoPE axis.
+    hidden = mQwen35 ? _Reshape(hidden, {1, length, config->hidden_size()})
+                     : _Reshape(hidden, shifted->getInfo()->dim);
+    auto positions = _Input({axes, length}, NCHW, halide_type_of<int>());
     auto ids = positions->writeMap<int>();
-    std::iota(ids, ids + length, start);
+    for (int i = 0; i < axes; ++i) {
+        std::iota(ids + i * length, ids + (i + 1) * length, start);
+    }
     VARP mask;
     const auto type = mLlm->mConfig->attention_mask();
     if (type == "float" || type == "none") {
