@@ -63,6 +63,36 @@ public:
 
         }
         
+        int blockSize = 0;
+        int axis = 1;
+        auto attrs = op->main_as_Extra()->attr();
+        if (attrs) {
+            for (auto attr : *attrs) {
+                if (attr->key()->str() == "block_size") {
+                    blockSize = attr->i();
+                } else if (attr->key()->str() == "axis") {
+                    axis = attr->i();
+                }
+            }
+        }
+        if (blockSize > 0) {
+            auto dim = _Scalar<int>(axis);
+            if (axis < 0) {
+                dim = _Rank(input) + dim;
+            }
+            // Each position uses its block's parameters, including a short final block.
+            auto length = _Gather(_Shape(input), dim);
+            auto positions = _Range(_Scalar<int>(0), length, _Scalar<int>(1));
+            auto blocks = _FloorDiv(positions, _Scalar<int>(blockSize));
+            scale = _GatherV2(scale, blocks, dim);
+            if (inputs.size() > 2) {
+                zeropoint = _GatherV2(zeropoint, blocks, dim);
+            }
+            auto output = (_Cast<float>(input) - zeropoint) * scale;
+            output->expr().first->setName(expr->name());
+            return output->expr().first;
+        }
+
         std::vector<int32_t> inputDim = {};
         if (input->getInfo()) {
             inputDim = input->getInfo()->dim;
