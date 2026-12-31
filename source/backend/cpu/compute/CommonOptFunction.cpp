@@ -1844,9 +1844,11 @@ void MNNQuantAttentionValue(int8_t* dst, const float* source, float* valueSum, i
                            (kvSeqIndx % flashAttentionBlockKv) % lP;
             float xf = sourceFp32[s * srcStride0 + d + kvHeadIdx * headDim];
 #if defined(__riscv)
-            int8_t xq = ALIMAX(ALIMIN(127, static_cast<int32_t>(roundf(fmaf(xf, qscale, qbias)))), -128);
+            const float rounded = roundf(fmaf(xf, qscale, qbias));
+            int8_t xq = static_cast<int8_t>(ALIMAX(ALIMIN(127.0f, rounded), -128.0f));
 #else
-            int8_t xq = ALIMAX(ALIMIN(127, static_cast<int32_t>(roundf(xf * qscale + qbias))), -128);
+            const float rounded = roundf(xf * qscale + qbias);
+            int8_t xq = static_cast<int8_t>(ALIMAX(ALIMIN(127.0f, rounded), -128.0f));
 #endif
             dstBase[idxInner] = xq;
 

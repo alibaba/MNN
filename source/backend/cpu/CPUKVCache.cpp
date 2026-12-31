@@ -826,7 +826,8 @@ void CPUKVCache::ProcessValue(const Tensor* value, int seqLen, int kvHead) { // 
                                    (kvSeqIndx % (int32_t)mFlashAttentionUpperKv) / lP8 * weightStride2 +
                                    (kvSeqIndx % (int32_t)mFlashAttentionUpperKv) % lP8;
                     float xf = (float)loadValue(s, channelBase + d);
-                    int8_t xq = ALIMAX(ALIMIN(127, static_cast<int32_t>(roundf(xf * qscale + qbias))), -128);
+                    const float rounded = roundf(xf * qscale + qbias);
+                    int8_t xq = static_cast<int8_t>(ALIMAX(ALIMIN(127.0f, rounded), -128.0f));
                     dstBase[idxInner] = xq;
 
                     int idxSum = (kvSeqIndx / (int32_t)mFlashAttentionUpperKv) * ROUND_UP(mHeadDim, hP8);

@@ -386,7 +386,8 @@ void MNNQuantAttentionValue(int8_t* dst, const float* source, float* valueSum, i
             int kvSeqIndx = s + pastLength;
             int idxInner = (kvSeqIndx / flashAttentionBlockKv) * packedStride0 + (kvSeqIndx % flashAttentionBlockKv) / lP * weightStride2 + (kvSeqIndx % flashAttentionBlockKv) % lP;
             float xf = sourceFp32[s * srcStride0 + d + kvHeadIdx * headDim];
-            int8_t xq = ALIMAX(ALIMIN(127, static_cast<int32_t>(roundf(xf * qscale + qbias))), -128);
+            const float rounded = roundf(xf * qscale + qbias);
+            int8_t xq = static_cast<int8_t>(ALIMAX(ALIMIN(127.0f, rounded), -128.0f));
             dstBase[idxInner] = xq;
 
             // sum
