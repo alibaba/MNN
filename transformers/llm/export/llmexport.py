@@ -921,7 +921,12 @@ class EmbeddingExporter(LlmExporter):
 
     def build_prompt(self, content):
         if self.config.model_type == 'bert':
-            return f'[CLS]{content}[SEP]'
+            # BERT tokenizers already insert [CLS] / [SEP] via their post processor
+            # (TemplateProcessing in tokenizer.json, replayed by the MNN PipelineTokenizer;
+            # the slow BertTokenizer used by LlmTokenizer does the same). Wrapping the text in
+            # literal [CLS] / [SEP] here would emit each special token twice
+            # (101,101,...,102,102) and mismatch HuggingFace token ids.
+            return content
         if self.config.model_type == 'new':
             return f'<s> {content}</s>'
         if self.config.model_type == 'qwen3':
