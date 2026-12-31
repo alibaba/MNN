@@ -60,6 +60,7 @@ static EXPRP _transformConv3D(EXPRP expr) {
     common->strides = {1, 1, 1};
     const int attrSize = extraParam->attr()->size();
     std::vector<int> outputPadding;
+    std::string autoPad = "NOTSET";
     for (int i = 0; i < attrSize; ++i) {
         auto attr       = extraParam->attr()->GetAs<Attribute>(i);
         const auto& key = attr->key()->str();
@@ -89,6 +90,17 @@ static EXPRP _transformConv3D(EXPRP expr) {
         } else if (key == "output_shape") {
             // TODO: Support outputshape
             MNN_ERROR("ConvTranspose3d currently not support output_shape");
+        } else if (key == "auto_pad") {
+            if (attr->s() != nullptr) {
+                autoPad = attr->s()->str();
+            }
+        }
+    }
+    if (!isDeconv) {
+        if (autoPad == "SAME_UPPER" || autoPad == "SAME_LOWER") {
+            common->padMode = MNN::PadMode_SAME;
+        } else if (autoPad == "VALID") {
+            common->padMode = MNN::PadMode_VALID;
         }
     }
     common->outPads = outputPadding;

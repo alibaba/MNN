@@ -30,9 +30,19 @@ public:
         const int kernelDepth = kernels->Get(0), kernelHeight = kernels->Get(1), kernelWidth = kernels->Get(2);
         const int strideDepth = strides->Get(0), strideHeight = strides->Get(1), strideWidth = strides->Get(2);
         const int dialteDepth = dialtes->Get(0), dialteHeight = dialtes->Get(1), dialteWidth = dialtes->Get(2);
-        const int padDepth = pads->Get(0), padHeight = pads->Get(1), padWidth = pads->Get(2);
         const int outputDepth = output->length(2), outputHeight = output->length(3), outputWidth = output->length(4);
         const int inputDepth = input->length(2), inputHeight = input->length(3), inputWidth = input->length(4);
+        int padDepth = pads->Get(0), padHeight = pads->Get(1), padWidth = pads->Get(2);
+        if (common->padMode() == PadMode_SAME) {
+            const int kernelDepthSize = (kernelDepth - 1) * dialteDepth + 1;
+            const int kernelHeightSize = (kernelHeight - 1) * dialteHeight + 1;
+            const int kernelWidthSize = (kernelWidth - 1) * dialteWidth + 1;
+            padDepth = std::max((outputDepth - 1) * strideDepth + kernelDepthSize - inputDepth, 0) / 2;
+            padHeight = std::max((outputHeight - 1) * strideHeight + kernelHeightSize - inputHeight, 0) / 2;
+            padWidth = std::max((outputWidth - 1) * strideWidth + kernelWidthSize - inputWidth, 0) / 2;
+        } else if (common->padMode() == PadMode_VALID) {
+            padDepth = padHeight = padWidth = 0;
+        }
         const int inputChannel = input->length(1), batch = input->length(0), outputChannel = output->length(1);
 
         auto weightTensor = context.allocConst(op, {static_cast<int>(weightData->size())}, halide_type_of<float>());

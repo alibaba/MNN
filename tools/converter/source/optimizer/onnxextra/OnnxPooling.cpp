@@ -34,9 +34,16 @@ public:
         pool->strides = {1, 1, 1};
         pool->pads = {0, 0, 0};
         if (!pool->isGlobal) {
+            std::string autoPad = "NOTSET";
             for (int i = 0; i < info->attr()->size(); ++i) {
                 const auto attr          = info->attr()->GetAs<Attribute>(i);
                 const auto attributeName = attr->key()->str();
+                if (attributeName == "auto_pad") {
+                    if (attr->s() != nullptr) {
+                        autoPad = attr->s()->str();
+                    }
+                    continue;
+                }
                 auto list                = attr->list();
                 if (nullptr == list || nullptr == list->i()) {
                     continue;
@@ -53,6 +60,11 @@ public:
                 } else if (attributeName == "pads") {
                     pool->pads = vec;
                 }
+            }
+            if (autoPad == "SAME_UPPER" || autoPad == "SAME_LOWER") {
+                pool->padType = MNN::PoolPadType_SAME;
+            } else if (autoPad == "VALID") {
+                pool->padType = MNN::PoolPadType_VALID;
             }
         }
         dstOp->type       = MNN::OpType_Pooling3D;
