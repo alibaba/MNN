@@ -2793,8 +2793,8 @@ static void MNNQuantAttentionKeyFP16(int8_t* dst, const float* source, float* su
     int8_t tempBuffer[8];
     float32x4_t neg128Vec = vdupq_n_f32(-128.0f);
 
-    // Get max: [1, headDim]
-    if (seqLen > 1) {
+    // All cached keys must share the same shift, even for a one-token first chunk.
+    if (pastLength == 0) {
         for (int s = 0; s < seqLen; ++s) {
             const FLOAT16* keySrc = sourceFp16 + s * kvNumHead * headDim + kvHeadIdx * headDim;
             int d = 0;
@@ -2855,9 +2855,8 @@ static void MNNQuantAttentionKeyFP16(int8_t* dst, const float* source, float* su
         float range = (float)maxKey - (float)minKey;
         float quantScaleVal = 0;
         float biasVal = minKey + 128.0f * range / 255.0;
-        if (range <= 1e-6f) {
-            quantScaleVal = 0.f;
-        } else {
+        // Preserve small nonzero ranges when the FP32 multiplier is representable.
+        if (range > 0.0f) {
             quantScaleVal = 255.0f / range;
         }
 

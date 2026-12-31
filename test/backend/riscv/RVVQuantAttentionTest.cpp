@@ -31,7 +31,7 @@ void MNNQuantAttentionKeyReference(int8_t* dst, const float* source, float* sumK
     auto weightStride2 = lP * hP;
     auto packedWeightStride1 = weightStride1 + 2 * 4 * hP;
 
-    if (seqLen > 1) {
+    if (pastLength == 0) {
         // get max
         for (int s = 0; s < seqLen; ++s) {
             const float* keySrc = source + s * kvNumHead * headDim + kvHeadIdx * headDim;
@@ -72,9 +72,11 @@ void MNNQuantAttentionKeyReference(int8_t* dst, const float* source, float* sumK
                     weightDst[i * weightStride2 + inIndex * lP + j] = 0;
                     continue;
                 }
-                int int8v =
-                    (int)(roundf(fmaf((keySrc[d + k * blockL] - maxKeyPtr[d + k * blockL] - minKey) / (maxKey - minKey),
-                                      255.0f, -128.0f)));
+                int int8v = -128;
+                if (maxKey != minKey) {
+                    float x = keySrc[d + k * blockL] - maxKeyPtr[d + k * blockL];
+                    int8v = (int)roundf(fmaf((x - minKey) / (maxKey - minKey), 255.0f, -128.0f));
+                }
                 weightDst[i * weightStride2 + inIndex * lP + j] = int8v;
                 sumKey += fmaf((float)int8v, scaleDst[inIndex], biasDst[inIndex]);
             }
@@ -213,24 +215,6 @@ int main() {
                                 refs = maxs;
                                 std::vector<float> sums(ROUND_UP(past + seq, hp) + 8, 0.125f), refSums(sums);
                                 MNNQuantAttentionKeyReference(ref.data(), src.data(), refSums.data(), refs.data(), p);
-                                // The scalar zero-range formula divides 0/0 then converts NaN to int.
-                                // Check the RVV path's explicit -128 representation instead of relying on that
-                                // undefined conversion.
-                                for (int s = 0; s < seq; ++s) {
-                                    float lo = src[(s * 3 + head) * dim] - refs[0], hi = lo;
-                                    for (int d = 1; d < dim; ++d) {
-                                        float x = src[(s * 3 + head) * dim + d] - refs[d];
-                                        lo = std::min(lo, x);
-                                        hi = std::max(hi, x);
-                                    }
-                                    if (hi == lo)
-                                        for (int b = 0; b < blocks; ++b)
-                                            for (int d = 0; d < UP_DIV(dim, blocks) && b * UP_DIV(dim, blocks) + d < dim; ++d) {
-                                                size_t off = (past + s) / hp * blocks * stride + b * stride +
-                                                             d / lp * lp * hp + (past + s) % hp * lp + d % lp;
-                                                ref[off] = -128;
-                                            }
-                                }
                                 MNNQuantAttentionKey_RVV(dst.data(), src.data(), sums.data(), maxs.data(), p);
                                 if (dst != ref || !same(sums, refSums) || !same(maxs, refs)) {
                                     std::printf(

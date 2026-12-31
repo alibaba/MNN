@@ -138,8 +138,8 @@ void MNNQuantAttentionKey(int8_t* dst, const float* source, float* sumKeyPtr, fl
 
     int8_t tempBuffer[8];
 
-    if (seqLen > 1) {
-        // get max
+    // All cached keys must share the same shift, even for a one-token first chunk.
+    if (pastLength == 0) {
         for (int s = 0; s < seqLen; ++s) {
             const float* keySrc = source + s * kvNumHead * headDim + kvHeadIdx * headDim;
             int d = 0;
@@ -197,9 +197,8 @@ void MNNQuantAttentionKey(int8_t* dst, const float* source, float* sumKeyPtr, fl
         float range = maxKey - minKey;
         float quantScaleVal = 0;
         float biasVal = minKey + 128.0f * (range) / 255.0f;
-        if (range <= 1e-6f) {
-            quantScaleVal = 0.0f;
-        } else {
+        // Preserve small nonzero ranges when the FP32 multiplier is representable.
+        if (range > 255.0f / std::numeric_limits<float>::max()) {
             quantScaleVal = 255.0f / range;
         }
 
