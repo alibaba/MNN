@@ -129,7 +129,7 @@ void MNNQuantAttentionValueReference(int8_t* dst, const float* source, float* va
 
             // scale & bias
             float range = dMax - dMin;
-            if (range < 1e-6) {
+            if (range < 1e-6f) {
                 scalePtr[0] = 0.f;
                 biasPtr[0] = dMax;
             } else {
@@ -165,8 +165,8 @@ void MNNQuantAttentionValueReference(int8_t* dst, const float* source, float* va
         float* biasBase = scaleBase + hP;
         float* sumBase = valueSum + (d / hP) * hP + (d % hP);
 
-        float qscale = scaleBase[0] < 1e-6 ? 0 : 1.0f / scaleBase[0];
-        float qbias = scaleBase[0] < 1e-6 ? 0 : (-biasBase[0] / scaleBase[0]);
+        float qscale = scaleBase[0] == 0.0f ? 0 : 1.0f / scaleBase[0];
+        float qbias = scaleBase[0] == 0.0f ? 0 : (-biasBase[0] / scaleBase[0]);
         // quant
         for (int s = 0; s < seqLen; ++s) {
             int kvSeqIndx = s + pastLength;
@@ -174,7 +174,8 @@ void MNNQuantAttentionValueReference(int8_t* dst, const float* source, float* va
                            (kvSeqIndx % flashAttentionBlockKv) / lP * weightStride2 +
                            (kvSeqIndx % flashAttentionBlockKv) % lP;
             float xf = sourceFp32[s * srcStride0 + d + kvHeadIdx * headDim];
-            int8_t xq = ALIMAX(ALIMIN(127, static_cast<int32_t>(roundf(fmaf(xf, qscale, qbias)))), -128);
+            const float rounded = roundf(fmaf(xf, qscale, qbias));
+            int8_t xq = static_cast<int8_t>(ALIMAX(ALIMIN(127.0f, rounded), -128.0f));
             dstBase[idxInner] = xq;
 
             // sum
@@ -255,7 +256,7 @@ int main() {
                 for (int hp : {4, 8})
                     for (int past : {0, 5, 16, 31})
                         for (int head : {0, 2})
-                            for (int pattern : {0, 1, 2}) {
+                            for (int pattern : {0, 1, 2, 3}) {
                                 int flash = 16, length = ROUND_UP(past + seq, flash);
                                 int32_t p[10] = {3, seq, dim, 1, length, lp, hp, past, head, flash};
                                 std::vector<float> src(seq * 3 * dim);
@@ -263,6 +264,9 @@ int main() {
                                     rng = rng * 1664525u + 1013904223u;
                                     f = pattern == 0 ? float(int(rng % 10001) - 5000) / 997.0f
                                                      : (pattern == 1 ? 0.375f : float(int(rng % 257) - 128) + 0.5f);
+                                }
+                                if (pattern == 3) {
+                                    for (auto& f : src) f *= 1e-7f;
                                 }
                                 int ws = UP_DIV(flash, lp) * lp * hp, ps = ws + 8 * hp, ps0 = UP_DIV(dim, hp) * ps;
                                 std::vector<int8_t> dst(UP_DIV(length, flash) * ps0 + 64, 0);

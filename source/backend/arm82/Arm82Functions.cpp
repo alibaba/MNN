@@ -3000,7 +3000,7 @@ static void MNNQuantAttentionValueFP16(int8_t* dst, const float* source, float* 
 
             // scale & bias
             float range = dMax - dMin;
-            if (range < 1e-6) {
+            if (range < 1e-6f) {
                 scalePtr[0] = 0.f;
                 biasPtr[0] = dMax;
             } else {
@@ -3044,9 +3044,9 @@ static void MNNQuantAttentionValueFP16(int8_t* dst, const float* source, float* 
         deqScales[d] = s_val;
         deqBiases[d] = b_val;
 
-        bool is_small = s_val < 1e-6f;
-        qScales[d] = is_small ? 0.0f : (1.0f / s_val);
-        qBiases[d] = is_small ? 0.0f : (-b_val / s_val);
+        const bool isZero = s_val == 0.0f;
+        qScales[d] = isZero ? 0.0f : (1.0f / s_val);
+        qBiases[d] = isZero ? 0.0f : (-b_val / s_val);
     }
 
     const __fp16* srcBasePtr = sourceFp16 + kvHeadIdx * headDim;
@@ -3118,10 +3118,8 @@ static void MNNQuantAttentionValueFP16(int8_t* dst, const float* source, float* 
             float xf = (float)srcRow[d];
 
             float val_f = xf * qScales[d] + qBiases[d];
-            int32_t val_i = (int32_t)roundf(val_f);
-            if (val_i > 127) val_i = 127;
-            if (val_i < -128) val_i = -128;
-            int8_t xq = (int8_t)val_i;
+            const float rounded = roundf(val_f);
+            int8_t xq = static_cast<int8_t>(ALIMAX(ALIMIN(127.0f, rounded), -128.0f));
 
             int dstOffset = (d / hP) * packedStride1 + idxInnerCommon + (d % hP) * lP;
             dst[dstOffset] = xq;
@@ -3140,14 +3138,15 @@ static void MNNQuantAttentionValueFP16(int8_t* dst, const float* source, float* 
         float*   biasBase = scaleBase + hP;
         float*   sumBase = valueSum + (d / hP) * hP + (d % hP);
 
-        float qscale = scaleBase[0] < 1e-6 ? 0 : 1.0f / scaleBase[0];
-        float qbias = scaleBase[0] < 1e-6 ? 0 : (-biasBase[0] / scaleBase[0]);
+        float qscale = scaleBase[0] == 0.0f ? 0 : 1.0f / scaleBase[0];
+        float qbias = scaleBase[0] == 0.0f ? 0 : (-biasBase[0] / scaleBase[0]);
         // quant
         for (int s = 0; s < seqLen; ++s) {
             int kvSeqIndx = s + pastLength;
             int idxInner = (kvSeqIndx / flashAttentionBlockKv) * packedStride0 + (kvSeqIndx % flashAttentionBlockKv) / lP * weightStride2 + (kvSeqIndx % flashAttentionBlockKv) % lP;
             float xf = sourceFp16[s * srcStride0 + d + kvHeadIdx * headDim];
-            int8_t xq = ALIMAX(ALIMIN(127, static_cast<int32_t>(roundf(xf * qscale + qbias))), -128);
+            const float rounded = roundf(xf * qscale + qbias);
+            int8_t xq = static_cast<int8_t>(ALIMAX(ALIMIN(127.0f, rounded), -128.0f));
             dstBase[idxInner] = xq;
 
             // sum

@@ -2214,6 +2214,61 @@ public:
         KvNumHead = 8;
         HeadDim = 128;
 
+        // A small but nonconstant V range has a nonzero scale even when
+        // range / 255 < 1e-6. The first causal row must reproduce V[0].
+        {
+            auto module = _makeAttentionModule(10, false, false, 1);
+            attentionSequence().currentLength = 0;
+            attentionSequence().clearErases();
+            attentionSequence().setAppend(2);
+            auto zero = _Const(0.0f, {1, 2, 1, 16}, NCHW);
+            auto v = _Input({1, 2, 1, 16}, NCHW);
+            auto data = v->writeMap<float>();
+            for (int i = 0; i < 32; ++i) {
+                data[i] = i < 16 ? -1e-4f : 1e-4f;
+            }
+            data[1] = data[17] = -1.0f;
+            // Match the float range threshold used by C4 and prefix reuse.
+            data[2] = 0.0f;
+            data[18] = 1e-6f;
+            data[3] = data[19] = 0.0f;
+            auto out = module->onForward({zero, zero, v, scalarMask()})[0];
+            auto result = out->readMap<float>();
+            float first = result[0];
+            float boundary = result[2];
+            attentionSequence().sync();
+            if (!(fabsf(boundary) < 1e-8f)) {
+                MNN_ERROR("INT8 V at range threshold: expected 0, got %g\n", boundary);
+                return false;
+            }
+            if (!(fabsf(first + 1e-4f) < 1e-6f)) {
+                MNN_ERROR("INT8 V: expected -1e-4, got %g\n", first);
+                return false;
+            }
+            // Channel 1 was constant. With zero logits, [-1,-1,+1,+1]
+            // must average to zero after the next two tokens.
+            attentionSequence().setAppend(2);
+            auto next = _Input({1, 2, 1, 16}, NCHW);
+            auto nextData = next->writeMap<float>();
+            std::fill(nextData, nextData + 32, 1.0f);
+            // Channel 3 spans 1.5e-6 even though each deviation is below 1e-6.
+            nextData[3] = -7.5e-7f;
+            nextData[19] = 7.5e-7f;
+            auto appended = module->onForward({zero, zero, next, scalarMask()})[0];
+            auto values = appended->readMap<float>();
+            float last = values[17];
+            float third = values[3];
+            attentionSequence().sync();
+            if (!(fabsf(third + 2.5e-7f) < 1e-8f)) {
+                MNN_ERROR("INT8 V after two-sided append: expected -2.5e-7, got %g\n", third);
+                return false;
+            }
+            if (!(fabsf(last) < 1e-5f)) {
+                MNN_ERROR("INT8 V after constant prefix: expected 0, got %g\n", last);
+                return false;
+            }
+        }
+
         // Single thread: physical V chunk 2048, logical block ALIMIN(2048, kvLen).
         if (!runAgainstReference(8, 1, 250, 10, "t1 short kv"))
             return false;

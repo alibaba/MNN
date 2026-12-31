@@ -79,7 +79,7 @@ void MNNQuantAttentionValue_RVV(int8_t* dst, const float* source, float* valueSu
             }
 
             const float range = dMax - dMin;
-            if (range < 1e-6) {
+            if (range < 1e-6f) {
                 scalePtr[0] = 0.0f;
                 biasPtr[0] = dMax;
             } else {
@@ -115,8 +115,8 @@ void MNNQuantAttentionValue_RVV(int8_t* dst, const float* source, float* valueSu
         float* sumBase = valueSum + (d / hP) * hP + (d % hP);
         const float scale = scaleBase[0];
         const float bias = biasBase[0];
-        const float qscale = scale < 1e-6 ? 0.0f : 1.0f / scale;
-        const float qbias = scale < 1e-6 ? 0.0f : -bias / scale;
+        const float qscale = scale == 0.0f ? 0.0f : 1.0f / scale;
+        const float qbias = scale == 0.0f ? 0.0f : -bias / scale;
         const float* srcBase = sourceFp32 + srcHeadOffset + d;
 
         size_t s = 0;
