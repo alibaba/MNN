@@ -141,55 +141,6 @@ static void DestorySimpleSet(PSIMPLE_SET set) {
     free(set);
 }
 
-typedef struct _SIMPLE_MAP {
-    int8_t *CharCharMap;
-    uint32_t CharMapSize;
-    uint32_t CurMapCnt;
-} SIMPLE_MAP, *PSIMPLE_MAP;
-
-static PSIMPLE_MAP CreateSimpleMap(uint32_t MaxCnt) {
-    PSIMPLE_MAP map = (PSIMPLE_MAP)calloc(1, sizeof(SIMPLE_MAP));
-    if (map == nullptr)
-        return nullptr;
-    map->CharMapSize = MaxCnt * sizeof(int8_t);
-    map->CurMapCnt   = 0;
-    map->CharCharMap = (int8_t *)calloc(1, MaxCnt * 2);
-    return map;
-}
-
-static void DestroySimpleMap(PSIMPLE_MAP map) {
-    if (map->CharCharMap)
-        free(map->CharCharMap);
-    free(map);
-}
-
-static void InsertMap(PSIMPLE_MAP map, int8_t k, int8_t v) {
-    for (uint32_t i = 0; i < map->CurMapCnt; i++) {
-        if (map->CharCharMap[i * 2] == k) {
-            map->CharCharMap[i * 2 + 1] = v;
-            return;
-        }
-    }
-    if (map->CurMapCnt >= map->CharMapSize)
-        return;
-    map->CharCharMap[map->CurMapCnt * 2]     = k;
-    map->CharCharMap[map->CurMapCnt * 2 + 1] = v;
-    map->CurMapCnt++;
-}
-
-static int8_t FindInMap(PSIMPLE_MAP map, int8_t k, int *found) {
-    for (uint32_t i = 0; i < map->CurMapCnt; i++) {
-        if (map->CharCharMap[i * 2] == k) {
-            if (found != nullptr)
-                *found = 1;
-            return map->CharCharMap[i * 2 + 1];
-        }
-    }
-    if (found != nullptr)
-        *found = 0;
-    return 0;
-}
-
 static bool isLinearSample(const std::vector<int8_t>& sample, int bit) {
     const int offset = 1 << (bit - 1);
     const int size = 1 << bit;
@@ -561,18 +512,6 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
         result->weightMap[i] = tmp;
     }
     SimpleRank(setWeight->UniSet, setWeight->CurUniCnt, 1);
-    // map<unsigned char, signed char> mapWeight;
-    PSIMPLE_MAP mapWeight = CreateSimpleMap(256);
-    if (mapWeight == nullptr) {
-        freeBlob();
-        return nullptr;
-    }
-    std::shared_ptr<unsigned int> __autoReleaseMapWeight(nullptr, [mapWeight](void *) { DestroySimpleMap(mapWeight); });
-
-    for (int i = 0; i < setWeight->CurUniCnt; i++) {
-        InsertMap(mapWeight, i, setWeight->UniSet[i]);
-    }
-    //    unsigned char iIdx = 0;
     // 7. none zero weights indexes(nnz*ceil(log2(Avalable_values_Count))/8)
     AutoStorage<unsigned char> arrWeightIdxBuffer(nnz);
     unsigned char *arrWeightIdx = arrWeightIdxBuffer.get();
@@ -624,8 +563,9 @@ static int8_t *ReadSparseQuanData_c(BaseLoader* myfile, size_t* len, const float
                 return nullptr;
             }
             iPreIdx += arrIdx[i];
-            int found    = 0;
-            int8_t value = FindInMap(mapWeight, arrWeightIdx[i], &found);
+            const auto index = arrWeightIdx[i];
+            const bool found = index < setWeight->CurUniCnt;
+            const int8_t value = found ? setWeight->UniSet[index] : 0;
             if (!found && outputPtr == nullptr) {
                 MNN_ERROR("Read quan weights error with idx:%d\n", arrWeightIdx[i]);
                 freeBlob();
