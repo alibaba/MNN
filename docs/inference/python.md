@@ -341,7 +341,7 @@ numpy函数170个，函数列表如下:
 | [logspace](https://numpy.org/doc/stable/reference/generated/numpy.logspace.html#numpy.logspace) | log区间创建 |
 | [geomspace](https://numpy.org/doc/stable/reference/generated/numpy.geomspace.html#numpy.geomspace) | log区间创建 |
 | [meshgrid](https://numpy.org/doc/stable/reference/generated/numpy.meshgrid.html#numpy.meshgrid) | 坐标矩阵 |
-| [mat](https://numpy.org/doc/stable/reference/generated/numpy.mat.html#numpy.mat) | 矩阵 |
+| [mat](https://numpy.org/doc/1.26/reference/generated/numpy.mat.html#numpy.mat) | 矩阵 |
 
 #### 数组操作
 
@@ -365,15 +365,15 @@ numpy函数170个，函数列表如下:
 | [broadcast_arrays](https://numpy.org/doc/stable/reference/generated/numpy.broadcast_arrays.html#numpy.broadcast_arrays) | 数组广播 |
 | [expand_dims](https://numpy.org/doc/stable/reference/generated/numpy.expand_dims.html#numpy.expand_dims) | 增加维度 |
 | [squeeze](https://numpy.org/doc/stable/reference/generated/numpy.squeeze.html#numpy.squeeze) | 压缩1维度 |
-| [asfarray](https://numpy.org/doc/stable/reference/generated/numpy.asfarray.html#numpy.asfarray) | 转浮点 |
-| [asscalar](https://numpy.org/doc/stable/reference/generated/numpy.asscalar.html#numpy.asscalar) | 转标量 |
+| [asfarray](https://numpy.org/doc/1.26/reference/generated/numpy.asfarray.html#numpy.asfarray) | 转浮点 |
+| [asscalar](https://numpy.org/doc/1.22/reference/generated/numpy.asscalar.html#numpy.asscalar) | 转标量 |
 | [concatenate](https://numpy.org/doc/stable/reference/generated/numpy.concatenate.html#numpy.concatenate) | 连接 |
 | [stack](https://numpy.org/doc/stable/reference/generated/numpy.stack.html#numpy.stack) | 连接 |
 | [vstack](https://numpy.org/doc/stable/reference/generated/numpy.vstack.html#numpy.vstack) | 垂直连接 |
 | [hstack](https://numpy.org/doc/stable/reference/generated/numpy.hstack.html#numpy.hstack) | 水平连接 |
 | [dstack](https://numpy.org/doc/stable/reference/generated/numpy.dstack.html#numpy.dstack) | 深度连接 |
 | [column_stack](https://numpy.org/doc/stable/reference/generated/numpy.column_stack.html#numpy.column_stack) | 列连接 |
-| [row_stack](https://numpy.org/doc/stable/reference/generated/numpy.row_stack.html#numpy.row_stack) | 行连接 |
+| [row_stack](https://numpy.org/doc/1.26/reference/generated/numpy.row_stack.html#numpy.row_stack) | 行连接 |
 | [split](https://numpy.org/doc/stable/reference/generated/numpy.split.html#numpy.split) | 切分 |
 | [array_split](https://numpy.org/doc/stable/reference/generated/numpy.array_split.html#numpy.array_split) | 数组切分 |
 | [dsplit](https://numpy.org/doc/stable/reference/generated/numpy.dsplit.html#numpy.dsplit) | 深度切分 |
@@ -447,7 +447,7 @@ numpy函数170个，函数列表如下:
  |
 | [around](https://numpy.org/doc/stable/reference/generated/numpy.around.html#numpy.around) | 
  |
-| [round_](https://numpy.org/doc/stable/reference/generated/numpy.round_.html#numpy.round_) | 
+| [round_](https://numpy.org/doc/1.22/reference/generated/numpy.round_.html#numpy.round_) | 
  |
 | [rint](https://numpy.org/doc/stable/reference/generated/numpy.rint.html#numpy.rint) | 
  |
