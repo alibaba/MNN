@@ -742,7 +742,7 @@ bool Cli::convertModel(modelConfig& modelPath) {
         return Cli::testconvert(modelPath.MNNModel, modelPath.testDir, modelPath.testThredhold, modelPath.testConfig) ==
                0;
     }
-    return true;
+    return 0 == error;
 }
 
 static bool compareOutput(MNN::Express::VARP output, const std::string& directName, const std::string& name, MNN::Express::Dimensionformat dataFormat, int order, float maxError) {
