@@ -101,6 +101,9 @@ void main()
 #ifdef ROUND
         value = round(value);
 #endif
+#ifdef ROUND_EVEN
+        value = roundEven(value);
+#endif
 #ifdef HARDSWISH
         const vec4 leftMask = vec4(greaterThan(value, vec4(-3.0f)));
         const vec4 rightMask = vec4(lessThan(value, vec4(3.0f)));

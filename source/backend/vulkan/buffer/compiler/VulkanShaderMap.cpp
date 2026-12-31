@@ -226,6 +226,7 @@ mMaps.insert(std::make_pair("glsl_unary_ATAN_comp", std::make_pair(glsl_unary_AT
 mMaps.insert(std::make_pair("glsl_unary_ATANH_comp", std::make_pair(glsl_unary_ATANH_comp,glsl_unary_ATANH_comp_len)));
 mMaps.insert(std::make_pair("glsl_unary_LOG1P_comp", std::make_pair(glsl_unary_LOG1P_comp,glsl_unary_LOG1P_comp_len)));
 mMaps.insert(std::make_pair("glsl_unary_ROUND_comp", std::make_pair(glsl_unary_ROUND_comp,glsl_unary_ROUND_comp_len)));
+mMaps.insert(std::make_pair("glsl_unary_ROUND_EVEN_comp", std::make_pair(glsl_unary_ROUND_EVEN_comp,glsl_unary_ROUND_EVEN_comp_len)));
 mMaps.insert(std::make_pair("glsl_unary_RELU_comp", std::make_pair(glsl_unary_RELU_comp,glsl_unary_RELU_comp_len)));
 mMaps.insert(std::make_pair("glsl_unary_CLAMP_comp", std::make_pair(glsl_unary_CLAMP_comp,glsl_unary_CLAMP_comp_len)));
 mMaps.insert(std::make_pair("glsl_unary_HARDSWISH_comp", std::make_pair(glsl_unary_HARDSWISH_comp,glsl_unary_HARDSWISH_comp_len)));
@@ -259,6 +260,7 @@ mMaps.insert(std::make_pair("glsl_unary_ATAN_FP16_comp", std::make_pair(glsl_una
 mMaps.insert(std::make_pair("glsl_unary_ATANH_FP16_comp", std::make_pair(glsl_unary_ATANH_FP16_comp,glsl_unary_ATANH_FP16_comp_len)));
 mMaps.insert(std::make_pair("glsl_unary_LOG1P_FP16_comp", std::make_pair(glsl_unary_LOG1P_FP16_comp,glsl_unary_LOG1P_FP16_comp_len)));
 mMaps.insert(std::make_pair("glsl_unary_ROUND_FP16_comp", std::make_pair(glsl_unary_ROUND_FP16_comp,glsl_unary_ROUND_FP16_comp_len)));
+mMaps.insert(std::make_pair("glsl_unary_ROUND_EVEN_FP16_comp", std::make_pair(glsl_unary_ROUND_EVEN_FP16_comp,glsl_unary_ROUND_EVEN_FP16_comp_len)));
 mMaps.insert(std::make_pair("glsl_unary_RELU_FP16_comp", std::make_pair(glsl_unary_RELU_FP16_comp,glsl_unary_RELU_FP16_comp_len)));
 mMaps.insert(std::make_pair("glsl_unary_CLAMP_FP16_comp", std::make_pair(glsl_unary_CLAMP_FP16_comp,glsl_unary_CLAMP_FP16_comp_len)));
 mMaps.insert(std::make_pair("glsl_unary_HARDSWISH_FP16_comp", std::make_pair(glsl_unary_HARDSWISH_FP16_comp,glsl_unary_HARDSWISH_FP16_comp_len)));

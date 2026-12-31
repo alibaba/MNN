@@ -214,6 +214,7 @@ UNARY_FUNC(ACOSH, acosh(x));
 UNARY_FUNC(COSH, cosh(x));
 UNARY_FUNC(SIGN, x > 0 ? 1 : (x<0 ? -1 : 0));
 UNARY_FUNC(ROUND, round(x));
+UNARY_FUNC(ROUND_EVEN, rintf(x));
 UNARY_FUNC(SINH, sinh(x));
 UNARY_FUNC(ASINH, asinh(x));
 UNARY_FUNC(HARDSWISH, 1.0/6.0 * x * min(max(x+3.0, 0.0), 6.0));
@@ -638,6 +639,7 @@ void UnaryBlit(uint8_t* output, const uint8_t* input, const int32_t* size, const
     COMPUTE(SIGN);
     COMPUTE(COSH);
     COMPUTE(ROUND);
+    COMPUTE(ROUND_EVEN);
     COMPUTE(SINH);
     COMPUTE(ASINH);
     COMPUTE(HARDSWISH);

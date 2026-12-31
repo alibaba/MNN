@@ -84,6 +84,8 @@ extern const unsigned char glsl_unaryImage_LOG1P_comp[];
 extern unsigned int glsl_unaryImage_LOG1P_comp_len;
 extern const unsigned char glsl_unaryImage_ROUND_comp[];
 extern unsigned int glsl_unaryImage_ROUND_comp_len;
+extern const unsigned char glsl_unaryImage_ROUND_EVEN_comp[];
+extern unsigned int glsl_unaryImage_ROUND_EVEN_comp_len;
 extern const unsigned char glsl_unaryImage_HARDSWISH_comp[];
 extern unsigned int glsl_unaryImage_HARDSWISH_comp_len;
 extern const unsigned char glsl_unaryImage_GELU_comp[];

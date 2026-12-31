@@ -47,6 +47,7 @@ mMaps.insert(std::make_pair("glsl_unaryImage_ATAN_comp", std::make_pair(glsl_una
 mMaps.insert(std::make_pair("glsl_unaryImage_ATANH_comp", std::make_pair(glsl_unaryImage_ATANH_comp,glsl_unaryImage_ATANH_comp_len)));
 mMaps.insert(std::make_pair("glsl_unaryImage_LOG1P_comp", std::make_pair(glsl_unaryImage_LOG1P_comp,glsl_unaryImage_LOG1P_comp_len)));
 mMaps.insert(std::make_pair("glsl_unaryImage_ROUND_comp", std::make_pair(glsl_unaryImage_ROUND_comp,glsl_unaryImage_ROUND_comp_len)));
+mMaps.insert(std::make_pair("glsl_unaryImage_ROUND_EVEN_comp", std::make_pair(glsl_unaryImage_ROUND_EVEN_comp,glsl_unaryImage_ROUND_EVEN_comp_len)));
 mMaps.insert(std::make_pair("glsl_unaryImage_HARDSWISH_comp", std::make_pair(glsl_unaryImage_HARDSWISH_comp,glsl_unaryImage_HARDSWISH_comp_len)));
 mMaps.insert(std::make_pair("glsl_unaryImage_GELU_comp", std::make_pair(glsl_unaryImage_GELU_comp,glsl_unaryImage_GELU_comp_len)));
 mMaps.insert(std::make_pair("glsl_unaryImage_SILU_comp", std::make_pair(glsl_unaryImage_SILU_comp,glsl_unaryImage_SILU_comp_len)));
