@@ -19,6 +19,7 @@ void ResizeOnnx::run(MNN::OpT* dstOp, const onnx::NodeProto* onnxNode, OnnxScope
     std::string coordMode = legacy ? "asymmetric" : "half_pixel";
     std::string nearestMode = legacy ? "floor" : "round_prefer_floor";
     float cubicFactor = -0.75f;
+    int excludeOutside = 0;
     for (int i = 0; i < onnxNode->attribute_size(); ++i) {
         const auto& attr = onnxNode->attribute(i);
         const auto& key = attr.name();
@@ -30,6 +31,8 @@ void ResizeOnnx::run(MNN::OpT* dstOp, const onnx::NodeProto* onnxNode, OnnxScope
             nearestMode = attr.s();
         } else if (key == "cubic_coeff_a") {
             cubicFactor = attr.f();
+        } else if (key == "exclude_outside") {
+            excludeOutside = attr.i();
         }
     }
 
@@ -51,6 +54,7 @@ void ResizeOnnx::run(MNN::OpT* dstOp, const onnx::NodeProto* onnxNode, OnnxScope
         LOG(ERROR) << "Unsupported Resize mode " << resizeMode << ", use bilinear instead";
         resizeParam->resizeType = 2;
     }
+    resizeParam->excludeOutside = (excludeOutside != 0);
 
     resizeParam->alignCorners = (coordMode == "align_corners");
     resizeParam->halfPixelCenters = (coordMode == "half_pixel");

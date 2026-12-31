@@ -3666,6 +3666,7 @@ struct InterpT : public flatbuffers::NativeTable {
   float depthScale;
   int32_t outputDepth;
   float depthOffset;
+  bool excludeOutside;
   InterpT()
       : widthScale(0.0f),
         heightScale(0.0f),
@@ -3680,7 +3681,8 @@ struct InterpT : public flatbuffers::NativeTable {
         ctm(CoordinateTransformationMode_NotSet),
         depthScale(0.0f),
         outputDepth(0),
-        depthOffset(0.0f) {
+        depthOffset(0.0f),
+        excludeOutside(false) {
   }
 };
 
@@ -3731,6 +3733,9 @@ struct Interp FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
   float depthOffset() const {
     return GetField<float>(30, 0.0f);
   }
+  bool excludeOutside() const {
+    return GetField<uint8_t>(32, 0) != 0;
+  }
   bool Verify(flatbuffers::Verifier &verifier) const {
     return VerifyTableStart(verifier) &&
            VerifyField<float>(verifier, 4) &&
@@ -3747,6 +3752,7 @@ struct Interp FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
            VerifyField<float>(verifier, 26) &&
            VerifyField<int32_t>(verifier, 28) &&
            VerifyField<float>(verifier, 30) &&
+           VerifyField<uint8_t>(verifier, 32) &&
            verifier.EndTable();
   }
   InterpT *UnPack(const flatbuffers::resolver_function_t *_resolver = nullptr) const;
@@ -3799,6 +3805,9 @@ struct InterpBuilder {
   void add_depthOffset(float depthOffset) {
     fbb_.AddElement<float>(30, depthOffset, 0.0f);
   }
+  void add_excludeOutside(bool excludeOutside) {
+    fbb_.AddElement<uint8_t>(32, static_cast<uint8_t>(excludeOutside), 0);
+  }
   explicit InterpBuilder(flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
     start_ = fbb_.StartTable();
@@ -3826,7 +3835,8 @@ inline flatbuffers::Offset<Interp> CreateInterp(
     CoordinateTransformationMode ctm = CoordinateTransformationMode_NotSet,
     float depthScale = 0.0f,
     int32_t outputDepth = 0,
-    float depthOffset = 0.0f) {
+    float depthOffset = 0.0f,
+    bool excludeOutside = false) {
   InterpBuilder builder_(_fbb);
   builder_.add_depthOffset(depthOffset);
   builder_.add_outputDepth(outputDepth);
@@ -3839,6 +3849,7 @@ inline flatbuffers::Offset<Interp> CreateInterp(
   builder_.add_outputWidth(outputWidth);
   builder_.add_heightScale(heightScale);
   builder_.add_widthScale(widthScale);
+  builder_.add_excludeOutside(excludeOutside);
   builder_.add_ctm(ctm);
   builder_.add_halfPixelCenters(halfPixelCenters);
   builder_.add_alignCorners(alignCorners);
@@ -5527,6 +5538,7 @@ inline void Interp::UnPackTo(InterpT *_o, const flatbuffers::resolver_function_t
   { auto _e = depthScale(); _o->depthScale = _e; };
   { auto _e = outputDepth(); _o->outputDepth = _e; };
   { auto _e = depthOffset(); _o->depthOffset = _e; };
+  { auto _e = excludeOutside(); _o->excludeOutside = _e; };
 }
 
 inline flatbuffers::Offset<Interp> Interp::Pack(flatbuffers::FlatBufferBuilder &_fbb, const InterpT* _o, const flatbuffers::rehasher_function_t *_rehasher) {
@@ -5551,6 +5563,7 @@ inline flatbuffers::Offset<Interp> CreateInterp(flatbuffers::FlatBufferBuilder &
   auto _depthScale = _o->depthScale;
   auto _outputDepth = _o->outputDepth;
   auto _depthOffset = _o->depthOffset;
+  auto _excludeOutside = _o->excludeOutside;
   return MNN::CreateInterp(
       _fbb,
       _widthScale,
@@ -5566,7 +5579,8 @@ inline flatbuffers::Offset<Interp> CreateInterp(flatbuffers::FlatBufferBuilder &
       _ctm,
       _depthScale,
       _outputDepth,
-      _depthOffset);
+      _depthOffset,
+      _excludeOutside);
 }
 
 inline ResizeT *Resize::UnPack(const flatbuffers::resolver_function_t *_resolver) const {
@@ -6680,7 +6694,8 @@ inline const flatbuffers::TypeTable *InterpTypeTable() {
     { flatbuffers::ET_CHAR, 0, 0 },
     { flatbuffers::ET_FLOAT, 0, -1 },
     { flatbuffers::ET_INT, 0, -1 },
-    { flatbuffers::ET_FLOAT, 0, -1 }
+    { flatbuffers::ET_FLOAT, 0, -1 },
+    { flatbuffers::ET_BOOL, 0, -1 }
   };
   static const flatbuffers::TypeFunction type_refs[] = {
     CoordinateTransformationModeTypeTable
@@ -6699,10 +6714,11 @@ inline const flatbuffers::TypeTable *InterpTypeTable() {
     "ctm",
     "depthScale",
     "outputDepth",
-    "depthOffset"
+    "depthOffset",
+    "excludeOutside"
   };
   static const flatbuffers::TypeTable tt = {
-    flatbuffers::ST_TABLE, 14, type_codes, type_refs, nullptr, names
+    flatbuffers::ST_TABLE, 15, type_codes, type_refs, nullptr, names
   };
   return &tt;
 }

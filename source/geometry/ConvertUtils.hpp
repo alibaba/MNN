@@ -46,10 +46,12 @@ struct InterpInfo {
     float heightOffset = 0.0f;
     float depthOffset = 0.0f;
     CoordinateTransformationMode ctm;
+    bool excludeOutside = false;
 };
 
 static void _ConverterInterp(const Interp* resize, InterpInfo* dstInfo, int inW, int inH, int inD, int outW, int outH, int outD, bool computeScale = true) {
     dstInfo->ctm = resize->ctm();
+    dstInfo->excludeOutside = resize->excludeOutside();
     switch (resize->ctm()) {
         case CoordinateTransformationMode_NotSet:
         {

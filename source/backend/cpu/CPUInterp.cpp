@@ -16,13 +16,15 @@
 namespace MNN {
 
 CPUInterp::CPUInterp(Backend *backend, int resizeType,
-                     float widthScale, float heightScale, float widthOffset, float heightOffset)
+                     float widthScale, float heightScale, float widthOffset, float heightOffset,
+                     bool excludeOutside)
     : CPUResizeCommon(backend),
       mResizeType(resizeType),
       mWidthScale(widthScale),
       mHeightScale(heightScale),
       mWidthOffset(widthOffset),
-      mHeightOffset(heightOffset) {
+      mHeightOffset(heightOffset),
+      mExcludeOutside(excludeOutside) {
     // nothing to do
 }
 
@@ -58,7 +60,11 @@ ErrorCode CPUInterp::onExecute(const std::vector<Tensor *> &inputs, const std::v
                                                   mLineBuffer.host<float>(), ((CPUBackend *)backend())->threadNumber(), &mInputQuantZero, &mOutputQuantZero);
                 break;
             case 3:
-                CPUResizeCubicC4<float>(MNNCubicSampleC4, MNNCubicLineC4, inputs, outputs, mWidthScale, mHeightScale, mWidthOffset, mHeightOffset, &mInputQuantZero, &mOutputQuantZero, mOutputQuantMIn, mOutputQuantMax);
+                if (mExcludeOutside) {
+                    CPUResizeCubicExcludeOutsideC4<float>(inputs, outputs, mWidthScale, mHeightScale, mWidthOffset, mHeightOffset, &mInputQuantZero, &mOutputQuantZero, mOutputQuantMIn, mOutputQuantMax);
+                } else {
+                    CPUResizeCubicC4<float>(MNNCubicSampleC4, MNNCubicLineC4, inputs, outputs, mWidthScale, mHeightScale, mWidthOffset, mHeightOffset, &mInputQuantZero, &mOutputQuantZero, mOutputQuantMIn, mOutputQuantMax);
+                }
                 break;
             case 4:
                 CPUResizeNearestneighborRoundC4<float>(inputs, outputs, mWidthScale, mHeightScale, mWidthOffset, mHeightOffset);
@@ -100,7 +106,11 @@ ErrorCode CPUInterp::onExecute(const std::vector<Tensor *> &inputs, const std::v
             CPUResizeBilinearC4<int8_t, int16_t>(MNNBilinearSampleC8, MNNBilinearLineC8, int8ExeInputs, int8ExeOutputs, mWidthPosition.host<int>(), mWidthFactor.host<float>(), mHeightPosition.host<int>(), mHeightFactor.host<float>(), mLineBuffer.host<int16_t>(), ((CPUBackend *)backend())->threadNumber(), &mInputQuantZero, &mOutputQuantZero);
             break;
         case 3:
-            CPUResizeCubicC4<int8_t>(MNNCubicSampleC16, MNNCubicLineC16, int8ExeInputs, int8ExeOutputs, mWidthScale, mHeightScale, mWidthOffset, mHeightOffset, &mInputQuantZero, &mOutputQuantZero, mOutputQuantMIn, mOutputQuantMax);
+            if (mExcludeOutside) {
+                CPUResizeCubicExcludeOutsideC4<int8_t>(int8ExeInputs, int8ExeOutputs, mWidthScale, mHeightScale, mWidthOffset, mHeightOffset, &mInputQuantZero, &mOutputQuantZero, mOutputQuantMIn, mOutputQuantMax);
+            } else {
+                CPUResizeCubicC4<int8_t>(MNNCubicSampleC16, MNNCubicLineC16, int8ExeInputs, int8ExeOutputs, mWidthScale, mHeightScale, mWidthOffset, mHeightOffset, &mInputQuantZero, &mOutputQuantZero, mOutputQuantMIn, mOutputQuantMax);
+            }
             break;
         case 4:
             CPUResizeNearestneighborRoundC4<int8_t>(int8ExeInputs, int8ExeOutputs, mWidthScale, mHeightScale, mWidthOffset, mHeightOffset);
@@ -238,7 +248,8 @@ public:
                                 const MNN::Op *op, Backend *backend) const {
         auto interp = op->main_as_Interp();
         return new CPUInterp(backend, interp->resizeType(),
-                   interp->widthScale(), interp->heightScale(), interp->widthOffset(), interp->heightOffset());
+                   interp->widthScale(), interp->heightScale(), interp->widthOffset(), interp->heightOffset(),
+                   interp->excludeOutside());
     }
 };
 REGISTER_CPU_OP_CREATOR(CPUInterpCreator, OpType_Interp);
