@@ -605,6 +605,13 @@ public:
         return config_.value("attention_mask", "int");
     }
 
+    // Embedding models: input sequence truncation length (0 = disabled).
+    // Matches HuggingFace tokenizer(..., truncation=True, max_length=N) for encoder
+    // models: keep the head N-1 tokens and the tail special token (e.g. [SEP]).
+    int embedding_max_length() const {
+        return config_.value("max_length", 0);
+    }
+
     bool attention_fused() const {
         return config_.value("attention_fused", true);
     }
