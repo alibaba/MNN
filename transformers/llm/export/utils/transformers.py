@@ -1219,7 +1219,12 @@ class LinearAttention(torch.nn.Module):
 
         # 2. Pre-compute gates
         beta = torch.sigmoid(b)
-        gate = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+        # Numerically stable softplus (equivalent to F.softplus): exp input stays <= 0,
+        # avoiding exp overflow in fp16 backends (e.g. QNN/HTP) that leads to GDN decay
+        # NaN, while leaving mathematically identical results on CPU/fp32.
+        _sp_x = a.float() + self.dt_bias
+        _stable_softplus = torch.relu(_sp_x) + torch.log(1.0 + torch.exp(-torch.abs(_sp_x)))
+        gate = -self.A_log.float().exp() * _stable_softplus
 
         if torch.onnx.is_in_onnx_export():
             if self.gate_fold:
