@@ -264,10 +264,20 @@ std::vector<int> Tokenizer::encode(const std::string& str, bool add_special_toke
         cache_special_tokens();
     }
 
-    if (!special_tokens_cache_.empty()) {
-        std::string text = str;
+    if (special_tokens_cache_.empty()) {
+        encode(str, ids);
+    } else if (!str.empty()) {
+        const auto& text = str;
+        // Skip bytes that cannot start a special token, preserving cache order for matches.
+        bool starts[UCHAR_MAX + 1] = {};
+        for (const auto& pair : special_tokens_cache_) {
+            starts[static_cast<unsigned char>(pair.first[0])] = true;
+        }
         size_t start = 0;
         for (size_t i = 0; i < text.length(); ++i) {
+            if (!starts[static_cast<unsigned char>(text[i])]) {
+                continue;
+            }
             for (const auto& pair : special_tokens_cache_) {
                 const std::string& token = pair.first;
                 int special_id = pair.second;
@@ -286,8 +296,6 @@ std::vector<int> Tokenizer::encode(const std::string& str, bool add_special_toke
         if (start < text.length()) {
             encode(text.substr(start), ids);
         }
-    } else {
-        encode(str, ids);
     }
     if (add_special_tokens) {
         apply_post_processor(ids);
