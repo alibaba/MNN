@@ -20,6 +20,52 @@ MNN::OpParameter BinaryOpOnnx::type() {
     return MNN::OpParameter_BinaryOp;
 }
 
+// Mod's operands and result have the same element type, even when their shapes
+// depend on runtime tensors. Follow the data input, never the shape input.
+static MNN::DataType modInputType(OnnxScope* scope, int index) {
+    const auto& ops = scope->oplists();
+    for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
+        const auto& op = *it;
+        if (!op || op->outputIndexes.empty() || op->outputIndexes[0] != index) {
+            continue;
+        }
+        switch (op->type) {
+            case MNN::OpType_Input:
+                return op->main.AsInput()->dtype;
+            case MNN::OpType_Const:
+                return op->main.AsBlob()->dataType;
+            case MNN::OpType_Cast:
+                return op->main.AsCastParam()->dstT;
+            case MNN::OpType_Extra: {
+                const auto* extra = op->main.AsExtra();
+                if (!extra || extra->engine != "ONNX" || (extra->type != "Gather" && extra->type != "Slice")) {
+                    return MNN::DataType_DT_INVALID;
+                }
+                // These are lowered after the ONNX converter. Fall through.
+            }
+            case MNN::OpType_Reshape:
+            case MNN::OpType_BroadcastTo:
+            case MNN::OpType_Tile:
+            case MNN::OpType_Squeeze:
+            case MNN::OpType_Unsqueeze:
+            case MNN::OpType_Concat:
+            case MNN::OpType_ReLU:
+            case MNN::OpType_Identity:
+            case MNN::OpType_Transpose:
+            case MNN::OpType_UnaryOp:
+            case MNN::OpType_BinaryOp:
+                if (op->inputIndexes.empty()) {
+                    return MNN::DataType_DT_INVALID;
+                }
+                index = op->inputIndexes[0];
+                break;
+            default:
+                return MNN::DataType_DT_INVALID;
+        }
+    }
+    return MNN::DataType_DT_INVALID;
+}
+
 void BinaryOpOnnx::run(MNN::OpT* dstOp, const onnx::NodeProto* onnxNode, OnnxScope* scope) {
     const auto &originalType = onnxNode->op_type();
     const int inputSize = static_cast<int>(dstOp->inputIndexes.size());
@@ -59,7 +105,25 @@ void BinaryOpOnnx::run(MNN::OpT* dstOp, const onnx::NodeProto* onnxNode, OnnxSco
                 fmod = attrProto.i();
             }
         }
-        param->opType = (fmod == 0 ? MNN::BinaryOpOperation_MOD : MNN::BinaryOpOperation_FLOORMOD);
+        param->opType = MNN::BinaryOpOperation_MOD;
+        if (fmod != 0) {
+            auto type = MNN::DataType_DT_INVALID;
+            const auto output = scope->mOutputs.find(onnxNode->output(0));
+            if (output != scope->mOutputs.end()) {
+                type = convertDataType(output->second->type().tensor_type().elem_type());
+            }
+            for (auto index : dstOp->inputIndexes) {
+                if (type != MNN::DataType_DT_INVALID) {
+                    break;
+                }
+                type = modInputType(scope, index);
+            }
+            // MOD uses fmod for floats. Preserve the integer truncating path and
+            // the original converter mapping when neither operand has a known type.
+            if (type != MNN::DataType_DT_FLOAT && type != MNN::DataType_DT_HALF && type != MNN::DataType_DT_BFLOAT16) {
+                param->opType = MNN::BinaryOpOperation_FLOORMOD;
+            }
+        }
     }
     TO_BINARY_OP("Pow", MNN::BinaryOpOperation_POW);
     TO_BINARY_OP("Sub", MNN::BinaryOpOperation_SUB);
