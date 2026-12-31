@@ -1778,6 +1778,40 @@ private:
 
 MNNTestSuiteRegister(AttentionNoCacheMaskTest, "op/attention_nocache_mask");
 
+class AttentionEmptyRowTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_CPU) {
+            return true;
+        }
+        // Cover a short tail and a full 64-key block followed by a tail.
+        for (int length : {2, 65}) {
+            auto context = MNN::makeSequenceContext();
+            context->get<MNN::SequenceStatePolicy>()->setAppend(length);
+            auto module = _makeAttentionModule(8, false, false, 1, context);
+            auto qk = _Const(0.0f, {1, length, 1, 16}, NCHW);
+            auto v = _Const(1.0f, {1, length, 1, 16}, NCHW);
+            auto mask = _Input({1, 1, length, length}, NCHW);
+            auto data = mask->writeMap<float>();
+            std::fill(data, data + length * length, 0.0f);
+            // Row 0 has no visible keys. Row 1 sees only the very last key.
+            std::fill(data, data + 2 * length - 1, -std::numeric_limits<float>::infinity());
+            auto outputs = module->onForward({qk, qk, v, mask});
+            if (outputs.empty()) {
+                return false;
+            }
+            auto result = outputs[0]->readMap<float>();
+            if (!(fabsf(result[0]) < 1e-6f && fabsf(result[16] - 1.0f) < 1e-3f)) {
+                MNN_ERROR("Masked attention length %d: expected 0 and 1, got %g and %g\n",
+                          length, result[0], result[16]);
+                return false;
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(AttentionEmptyRowTest, "op/attention_empty_row");
+
 // The bidirectional sentinel against a kv_cache=true Attention op.
 //
 // AttentionNoCacheMaskTest cannot cover this: with kv_cache=false a backend that
