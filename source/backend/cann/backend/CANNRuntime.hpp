@@ -253,6 +253,9 @@ private:
     mutable int mNumPhysBanks = 0;
     mutable std::vector<CANNIonBank*> mStaticPhysBanks;
     mutable std::vector<CANNIonBank*> mFreeBanks;
+    mutable std::vector<CANNIonBank*> mReservedKvDynBanks;
+    mutable std::vector<CANNIonBank*> mReservedStagingBanks;
+    mutable int mActiveKvDynBanks = 0;
     mutable std::vector<CANNIonBank*> mFreePagedBanks;
     mutable std::vector<int> mPagedBankOrder;
     mutable CANNIonBank* mStagingBanks[2] = {nullptr, nullptr};
@@ -301,6 +304,7 @@ private:
 
     mutable std::mutex mExecMutex;
     mutable int mCmdCount = 0;
+    mutable uint64_t mPendingPrefillMacs = 0;
     mutable uint32_t mPendingVmKind = static_cast<uint32_t>(CANNVmKind::CoreLlm);
     mutable uint32_t mLastPhaseVmKind = static_cast<uint32_t>(CANNVmKind::CoreLlm);
     mutable std::atomic<uint32_t> mDefaultVmKind{static_cast<uint32_t>(CANNVmKind::CoreLlm)};

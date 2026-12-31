@@ -111,6 +111,9 @@ CANNRuntime::~CANNRuntime() {
             mNumStagingSlots.store(0, std::memory_order_relaxed);
             mPagedBankOrder.clear();
             mFreePagedBanks.clear();
+            mReservedKvDynBanks.clear();
+            mReservedStagingBanks.clear();
+            mActiveKvDynBanks = 0;
             mFreeBanks.clear();
             mAllBanks.clear();
         }
@@ -906,6 +909,20 @@ ErrorCode CANNRuntime::pushCmd(const int* bankIds, int numBanks, const int32_t c
     }
 
     const bool profOps = (getProfOpsMode() == 1);
+    uint64_t cmdMacs = 0;
+    if (vmKind != decKind) {
+        const uint32_t opCode = static_cast<uint32_t>(cmd[0]);
+        if ((opCode == kVmOpW4A16MatMul || opCode == kVmOpW8A8MatMul || opCode == kVmOpW4A8MatMul) && cmd[1] > 1 &&
+            cmd[2] > 0 && cmd[3] > 0) {
+            cmdMacs = static_cast<uint64_t>(cmd[1]) * static_cast<uint64_t>(cmd[2]) * static_cast<uint64_t>(cmd[3]);
+        } else if (opCode == kVmOpGqaFlashAttn && cmd[1] > 1 && cmd[2] >= 0 && cmd[4] > 0 && cmd[6] > 0) {
+            cmdMacs = 2ULL * static_cast<uint64_t>(cmd[1]) *
+                      (static_cast<uint64_t>(cmd[1]) + static_cast<uint64_t>(cmd[2])) * static_cast<uint64_t>(cmd[4]) *
+                      static_cast<uint64_t>(cmd[6]);
+        }
+    }
+    // Keep each Prefill RunSync safely below the Kirin NPU ~1000 ms single-execution watchdog (~400-450 ms budget).
+    static constexpr uint64_t kMaxPrefillMacsPerRunSync = 1100000000000ULL;
     if (mCmdCount > 0) {
         bool switchPagedBank = false;
         if (cmdPagedBankId >= 0) {
@@ -921,7 +938,9 @@ ErrorCode CANNRuntime::pushCmd(const int* bankIds, int numBanks, const int32_t c
                                   (mActivePagedSlotBanks[1] >= 0 && mActivePagedSlotBanks[1] != cmdPagedBankId);
             }
         }
-        if (mPendingVmKind != vmKind || mCmdCount >= kVmMaxCmdsPerBatch || switchPagedBank) {
+        const bool prefillWatchdogSplit =
+            (mPendingPrefillMacs > 0 && cmdMacs > 0 && (mPendingPrefillMacs + cmdMacs) > kMaxPrefillMacsPerRunSync);
+        if (mPendingVmKind != vmKind || mCmdCount >= kVmMaxCmdsPerBatch || switchPagedBank || prefillWatchdogSplit) {
             ErrorCode rc = flushLocked();
             if (rc != NO_ERROR)
                 return rc;
@@ -1002,6 +1021,7 @@ ErrorCode CANNRuntime::pushCmd(const int* bankIds, int numBanks, const int32_t c
         mActivePagedSlotBanks[cmdPagedSlot] = cmdPagedBankId;
     }
     mPendingVmKind = vmKind;
+    mPendingPrefillMacs += cmdMacs;
     ++mCmdCount;
     if (ranges != nullptr && numRanges > 0) {
         for (int i = 0; i < numRanges; ++i) {
@@ -1072,6 +1092,7 @@ ErrorCode CANNRuntime::flushLocked() const {
     if (!executor) {
         MNN_ERROR("[MNN_CANN_VM] No registered VM executor for kind=%u\n", mPendingVmKind);
         mCmdCount = 0;
+        mPendingPrefillMacs = 0;
         mActiveBankCount = 0;
         mActivePagedSlotBanks[0] = -1;
         mActivePagedSlotBanks[1] = -1;
@@ -1115,6 +1136,7 @@ ErrorCode CANNRuntime::flushLocked() const {
         const int numStage = mNumStagingSlots.load(std::memory_order_relaxed);
         auto resetFlushStateOnError = [&]() {
             mCmdCount = 0;
+            mPendingPrefillMacs = 0;
             mActiveBankCount = 0;
             mActivePagedSlotBanks[0] = -1;
             mActivePagedSlotBanks[1] = -1;
@@ -1353,6 +1375,7 @@ ErrorCode CANNRuntime::flushLocked() const {
     const int submitted = mCmdCount;
     const int usedBanks = mActiveBankCount;
     mCmdCount = 0;
+    mPendingPrefillMacs = 0;
     mActiveBankCount = 0;
     mActivePagedSlotBanks[0] = -1;
     mActivePagedSlotBanks[1] = -1;

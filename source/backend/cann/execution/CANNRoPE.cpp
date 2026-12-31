@@ -33,7 +33,7 @@ static bool hasNonZeroInlineBeta(const LayerNorm* ln) {
 
 static std::shared_ptr<CANNRoPE::NormResource> loadRopeNorm(CANNExecutionBackend* backend, const Op* op,
                                                             const LayerNorm* ln, int headDim) {
-    if (!ln || headDim < 128 || (headDim % 128) != 0) {
+    if (!ln || headDim < 64 || (headDim % 64) != 0) {
         return nullptr;
     }
     if (!ln->useRMSNorm() || ln->group() > 1 || hasNonZeroInlineBeta(ln)) {
@@ -232,6 +232,14 @@ CANNRoPE* CANNRoPE::create(CANNExecutionBackend* backend, const Op* op, const st
             return nullptr;
         }
     }
+    // Standalone kVmOpRmsNorm fallback requires headDim % 128 == 0; for headDim % 128 != 0 (e.g. D=64),
+    // only accept Q/K norm when guaranteed to hit the fused QK-Norm + RoPE kernel.
+    if ((headDim % 128) != 0 && (qNormRes || kNormRes)) {
+        if (!qNormRes || !kNormRes || headDim > 256 || qNormRes->gammaSlice.bankId != kNormRes->gammaSlice.bankId ||
+            qNormRes->epsilon != kNormRes->epsilon) {
+            return nullptr;
+        }
+    }
     return new CANNRoPE(backend, numHead, kvNumHead, headDim, effRopeDim, std::move(qNormRes), std::move(kNormRes));
 }
 
@@ -330,11 +338,11 @@ ErrorCode CANNRoPE::onExecute(const std::vector<Tensor*>& inputs, const std::vec
         return bn->pushCmd(inputs, outputs, banks, 7, cmd, static_cast<uint32_t>(CANNVmKind::MoELlm));
     }
 
-    // Fast fused QK-Norm + RoPE path (Qwen3 D=128 full RoPE & Qwen3.5 D=256 partial RoPE):
+    // Fast fused QK-Norm + RoPE path (any D % 64 == 0 in [64, 256], e.g. D=64/128/192/256):
     // Eliminates 2 separate OP1_RMS commands and 6+ MB/layer DDR round-trip!
-    if (mQNorm && mKNorm && (mHeadDim == 128 || mHeadDim == 256) && mRopeCutHeadDim > 0 && mRopeCutHeadDim <= 128 &&
-        (mRopeCutHeadDim % 32 == 0) && mQNorm->gammaSlice.bankId == mKNorm->gammaSlice.bankId &&
-        mQNorm->epsilon == mKNorm->epsilon) {
+    if (mQNorm && mKNorm && mHeadDim >= 64 && mHeadDim <= 256 && (mHeadDim % 64 == 0) && mRopeCutHeadDim > 0 &&
+        mRopeCutHeadDim <= 128 && (mRopeCutHeadDim % 32 == 0) &&
+        mQNorm->gammaSlice.bankId == mKNorm->gammaSlice.bankId && mQNorm->epsilon == mKNorm->epsilon) {
         int32_t cmd[16] = {};
         cmd[0] = static_cast<int32_t>(kVmOpRoPE);
         cmd[1] = S;
