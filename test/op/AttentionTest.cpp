@@ -2231,6 +2231,7 @@ public:
             // Match the float range threshold used by C4 and prefix reuse.
             data[2] = 0.0f;
             data[18] = 1e-6f;
+            data[3] = data[19] = 0.0f;
             auto out = module->onForward({zero, zero, v, scalarMask()})[0];
             auto result = out->readMap<float>();
             float first = result[0];
@@ -2247,10 +2248,21 @@ public:
             // Channel 1 was constant. With zero logits, [-1,-1,+1,+1]
             // must average to zero after the next two tokens.
             attentionSequence().setAppend(2);
-            auto next = _Const(1.0f, {1, 2, 1, 16}, NCHW);
+            auto next = _Input({1, 2, 1, 16}, NCHW);
+            auto nextData = next->writeMap<float>();
+            std::fill(nextData, nextData + 32, 1.0f);
+            // Channel 3 spans 1.5e-6 even though each deviation is below 1e-6.
+            nextData[3] = -7.5e-7f;
+            nextData[19] = 7.5e-7f;
             auto appended = module->onForward({zero, zero, next, scalarMask()})[0];
-            float last = appended->readMap<float>()[17];
+            auto values = appended->readMap<float>();
+            float last = values[17];
+            float third = values[3];
             attentionSequence().sync();
+            if (!(fabsf(third + 2.5e-7f) < 1e-8f)) {
+                MNN_ERROR("INT8 V after two-sided append: expected -2.5e-7, got %g\n", third);
+                return false;
+            }
             if (!(fabsf(last) < 1e-5f)) {
                 MNN_ERROR("INT8 V after constant prefix: expected 0, got %g\n", last);
                 return false;

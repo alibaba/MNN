@@ -752,13 +752,17 @@ void CPUKVCache::ProcessValue(const Tensor* value, int seqLen, int kvHead) { // 
                     continue;
                 }
                 const float bias = scale[hP8];
-                float radius = 0.0f;
+                float lo = bias, hi = bias;
                 for (int s = 0; s < seqLen; ++s) {
-                    radius = ALIMAX(radius, std::fabs((float)loadValue(s, channelBase + d) - bias));
+                    const float v = (float)loadValue(s, channelBase + d);
+                    lo = ALIMIN(lo, v);
+                    hi = ALIMAX(hi, v);
                 }
-                if (radius < 1e-6f) {
+                // Match prefill's range test, then keep the cached zero point fixed.
+                if (hi - lo < 1e-6f) {
                     continue;
                 }
+                const float radius = ALIMAX(hi - bias, bias - lo);
                 for (int b = 0; b < UP_DIV(mMaxLength, (int)mFlashAttentionUpperKv); ++b) {
                     auto blockScale = (float*)((int8_t*)scale + b * packedStride0);
                     blockScale[0] = radius / 127.0f;
