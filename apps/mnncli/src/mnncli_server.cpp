@@ -463,7 +463,7 @@ size_t SessionCache::respond(Llm* llm, const std::vector<int>& tokens,
     if (checkpoints && (match.tokens > 0 || tokens.size() > tail + 1)) {
         const size_t checkpoint_tokens = match.tokens > 0 ? match.tokens : tokens.size() - tail;
         const auto name = match.tokens > 0 ? match.name : prompt_checkpoints_.nextName();
-        const bool restored = llm->setPrefixCacheFile(name);
+        bool restored = llm->setPrefixCacheFile(name);
         std::vector<int> checkpoint(tokens.begin(), tokens.begin() + checkpoint_tokens);
         llm->response(checkpoint, output, "", 0);
         bool saved = false;
@@ -480,13 +480,41 @@ size_t SessionCache::respond(Llm* llm, const std::vector<int>& tokens,
         }
         // A zero-token cached prefill can finish normally; generate() checks actual error states itself.
         llm->generate(std::vector<int>(tokens.begin() + checkpoint_tokens, tokens.end()), max_tokens);
-        if (!restored) {
+        bool loadFailed = false;
+        if (restored) {
+            const auto status = llm->getContext()->status;
+            if ((status != MNN::Transformer::LlmStatus::RUNNING &&
+                 status != MNN::Transformer::LlmStatus::NORMAL_FINISHED &&
+                 status != MNN::Transformer::LlmStatus::MAX_TOKENS_FINISHED) ||
+                llm->getCurrentHistory() < checkpoint_tokens) {
+                // A deferred prefix load runs inside generate(); replay the full prompt if KV was not restored.
+                loadFailed = true;
+                llm->reset();
+                llm->response(tokens, output, "", max_tokens);
+                restored = false;
+            }
+        }
+        if (loadFailed) {
+            prompt_checkpoints_.forget(name);
+            prompt_checkpoints_.removeFiles(name);
+        } else if (!restored) {
             prompt_checkpoints_.removeFiles(name);
         }
         prefix = restored ? checkpoint_tokens : 0;
 
-        reason = restored ? "checkpoint_restored" : saved ? "checkpoint_created" : "checkpoint_not_saved";
-        statusName = restored ? "restored" : saved ? "saved" : "save_failed";
+        reason = "checkpoint_not_saved";
+        statusName = "save_failed";
+        if (restored) {
+            reason = "checkpoint_restored";
+            statusName = "restored";
+        } else if (saved) {
+            reason = "checkpoint_created";
+            statusName = "saved";
+        }
+        if (loadFailed) {
+            reason = "checkpoint_load_failed";
+            statusName = "load_failed";
+        }
     } else {
         if (checkpoints) {
             statusName = "prompt_too_short";
