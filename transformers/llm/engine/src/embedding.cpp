@@ -127,11 +127,22 @@ std::vector<Express::VARP> Embedding::forwardRaw(Express::VARP hiddenState, Expr
     return mModule->onForward({hiddenState, mask, inputPos});
 }
 
-VARP Embedding::ids_embedding(const std::vector<int>& ids) {
+VARP Embedding::ids_embedding(const std::vector<int>& idsIn) {
     // Disk-only embeddings have no sentence encoder.
     if (!mModule || mContext->status == LlmStatus::INTERNAL_ERROR) {
         return nullptr;
     }
+    // Optional max_length truncation (config "max_length", 0 = disabled): when the
+    // tokenized sequence is longer than max_length, keep the head max_length-1 tokens
+    // and the tail special token (e.g. [SEP]) so the result matches HuggingFace
+    // truncation=True, max_length=N.
+    std::vector<int> truncatedIds;
+    const int maxLength = mConfig->embedding_max_length();
+    if (maxLength > 1 && static_cast<int>(idsIn.size()) > maxLength) {
+        truncatedIds.assign(idsIn.begin(), idsIn.begin() + (maxLength - 1));
+        truncatedIds.push_back(idsIn.back());
+    }
+    const std::vector<int>& ids = truncatedIds.empty() ? idsIn : truncatedIds;
     // Reset KV cache and set add length for independent forward passes
     setKVCacheInfo(0, mModuleContext->get<SequenceStatePolicy>()->currentLength);
     reset();
