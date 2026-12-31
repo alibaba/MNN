@@ -651,10 +651,6 @@ bool Llm::load() {
     }
     // load single model
     std::vector<std::string> inputNames {"input_ids", "attention_mask", "position_ids", "logits_index"};
-    std::vector<std::string> outputNames {"logits"};
-    if (mConfig->has_talker()) {
-        outputNames.emplace_back("talker_embeds");
-    }
     bool needHiddenState = mConfig->config_.value("hidden_states", false);
 #if MNN_LLM_SUPPORT_SPECULATIVE_DECODING
     const auto specType = mConfig->speculative_type();
@@ -662,6 +658,14 @@ bool Llm::load() {
         needHiddenState = true;
     }
 #endif
+    const bool enableLogits = mConfig->config_.value("enable_logits", true);
+    std::vector<std::string> outputNames;
+    if (enableLogits || !needHiddenState) {
+        outputNames.emplace_back("logits");
+    }
+    if (mConfig->has_talker()) {
+        outputNames.emplace_back("talker_embeds");
+    }
     if (needHiddenState) {
         outputNames.emplace_back("hidden_states");
     }
@@ -689,6 +693,14 @@ bool Llm::load() {
 #endif
     mModule.reset(mConfig->loadModule(inputNames, outputNames, model_path, mRuntimeManager, &module_config,
                                       weight_path, context));
+    if (!mModule && needHiddenState && !enableLogits) {
+        outputNames.insert(outputNames.begin(), "logits");
+        if (mNgramEmbedding) {
+            mPleStateIndex += 1;
+        }
+        mModule.reset(mConfig->loadModule(inputNames, outputNames, model_path, mRuntimeManager, &module_config,
+                                          weight_path, context));
+    }
     if (!mModule) {
 #ifdef MNN_EXPERT_STREAMING
         if (experts) {
@@ -1082,8 +1094,11 @@ std::vector<Express::VARP> Llm::forwardRaw(Express::VARP hiddenState, Express::V
     if (mSampler) {
         mSampler->clearDeviceSampleCache();
     }
-    const bool deviceSampled = (mConfig->backend_type() == "metal" && outputs.size() == 1 && mSampler &&
-                                mSampler->prepareDeviceSample(outputs[0]));
+    const auto* selectInfo = selectModule->getInfo();
+    const bool firstOutputIsLogits =
+        (selectInfo == nullptr || selectInfo->outputNames.empty() || selectInfo->outputNames[0] == "logits");
+    const bool deviceSampled = (firstOutputIsLogits && mConfig->backend_type() == "metal" && outputs.size() == 1 &&
+                                mSampler && mSampler->prepareDeviceSample(outputs[0]));
     if (!deviceSampled) {
         // Validate output VARP and readMap
         for (auto o : outputs) {

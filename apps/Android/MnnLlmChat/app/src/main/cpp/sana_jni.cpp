@@ -45,7 +45,11 @@ Java_com_alibaba_mnnllm_android_llm_SanaSession_initNative(JNIEnv *env,
     if (config.contains("image_height")) height = config["image_height"];
     if (config.contains("grid_size")) grid_size = config["grid_size"];
 
-    auto session = new SanaSession(resource_path_cstr, memory_mode, backend_type, width, height, grid_size);
+    std::string cache_dir = "";
+    if (config.contains("cache_dir") && config["cache_dir"].is_string()) {
+        cache_dir = config["cache_dir"].get<std::string>();
+    }
+    auto session = new SanaSession(resource_path_cstr, memory_mode, backend_type, width, height, grid_size, cache_dir);
     session->Load(); // Load immediately or lazy load? Let's load here to be safe.
 
     env->ReleaseStringUTFChars(resource_path, resource_path_cstr);

@@ -93,6 +93,8 @@ namespace MNN
             std::vector<float> mInitNoise;
             int mNumInferenceSteps = 20;
             int mNumTrainTimesteps = 1000;
+            uint64_t mCachedEmbedsHash = 0;
+            VARP mCachedPromptEmbeds;
             const float aspectRatioThreshold = 1.0f;
         };
 
