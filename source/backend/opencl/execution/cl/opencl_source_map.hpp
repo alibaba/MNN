@@ -96,6 +96,9 @@ extern const char* gemm_conv1x1_int4_b8_buf;
 extern const char* gemm_conv1x1_int8_b4_buf;
 #endif
 #ifndef MNN_OPENCL_BUFFER_CLOSED
+extern const char* gemm_conv1x1_int8_b8_buf;
+#endif
+#ifndef MNN_OPENCL_BUFFER_CLOSED
 extern const char* gemm_conv1x1_inverse_quant_buf;
 #endif
 #ifndef MNN_OPENCL_BUFFER_CLOSED
@@ -327,6 +330,9 @@ const std::map<std::string, const char*> OpenCLProgramMap =
   { "gemm_conv1x1_int8_b4_buf", gemm_conv1x1_int8_b4_buf },
 #endif
 #ifndef MNN_OPENCL_BUFFER_CLOSED
+  { "gemm_conv1x1_int8_b8_buf", gemm_conv1x1_int8_b8_buf },
+#endif
+#ifndef MNN_OPENCL_BUFFER_CLOSED
   { "gemm_conv1x1_inverse_quant_buf", gemm_conv1x1_inverse_quant_buf },
 #endif
 #ifndef MNN_OPENCL_BUFFER_CLOSED
@@ -501,6 +507,7 @@ const std::map<std::string, std::string> OpenCLProgramMd5Map =
   { "gemm_conv1x1_int4_b4_buf", "b3e7ba464769746d375a4041b4e71b6c" },
   { "gemm_conv1x1_int4_b8_buf", "23d0d14ece2a4a5d32bac1ef83fd718e" },
   { "gemm_conv1x1_int8_b4_buf", "d88c8970d79335d2d22ed6c0871eb0c6" },
+  { "gemm_conv1x1_int8_b8_buf", "278fe8a2a04dda13dae8d91b9ecf977b" },
   { "gemm_conv1x1_inverse_quant_buf", "67b312b4710634c005ce4bd5db747c58" },
   { "gemm_conv1x1_layout_buf", "c5a4e1a71876be66216033eebba63f2d" },
   { "gemm_int", "ac185893a5325673838b247d102cb718" },

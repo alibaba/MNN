@@ -146,6 +146,24 @@ inline std::vector<uint32_t> getHeuristicLocalSize(const std::string& kernelName
         return {4, 64};
     }
 
+    // ---- gemm_b8_c8_int4_buf* / gemm_b8_c8_int8_buf* (2D) ----
+    if (kernelName.find("gemm_b8_c8_int4_buf") == 0 || kernelName.find("gemm_b8_c8_int8_buf") == 0) {
+        if (globalSize.size() < 2) {
+            return {0, 0, 0, 0};
+        }
+        uint32_t gs0 = globalSize[0], gs1 = globalSize[1];
+        if (gpuType == MALI) {
+            if (gs1 <= 128)
+                return {2, 16};
+            return {1, 32};
+        }
+        if (gs0 <= 8)
+            return {1, 64};
+        if (gs1 <= 32)
+            return {8, 8};
+        return {2, 64};
+    }
+
     // Note: matmul_qk_div_mask_prefill and matmul_qkv_prefill use XgemmBatched kernel
     // in prefill phase, whose local size = {MDIMC, NDIMC} is determined by
     // getHeuristicXgemmParams(), not by this function.
