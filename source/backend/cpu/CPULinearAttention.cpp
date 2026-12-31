@@ -588,17 +588,29 @@ ErrorCode CPULinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
         }
     }
 
+    int validSeqLen = seqLen;
+    if (sequence != nullptr) {
+        SequenceStatePolicy::Step stepScratch;
+        const auto* step = sequence->resolveStep(stepScratch);
+        if (step == nullptr) {
+            return INPUT_DATA_ERROR;
+        }
+        if (step->appendLen > 0 && step->appendLen < static_cast<size_t>(seqLen)) {
+            validSeqLen = static_cast<int>(step->appendLen);
+        }
+    }
+
     // Normal execution
     if (mAttentionType == "short_conv") {
-        short_conv(inputs, outputs);
+        short_conv(inputs, outputs, validSeqLen);
     } else if (mGateFold) {
         applyGateFold(inputs);
         std::vector<Tensor*> foldedInputs = inputs;
         foldedInputs[1] = mGateFoldBuf.get();
         foldedInputs[2] = mBetaFoldBuf.get();
-        gated_delta_rule_mnn(foldedInputs, outputs);
+        gated_delta_rule_mnn(foldedInputs, outputs, validSeqLen);
     } else {
-        gated_delta_rule_mnn(inputs, outputs);
+        gated_delta_rule_mnn(inputs, outputs, validSeqLen);
     }
 
     // Save prefix cache to disk (Save)
@@ -656,7 +668,8 @@ ErrorCode CPULinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
     return NO_ERROR;
 }
 
-void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                                               int validSeqLen) {
     auto qkvTensor = inputs[0];
     auto gateTensor = inputs[1];
     auto betaTensor = inputs[2];
@@ -677,6 +690,7 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
         gated_delta_rule_decode(inputs, outputs);
         return;
     }
+    const int validL = (validSeqLen > 0 && validSeqLen < L) ? validSeqLen : L;
     const int H_k = mNumKHeads;
     const int H_v = mNumVHeads;
     const int d_k = mHeadKDim;
@@ -726,7 +740,7 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
     int8_t* convStatePtr = mStateCache->mConvState->host<int8_t>();
 
     // ─── Step 1: Depthwise Conv1D + SiLU (multi-threaded across B×D channels) ───
-    const int totalLen = convStateSize + L;
+    const int totalLen = convStateSize + validL;
     const int totalChannels = B * D;
     int threadNum = static_cast<CPUBackend*>(backend())->threadNumber();
 
@@ -735,20 +749,20 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
 
     MNN_CONCURRENCY_BEGIN(tId, threadNum) {
         // Per-thread fp32 buffers (only used for fp16 path)
-        float* fp32Padded = (bytes == 2) ? convFp32Base + (int)tId * (totalLen + L) : nullptr;
+        float* fp32Padded = (bytes == 2) ? convFp32Base + (int)tId * (totalLen + validL) : nullptr;
         float* fp32Out = (bytes == 2) ? fp32Padded + totalLen : nullptr;
 
         for (int idx = (int)tId; idx < totalChannels; idx += threadNum) {
             int d = idx % D;
 
-            // 1a. Build padded input: cat(convState, qkv) for this channel
+            // 1a. Build padded input: cat(convState, qkv) for this channel (valid prefix only)
             int8_t* padded = convPadded + idx * totalLen * bytes;
             const int8_t* stateChannel = convStatePtr + idx * convStateSize * bytes;
             ::memcpy(padded, stateChannel, convStateSize * bytes);
             if (!qkvC4) {
-                ::memcpy(padded + convStateSize * bytes, qkvPtr + idx * L * bytes, L * bytes);
+                ::memcpy(padded + convStateSize * bytes, qkvPtr + idx * L * bytes, validL * bytes);
             } else {
-                for (int l = 0; l < L; ++l) {
+                for (int l = 0; l < validL; ++l) {
                     _writeElement(padded, convStateSize + l,
                                   _readQKV(qkvPtr, true, idx / D, d, l, B, D, L, bytes, pack), bytes);
                 }
@@ -761,7 +775,7 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
 
             // 1c. Conv1D + SiLU
             const int8_t* weight = convWPtr + d * K_conv * bytes;
-            int8_t* out = convOut + idx * L * bytes;
+            int8_t* out = convOut + idx * validL * bytes;
 
             if (bytes == 2) {
                 // fp16 path: convert to fp32, compute Conv1D + SiLu vectorized, convert back
@@ -778,7 +792,7 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
 #endif
                 if (K_conv == 4) {
                     int l = 0;
-                    for (; l + 3 < L; l += 4) {
+                    for (; l + 3 < validL; l += 4) {
                         fp32Padded[l] = fp32Padded[l] * w0 + fp32Padded[l + 1] * w1 + fp32Padded[l + 2] * w2 +
                                         fp32Padded[l + 3] * w3;
                         fp32Padded[l + 1] = fp32Padded[l + 1] * w0 + fp32Padded[l + 2] * w1 + fp32Padded[l + 3] * w2 +
@@ -788,12 +802,12 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
                         fp32Padded[l + 3] = fp32Padded[l + 3] * w0 + fp32Padded[l + 4] * w1 + fp32Padded[l + 5] * w2 +
                                             fp32Padded[l + 6] * w3;
                     }
-                    for (; l < L; ++l) {
+                    for (; l < validL; ++l) {
                         fp32Padded[l] = fp32Padded[l] * w0 + fp32Padded[l + 1] * w1 + fp32Padded[l + 2] * w2 +
                                         fp32Padded[l + 3] * w3;
                     }
                 } else {
-                    for (int l = 0; l < L; ++l) {
+                    for (int l = 0; l < validL; ++l) {
                         float sum = 0.0f;
                         for (int k = 0; k < K_conv; ++k) {
                             float wk = _readElement(weight, k, bytes);
@@ -802,8 +816,8 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
                         fp32Padded[l] = sum;
                     }
                 }
-                MNNSiLu(fp32Out, fp32Padded, L);
-                coreFn->MNNFp32ToLowp(fp32Out, (int16_t*)out, L);
+                MNNSiLu(fp32Out, fp32Padded, validL);
+                coreFn->MNNFp32ToLowp(fp32Out, (int16_t*)out, validL);
             } else {
                 // fp32 path: direct compute
                 float* fPadded = (float*)padded;
@@ -811,7 +825,7 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
                     float w0 = ((float*)weight)[0], w1 = ((float*)weight)[1];
                     float w2 = ((float*)weight)[2], w3 = ((float*)weight)[3];
                     int l = 0;
-                    for (; l + 3 < L; l += 4) {
+                    for (; l + 3 < validL; l += 4) {
                         fPadded[l] = fPadded[l] * w0 + fPadded[l + 1] * w1 + fPadded[l + 2] * w2 + fPadded[l + 3] * w3;
                         fPadded[l + 1] =
                             fPadded[l + 1] * w0 + fPadded[l + 2] * w1 + fPadded[l + 3] * w2 + fPadded[l + 4] * w3;
@@ -820,18 +834,18 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
                         fPadded[l + 3] =
                             fPadded[l + 3] * w0 + fPadded[l + 4] * w1 + fPadded[l + 5] * w2 + fPadded[l + 6] * w3;
                     }
-                    for (; l < L; ++l) {
+                    for (; l < validL; ++l) {
                         fPadded[l] = fPadded[l] * w0 + fPadded[l + 1] * w1 + fPadded[l + 2] * w2 + fPadded[l + 3] * w3;
                     }
                 } else {
-                    for (int l = 0; l < L; ++l) {
+                    for (int l = 0; l < validL; ++l) {
                         float sum = 0.0f;
                         for (int k = 0; k < K_conv; ++k)
                             sum += fPadded[l + k] * ((float*)weight)[k];
                         fPadded[l] = sum;
                     }
                 }
-                MNNSiLu((float*)out, fPadded, L);
+                MNNSiLu((float*)out, fPadded, validL);
             }
         }
     }
@@ -840,14 +854,19 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
     // ─── Step 1.5: Batch exp(gate) ───
     // Decay buffer is always fp32. Convert gate to fp32 if needed, then MNNExp.
     float* decayPtr = mDecayBuf->host<float>();
-    const int gateTotalSize = B * L * H;
     if (bytes == 4 && !gateC4) {
         float expOffset[4] = {1.0f, 0.0f, 0.0f, 0.0f};
-        MNNExp(decayPtr, (const float*)gatePtr, expOffset, gateTotalSize);
+        if (validL == L) {
+            MNNExp(decayPtr, (const float*)gatePtr, expOffset, B * L * H);
+        } else {
+            for (int b = 0; b < B; ++b) {
+                MNNExp(decayPtr + b * L * H, (const float*)gatePtr + b * L * H, expOffset, validL * H);
+            }
+        }
     } else {
         // Packed input and fp16 both use scalar reads. Gate is small: B*L*H.
         for (int b = 0; b < B; ++b) {
-            for (int l = 0; l < L; ++l) {
+            for (int l = 0; l < validL; ++l) {
                 for (int h = 0; h < H; ++h) {
                     decayPtr[(b * L + l) * H + h] =
                         expf(_readTokenChannel(gatePtr, gateC4, b, l, h, B, L, H, bytes, pack));
@@ -889,23 +908,23 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
             int k_head = h / gqa_factor;
 
             int8_t* state = rnnStatePtr + idx * d_k * d_v * bytes;
-            const int8_t* convBase = convOut + b * D * L * bytes;
+            const int8_t* convBase = convOut + b * D * validL * bytes;
 
             // Pre-compute base pointers for this head's channels
-            const int8_t* qBase = convBase + k_head * d_k * L * bytes;
-            const int8_t* kBase = convBase + (key_dim + k_head * d_k) * L * bytes;
-            const int8_t* vBase = convBase + (2 * key_dim + h * d_v) * L * bytes;
+            const int8_t* qBase = convBase + k_head * d_k * validL * bytes;
+            const int8_t* kBase = convBase + (key_dim + k_head * d_k) * validL * bytes;
+            const int8_t* vBase = convBase + (2 * key_dim + h * d_v) * validL * bytes;
 
-            for (int t = 0; t < L; ++t) {
+            for (int t = 0; t < validL; ++t) {
                 // ── Step 2: Extract q_t, k_t, v_t from convOut (strided access) ──
                 for (int i = 0; i < d_k; ++i) {
-                    float qv = _readElement(qBase, i * L + t, bytes);
-                    float kv = _readElement(kBase, i * L + t, bytes);
+                    float qv = _readElement(qBase, i * validL + t, bytes);
+                    float kv = _readElement(kBase, i * validL + t, bytes);
                     _writeElement(q_local, i, qv, bytes);
                     _writeElement(k_local, i, kv, bytes);
                 }
                 for (int i = 0; i < d_v; ++i) {
-                    float vv = _readElement(vBase, i * L + t, bytes);
+                    float vv = _readElement(vBase, i * validL + t, bytes);
                     _writeElement(v_local, i, vv, bytes);
                 }
 
@@ -950,6 +969,10 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
                 gcore->MNNFusedGatedDelta((float*)state, (float*)k_local, (float*)q_local, (float*)v_local, (float*)o_t,
                                           decay, beta_t, kq, d_k, d_v);
             } // end timestep
+            for (int t = validL; t < L; ++t) {
+                int8_t* o_t = computeOutputPtr + ((b * L + t) * H * d_v + h * d_v) * bytes;
+                ::memset(o_t, 0, d_v * bytes);
+            }
         } // end head
     }
     MNN_CONCURRENCY_END();
@@ -1198,7 +1221,8 @@ void CPULinearAttention::gated_delta_rule_decode(const std::vector<Tensor*>& inp
     MNN_CONCURRENCY_END();
 }
 
-void CPULinearAttention::short_conv(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
+void CPULinearAttention::short_conv(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                                    int validSeqLen) {
     auto qkvTensor = inputs[0];
     auto convWTensor = inputs[linearAttentionWeightIndex(true, inputs.size())];
     auto outTensor = outputs[0];
@@ -1209,6 +1233,7 @@ void CPULinearAttention::short_conv(const std::vector<Tensor*>& inputs, const st
 
     int B = 0, D = 0, L = 0;
     _linearAttentionDims(qkvTensor, B, D, L);
+    const int validL = (validSeqLen > 0 && validSeqLen < L) ? validSeqLen : L;
     const int H = D / 3;
     const int K_conv = convWTensor->length(2);
     const int convStateSize = K_conv - 1;
@@ -1233,7 +1258,7 @@ void CPULinearAttention::short_conv(const std::vector<Tensor*>& inputs, const st
     int8_t* convStatePtr = mStateCache->mConvState->host<int8_t>();
 
     int threadNum = static_cast<CPUBackend*>(backend())->threadNumber();
-    const int totalLen = convStateSize + L;
+    const int totalLen = convStateSize + validL;
     const int totalChannels = B * H;
 
     MNN_CONCURRENCY_BEGIN(tId, threadNum) {
@@ -1246,15 +1271,15 @@ void CPULinearAttention::short_conv(const std::vector<Tensor*>& inputs, const st
             const int8_t* stateChannel = convStatePtr + idx * convStateSize * bytes;
             ::memcpy(padded, stateChannel, convStateSize * bytes);
 
-            for (int l = 0; l < L; ++l) {
+            for (int l = 0; l < validL; ++l) {
                 float b_val = _readQKV(qkvPtr, qkvC4, b, h, l, B, D, L, bytes, pack);
                 float x_val = _readQKV(qkvPtr, qkvC4, b, 2 * H + h, l, B, D, L, bytes, pack);
                 _writeElement(padded, convStateSize + l, b_val * x_val, bytes);
             }
 
             // 1b. Depthwise Conv1D (no SiLU)
-            int8_t* out = convOut + idx * L * bytes;
-            for (int l = 0; l < L; ++l) {
+            int8_t* out = convOut + idx * validL * bytes;
+            for (int l = 0; l < validL; ++l) {
                 float sum = 0.0f;
                 for (int k = 0; k < K_conv; ++k) {
                     sum += _readElement(padded, l + k, bytes) * _readElement(convWPtr, h * K_conv + k, bytes);
@@ -1277,14 +1302,18 @@ void CPULinearAttention::short_conv(const std::vector<Tensor*>& inputs, const st
             int h = idx % H;
 
             for (int l = 0; l < L; ++l) {
-                float c_val = _readQKV(qkvPtr, qkvC4, b, H + h, l, B, D, L, bytes, pack);
-                float conv_val = _readElement(convOut, idx * L + l, bytes);
+                float outVal = 0.0f;
+                if (l < validL) {
+                    float c_val = _readQKV(qkvPtr, qkvC4, b, H + h, l, B, D, L, bytes, pack);
+                    float conv_val = _readElement(convOut, idx * validL + l, bytes);
+                    outVal = c_val * conv_val;
+                }
                 if (L > 1 && outputC4) {
-                    _writeElement(computeOutputPtr, (b * L + l) * H + h, c_val * conv_val, bytes);
+                    _writeElement(computeOutputPtr, (b * L + l) * H + h, outVal, bytes);
                 } else if (outputC4) {
-                    _writeAttentionOutput(outPtr, true, b, l, 0, h, B, L, 1, H, c_val * conv_val, bytes, pack);
+                    _writeAttentionOutput(outPtr, true, b, l, 0, h, B, L, 1, H, outVal, bytes, pack);
                 } else {
-                    _writeElement(outPtr, (b * L + l) * H + h, c_val * conv_val, bytes);
+                    _writeElement(outPtr, (b * L + l) * H + h, outVal, bytes);
                 }
             }
         }
