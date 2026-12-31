@@ -29,7 +29,9 @@
 #undef max
 #else
 #include <sys/time.h>
+#include <unistd.h>
 #endif
+#include <cstdlib>
 
 using namespace CV;
 
@@ -38,9 +40,39 @@ namespace MNN
     namespace DIFFUSION
     {
 
+    namespace {
+    bool isDirWritable(const std::string& dir) {
+        if (dir.empty()) {
+            return false;
+        }
+#if defined(_MSC_VER)
+        return true;
+#else
+        return ::access(dir.c_str(), W_OK) == 0;
+#endif
+    }
+    } // namespace
+
         SanaDiffusion::SanaDiffusion(std::string modelPath, DiffusionModelType modelType, MNNForwardType backendType, int memoryMode)
             : Diffusion(modelPath, modelType, backendType, memoryMode)
         {
+        }
+
+        std::string SanaDiffusion::resolveCacheFilePath() const {
+            if (isDirWritable(mCacheDir)) {
+                return mCacheDir + "/.sana_opencl.mnncache";
+            }
+            if (isDirWritable(mModelPath)) {
+                return mModelPath + "/.sana_opencl.mnncache";
+            }
+            const char* tmpdir = std::getenv("TMPDIR");
+            if (tmpdir && isDirWritable(tmpdir)) {
+                return std::string(tmpdir) + "/.sana_opencl.mnncache";
+            }
+            if (isDirWritable("/data/local/tmp")) {
+                return "/data/local/tmp/.sana_opencl.mnncache";
+            }
+            return ".tempcache";
         }
 
         bool SanaDiffusion::load()
@@ -59,6 +91,8 @@ namespace MNN
             }
             else if (config.type == MNN_FORWARD_OPENCL)
             {
+                // Sana ReLU LinearAttention K^T*V exceeds FP16 max (65504), matching Metal Precision_High.
+                backendConfig.precision = BackendConfig::Precision_High;
                 config.mode = MNN_GPU_MEMORY_BUFFER | MNN_GPU_TUNING_FAST;
             }
             else if (config.type == MNN_FORWARD_METAL)
@@ -93,8 +127,9 @@ namespace MNN
 
             if (config.type == MNN_FORWARD_OPENCL)
             {
-                const char *cacheFileName = ".tempcache";
-                runtime_manager_->setCache(cacheFileName);
+                std::string cacheFilePath = resolveCacheFilePath();
+                runtime_manager_->setCache(cacheFilePath.c_str());
+                mOpenCLCacheDirty = true;
             }
 
             // 加载模型组件
@@ -644,6 +679,10 @@ namespace MNN
             if (mMemoryMode != 1)
             {
                 mModules[3].reset();
+            }
+            if (mOpenCLCacheDirty && runtime_manager_.get() != nullptr) {
+                runtime_manager_->updateCache();
+                mOpenCLCacheDirty = false;
             }
 
             return true;
