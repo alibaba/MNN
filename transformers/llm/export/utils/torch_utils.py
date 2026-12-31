@@ -70,8 +70,11 @@ def _quant_on_device(weight, quant_bit, quant_block, symmetric, awq, hqq):
             scale = (max_val - min_val) / (clip_max - clip_min)
 
             if awq:
-                q_weight = torch.round(weight / scale) - torch.round(min_val / scale) + clip_min
-                zeros =  (torch.round(min_val / scale) - clip_min) * scale
+                constant = scale == 0
+                divisor = scale.masked_fill(constant, 1)
+                rounded_min = torch.round(min_val / divisor)
+                q_weight = torch.round(weight / divisor) - rounded_min + clip_min
+                zeros = torch.where(constant, min_val, (rounded_min - clip_min) * scale)
             else:
                 q_weight = torch.round((weight - min_val) / scale) + clip_min
                 zeros =  min_val - scale * clip_min
