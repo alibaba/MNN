@@ -2228,9 +2228,18 @@ public:
                 data[i] = i < 16 ? -1e-4f : 1e-4f;
             }
             data[1] = data[17] = -1.0f;
+            // Match the float range threshold used by C4 and prefix reuse.
+            data[2] = 0.0f;
+            data[18] = 1e-6f;
             auto out = module->onForward({zero, zero, v, scalarMask()})[0];
-            float first = out->readMap<float>()[0];
+            auto result = out->readMap<float>();
+            float first = result[0];
+            float boundary = result[2];
             attentionSequence().sync();
+            if (!(fabsf(boundary) < 1e-8f)) {
+                MNN_ERROR("INT8 V at range threshold: expected 0, got %g\n", boundary);
+                return false;
+            }
             if (!(fabsf(first + 1e-4f) < 1e-6f)) {
                 MNN_ERROR("INT8 V: expected -1e-4, got %g\n", first);
                 return false;

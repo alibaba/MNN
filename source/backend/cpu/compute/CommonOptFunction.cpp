@@ -1794,7 +1794,7 @@ void MNNQuantAttentionValue(int8_t* dst, const float* source, float* valueSum, i
 
             // scale & bias
             float range = dMax - dMin;
-            if (range < 1e-6) {
+            if (range < 1e-6f) {
                 scalePtr[0] = 0.f;
                 biasPtr[0] = dMax;
             } else {

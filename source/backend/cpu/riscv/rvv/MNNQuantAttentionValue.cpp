@@ -79,7 +79,7 @@ void MNNQuantAttentionValue_RVV(int8_t* dst, const float* source, float* valueSu
             }
 
             const float range = dMax - dMin;
-            if (range < 1e-6) {
+            if (range < 1e-6f) {
                 scalePtr[0] = 0.0f;
                 biasPtr[0] = dMax;
             } else {
