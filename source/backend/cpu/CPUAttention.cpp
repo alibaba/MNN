@@ -486,9 +486,9 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
     // A one-element mask is causal only when kv_cache=true.
     const bool isLowerTriangular = IsAttentionMaskCausal(hasMask, maskDims, mKVCache);
     const bool noElementMask = scalarCausalSentinel || isBidirectional;
-    const bool intMask = !noElementMask && mask->getType() == halide_type_of<int>();
     bool useMaskInSoftmax = (isLowerTriangular && sinksPtr == nullptr);
     const bool directC4Output = outputC4 && mHeadDim % mPack == 0;
+    const bool intMask = !noElementMask && mask->getType() == halide_type_of<int>();
     // Decode GQA batch: QK/QKV tile rows become the group's query heads (seqLen == 1, causal),
     // heads sharing one KV head are partitioned to the same thread
     const int qHeadsPerUnit = (mDecodeGqaBatch && seqLen == 1 && isLowerTriangular) ? group_size : 1;
