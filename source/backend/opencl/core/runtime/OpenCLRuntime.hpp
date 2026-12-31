@@ -127,6 +127,7 @@ public:
 #endif
     GpuLevel getGpuLevel() { return mGpuLevel; }
     std::string getDeviceName() { return mDeviceName; }
+    const std::string& getDeviceInfo() const { return mDeviceInfo; }
     void pushEvent(std::pair<std::string, cl::Event> data) { return mEvents.push_back(data); }
     unsigned int getEventTime(cl::Event& event);
     void printEventTime();

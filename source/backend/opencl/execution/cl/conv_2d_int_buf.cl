@@ -553,23 +553,29 @@ void conv_2d_int_c8h1w4(GLOBAL_SIZE_2_DIMS
     const int weight_oc_offset = filter_hw.x * filter_hw.y * 4;
     const int weight_ic_offset = out_c_blocks * weight_oc_offset;
     for(ushort in_c_idx = 0; in_c_idx < in_c_blocks; in_c_idx++) {
-        #ifdef ASYMMETRIC
-        COMPUTE_FLOAT8 ScaleOffset0 = CONVERT_COMPUTE_FLOAT8(convert_float8(vload8(out_c_idx_0, dequantScaleOffset + (in_c_idx * 4) / blockDim * out_c_blocks * 8)) / coef);
-        #ifdef CHANNEL_BOUNDARY_PROTECT
-        COMPUTE_FLOAT8 ScaleOffset1 = out_c_idx_1 >= out_c_blocks ? (COMPUTE_FLOAT8)0 : CONVERT_COMPUTE_FLOAT8(convert_float8(vload8(out_c_idx_1, dequantScaleOffset + (in_c_idx * 4) / blockDim * out_c_blocks * 8)) / coef);
+        #ifdef SINGLE_QUANT_BLOCK
+        // All input channels share the same per-output-channel parameters.
+        const int blockIdx = 0;
         #else
-        COMPUTE_FLOAT8 ScaleOffset1 = CONVERT_COMPUTE_FLOAT8(convert_float8(vload8(out_c_idx_1, dequantScaleOffset + (in_c_idx * 4) / blockDim * out_c_blocks * 8)) / coef);
+        const int blockIdx = (in_c_idx * 4) / blockDim;
+        #endif
+        #ifdef ASYMMETRIC
+        COMPUTE_FLOAT8 ScaleOffset0 = CONVERT_COMPUTE_FLOAT8(convert_float8(vload8(out_c_idx_0, dequantScaleOffset + blockIdx * out_c_blocks * 8)) / coef);
+        #ifdef CHANNEL_BOUNDARY_PROTECT
+        COMPUTE_FLOAT8 ScaleOffset1 = out_c_idx_1 >= out_c_blocks ? (COMPUTE_FLOAT8)0 : CONVERT_COMPUTE_FLOAT8(convert_float8(vload8(out_c_idx_1, dequantScaleOffset + blockIdx * out_c_blocks * 8)) / coef);
+        #else
+        COMPUTE_FLOAT8 ScaleOffset1 = CONVERT_COMPUTE_FLOAT8(convert_float8(vload8(out_c_idx_1, dequantScaleOffset + blockIdx * out_c_blocks * 8)) / coef);
         #endif
         COMPUTE_FLOAT4 scale0 = (COMPUTE_FLOAT4)(ScaleOffset0.s0, ScaleOffset0.s2, ScaleOffset0.s4, ScaleOffset0.s6);
         COMPUTE_FLOAT4 offset0 = (COMPUTE_FLOAT4)(ScaleOffset0.s1, ScaleOffset0.s3, ScaleOffset0.s5, ScaleOffset0.s7);
         COMPUTE_FLOAT4 scale1 = (COMPUTE_FLOAT4)(ScaleOffset1.s0, ScaleOffset1.s2, ScaleOffset1.s4, ScaleOffset1.s6);
         COMPUTE_FLOAT4 offset1 = (COMPUTE_FLOAT4)(ScaleOffset1.s1, ScaleOffset1.s3, ScaleOffset1.s5, ScaleOffset1.s7);
         #else
-        COMPUTE_FLOAT4 scale0 = CONVERT_COMPUTE_FLOAT4(convert_float4(vload4(out_c_idx_0, dequantScaleOffset + (in_c_idx * 4) / blockDim * out_c_blocks * 4)) / coef);
+        COMPUTE_FLOAT4 scale0 = CONVERT_COMPUTE_FLOAT4(convert_float4(vload4(out_c_idx_0, dequantScaleOffset + blockIdx * out_c_blocks * 4)) / coef);
         #ifdef CHANNEL_BOUNDARY_PROTECT
-        COMPUTE_FLOAT4 scale1 = out_c_idx_1 >= out_c_blocks ? (COMPUTE_FLOAT4)0 : CONVERT_COMPUTE_FLOAT4(convert_float4(vload4(out_c_idx_1, dequantScaleOffset + (in_c_idx * 4) / blockDim * out_c_blocks * 4)) / coef);
+        COMPUTE_FLOAT4 scale1 = out_c_idx_1 >= out_c_blocks ? (COMPUTE_FLOAT4)0 : CONVERT_COMPUTE_FLOAT4(convert_float4(vload4(out_c_idx_1, dequantScaleOffset + blockIdx * out_c_blocks * 4)) / coef);
         #else
-        COMPUTE_FLOAT4 scale1 = CONVERT_COMPUTE_FLOAT4(convert_float4(vload4(out_c_idx_1, dequantScaleOffset + (in_c_idx * 4) / blockDim * out_c_blocks * 4)) / coef);
+        COMPUTE_FLOAT4 scale1 = CONVERT_COMPUTE_FLOAT4(convert_float4(vload4(out_c_idx_1, dequantScaleOffset + blockIdx * out_c_blocks * 4)) / coef);
         #endif
         #if QUANT_BIT == 8
         COMPUTE_FLOAT4 offset0 = (COMPUTE_FLOAT4)0,  offset1 = (COMPUTE_FLOAT4)0;
@@ -584,6 +590,21 @@ void conv_2d_int_c8h1w4(GLOBAL_SIZE_2_DIMS
         for(int iy = in_h_idx_start; iy < in_h_idx_end; iy += dilate_hw.x) {
             const int inp_offset_base = (((out_b_idx + in_c_idx*batch) * in_hw.x + iy) * in_hw.y + 0) * 4;
 
+#ifdef CONV_3X3_S1
+            // Four adjacent outputs share a six-pixel input window. Load each pixel once.
+            COMPUTE_FLOAT4 window[6];
+            #pragma unroll
+            for (int x = 0; x < 6; ++x) {
+                const int ix = in_w0_idx_base + x;
+                window[x] = (uint)ix < (uint)in_hw.y ? CONVERT_COMPUTE_FLOAT4(vload4(ix, input + inp_offset_base)) : (COMPUTE_FLOAT4)0;
+            }
+            #pragma unroll
+            for (int fw = 0; fw < 3; ++fw) {
+                COMPUTE_FLOAT4 in0 = window[fw];
+                COMPUTE_FLOAT4 in1 = window[fw + 1];
+                COMPUTE_FLOAT4 in2 = window[fw + 2];
+                COMPUTE_FLOAT4 in3 = window[fw + 3];
+#else
             for(int fw = 0; fw < filter_hw.y; fw++) {
                 const int in_w0_idx = fw * dilate_hw.y + in_w0_idx_base;
                 const int in_w1_idx = fw * dilate_hw.y + in_w1_idx_base;
@@ -594,6 +615,7 @@ void conv_2d_int_c8h1w4(GLOBAL_SIZE_2_DIMS
                 COMPUTE_FLOAT4 in1 = CONVERT_COMPUTE_FLOAT4((in_w1_idx < 0 || in_w1_idx >= in_hw.y) ? (FLOAT4)0 : vload4(in_w1_idx, input+inp_offset_base));
                 COMPUTE_FLOAT4 in2 = CONVERT_COMPUTE_FLOAT4((in_w2_idx < 0 || in_w2_idx >= in_hw.y) ? (FLOAT4)0 : vload4(in_w2_idx, input+inp_offset_base));
                 COMPUTE_FLOAT4 in3 = CONVERT_COMPUTE_FLOAT4((in_w3_idx < 0 || in_w3_idx >= in_hw.y) ? (FLOAT4)0 : vload4(in_w3_idx, input+inp_offset_base));
+#endif
 
 #if QUANT_BIT == 8
                 char4 charWeight0 = vload4(0, weight+weight_offset);
