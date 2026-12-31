@@ -13,6 +13,7 @@
 
 #include <functional>
 #include "core/AttentionState.hpp"
+#include "core/AutoStorage.h"
 #include "core/Execution.hpp"
 #include "core/OpCommonUtils.hpp"
 #include "CPUKVCache.hpp"
@@ -26,6 +27,9 @@ struct StateCache {
     static constexpr const char* storageType = "MNN.CPU.Linear";
     std::shared_ptr<Tensor> mConvState;      // Conv1D padding state: [B, D, kernel_size - 1]
     std::shared_ptr<Tensor> mRecurrentState; // Gated Delta Rule recurrent state S: [B, H, d_k, d_v]
+    // Slot i holds the state after i accepted rows of the pending block.
+    AutoStorage<int8_t> mVerifyStates;
+    int mVerifyLength = 0;
     // Reuse the first chunk's file index so dense and recurrent layers stay in sync.
     int mPrefixLayerIndex = -1;
 };

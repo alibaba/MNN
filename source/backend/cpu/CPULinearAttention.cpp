@@ -520,9 +520,29 @@ ErrorCode CPULinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
     auto* sequence = SequenceStatePolicy::fromBackend(backend());
     const bool loadingFromDisk = sequence != nullptr && sequence->loadsPrefix();
     RecurrentStatePolicy::Step history;
-    const auto historyCode = RecurrentStatePolicy::resolveStep(backend(), loadingFromDisk, history);
+    auto& cache = *mStateCache;
+    const auto historyCode = RecurrentStatePolicy::resolveStep(backend(), loadingFromDisk, history, cache.mVerifyLength);
     if (historyCode != NO_ERROR) {
         return historyCode;
+    }
+    const bool verify = history.verifyLength > 0 && cache.mRecurrentState;
+    const size_t convBytes = cache.mConvState->elementSize();
+    const size_t rnnBytes = cache.mRecurrentState ? cache.mRecurrentState->elementSize() : 0;
+    const size_t stride = convBytes + rnnBytes;
+    if (verify && (history.verifyLength != seqLen || stride > std::numeric_limits<int>::max() / seqLen)) {
+        return INPUT_DATA_ERROR;
+    }
+    if (history.commitLen < history.pendingLen) {
+        const auto src = cache.mVerifyStates.get() + history.commitLen * stride;
+        ::memcpy(cache.mConvState->host<int8_t>(), src, convBytes);
+        ::memcpy(cache.mRecurrentState->host<int8_t>(), src + convBytes, rnnBytes);
+    }
+    cache.mVerifyLength = 0;
+    if (verify && (cache.mVerifyStates.size() < stride * seqLen || !cache.mVerifyStates.get())) {
+        cache.mVerifyStates.reset(static_cast<int>(stride * seqLen));
+        if (!cache.mVerifyStates.get()) {
+            return OUT_OF_MEMORY;
+        }
     }
     // Checked here rather than in onResize, which is skipped when shapes are unchanged.
     const bool resetHistory = sequence == nullptr ? seqLen > 1 : history.reset;
@@ -586,6 +606,13 @@ ErrorCode CPULinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
                 }
             }
         }
+    }
+
+    if (verify) {
+        cache.mVerifyLength = seqLen;
+        auto dst = cache.mVerifyStates.get();
+        ::memcpy(dst, cache.mConvState->host<int8_t>(), convBytes);
+        ::memcpy(dst + convBytes, cache.mRecurrentState->host<int8_t>(), rnnBytes);
     }
 
     // Normal execution
@@ -725,6 +752,10 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
     int8_t* convOut = mConvOut->host<int8_t>();
     int8_t* convStatePtr = mStateCache->mConvState->host<int8_t>();
 
+    auto snapshots = mStateCache->mVerifyLength ? mStateCache->mVerifyStates.get() : nullptr;
+    const size_t convBytes = mStateCache->mConvState->elementSize();
+    const size_t stride = convBytes + mStateCache->mRecurrentState->elementSize();
+
     // ─── Step 1: Depthwise Conv1D + SiLU (multi-threaded across B×D channels) ───
     const int totalLen = convStateSize + L;
     const int totalChannels = B * D;
@@ -754,6 +785,13 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
                 }
             }
 
+            // Window t in the padded channel is the state after accepting t rows.
+            if (snapshots) {
+                for (int t = 1; t < L; ++t) {
+                    ::memcpy(snapshots + t * stride + size_t(idx) * convStateSize * bytes,
+                             padded + t * bytes, convStateSize * bytes);
+                }
+            }
             // 1b. Save conv state first (before we overwrite padded)
             const int8_t* newState = padded + (totalLen - convStateSize) * bytes;
             int8_t* dstState = convStatePtr + idx * convStateSize * bytes;
@@ -949,6 +987,10 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
                 int8_t* o_t = computeOutputPtr + ((b * L + t) * H * d_v + h * d_v) * bytes;
                 gcore->MNNFusedGatedDelta((float*)state, (float*)k_local, (float*)q_local, (float*)v_local, (float*)o_t,
                                           decay, beta_t, kq, d_k, d_v);
+                if (snapshots && t + 1 < L) {
+                    const size_t headBytes = size_t(d_k) * d_v * bytes;
+                    ::memcpy(snapshots + (t + 1) * stride + convBytes + idx * headBytes, state, headBytes);
+                }
             } // end timestep
         } // end head
     }
@@ -1310,7 +1352,12 @@ bool CPULinearAttention::onBindState(StateEntry& entry) {
             view.valueBytes = cache.mRecurrentState->elementSize();
         }
         return true;
-    }, LinearCheckpoint::transfer<StateCache>);
+    }, [](void* state, Backend* backend, LinearCheckpoint& saved, bool restore) {
+        if (restore) {
+            static_cast<StateCache*>(state)->mVerifyLength = 0;
+        }
+        return LinearCheckpoint::transfer<StateCache>(state, backend, saved, restore);
+    }, true);
     return entry.acquireStorage(mStateCache, &ops);
 }
 
