@@ -470,7 +470,9 @@ static void MNNAsyQuantFunc(int8_t* dst, const float* src, float* qscale, float*
         }
     }
 }
+#endif // MNN_LOW_MEMORY
 
+#if defined(MNN_LOW_MEMORY) || defined(MNN_SUPPORT_TRANSFORMER_FUSE)
 static void MNNAsyQuantInfo_FP32(float* scale, float* bias, float* qscale, float* qbias, float* dstMin, float* dstMax,
                                  const float* src, const size_t* info) {
     auto blockNum = info[0];
@@ -510,7 +512,7 @@ static void MNNAsyQuantInfo_FP32(float* scale, float* bias, float* qscale, float
     // input              : [kernelsize, blockNum, blockLU, plane, pack]
     // dequant scale/bias : [EU, blockNum, step], step=ALIMIN(step, EP), EU=UP_DIV(plane, EP)
     // quant scale/bias   : [blockNum, plane]
-#ifdef __aarch64__
+#if defined(__aarch64__) && defined(MNN_LOW_MEMORY)
     if ((DST_XUNIT == 12 || DST_XUNIT == 16) && innerSide == 4) { // Arm82,fp32: SRC_UNIT=4, core->pack=4
         // max,min shape: [blockNum, EP]
         for (int i = 0; i < kernelsize; ++i) {
@@ -599,7 +601,7 @@ static void MNNAsyQuantInfo_FP32(float* scale, float* bias, float* qscale, float
         }
     }
 }
-#endif // MNN_LOW_MEMORY
+#endif // MNN_LOW_MEMORY || MNN_SUPPORT_TRANSFORMER_FUSE
 
 static void MNNReorderWeightInt4(uint8_t* dest, const uint8_t* source, int32_t* shape, size_t size, float* kernelsum) {
     MNN_ASSERT(size > 4);
@@ -5552,12 +5554,14 @@ void MNNCoreFunctionInit() {
         gCoreFunction->MNNSumWeightInt8 = MNNSumWeightInt8Arm86;
     }
 #endif
+#if defined(MNN_LOW_MEMORY) || defined(MNN_SUPPORT_TRANSFORMER_FUSE)
+    // CPUAttention also quantizes queries for an INT8 KV cache without weight quantization.
+    gCoreFunction->MNNAsyQuantInfo = MNNAsyQuantInfo_FP32;
+#endif
 #ifdef MNN_LOW_MEMORY
     gCoreFunction->MNNAbsMax = MNNAbsMaxFP32;             // abs max value for [icDiv4,plane,4] -> abs max:[plane]
     gCoreFunction->MNNDynamicQuant = MNNDynamicQuantFP32; // symmetric 'batch' quant for [icDiv4,plane,4]
     gCoreFunction->MNNAsyQuantFunc = MNNAsyQuantFunc;     // asymmetric 'batch' quant for [icDiv4,plane,4]
-    gCoreFunction->MNNAsyQuantInfo =
-        MNNAsyQuantInfo_FP32; // asymmetric quant/dequant scale&bias for [icDiv4,plane,4] -> scale&bias:[blockNum,plane]
     gCoreFunction->MNNQuantScale =
         MNNQuantScaleFP32; // symmetric quant/dequant scale&bias for [icDiv4,plane,4] -> scale&bias:[plane]
     gCoreFunction->MNNGeneralIm2Col = generalIm2col; // Im2Col based on float data -> output:[eU,kernelsize,lU,ep,lp]
