@@ -216,12 +216,14 @@ ErrorCode CPUAttention::onResize(const std::vector<Tensor*>& inputs, const std::
     if (mKeyQuantMode == KVQuantMode::TQ3 || mKeyQuantMode == KVQuantMode::TQ4 || mValueQuantMode == KVQuantMode::TQ3 ||
         mValueQuantMode == KVQuantMode::TQ4) {
         // Vec_dot fusion buffers (per thread, shared by TQ3/TQ4):
-        // Q_rotated: seqLen * headDim floats (WHT_forward of scaled Q)
-        // V_acc_rotated: headDim floats (accumulator in rotated domain)
+        // rotatedDim is headDim padded with zeros to whole 32-element TurboQuant blocks.
+        // Q_rotated: seqLen * rotatedDim floats (WHT_forward of scaled Q)
+        // V_acc_rotated: rotatedDim floats (accumulator in rotated domain)
         // weights: blockKV floats (extracted softmax weights for one query)
         int blockKV = mUseFlashAttention ? MNN_FLASH_ATTENTION_BLOCK_SIZE : (seqLen + 64);
-        int qRotatedSize = seqLen * mHeadDim * sizeof(float);
-        int vAccSize = mHeadDim * sizeof(float);
+        int rotatedDim = ROUND_UP(mHeadDim, TQ4_BLOCK_SIZE);
+        int qRotatedSize = seqLen * rotatedDim * sizeof(float);
+        int vAccSize = rotatedDim * sizeof(float);
         int weightsSize = blockKV * sizeof(float);
         mTQ3DequantBuf.reset(Tensor::createDevice<int8_t>({mThreadNum, qRotatedSize + vAccSize + weightsSize}));
         backend()->onAcquireBuffer(mTQ3DequantBuf.get(), Backend::DYNAMIC);
@@ -940,10 +942,11 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                 if (mKeyQuantMode == KVQuantMode::TQ3) {
                     // Vec_dot fusion: Q_rotated · TQ3_compressed_K directly (no dequant buffer)
                     // TQ3 and TQ4 only apply the fp16 range adjustment here. MaskQK applies mScale.
-                    int tq3BytesPerSeq = (mHeadDim / TQ3_BLOCK_SIZE) * TQ3_BYTES_PER_BLOCK;
-                    int numBlocks = mHeadDim / TQ3_BLOCK_SIZE;
+                    int numBlocks = UP_DIV(mHeadDim, TQ3_BLOCK_SIZE);
+                    int rotatedDim = numBlocks * TQ3_BLOCK_SIZE;
+                    int tq3BytesPerSeq = numBlocks * TQ3_BYTES_PER_BLOCK;
                     auto tq3Buf = mTQ3DequantBuf->host<int8_t>() + tId * mTQ3DequantBuf->stride(0);
-                    auto qRotated = (float*)tq3Buf; // seqLen * headDim floats
+                    auto qRotated = (float*)tq3Buf; // seqLen * rotatedDim floats
 
                     // Pre-rotate Q vectors (only on first KV block)
                     if (localBlockIdx == 0) {
@@ -951,20 +954,21 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                         int qStride = mHeadDim * mQNumHead; // stride between seq positions
                         for (int q = 0; q < seqLen; q++) {
                             for (int b = 0; b < numBlocks; b++) {
-                                float scaled[TQ3_BLOCK_SIZE];
+                                const int valid = ALIMIN(TQ3_BLOCK_SIZE, mHeadDim - b * TQ3_BLOCK_SIZE);
+                                float scaled[TQ3_BLOCK_SIZE] = {0.0f};
                                 if (mBytes == 2) {
                                     auto src16 =
                                         (FLOAT16_T*)(queryPtr + h * mHeadDim * mBytes) + q * mHeadDim * mQNumHead;
-                                    for (int d = 0; d < TQ3_BLOCK_SIZE; d++) {
+                                    for (int d = 0; d < valid; d++) {
                                         scaled[d] = (float)src16[b * TQ3_BLOCK_SIZE + d] * q_scale;
                                     }
                                 } else {
                                     auto srcF = queryBase + q * qStride;
-                                    for (int d = 0; d < TQ3_BLOCK_SIZE; d++) {
+                                    for (int d = 0; d < valid; d++) {
                                         scaled[d] = srcF[b * TQ3_BLOCK_SIZE + d] * q_scale;
                                     }
                                 }
-                                tq3_wht_forward_32(qRotated + q * mHeadDim + b * TQ3_BLOCK_SIZE, scaled);
+                                tq3_wht_forward_32(qRotated + q * rotatedDim + b * TQ3_BLOCK_SIZE, scaled);
                             }
                         }
                     }
@@ -976,7 +980,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                         auto kPtr = (uint8_t*)keyAddr + seqIdx * tq3BytesPerSeq;
                         for (int q = 0; q < seqLen; q++) {
                             float score = 0.0f;
-                            auto qr = qRotated + q * mHeadDim;
+                            auto qr = qRotated + q * rotatedDim;
                             for (int b = 0; b < numBlocks; b++) {
                                 score += tq3_vec_dot_block(qr + b * TQ3_BLOCK_SIZE, kPtr + b * TQ3_BYTES_PER_BLOCK);
                             }
@@ -991,28 +995,30 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                     }
                 } else if (mKeyQuantMode == KVQuantMode::TQ4) {
                     // Vec_dot fusion for TQ4 (4-bit): same logic as TQ3, different bytesPerBlock + functions
-                    int tq4BytesPerSeq = (mHeadDim / TQ4_BLOCK_SIZE) * TQ4_BYTES_PER_BLOCK;
-                    int numBlocks = mHeadDim / TQ4_BLOCK_SIZE;
+                    int numBlocks = UP_DIV(mHeadDim, TQ4_BLOCK_SIZE);
+                    int rotatedDim = numBlocks * TQ4_BLOCK_SIZE;
+                    int tq4BytesPerSeq = numBlocks * TQ4_BYTES_PER_BLOCK;
                     auto tq4Buf = mTQ3DequantBuf->host<int8_t>() + tId * mTQ3DequantBuf->stride(0);
                     auto qRotated = (float*)tq4Buf;
 
                     if (localBlockIdx == 0) {
                         for (int q = 0; q < seqLen; q++) {
                             for (int b = 0; b < numBlocks; b++) {
-                                float scaled[TQ4_BLOCK_SIZE];
+                                const int valid = ALIMIN(TQ4_BLOCK_SIZE, mHeadDim - b * TQ4_BLOCK_SIZE);
+                                float scaled[TQ4_BLOCK_SIZE] = {0.0f};
                                 if (mBytes == 2) {
                                     auto src16 =
                                         (FLOAT16_T*)(queryPtr + h * mHeadDim * mBytes) + q * mHeadDim * mQNumHead;
-                                    for (int d = 0; d < TQ4_BLOCK_SIZE; d++) {
+                                    for (int d = 0; d < valid; d++) {
                                         scaled[d] = (float)src16[b * TQ4_BLOCK_SIZE + d] * q_scale;
                                     }
                                 } else {
                                     auto srcF = (float*)(queryPtr + h * mHeadDim * mBytes) + q * mHeadDim * mQNumHead;
-                                    for (int d = 0; d < TQ4_BLOCK_SIZE; d++) {
+                                    for (int d = 0; d < valid; d++) {
                                         scaled[d] = srcF[b * TQ4_BLOCK_SIZE + d] * q_scale;
                                     }
                                 }
-                                tq3_wht_forward_32(qRotated + q * mHeadDim + b * TQ4_BLOCK_SIZE, scaled);
+                                tq3_wht_forward_32(qRotated + q * rotatedDim + b * TQ4_BLOCK_SIZE, scaled);
                             }
                         }
                     }
@@ -1022,7 +1028,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                         auto kPtr = (uint8_t*)keyAddr + seqIdx * tq4BytesPerSeq;
                         for (int q = 0; q < seqLen; q++) {
                             float score = 0.0f;
-                            auto qr = qRotated + q * mHeadDim;
+                            auto qr = qRotated + q * rotatedDim;
                             for (int b = 0; b < numBlocks; b++) {
                                 score += tq4_vec_dot_block(qr + b * TQ4_BLOCK_SIZE, kPtr + b * TQ4_BYTES_PER_BLOCK);
                             }
@@ -1123,12 +1129,13 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                     // Vec_dot Value fusion: accumulate in rotated domain, WHT_inverse once
                     // qkSoftmax format: [kvSeq/mPack, seqLen, mPack], element (s,q) at (s/mPack)*seqLen*mPack + q*mPack
                     // + s%mPack
-                    int tq3BytesPerSeq = (mHeadDim / TQ3_BLOCK_SIZE) * TQ3_BYTES_PER_BLOCK;
-                    int numBlocks = mHeadDim / TQ3_BLOCK_SIZE;
+                    int numBlocks = UP_DIV(mHeadDim, TQ3_BLOCK_SIZE);
+                    int rotatedDim = numBlocks * TQ3_BLOCK_SIZE;
+                    int tq3BytesPerSeq = numBlocks * TQ3_BYTES_PER_BLOCK;
                     auto tq3Buf = mTQ3DequantBuf->host<int8_t>() + tId * mTQ3DequantBuf->stride(0);
-                    auto vAccRotated = (float*)(tq3Buf + seqLen * mHeadDim * sizeof(float));
+                    auto vAccRotated = (float*)(tq3Buf + seqLen * rotatedDim * sizeof(float));
 
-                    auto weightsPtr = (float*)(tq3Buf + seqLen * mHeadDim * sizeof(float) + mHeadDim * sizeof(float));
+                    auto weightsPtr = (float*)(tq3Buf + (seqLen + 1) * rotatedDim * sizeof(float));
                     for (int q = rowStart; q < seqLen; q++) {
                         // Extract softmax weights for this query position (float)
                         float* weights = weightsPtr;
@@ -1158,7 +1165,8 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                             tq3_wht_inverse_32(reconstructed, vAccRotated);
 
                             // Write to qkvPacked: [headDim/mPack, seqLen, mPack]
-                            for (int d = 0; d < TQ3_BLOCK_SIZE; d++) {
+                            const int valid = ALIMIN(TQ3_BLOCK_SIZE, mHeadDim - b * TQ3_BLOCK_SIZE);
+                            for (int d = 0; d < valid; d++) {
                                 int dimIdx = b * TQ3_BLOCK_SIZE + d;
                                 int outIdx = (dimIdx / mPack) * seqLen * mPack + q * mPack + dimIdx % mPack;
                                 if (mBytes == 2) {
@@ -1171,11 +1179,12 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                     }
                 } else if (mValueQuantMode == KVQuantMode::TQ4) {
                     // Vec_dot Value fusion for TQ4: same structure as TQ3
-                    int tq4BytesPerSeq = (mHeadDim / TQ4_BLOCK_SIZE) * TQ4_BYTES_PER_BLOCK;
-                    int numBlocks = mHeadDim / TQ4_BLOCK_SIZE;
+                    int numBlocks = UP_DIV(mHeadDim, TQ4_BLOCK_SIZE);
+                    int rotatedDim = numBlocks * TQ4_BLOCK_SIZE;
+                    int tq4BytesPerSeq = numBlocks * TQ4_BYTES_PER_BLOCK;
                     auto tqBuf = mTQ3DequantBuf->host<int8_t>() + tId * mTQ3DequantBuf->stride(0);
-                    auto vAccRotated = (float*)(tqBuf + seqLen * mHeadDim * sizeof(float));
-                    auto weightsPtr = (float*)(tqBuf + seqLen * mHeadDim * sizeof(float) + mHeadDim * sizeof(float));
+                    auto vAccRotated = (float*)(tqBuf + seqLen * rotatedDim * sizeof(float));
+                    auto weightsPtr = (float*)(tqBuf + (seqLen + 1) * rotatedDim * sizeof(float));
 
                     for (int q = rowStart; q < seqLen; q++) {
                         float* weights = weightsPtr;
@@ -1200,7 +1209,8 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                             }
                             float reconstructed[TQ4_BLOCK_SIZE];
                             tq3_wht_inverse_32(reconstructed, vAccRotated);
-                            for (int d = 0; d < TQ4_BLOCK_SIZE; d++) {
+                            const int valid = ALIMIN(TQ4_BLOCK_SIZE, mHeadDim - b * TQ4_BLOCK_SIZE);
+                            for (int d = 0; d < valid; d++) {
                                 int dimIdx = b * TQ4_BLOCK_SIZE + d;
                                 int outIdx = (dimIdx / mPack) * seqLen * mPack + q * mPack + dimIdx % mPack;
                                 if (mBytes == 2) {

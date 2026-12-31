@@ -238,9 +238,9 @@ void CPUKVCache::onResize(int kv_num_head, int head_dim) {
 
 void CPUKVCache::computeSizesPerHead(size_t maxLen, size_t& keySizePerHead, size_t& valueSizePerHead) const {
     if (mKeyQuantMode == KVQuantMode::TQ3) {
-        keySizePerHead = maxLen * (mHeadDim / TQ3_BLOCK_SIZE) * TQ3_BYTES_PER_BLOCK;
+        keySizePerHead = maxLen * UP_DIV(mHeadDim, TQ3_BLOCK_SIZE) * TQ3_BYTES_PER_BLOCK;
     } else if (mKeyQuantMode == KVQuantMode::TQ4) {
-        keySizePerHead = maxLen * (mHeadDim / TQ4_BLOCK_SIZE) * TQ4_BYTES_PER_BLOCK;
+        keySizePerHead = maxLen * UP_DIV(mHeadDim, TQ4_BLOCK_SIZE) * TQ4_BYTES_PER_BLOCK;
     } else if (mKeyQuantMode == KVQuantMode::Int8) {
         keySizePerHead = ROUND_UP(maxLen, hP8) * ROUND_UP(mHeadDim, lP8) +
                          2 * QUANT_INFO_BYTES * mBlockNum * ROUND_UP(maxLen, hP8);
@@ -249,9 +249,9 @@ void CPUKVCache::computeSizesPerHead(size_t maxLen, size_t& keySizePerHead, size
     }
 
     if (mValueQuantMode == KVQuantMode::TQ3) {
-        valueSizePerHead = maxLen * (mHeadDim / TQ3_BLOCK_SIZE) * TQ3_BYTES_PER_BLOCK;
+        valueSizePerHead = maxLen * UP_DIV(mHeadDim, TQ3_BLOCK_SIZE) * TQ3_BYTES_PER_BLOCK;
     } else if (mValueQuantMode == KVQuantMode::TQ4) {
-        valueSizePerHead = maxLen * (mHeadDim / TQ4_BLOCK_SIZE) * TQ4_BYTES_PER_BLOCK;
+        valueSizePerHead = maxLen * UP_DIV(mHeadDim, TQ4_BLOCK_SIZE) * TQ4_BYTES_PER_BLOCK;
     } else if (mValueQuantMode == KVQuantMode::Int8) {
         valueSizePerHead = UP_DIV(maxLen, mFlashAttentionUpperKv) *
                            (ROUND_UP(mHeadDim, hP8) * ROUND_UP(mFlashAttentionUpperKv, lP8) +
@@ -628,16 +628,19 @@ void CPUKVCache::ProcessKey(const Tensor* key, int seqLen, int kvHead) {
     if ((mKeyQuantMode == KVQuantMode::TQ3) || (mKeyQuantMode == KVQuantMode::TQ4)) {
         int bytesPerBlock = (mKeyQuantMode == KVQuantMode::TQ3) ? TQ3_BYTES_PER_BLOCK : TQ4_BYTES_PER_BLOCK;
         int blockSize = (mKeyQuantMode == KVQuantMode::TQ3) ? TQ3_BLOCK_SIZE : TQ4_BLOCK_SIZE;
-        int bytesPerSeq = (mHeadDim / blockSize) * bytesPerBlock;
+        int numBlocks = UP_DIV(mHeadDim, blockSize);
+        int bytesPerSeq = numBlocks * bytesPerBlock;
         uint8_t* keyDst = (uint8_t*)addrOfKey(kvHead);
         for (int i = 0; i < seqLen; i++) {
             T* src = key->host<T>() + i * mKvNumHead * mHeadDim + kvHead * mHeadDim;
             uint8_t* dst = keyDst + (writeOffset + i) * bytesPerSeq;
             float block[TQ4_BLOCK_SIZE]; // TQ4_BLOCK_SIZE >= TQ3_BLOCK_SIZE
-            for (int b = 0; b < mHeadDim / blockSize; b++) {
-                for (int k = 0; k < blockSize; k++) {
+            for (int b = 0; b < numBlocks; b++) {
+                const int valid = ALIMIN(blockSize, mHeadDim - b * blockSize);
+                for (int k = 0; k < valid; k++) {
                     block[k] = (float)src[b * blockSize + k];
                 }
+                memset(block + valid, 0, (blockSize - valid) * sizeof(float));
                 if (mKeyQuantMode == KVQuantMode::TQ3) {
                     tq3_quantize_block(dst + b * bytesPerBlock, block);
                 } else {
@@ -712,15 +715,18 @@ void CPUKVCache::ProcessValue(const Tensor* value, int seqLen, int kvHead) { // 
     if ((mValueQuantMode == KVQuantMode::TQ3) || (mValueQuantMode == KVQuantMode::TQ4)) {
         int bytesPerBlock = (mValueQuantMode == KVQuantMode::TQ3) ? TQ3_BYTES_PER_BLOCK : TQ4_BYTES_PER_BLOCK;
         int blockSize = (mValueQuantMode == KVQuantMode::TQ3) ? TQ3_BLOCK_SIZE : TQ4_BLOCK_SIZE;
-        int bytesPerSeq = (mHeadDim / blockSize) * bytesPerBlock;
+        int numBlocks = UP_DIV(mHeadDim, blockSize);
+        int bytesPerSeq = numBlocks * bytesPerBlock;
         uint8_t* valueDst = (uint8_t*)addrOfValue(kvHead);
         for (int i = 0; i < seqLen; i++) {
             uint8_t* dst = valueDst + (writeOffset + i) * bytesPerSeq;
             float block[TQ4_BLOCK_SIZE];
-            for (int b = 0; b < mHeadDim / blockSize; b++) {
-                for (int k = 0; k < blockSize; k++) {
+            for (int b = 0; b < numBlocks; b++) {
+                const int valid = ALIMIN(blockSize, mHeadDim - b * blockSize);
+                for (int k = 0; k < valid; k++) {
                     block[k] = (float)loadValue(i, channelBase + b * blockSize + k);
                 }
+                memset(block + valid, 0, (blockSize - valid) * sizeof(float));
                 if (mValueQuantMode == KVQuantMode::TQ3) {
                     tq3_quantize_block(dst + b * bytesPerBlock, block);
                 } else {
