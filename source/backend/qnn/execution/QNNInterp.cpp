@@ -54,6 +54,9 @@ ErrorCode QNNInterp::onEncode(const std::vector<Tensor *> &inputs, const std::ve
             this->createParamScalar(
                 QNN_OP_RESIZE_NEAREST_NEIGHBOR_PARAM_HALF_PIXEL_CENTERS,
                 halfPixelCenters);
+        } else if (resizeType == 5 || resizeType == 6) {
+            // round_prefer_ceil and ceil
+            MNN_QNN_NOT_SUPPORT_SPECIAL_CASE;
         } else {
             mNodeType = QNN_OP_RESIZE;
             const uint32_t interpolationMode =

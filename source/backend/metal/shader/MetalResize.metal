@@ -15,8 +15,8 @@ kernel void resize_nearest(const device ftype4 *in     [[buffer(0)]],
     if ((int)gid.x >= c.output_width || (int)gid.y >= c.output_height || (int)gid.z >= c.sliceMap) return;
     
     float srcX = gid.x * s.x + s.y, srcY = gid.y * s.z + s.w;
-    int left = floor(srcX);
-    int top = floor(srcY);
+    int left = clamp(int(floor(srcX)), 0, c.input_width - 1);
+    int top = clamp(int(floor(srcY)), 0, c.input_height - 1);
     
     auto in_z        = in + gid.z * c.input_size;
     auto in_top      = in_z + top * c.input_width;

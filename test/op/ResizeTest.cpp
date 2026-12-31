@@ -271,7 +271,40 @@ public:
     }
 };
 
+class InterpNearestModeTest : public MNNTestCase {
+public:
+    virtual ~InterpNearestModeTest() = default;
+    virtual bool run(int precision) {
+        // Upsampling by 4 gives source coordinates 0, 0.25, 0.5, 0.75, so every nearest mode picks different pixels.
+        const std::vector<std::pair<int, std::vector<int>>> cases = {
+            {1, {0, 0, 0, 0, 1, 1, 1, 1}}, // floor
+            {4, {0, 0, 0, 1, 1, 1, 1, 1}}, // round_prefer_floor
+            {5, {0, 0, 1, 1, 1, 1, 1, 1}}, // round_prefer_ceil
+            {6, {0, 1, 1, 1, 1, 1, 1, 1}}, // ceil
+        };
+        const float inputData[] = {-1.0, -2.0, 3.0, 4.0};
+        const float scales[] = {1.0, 1.0, 4.0, 4.0};
+        auto input = _Convert(_Const(inputData, {1, 1, 2, 2}, NCHW), NC4HW4);
+        auto scaleVar = _Const(scales, {4}, NCHW);
+        for (const auto& c : cases) {
+            std::vector<float> expected;
+            for (int y : c.second) {
+                for (int x : c.second) {
+                    expected.push_back(inputData[y * 2 + x]);
+                }
+            }
+            auto output = _Convert(_Interp({input, scaleVar}, 4.0f, 4.0f, 8, 8, c.first, false), NCHW);
+            if (!checkVector<float>(output->readMap<float>(), expected.data(), 64, 0.01)) {
+                MNN_ERROR("InterpNearestMode Type:%d test failed!\n", c.first);
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
 MNNTestSuiteRegister(ResizeTest, "op/resize");
 MNNTestSuiteRegister(InterpTest, "op/Interp");
 MNNTestSuiteRegister(Interp2DTest, "op/Interp2D");
 MNNTestSuiteRegister(InterpInt8Test, "op/InterpInt8");
+MNNTestSuiteRegister(InterpNearestModeTest, "op/InterpNearestMode");

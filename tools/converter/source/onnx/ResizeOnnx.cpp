@@ -38,6 +38,10 @@ void ResizeOnnx::run(MNN::OpT* dstOp, const onnx::NodeProto* onnxNode, OnnxScope
             resizeParam->resizeType = 4;
         } else if (nearestMode == "floor") {
             resizeParam->resizeType = 1;
+        } else if (nearestMode == "round_prefer_ceil") {
+            resizeParam->resizeType = 5;
+        } else if (nearestMode == "ceil") {
+            resizeParam->resizeType = 6;
         } else {
             LOG(ERROR) << "Don't support " << nearestMode << " nearest mode, use round_prefer_floor instead";
             resizeParam->resizeType = 4;

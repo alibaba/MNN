@@ -113,6 +113,8 @@ class InterpComputer : public SizeComputer {
         switch (interp->resizeType()) {
             case 1:
             case 4:
+            case 5:
+            case 6:
                 unit = 1;
                 break;
             case 2:

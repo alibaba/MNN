@@ -137,6 +137,10 @@ public:
                 resizeParam->resizeType = 4;
             } else if (nearestMode == "floor") {
                 resizeParam->resizeType = 1;
+            } else if (nearestMode == "round_prefer_ceil") {
+                resizeParam->resizeType = 5;
+            } else if (nearestMode == "ceil") {
+                resizeParam->resizeType = 6;
             } else {
                 MNN_ERROR("Don't support %s neareset mode, use round_prefer_floor instead\n", nearestMode.c_str());
                 resizeParam->resizeType = 4;

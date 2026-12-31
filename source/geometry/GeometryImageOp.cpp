@@ -17,15 +17,25 @@ static flatbuffers::Offset<Op> makeInterp(flatbuffers::FlatBufferBuilder& builde
     if (nullptr != op->name()) {
         temp = builder.CreateString(op->name()->str());
     }
+    // Backends only know floor (1) and round_prefer_floor (4) for nearest. The other two ONNX modes are floor with a
+    // shifted source coordinate. The small tolerance absorbs float error, like the 0.499f used for round_prefer_floor.
+    float shift = 0.0f;
+    if (5 == resizeType) { // round_prefer_ceil
+        shift = 0.501f;
+        resizeType = 1;
+    } else if (6 == resizeType) { // ceil
+        shift = 0.999f;
+        resizeType = 1;
+    }
     InterpBuilder intp3DB(builder);
     intp3DB.add_ctm(info->ctm);
     intp3DB.add_resizeType(resizeType);
     intp3DB.add_widthScale(info->widthScale);
     intp3DB.add_heightScale(info->heightScale);
     intp3DB.add_depthScale(info->depthScale);
-    intp3DB.add_heightOffset(info->heightOffset);
-    intp3DB.add_widthOffset(info->widthOffset);
-    intp3DB.add_depthOffset(info->depthOffset);
+    intp3DB.add_heightOffset(info->heightOffset + shift);
+    intp3DB.add_widthOffset(info->widthOffset + shift);
+    intp3DB.add_depthOffset(info->depthOffset + shift);
     auto offsetInterp3D = intp3DB.Finish().Union();
     OpBuilder opB(builder);
     opB.add_type(type);
