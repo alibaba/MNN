@@ -12,6 +12,7 @@
 namespace mnncli {
 namespace toolcall {
 using nlohmann::json;
+using ordered_json = nlohmann::ordered_json;
 
 inline std::string trim(const std::string& text) {
     const auto first = text.find_first_not_of(" \t\r\n");
@@ -137,19 +138,19 @@ inline bool prepare(const json& request, json& messages, json& tools, std::strin
 }
 
 // Qwen3.5 emits XML-style function blocks; older Qwen templates emit JSON blocks.
-inline bool parseBlock(const std::string& block, const json& tools, json& fn) {
+inline bool parseBlock(const std::string& block, const json& tools, ordered_json& fn) {
     const auto body = trim(block);
     if (body.empty()) {
         return false;
     }
     if (body.front() == '{') {
-        fn = json::parse(body, nullptr, false);
+        fn = ordered_json::parse(body, nullptr, false);
         if (!fn.is_object() || !fn.contains("name") || !fn["name"].is_string() ||
             !fn.contains("arguments")) {
             return false;
         }
         if (fn["arguments"].is_string()) {
-            fn["arguments"] = json::parse(fn["arguments"].get<std::string>(), nullptr, false);
+            fn["arguments"] = ordered_json::parse(fn["arguments"].get<std::string>(), nullptr, false);
         }
     } else {
         if (body.compare(0, 10, "<function=") != 0) {
@@ -166,7 +167,9 @@ inline bool parseBlock(const std::string& block, const json& tools, json& fn) {
         if (!spec) {
             return false;
         }
-        fn = {{"name", name}, {"arguments", json::object()}};
+        fn = ordered_json::object();
+        fn["name"] = name;
+        fn["arguments"] = ordered_json::object();
         size_t pos = nameEnd + 1;
         while (pos < close) {
             const auto start = body.find("<parameter=", pos);
@@ -186,12 +189,12 @@ inline bool parseBlock(const std::string& block, const json& tools, json& fn) {
                 return false;
             }
             const auto value = trim(body.substr(keyEnd + 1, valueEnd - keyEnd - 1));
-            json decoded = value;
+            ordered_json decoded = value;
             if (spec->contains("parameters") && (*spec)["parameters"].contains("properties")) {
                 const auto& props = (*spec)["parameters"]["properties"];
                 if (props.is_object() && props.contains(key) && props[key].is_object() &&
                     props[key].contains("type") && props[key]["type"] != "string") {
-                    decoded = json::parse(value, nullptr, false);
+                    decoded = ordered_json::parse(value, nullptr, false);
                     if (decoded.is_discarded()) {
                         return false;
                     }
@@ -228,7 +231,7 @@ inline bool parse(const std::string& output, const json& tools, const std::strin
         }
         content += text.substr(pos, start - pos);
         const auto end = text.find("</tool_call>", start + 11);
-        json fn;
+        ordered_json fn;
         if (end == std::string::npos || !parseBlock(text.substr(start + 11, end - start - 11), tools, fn)) {
             error = "Model generated an incomplete or invalid tool call";
             return false;
@@ -247,7 +250,10 @@ inline bool parse(const std::string& output, const json& tools, const std::strin
                 }
             }
         }
-        fn = {{"name", fn["name"]}, {"arguments", fn["arguments"].dump()}};
+        ordered_json out_fn;
+        out_fn["name"] = fn["name"];
+        out_fn["arguments"] = fn["arguments"].dump();
+        fn = out_fn;
         calls.push_back({{"id", "call_" + id + "_" + std::to_string(calls.size())},
                          {"type", "function"}, {"function", fn}});
         pos = end + 12;
