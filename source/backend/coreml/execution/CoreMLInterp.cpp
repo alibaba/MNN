@@ -73,6 +73,8 @@ ErrorCode CoreMLInterp::onResize(const std::vector<Tensor*>& inputs, const std::
         }
         shape[axis] = outSize;
         int taps = type == 3 ? 4 : type == 2 ? 2 : 1;
+        // round_prefer_floor (4), round_prefer_ceil (5) and ceil (6) are floor with a shifted coordinate.
+        float shift = type == 4 ? 0.499f : type == 5 ? 0.501f : type == 6 ? 0.999f : 0.0f;
         std::string sum;
         for (int tap = 0; tap < taps; ++tap) {
             std::string tag = std::to_string(axis) + "_" + std::to_string(tap);
@@ -82,7 +84,7 @@ ErrorCode CoreMLInterp::onResize(const std::vector<Tensor*>& inputs, const std::
                 float coordinate = i * scale + offset;
                 int base = int(std::floor(coordinate));
                 float t = coordinate - base;
-                int index = taps == 1 ? int(std::floor(coordinate + (type == 4 ? 0.499f : 0.0f)))
+                int index = taps == 1 ? int(std::floor(coordinate + shift))
                                       : (type == 3 ? int(coordinate) : base) + tap - (type == 3 ? 1 : 0);
                 indices[i] = std::max(0, std::min(inSize - 1, index));
                 if (type == 2) {
