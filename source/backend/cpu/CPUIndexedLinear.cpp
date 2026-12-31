@@ -392,14 +392,15 @@ CPUIndexedLinear::CPUIndexedLinear(Backend* backend, const Op* op) : Execution(b
             const int blockChannels = resource.blockChannels;
             const int blockDepth = blockChannels / lPack;
             const int alignedWeightOutput = static_cast<int>(alignedWeightOutput64);
-            std::vector<uint8_t> unpacked(outputChannels * inputChannels);
+            const auto packed = reinterpret_cast<const uint8_t*>(decoded->weight.get());
+            const uint8_t* unpacked = packed;
+            std::vector<uint8_t> expanded;
             if (bits == 4) {
-                const auto packed = reinterpret_cast<const uint8_t*>(decoded->weight.get());
-                for (int element = 0; element < unpacked.size(); ++element) {
-                    unpacked[element] = element % 2 ? packed[element / 2] & 15 : packed[element / 2] >> 4;
+                expanded.resize(outputChannels * inputChannels);
+                for (int element = 0; element < expanded.size(); ++element) {
+                    expanded[element] = element % 2 ? packed[element / 2] & 15 : packed[element / 2] >> 4;
                 }
-            } else {
-                ::memcpy(unpacked.data(), decoded->weight.get(), unpacked.size());
+                unpacked = expanded.data();
             }
             // Kernel sums remain FP32 even on Arm82; an int32 storage tensor
             // prevents the backend from allocating only two bytes per element.
@@ -420,7 +421,7 @@ CPUIndexedLinear::CPUIndexedLinear(Backend* backend, const Op* op) : Execution(b
                 const int regionAligned = weightTiles * hPack;
                 std::vector<uint8_t> reordered(regionAligned * inputChannels);
                 int32_t reorderInfo[6] = {resource.blocks, regionChannels, inputChannels, 1, hPack, lPack};
-                ConvInt8TiledExecutor::reorderWeight(reordered.data(), unpacked.data() + firstChannel * inputChannels,
+                ConvInt8TiledExecutor::reorderWeight(reordered.data(), unpacked + firstChannel * inputChannels,
                                                      reorderInfo);
                 if (bits == 4) {
                     const int cellElements = hPack * lPack;
