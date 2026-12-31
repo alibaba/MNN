@@ -292,6 +292,37 @@ class SamplerNonFiniteTest : public MNNTestCase {
 };
 MNNTestSuiteRegister(SamplerNonFiniteTest, "llm/sampler_non_finite");
 
+class SamplerNameAliasTest : public MNNTestCase {
+    bool run(int /* precision */) override {
+        auto cfg = makeConfig(R"({"mixed_samplers":["top_k","top_p"],"top_k":5,"topK":8,"top_p":0.25,"topP":0.75})");
+        Sampler::SamplerConfig config;
+        config.configSampler(cfg->sampler_type(), cfg);
+        MNNTEST_ASSERT(config.topK == 5);
+        MNNTEST_ASSERT(config.topP == 0.25f);
+
+        // Each filter leaves only token 1. Without filtering all three tokens have similar probabilities.
+        auto ctx = std::make_shared<LlmContext>();
+        auto logits = makeLogits({0.9f, 1.0f, 0.8f});
+        const char* configs[] = {
+            R"({"sampler_type":"topK","top_k":1})",     R"({"sampler_type":"top_k","top_k":1})",
+            R"({"sampler_type":"topP","top_p":0.25})",  R"({"sampler_type":"top_p","top_p":0.25})",
+            R"({"mixed_samplers":["top_k"],"topK":1})", R"({"mixed_samplers":["top_p"],"topP":0.25})",
+        };
+        for (auto json : configs) {
+            Sampler sampler(ctx, makeConfig(json));
+            for (int i = 0; i < 32; ++i) {
+                int token = sampler.sample(logits);
+                if (token != 1) {
+                    MNN_ERROR("%s drew token %d, expected 1\n", json, token);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(SamplerNameAliasTest, "llm/sampler_name_alias");
+
 // --------------------------------------------------------------------------
 // Every config that ends in a temperature draw honors "temperature". topK,
 // penalty with penalty_sampler "temperature", and mixed lists without a

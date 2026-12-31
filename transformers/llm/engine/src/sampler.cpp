@@ -222,15 +222,23 @@ static int penaltyWindowStart(int historySize, int window) {
     return (window > 0 && historySize > window) ? historySize - window : 0;
 }
 
+static bool isTopKSampler(const std::string& name) {
+    return name == "topK" || name == "top_k";
+}
+
+static bool isTopPSampler(const std::string& name) {
+    return name == "topP" || name == "top_p";
+}
+
 // SamplerConfig methods
 void Sampler::SamplerConfig::configSampler(std::string sampler_type, std::shared_ptr<LlmConfig> llmConfig) {
     if (sampler_type == "greedy") {
         configGreedy(llmConfig);
     } else if (sampler_type == "temperature") {
         configTemperature(llmConfig);
-    } else if (sampler_type == "topK") {
+    } else if (isTopKSampler(sampler_type)) {
         configTopK(llmConfig);
-    } else if (sampler_type == "topP") {
+    } else if (isTopPSampler(sampler_type)) {
         configTopP(llmConfig);
     } else if (sampler_type == "minP" || sampler_type == "min_p") {
         configMinP(llmConfig);
@@ -512,9 +520,9 @@ void Sampler::buildPipeline() {
     auto addStep = [this](const std::string& name) {
         if (name == "penalty") {
             mPipeline.push_back([this](SamplerState& s) { stepPenalty(s); });
-        } else if (name == "topK") {
+        } else if (isTopKSampler(name)) {
             mPipeline.push_back([this](SamplerState& s) { stepTopK(s); });
-        } else if (name == "topP") {
+        } else if (isTopPSampler(name)) {
             mPipeline.push_back([this](SamplerState& s) { stepTopP(s); });
         } else if (name == "minP" || name == "min_p") {
             mPipeline.push_back([this](SamplerState& s) { stepMinP(s); });
@@ -553,9 +561,9 @@ void Sampler::buildPipeline() {
     if (mConfig.type == "mixed" && mConfig.topK > 0 && mConfig.logit_bias.empty() &&
         mConfig.banned_tokens.empty()) {
         const auto& ms = mConfig.mixedSamplers;
-        if (!ms.empty() && ms[0] == "topK") {
+        if (!ms.empty() && isTopKSampler(ms[0])) {
             mTopKPrefilter = true;
-        } else if (ms.size() > 1 && ms[0] == "penalty" && ms[1] == "topK") {
+        } else if (ms.size() > 1 && ms[0] == "penalty" && isTopKSampler(ms[1])) {
             mTopKPrefilter = true;
             mPenaltyPrefilter = mConfig.isPenaltyActive();
         }
