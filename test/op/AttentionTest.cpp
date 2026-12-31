@@ -2225,6 +2225,31 @@ public:
         if (!runAgainstReference(8, 1, 2100, 10, "t1 prefill crossing chunk"))
             return false;
 
+        // Two valid rows in a four-row input. Opposite query heads should
+        // assign different weights to the second key despite the padding.
+        {
+            auto module = _makeAttentionModule(9, false, false, 1);
+            attentionSequence().currentLength = 0;
+            attentionSequence().clearErases();
+            attentionSequence().setAppend(2);
+            auto q = _Input({1, 4, 2, 16}, NCHW);
+            auto kv = _Input({1, 4, 1, 16}, NCHW);
+            auto queries = q->writeMap<float>();
+            auto keys = kv->writeMap<float>();
+            std::fill_n(queries, 4 * 2 * 16, 0.0f);
+            std::fill_n(keys, 4 * 16, 0.0f);
+            queries[32] = 4.0f;
+            queries[48] = -4.0f;
+            keys[16] = 1.0f;
+            auto out = module->onForward({q, kv, kv, scalarMask()})[0];
+            auto result = out->readMap<float>();
+            attentionSequence().sync();
+            if (!(fabsf(result[32] - 0.731059f) < 0.01f && fabsf(result[48] - 0.268941f) < 0.01f)) {
+                MNN_ERROR("Padded INT8 query: got %f and %f\n", result[32], result[48]);
+                return false;
+            }
+        }
+
         // Multi thread: physical V chunk 64, logical block ALIMIN(256, kvLen) + sub-chunk addTile.
         if (!runAgainstReference(8, 4, 60, 10, "t4 kv crossing 64")) return false;
         if (!runAgainstReference(8, 4, 250, 12, "t4 kv crossing 256")) return false;
