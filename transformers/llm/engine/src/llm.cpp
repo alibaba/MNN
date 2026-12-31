@@ -1869,11 +1869,12 @@ std::vector<int> Llm::generateTokens(const std::vector<int>& tokens, int max_tok
         if(hidden_states == nullptr) {
             return {};
         }
-        auto result = generate(hidden_states, max_tokens);
+        auto result = generateEmbeds(hidden_states, max_tokens);
         mContext->prompt_len = static_cast<int>(promptLength);
         if (max_tokens == 0) {
             completePrefixWrite(*mModuleContext);
         }
+        saveTuningCache();
         return result;
     }
     int total_size = (int)input_ids.size();
@@ -1889,7 +1890,7 @@ std::vector<int> Llm::generateTokens(const std::vector<int>& tokens, int max_tok
         if(input_embeds == nullptr) {
             return {};
         }
-        generate(input_embeds, 0);
+        generateEmbeds(input_embeds, 0);
         if (mContext->status == LlmStatus::INTERNAL_ERROR) {
             return {};
         }
@@ -1897,6 +1898,7 @@ std::vector<int> Llm::generateTokens(const std::vector<int>& tokens, int max_tok
     completePrefixWrite(*mModuleContext);
     generate(max_tokens);
     mContext->prompt_len = static_cast<int>(promptLength);
+    saveTuningCache();
     return mContext->output_tokens;
 }
 
@@ -1938,7 +1940,7 @@ void Llm::response(const MultimodalPrompt& multimodal_input,
     response(input_ids, os, end_with, max_new_tokens);
 }
 
-std::vector<int> Llm::generate(MNN::Express::VARP input_embeds, int max_tokens) {
+std::vector<int> Llm::generateEmbeds(MNN::Express::VARP input_embeds, int max_tokens) {
     if (mModuleContext->get<SequenceStatePolicy>()->busy()) {
         return {};
     }
@@ -2008,6 +2010,20 @@ std::vector<int> Llm::generate(MNN::Express::VARP input_embeds, int max_tokens) 
         mAttentionStates->decode(*this, max_tokens);
     }
     return mContext->output_tokens;
+}
+
+std::vector<int> Llm::generate(MNN::Express::VARP input_embeds, int max_tokens) {
+    auto result = generateEmbeds(input_embeds, max_tokens);
+    saveTuningCache();
+    return result;
+}
+
+void Llm::saveTuningCache() {
+    // An app killed in the background never reaches ~RuntimeManager, so save the tuning cache after every turn.
+    // Later launches serve new lengths from nearby entries without tuning, so a file saved once stays sparse.
+    if (mConfig->backend_type() == "opencl") {
+        mRuntimeManager->saveCache();
+    }
 }
 
 void Llm::response(const std::vector<int>& input_ids, std::ostream* os, const char* end_with, int max_new_tokens) {

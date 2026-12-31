@@ -349,6 +349,8 @@ private:
     bool canReuseHistoryPrefix() const;
     bool replayPendingSuffix(std::vector<int>* prefill = nullptr, bool needLogits = false);
     std::vector<int> generateTokens(const std::vector<int>& input_ids, int max_tokens, size_t promptLength);
+    std::vector<int> generateEmbeds(MNN::Express::VARP input_embeds, int max_tokens);
+    void saveTuningCache();
     void replayRecurrentHistory(const ModuleContext& context, size_t begin, size_t end, int acceptedLength);
 };
 

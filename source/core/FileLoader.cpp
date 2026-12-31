@@ -15,8 +15,10 @@
 #include <cerrno>
 #include <unistd.h>
 #endif
-#if defined(_MSC_VER)
-#include "Windows.h"
+#if defined(_WIN32)
+#include <windows.h>
+#undef max
+#undef min
 #endif
 namespace MNN {
 
@@ -265,7 +267,7 @@ bool FileLoader::read() {
     return mRegionLength < 0 || mPosition == mRegionLength;
 }
 
-bool FileLoader::write(const char* filePath, std::pair<const void*, size_t> cacheInfo) {
+static bool _writeFile(const char* filePath, std::pair<const void*, size_t> cacheInfo) {
     FILE* f = _OpenFile(filePath, false);
     if (nullptr == f) {
         MNN_ERROR("Open %s error\n", filePath);
@@ -287,8 +289,27 @@ bool FileLoader::write(const char* filePath, std::pair<const void*, size_t> cach
             }
         }
     }
-    fclose(f);
-    return true;
+    return 0 == fclose(f);
+}
+
+// Writes a temporary file and renames it over filePath, so a kill mid-write leaves the old file intact.
+bool FileLoader::write(const char* filePath, std::pair<const void*, size_t> cacheInfo) {
+    std::string tmpPath = std::string(filePath) + ".tmp";
+    if (!_writeFile(tmpPath.c_str(), cacheInfo)) {
+        remove(tmpPath.c_str());
+        return false;
+    }
+#if defined(_WIN32)
+    // rename() fails on Windows when the target exists.
+    bool moved = 0 != MoveFileExA(tmpPath.c_str(), filePath, MOVEFILE_REPLACE_EXISTING);
+#else
+    bool moved = 0 == rename(tmpPath.c_str(), filePath);
+#endif
+    if (!moved) {
+        MNN_ERROR("Rename %s to %s error\n", tmpPath.c_str(), filePath);
+        remove(tmpPath.c_str());
+    }
+    return moved;
 }
 
 bool FileLoader::merge(AutoStorage<uint8_t>& buffer) {
