@@ -9,10 +9,70 @@
 #include "MNN_generated.h"
 #include "OnnxExtraManager.hpp"
 #include <MNN/expr/ExprCreator.hpp>
+#include <algorithm>
 namespace MNN {
 namespace Express {
 
 class OnnxEinsumTransform : public OnnxExtraManager::Transform {
+    // Gather a diagonal for each repeated label before reducing or permuting the result.
+    static VARP gatherDiagonals(VARP input, std::string& left, std::string& right) {
+        for (size_t i = 0; i < left.size(); ++i) {
+            const char label = left[i];
+            if (left.find(label, i + 1) == std::string::npos) {
+                continue;
+            }
+            auto info = input->getInfo();
+            const auto ellipsis = left.find('.');
+            if (ellipsis != std::string::npos) {
+                if (!info || info->dim.size() + 1 < left.size()) {
+                    MNN_ERROR("Can't infer Einsum diagonal axes for %s\n", left.c_str());
+                    return nullptr;
+                }
+                // ONNX subscripts are letters, so digits can stand for the unnamed axes.
+                std::string batch;
+                for (size_t j = left.size() - 1; j < info->dim.size(); ++j) {
+                    batch += static_cast<char>('0' + batch.size());
+                }
+                left.replace(ellipsis, 1, batch);
+                if (right.find('.') != std::string::npos) {
+                    right.replace(right.find('.'), 1, batch);
+                }
+                i = left.find(label);
+            }
+            // GatherND indexes leading axes. Each tuple uses the same coordinate
+            // for every occurrence of this label, e.g. (0,0), (1,1), ... for ii.
+            std::vector<int> order;
+            for (size_t j = i; j < left.size(); ++j) {
+                if (left[j] != label) {
+                    continue;
+                }
+                // Expr::create represents a dynamic batch as 1 during conversion.
+                if (info && info->dim.size() == left.size() && info->dim[i] > 1 &&
+                    info->dim[j] > 1 && info->dim[i] != info->dim[j]) {
+                    MNN_ERROR("Einsum axes for %c must have equal sizes\n", label);
+                    return nullptr;
+                }
+                order.emplace_back(j);
+            }
+            const auto depth = order.size();
+            std::string remaining(1, label);
+            for (size_t j = 0; j < left.size(); ++j) {
+                if (left[j] != label) {
+                    order.emplace_back(j);
+                    remaining += left[j];
+                }
+            }
+            if (!std::is_sorted(order.begin(), order.end())) {
+                input = _Permute(input, order);
+            }
+            auto width = _GatherV2(_Shape(input, true), _Scalar<int>(0));
+            auto positions = _Range(_Scalar<int>(0), width, _Scalar<int>(1));
+            input = _GatherND(input, _Stack(VARPS(depth, positions), 1));
+            left.swap(remaining);
+        }
+        return input;
+    }
+
 public:
     virtual EXPRP onExecute(EXPRP expr) const override {
         auto inputs = expr->inputs();
@@ -80,13 +140,17 @@ public:
                     for (int i = 0; i < width; ++i) {
                         diagonal[i] = i * (width + 1);
                     }
-                    auto flat = _Reshape(currentVar, {info->dim[0], width * width});
+                    auto flat = _Reshape(currentVar, {-1, width * width});
                     auto indices = _Const(diagonal.data(), {width}, NCHW, halide_type_of<int>());
                     auto selected = _GatherV2(flat, indices, _Scalar<int>(1));
                     auto result = _ReduceSum(selected, {1}, false);
                     result->setName(expr->name());
                     return result->expr().first;
                 }
+            }
+            currentVar = gatherDiagonals(currentVar, left, right);
+            if (nullptr == currentVar.get()) {
+                return nullptr;
             }
             std::map<char, int> outputPos;
             for (int i = 0; i < right.size(); ++i) {
