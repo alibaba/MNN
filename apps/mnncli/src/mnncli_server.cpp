@@ -799,7 +799,7 @@ bool MnncliServer::Start(Llm* llm, const std::string& model, const std::string& 
             return;
         }
         res.set_header("Cache-Control", "no-cache");
-        res.set_chunked_content_provider("text/event-stream", [=](size_t, httplib::DataSink& sink) {
+        res.set_chunked_content_provider("text/event-stream; charset=utf-8", [=](size_t, httplib::DataSink& sink) {
             std::lock_guard<std::mutex> lock(llm_mutex_);
             auto openaiChunk = [&](const json& delta, const json& reason) {
                 sendEvent(sink, "",
