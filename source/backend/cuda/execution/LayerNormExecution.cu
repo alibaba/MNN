@@ -398,44 +398,111 @@ __global__ void binaryRMSNormCached(half* sumOut, half* normOut, const half* inp
     }
 }
 
-template <typename T>
-__global__ void layernorm_c4(T* output, const T* input, const float* gamma, const float* beta, int inside,
-                             int rowStride, float epsilon, bool RMSNorm) {
+template <typename T, int N>
+__global__ __launch_bounds__(1024) void layernorm_cached_c4(
+    T* output, const T* input, const float* gamma, const float* beta, int inside, int rowStride, float epsilon) {
     const int tid = threadIdx.x;
     const int base = blockIdx.x * rowStride;
     __shared__ float sMean;
     __shared__ float sVariance;
 
+    // Cache the prefix in registers. For wider rows only the tail needs rereading.
+    // Keep the original thread assignment and sum in increasing channel order.
+    const int tail = tid + N * blockDim.x;
+    float values[N];
     float localSum = 0.0f;
-    float localSquareSum = 0.0f;
-    for (int i = tid; i < inside; i += blockDim.x) {
-        float value = (float)input[base + i];
-        if (!RMSNorm) {
-            localSum += value;
-        }
-        localSquareSum += value * value;
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        const int i = tid + n * blockDim.x;
+        values[n] = i < inside ? (float)input[base + i] : 0.0f;
+        localSum += values[n];
     }
-    if (!RMSNorm) {
-        float sum = blockReduceSum<float>(localSum);
-        if (tid == 0) {
-            sMean = sum / inside;
+    for (int i = tail; i < inside; i += blockDim.x) {
+        localSum += (float)input[base + i];
+    }
+    float sum = blockReduceSum<float>(localSum);
+    if (tid == 0) {
+        sMean = sum / inside;
+    }
+    __syncthreads();
+
+    float localSquareSum = 0.0f;
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        if (tid + n * blockDim.x < inside) {
+            values[n] -= sMean;
         }
-        __syncthreads();
+        localSquareSum += values[n] * values[n];
+    }
+    for (int i = tail; i < inside; i += blockDim.x) {
+        float value = (float)input[base + i] - sMean;
+        localSquareSum += value * value;
     }
     float squareSum = blockReduceSum<float>(localSquareSum);
     if (tid == 0) {
-        float squareMean = squareSum / inside;
-        sVariance = (RMSNorm ? squareMean : fmaxf(squareMean - sMean * sMean, 0.0f)) + epsilon;
+        sVariance = squareSum / inside + epsilon;
+    }
+    __syncthreads();
+
+    float invStd = rsqrtf(sVariance);
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        const int i = tid + n * blockDim.x;
+        if (i >= inside) {
+            break;
+        }
+        float result = values[n] * invStd;
+        if (gamma != nullptr && beta != nullptr) {
+            result = result * __ldg(gamma + i) + __ldg(beta + i);
+        }
+        output[base + i] = (T)result;
+    }
+    for (int i = tail; i < inside; i += blockDim.x) {
+        float result = ((float)input[base + i] - sMean) * invStd;
+        if (gamma != nullptr && beta != nullptr) {
+            result = result * __ldg(gamma + i) + __ldg(beta + i);
+        }
+        output[base + i] = (T)result;
+    }
+}
+
+template <typename T>
+__global__ void rmsnorm_c4(T* output, const T* input, const float* gamma, const float* beta, int inside,
+                             int rowStride, float epsilon) {
+    const int tid = threadIdx.x;
+    const int base = blockIdx.x * rowStride;
+    __shared__ float sVariance;
+
+    float localSquareSum = 0.0f;
+    for (int i = tid; i < inside; i += blockDim.x) {
+        float value = (float)input[base + i];
+        localSquareSum += value * value;
+    }
+    float squareSum = blockReduceSum<float>(localSquareSum);
+    if (tid == 0) {
+        sVariance = squareSum / inside + epsilon;
     }
     __syncthreads();
 
     float invStd = rsqrtf(sVariance);
     for (int i = tid; i < inside; i += blockDim.x) {
-        float result = ((float)input[base + i] - (RMSNorm ? 0.0f : sMean)) * invStd;
+        float result = ((float)input[base + i] - 0.0f) * invStd;
         if (gamma != nullptr && beta != nullptr) {
             result = result * __ldg(gamma + i) + __ldg(beta + i);
         }
         output[base + i] = (T)result;
+    }
+}
+
+template <typename T>
+static void launchLayerNormC4(T* output, const T* input, const float* gamma, const float* beta, int inside,
+                              int stride, float eps, bool rms, int rows, int threads) {
+    if (rms) {
+        rmsnorm_c4<T><<<rows, threads>>>(output, input, gamma, beta, inside, stride, eps);
+    } else if (inside <= threads * 8) {
+        layernorm_cached_c4<T, 8><<<rows, threads>>>(output, input, gamma, beta, inside, stride, eps);
+    } else {
+        layernorm_cached_c4<T, 16><<<rows, threads>>>(output, input, gamma, beta, inside, stride, eps);
     }
 }
 
@@ -600,15 +667,13 @@ ErrorCode LayerNormExecution::onExecute(const std::vector<Tensor *> &inputs, con
     if (mInputC4) {
         int threads = mInside > 4096 ? 1024 : (mInside > 2048 ? 512 : 256);
         if (static_cast<CUDABackend*>(backend())->useFp16()) {
-            layernorm_c4<half><<<mOutside, threads>>>((half*)outputs[0]->deviceId(),
-                                                     (const half*)inputs[0]->deviceId(),
-                                                     (const float*)mDeviceGamma, (const float*)mDeviceBeta, mInside,
-                                                     rowStride, mEps, RMSNorm);
+            launchLayerNormC4((half*)outputs[0]->deviceId(), (const half*)inputs[0]->deviceId(),
+                              (const float*)mDeviceGamma, (const float*)mDeviceBeta, mInside, rowStride,
+                              mEps, RMSNorm, mOutside, threads);
         } else {
-            layernorm_c4<float><<<mOutside, threads>>>((float*)outputs[0]->deviceId(),
-                                                      (const float*)inputs[0]->deviceId(),
-                                                      (const float*)mDeviceGamma, (const float*)mDeviceBeta, mInside,
-                                                      rowStride, mEps, RMSNorm);
+            launchLayerNormC4((float*)outputs[0]->deviceId(), (const float*)inputs[0]->deviceId(),
+                              (const float*)mDeviceGamma, (const float*)mDeviceBeta, mInside, rowStride,
+                              mEps, RMSNorm, mOutside, threads);
         }
         return NO_ERROR;
     }
