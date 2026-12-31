@@ -20,6 +20,91 @@ static bool needChangeInputOrder(const std::string& binaryTypeName) {
     return NoneedChangeSet.find(binaryTypeName) == NoneedChangeSet.end();
 }
 
+void QNNBinary::addBinaryNode(const Qnn_Tensor_t& input0, const Qnn_Tensor_t& input1, const Qnn_Tensor_t& output) {
+    // QNN HTP does not provide an OpValidator/implementation for INT32 ElementWiseMod
+    // (or ElementWiseFloorDiv). Decompose INT32 mod to match MNN's BinaryModInt (fmod=0)
+    // semantics:
+    //   rem = a - ElementWiseDivide(a, b) * b
+    //   adj = (rem < 0 && b > 0) || (rem > 0 && b < 0)
+    //   out = adj ? (rem + b) : rem
+    if (mBinaryTypeName == "ElementWiseMod" &&
+        input0.v1.dataType == QNN_DATATYPE_INT_32 &&
+        input1.v1.dataType == QNN_DATATYPE_INT_32 &&
+        output.v1.dataType == QNN_DATATYPE_INT_32) {
+        auto getShape = [](const Qnn_Tensor_t& t) {
+            std::vector<uint32_t> shape;
+            if (t.v1.dimensions != nullptr && t.v1.rank > 0) {
+                shape.assign(t.v1.dimensions, t.v1.dimensions + t.v1.rank);
+            } else {
+                shape.push_back(1);
+            }
+            return shape;
+        };
+        const std::vector<uint32_t> outShape = getShape(output);
+        const std::vector<uint32_t> in1Shape = getShape(input1);
+        const std::vector<uint32_t> zeroShape(in1Shape.size() == outShape.size() ? outShape.size() : 1, 1);
+        const int32_t zeroVal = 0;
+
+        auto zeroTensor = this->createStaticTensor("mod_zero", QNN_DATATYPE_INT_32, zeroShape, &zeroVal);
+        auto divStage = this->createStageTensor("mod_div", QNN_DATATYPE_INT_32, outShape, nullptr);
+        auto mulStage = this->createStageTensor("mod_mul", QNN_DATATYPE_INT_32, outShape, nullptr);
+        auto remStage = this->createStageTensor("mod_rem", QNN_DATATYPE_INT_32, outShape, nullptr);
+        auto remLt0Stage = this->createStageTensor("mod_rem_lt0", QNN_DATATYPE_BOOL_8, outShape, nullptr);
+        auto bGt0Stage = this->createStageTensor("mod_b_gt0", QNN_DATATYPE_BOOL_8, in1Shape, nullptr);
+        auto cond1Stage = this->createStageTensor("mod_cond1", QNN_DATATYPE_BOOL_8, outShape, nullptr);
+        auto remGt0Stage = this->createStageTensor("mod_rem_gt0", QNN_DATATYPE_BOOL_8, outShape, nullptr);
+        auto bLt0Stage = this->createStageTensor("mod_b_lt0", QNN_DATATYPE_BOOL_8, in1Shape, nullptr);
+        auto cond2Stage = this->createStageTensor("mod_cond2", QNN_DATATYPE_BOOL_8, outShape, nullptr);
+        auto adjStage = this->createStageTensor("mod_adj", QNN_DATATYPE_BOOL_8, outShape, nullptr);
+        auto remAddBStage = this->createStageTensor("mod_rem_add_b", QNN_DATATYPE_INT_32, outShape, nullptr);
+
+        auto addOp = [&](const std::string& name, const char* opType,
+                         const std::vector<Qnn_Tensor_t>& opInputs, const Qnn_Tensor_t& opOutput) {
+            CLEAR_BEFORE_ADDING_NODE;
+            mNodeType = opType;
+            mInputs = opInputs;
+            mOutputs.push_back(opOutput);
+            mBackend->addNodeToGraph(mOpConfigVersion, name.c_str(), mPackageName.c_str(),
+                                     mNodeType.c_str(), mParams, mInputs, mOutputs);
+        };
+
+        const Qnn_Tensor_t& zero = *(zeroTensor->getNativeTensor());
+        const Qnn_Tensor_t& divT = *(divStage->getNativeTensor());
+        const Qnn_Tensor_t& mulT = *(mulStage->getNativeTensor());
+        const Qnn_Tensor_t& remT = *(remStage->getNativeTensor());
+        const Qnn_Tensor_t& remLt0T = *(remLt0Stage->getNativeTensor());
+        const Qnn_Tensor_t& bGt0T = *(bGt0Stage->getNativeTensor());
+        const Qnn_Tensor_t& cond1T = *(cond1Stage->getNativeTensor());
+        const Qnn_Tensor_t& remGt0T = *(remGt0Stage->getNativeTensor());
+        const Qnn_Tensor_t& bLt0T = *(bLt0Stage->getNativeTensor());
+        const Qnn_Tensor_t& cond2T = *(cond2Stage->getNativeTensor());
+        const Qnn_Tensor_t& adjT = *(adjStage->getNativeTensor());
+        const Qnn_Tensor_t& remAddBT = *(remAddBStage->getNativeTensor());
+
+        addOp(mNodeName + "_ModDiv", "ElementWiseDivide", {input0, input1}, divT);
+        addOp(mNodeName + "_ModMul", "ElementWiseMultiply", {divT, input1}, mulT);
+        addOp(mNodeName + "_ModRem", "ElementWiseSubtract", {input0, mulT}, remT);
+        addOp(mNodeName + "_ModRemLt0", "ElementWiseLess", {remT, zero}, remLt0T);
+        addOp(mNodeName + "_ModBGt0", "ElementWiseGreater", {input1, zero}, bGt0T);
+        addOp(mNodeName + "_ModCond1", "ElementWiseAnd", {remLt0T, bGt0T}, cond1T);
+        addOp(mNodeName + "_ModRemGt0", "ElementWiseGreater", {remT, zero}, remGt0T);
+        addOp(mNodeName + "_ModBLt0", "ElementWiseLess", {input1, zero}, bLt0T);
+        addOp(mNodeName + "_ModCond2", "ElementWiseAnd", {remGt0T, bLt0T}, cond2T);
+        addOp(mNodeName + "_ModAdj", "ElementWiseOr", {cond1T, cond2T}, adjT);
+        addOp(mNodeName + "_ModAddB", "ElementWiseAdd", {remT, input1}, remAddBT);
+        addOp(mNodeName, "ElementWiseSelect", {adjT, remAddBT, remT}, output);
+        return;
+    }
+
+    CLEAR_BEFORE_ADDING_NODE;
+    mNodeType = mBinaryTypeName;
+    mInputs.push_back(input0);
+    mInputs.push_back(input1);
+    mOutputs.push_back(output);
+    mBackend->addNodeToGraph(mOpConfigVersion, mNodeName.c_str(), mPackageName.c_str(),
+                             mNodeType.c_str(), mParams, mInputs, mOutputs);
+}
+
 ErrorCode QNNBinary::onEncode(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) {
     int dim0 = inputs[0]->dimensions();
     int dim1 = inputs[1]->dimensions();
@@ -34,8 +119,9 @@ ErrorCode QNNBinary::onEncode(const std::vector<Tensor *> &inputs, const std::ve
             // HTP accepts native scalar broadcasting for quantized binary
             // operators. Avoid the float-era Reshape+Tile optimization: Tile
             // rejects fixed-point inputs and would materialize a large tensor.
-            mNodeType = mBinaryTypeName;
-            this->addNodeCommon(inputs, outputs);
+            this->addBinaryNode(*(mBackend->getNativeTensor(inputs[0])),
+                                *(mBackend->getNativeTensor(inputs[1])),
+                                *(mBackend->getNativeTensor(outputs[0])));
             return NO_ERROR;
         }
         if (mBackend->isDspBackend()) {
@@ -64,24 +150,14 @@ ErrorCode QNNBinary::onEncode(const std::vector<Tensor *> &inputs, const std::ve
                     mPackageName.c_str(), mNodeType.c_str(), mParams, mInputs,
                     mOutputs);
             }
-            {
-                CLEAR_BEFORE_ADDING_NODE;
-                mNodeType = mBinaryTypeName;
-                if (fullIndex == 0) {
-                    mInputs.push_back(
-                        *(mBackend->getNativeTensor(inputs[0])));
-                    mInputs.push_back(*(scalarStage->getNativeTensor()));
-                } else {
-                    mInputs.push_back(*(scalarStage->getNativeTensor()));
-                    mInputs.push_back(
-                        *(mBackend->getNativeTensor(inputs[1])));
-                }
-                mOutputs.push_back(
-                    *(mBackend->getNativeTensor(outputs[0])));
-                mBackend->addNodeToGraph(
-                    mOpConfigVersion, mNodeName.c_str(),
-                    mPackageName.c_str(), mNodeType.c_str(), mParams, mInputs,
-                    mOutputs);
+            if (fullIndex == 0) {
+                this->addBinaryNode(*(mBackend->getNativeTensor(inputs[0])),
+                                    *(scalarStage->getNativeTensor()),
+                                    *(mBackend->getNativeTensor(outputs[0])));
+            } else {
+                this->addBinaryNode(*(scalarStage->getNativeTensor()),
+                                    *(mBackend->getNativeTensor(inputs[1])),
+                                    *(mBackend->getNativeTensor(outputs[0])));
             }
             return NO_ERROR;
         }
@@ -93,8 +169,9 @@ ErrorCode QNNBinary::onEncode(const std::vector<Tensor *> &inputs, const std::ve
         return this->onEncodeBroadcast(inputs, outputs, fullIndex);
     }
 
-    mNodeType = mBinaryTypeName;
-    this->addNodeCommon(inputs, outputs);
+    this->addBinaryNode(*(mBackend->getNativeTensor(inputs[0])),
+                        *(mBackend->getNativeTensor(inputs[1])),
+                        *(mBackend->getNativeTensor(outputs[0])));
 
     return NO_ERROR;
 }
@@ -146,21 +223,12 @@ ErrorCode QNNBinary::onEncodeScalarOptimize(const std::vector<Tensor *> &inputs,
                                                 : *(mTempTensorWrappers[1]->getNativeTensor());
     const auto& input1Tensor = (fullIndex == 0) ? *(mTempTensorWrappers[1]->getNativeTensor())
                                                 : *(mBackend->getNativeTensor(inputs[fullIndex]));
-    {
-        CLEAR_BEFORE_ADDING_NODE;
-
-        mNodeType = mBinaryTypeName;
-
-        if (needChangeInputOrder(mBinaryTypeName)) {
-            mInputs.push_back(input0Tensor);
-            mInputs.push_back(input1Tensor);
-        } else {
-            mInputs.push_back(*(mBackend->getNativeTensor(inputs[fullIndex]))); // full input
-            mInputs.push_back(*(mTempTensorWrappers[1]->getNativeTensor()));    // stage 1
-        }
-        mOutputs.push_back(*(mBackend->getNativeTensor(outputs[0])));
-
-        mBackend->addNodeToGraph(mOpConfigVersion, mNodeName.c_str(), mPackageName.c_str(), mNodeType.c_str(), mParams, mInputs, mOutputs);
+    if (needChangeInputOrder(mBinaryTypeName)) {
+        this->addBinaryNode(input0Tensor, input1Tensor, *(mBackend->getNativeTensor(outputs[0])));
+    } else {
+        this->addBinaryNode(*(mBackend->getNativeTensor(inputs[fullIndex])),
+                            *(mTempTensorWrappers[1]->getNativeTensor()),
+                            *(mBackend->getNativeTensor(outputs[0])));
     }
     return NO_ERROR;
 }
@@ -207,18 +275,14 @@ ErrorCode QNNBinary::onEncodeBroadcast(const std::vector<Tensor *> &inputs, cons
                                *(mTempTensorWrappers[1]->getNativeTensor()));
     // Binary broadcast.
     // Ensure correct input order for non-commutative operations (Sub, Div, Pow, etc.)
-    {
-        CLEAR_BEFORE_ADDING_NODE;
-        mNodeType = mBinaryTypeName;
-        if (needChangeInputOrder(mBinaryTypeName) && fullIndex == 1) {
-            mInputs.push_back(*(mTempTensorWrappers[1]->getNativeTensor()));
-            mInputs.push_back(*(mBackend->getNativeTensor(inputs[fullIndex])));
-        } else {
-            mInputs.push_back(*(mBackend->getNativeTensor(inputs[fullIndex])));
-            mInputs.push_back(*(mTempTensorWrappers[1]->getNativeTensor()));
-        }
-        mOutputs.push_back(*(mBackend->getNativeTensor(outputs[0])));
-        mBackend->addNodeToGraph(mOpConfigVersion, mNodeName.c_str(), mPackageName.c_str(), mNodeType.c_str(), mParams, mInputs, mOutputs);
+    if (needChangeInputOrder(mBinaryTypeName) && fullIndex == 1) {
+        this->addBinaryNode(*(mTempTensorWrappers[1]->getNativeTensor()),
+                            *(mBackend->getNativeTensor(inputs[fullIndex])),
+                            *(mBackend->getNativeTensor(outputs[0])));
+    } else {
+        this->addBinaryNode(*(mBackend->getNativeTensor(inputs[fullIndex])),
+                            *(mTempTensorWrappers[1]->getNativeTensor()),
+                            *(mBackend->getNativeTensor(outputs[0])));
     }
     return NO_ERROR;
 }
