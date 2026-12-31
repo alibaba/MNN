@@ -3912,4 +3912,157 @@ public:
 };
 MNNTestSuiteRegister(AttentionMetalDecodeEdgeTest, "op/attention_decode_edge_metal");
 MNNTestSuiteRegister(AttentionC4PrefillTest, "op/attention_prefill_paths/c4");
+namespace {
+
+struct AttentionPrefixLoadCpuScope {
+    MNNForwardType oldType;
+    AttentionPrefixLoadCpuScope() : oldType(static_cast<MNNForwardType>(MNNTestSuite::get()->pStaus.forwardType)) {
+        MNNTestSuite::get()->pStaus.forwardType = MNN_FORWARD_CPU;
+    }
+    ~AttentionPrefixLoadCpuScope() { MNNTestSuite::get()->pStaus.forwardType = oldType; }
+};
+
+static void resetPrefixLoadStep(SequenceStatePolicy& sequence, const std::string& name, int prefixLength,
+                                int appendLength, size_t sessionId) {
+    sequence.currentLength = 0;
+    sequence.setActions({});
+    sequence.layerIndex = 0;
+    sequence.setAppend(appendLength);
+    sequence.prefixAction = SequenceStatePolicy::PrefixAction::Load;
+    sequence.prefixLength = prefixLength;
+    sequence.prefixFileName = name;
+    sequence.prefixSessionId = sessionId;
+}
+
+class AttentionPrefixLoadFailureTest : public AttentionTest {
+public:
+    bool run(int precision) override {
+        using namespace MNN;
+        AttentionPrefixLoadCpuScope cpuScope;
+        if (!MNNCreateDir(kAttentionPrefixCacheDir)) {
+            return false;
+        }
+        const int prefixLen = 8;
+        const int appendLen = 4;
+        srand(2047);
+        generateInput(appendLen, precision);
+        generateMask(appendLen, appendLen);
+        VARPS suffixInputs{Query, Key, Value, Mask};
+
+        auto expectRejected = [&](SequenceStatePolicy& sequence, const std::shared_ptr<Module>& module) {
+            std::vector<float> out;
+            return module && !readAttentionOutput(module, suffixInputs, out) && sequence.layerIndex == 0 &&
+                   sequence.currentLength == 0;
+        };
+
+        // Non-scoped rejection for undersized non-empty files and missing files.
+        for (int variant = 0; variant < 2; ++variant) {
+            const std::string name = variant == 0 ? "prefix_load_fail_trunc" : "prefix_load_fail_missing";
+            AttentionPrefixCacheFiles files(name);
+            if (variant == 0 && (!files.resize(".k", 256) || !files.resize(".v", 256) || files.size(".k") != 256)) {
+                return false;
+            }
+            auto meta = makeSequenceContext();
+            auto& sequence = *meta->get<SequenceStatePolicy>();
+            sequence.layerCount = 2;
+            resetPrefixLoadStep(sequence, name, prefixLen, appendLen, 101 + variant);
+            if (!expectRejected(sequence, _makeAttentionModule(8, false, true, 1, meta, kAttentionPrefixCacheDir))) {
+                MNN_ERROR("Failed prefix load must be rejected without consuming layer or KV length\n");
+                return false;
+            }
+        }
+
+        // A retry in the same session must attempt Load again instead of deduplicating it away.
+        {
+            const std::string name = "prefix_load_fail_retry";
+            AttentionPrefixCacheFiles files(name);
+            if (!files.resize(".k", 256) || !files.resize(".v", 256)) {
+                return false;
+            }
+            auto meta = makeSequenceContext();
+            auto& sequence = *meta->get<SequenceStatePolicy>();
+            sequence.layerCount = 2;
+            resetPrefixLoadStep(sequence, name, prefixLen, appendLen, 777);
+            auto module = _makeAttentionModule(8, false, true, 1, meta, kAttentionPrefixCacheDir);
+            if (!expectRejected(sequence, module)) {
+                MNN_ERROR("First failed Load attempt unexpectedly succeeded\n");
+                return false;
+            }
+            resetPrefixLoadStep(sequence, name, prefixLen, appendLen, 777);
+            if (!expectRejected(sequence, module)) {
+                MNN_ERROR("Same-session Load retry was skipped or fell back to empty KV\n");
+                return false;
+            }
+        }
+
+        // Scoped control: StepScope already rejects and rolls back the failed load.
+        {
+            const std::string name = "prefix_load_fail_scoped";
+            AttentionPrefixCacheFiles files(name);
+            if (!files.resize(".k", 256) || !files.resize(".v", 256)) {
+                return false;
+            }
+            auto meta = makeSequenceContext();
+            auto& sequence = *meta->get<SequenceStatePolicy>();
+            sequence.layerCount = 2;
+            resetPrefixLoadStep(sequence, name, prefixLen, appendLen, 303);
+            auto module = _makeAttentionModule(8, false, true, 1, meta, kAttentionPrefixCacheDir);
+            bool fwdOk = false;
+            {
+                StepScope scope;
+                if (sequence.prepare(scope, prefixLen) == SequenceStateError::None && scope.beginExecution()) {
+                    std::vector<float> out;
+                    fwdOk = module && readAttentionOutput(module, suffixInputs, out);
+                    if (fwdOk) {
+                        scope.commit();
+                    }
+                }
+            }
+            if (fwdOk || sequence.layerIndex != 0 || sequence.currentLength != 0) {
+                MNN_ERROR("Scoped Load failure must roll back layer and length\n");
+                return false;
+            }
+        }
+
+#ifndef _WIN32
+        // Skipped on Windows: loadPrefix opens files write-only, so valid loads cannot map there.
+        for (int variant = 0; variant < 2; ++variant) {
+            const std::string name = "prefix_load_ok_" + std::to_string(variant);
+            AttentionPrefixCacheFiles files(name);
+            if (!files.resize(".k", 65536) || !files.resize(".v", 65536)) {
+                return false;
+            }
+            auto meta = makeSequenceContext();
+            auto& sequence = *meta->get<SequenceStatePolicy>();
+            sequence.layerCount = 2;
+            resetPrefixLoadStep(sequence, name, prefixLen, appendLen, 600 + variant);
+            auto module = _makeAttentionModule(8, false, true, 1, meta, kAttentionPrefixCacheDir);
+            std::vector<float> out;
+            bool ok = false;
+            if (variant == 0) {
+                ok = module && readAttentionOutput(module, suffixInputs, out);
+                if (ok) {
+                    sequence.sync();
+                }
+            } else {
+                StepScope scope;
+                if (sequence.prepare(scope, prefixLen) == SequenceStateError::None && scope.beginExecution()) {
+                    ok = module && readAttentionOutput(module, suffixInputs, out);
+                    if (ok) {
+                        scope.commit();
+                    }
+                }
+            }
+            if (!ok || sequence.layerIndex != 1 || (variant == 1 && sequence.currentLength != prefixLen + appendLen)) {
+                MNN_ERROR("Valid prefix Load failed to commit expected state\n");
+                return false;
+            }
+        }
+#endif
+        return true;
+    }
+};
+MNNTestSuiteRegister(AttentionPrefixLoadFailureTest, "op/attention_prefix_load_failure");
+
+} // namespace
 #endif

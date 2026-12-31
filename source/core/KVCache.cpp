@@ -229,39 +229,28 @@ ErrorCode KVCache::prepareImpl(const KVStepRequest& req) {
     auto prefix = evaluatePrefix(req.meta, traits.prefixDir);
     if (prefix.action == PrefixAction::Load) {
         const auto diskSeqLen = static_cast<size_t>(req.meta->prefixLength);
-        // A single writer cannot discard the disk prefix while its peers restore it.
-        const bool allowFallback = traits.fallbackOnPrefixLoadFailure && !req.scope;
-        if (diskSeqLen > maxLength - plan.appendLen) {
+        if (diskSeqLen > maxLength - plan.appendLen || diskSeqLen > maxSize - effectiveWriteRows) {
             return INPUT_DATA_ERROR;
         }
-        if (diskSeqLen <= maxSize - effectiveWriteRows) {
-            const size_t required = diskSeqLen + effectiveWriteRows;
-            size_t minTarget, prefTarget;
-            if (capacityTargets(required, 0, plan.capacityHint, traits, minTarget, prefTarget)) {
-                ErrorCode loadCode =
-                    loadPrefix(prefix.keyPath, prefix.valuePath, diskSeqLen, prefTarget, req.backendContext);
-                if (loadCode == OUT_OF_MEMORY && prefTarget > minTarget) {
-                    loadCode = loadPrefix(prefix.keyPath, prefix.valuePath, diskSeqLen, minTarget, req.backendContext);
-                }
-                if (loadCode == NO_ERROR) {
-                    confirmPrefix(req.meta, std::move(prefix));
-                    if (!req.scope) {
-                        mLogicalLength = diskSeqLen;
-                    }
-                    ++mStorageGeneration;
-                    stage(req, standalone, diskSeqLen);
-                    return NO_ERROR;
-                }
-                if (!allowFallback) {
-                    return loadCode;
-                }
-            } else if (!allowFallback) {
-                return OUT_OF_MEMORY;
-            }
-        } else if (!allowFallback) {
-            return INPUT_DATA_ERROR;
+        const size_t required = diskSeqLen + effectiveWriteRows;
+        size_t minTarget, prefTarget;
+        if (!capacityTargets(required, 0, plan.capacityHint, traits, minTarget, prefTarget)) {
+            return OUT_OF_MEMORY;
         }
-        // Fall through to normal empty allocation when backend opts into fallback.
+        ErrorCode loadCode = loadPrefix(prefix.keyPath, prefix.valuePath, diskSeqLen, prefTarget, req.backendContext);
+        if (loadCode == OUT_OF_MEMORY && prefTarget > minTarget) {
+            loadCode = loadPrefix(prefix.keyPath, prefix.valuePath, diskSeqLen, minTarget, req.backendContext);
+        }
+        if (loadCode != NO_ERROR) {
+            return loadCode;
+        }
+        confirmPrefix(req.meta, std::move(prefix));
+        if (!req.scope) {
+            mLogicalLength = diskSeqLen;
+        }
+        ++mStorageGeneration;
+        stage(req, standalone, diskSeqLen);
+        return NO_ERROR;
     }
 
     if (effectiveWriteRows > maxSize - plan.keptLen) {

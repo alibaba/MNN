@@ -47,7 +47,6 @@ KVBackendTraits OpenCLKVCache::traits() const {
     KVBackendTraits t;
     t.align = 4;
     t.prefixDir = &mPrefixCacheDir;
-    t.fallbackOnPrefixLoadFailure = true;
     return t;
 }
 

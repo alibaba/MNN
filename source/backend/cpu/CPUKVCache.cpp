@@ -266,7 +266,6 @@ KVBackendTraits CPUKVCache::traits() const {
     KVBackendTraits t;
     t.supportsCompaction = (mKeyQuantMode == KVQuantMode::None && mValueQuantMode == KVQuantMode::None);
     t.prefixDir = &mFiles.prefixDir;
-    t.fallbackOnPrefixLoadFailure = true;
     return t;
 }
 

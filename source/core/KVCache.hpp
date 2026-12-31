@@ -33,7 +33,6 @@ struct KVBackendTraits {
     bool supportsCapacityHint = false;
     bool supportsCompaction = true;
     const std::string* prefixDir = nullptr; // Borrowed from the backend cache during prepare().
-    bool fallbackOnPrefixLoadFailure = false;
 };
 
 struct KVStepRequest {
