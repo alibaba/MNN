@@ -17,8 +17,9 @@ static VARP _SliceConst(VARP x, const std::vector<int>& starts, const std::vecto
     return _Slice(x, startVAR, sizeVAR);
 }
 
-static VARP _computeRecMain(VARP Gate, VARP HI, VARP R_zrh, VARP BR, bool linearBeforeReset, int hiddenSize,
-                            int direction) {
+static VARP _computeRecMain(VARP Gate, VARP HI, VARP R_zrh, VARP BR, const RNNParamT& param, int direction) {
+    const int hiddenSize = param.numUnits;
+    const bool linearBeforeReset = param.linearBeforeReset;
     VARP Rh, BRh;
     if (!linearBeforeReset) {
         // Only the update and reset gates can project the unmodified hidden state.
@@ -48,14 +49,16 @@ static VARP _computeRecMain(VARP Gate, VARP HI, VARP R_zrh, VARP BR, bool linear
 
      Ht = (1 - zt) (.) ht + zt (.) Ht-1 This operator has optional inputs/outputs. See the doc for more details about the representation of optional arguments. An empty string may be used in the place of an actual argument's name to indicate a missing argument. Trailing optional arguments (those not followed by an argument that is present) may also be simply omitted.
      */
-    Z = _Sigmoid(splits[0] + splitsR[0]);
-    R = _Sigmoid(splits[1] + splitsR[1]);
-    VARP H;
+    auto clipInput = [&param](VARP x) { return param.clip >= 0.0f ? _Relu6(x, -param.clip, param.clip) : x; };
+    Z = _Sigmoid(clipInput(splits[0] + splitsR[0]));
+    R = _Sigmoid(clipInput(splits[1] + splitsR[1]));
+    VARP candidate;
     if (linearBeforeReset) {
-        H = _Tanh(splits[2] + R * splitsR[2]);
+        candidate = splits[2] + R * splitsR[2];
     } else {
-        H = _Tanh(splits[2] + _makeConvForRStep(R * HI, Rh, hiddenSize, direction, BRh));
+        candidate = splits[2] + _makeConvForRStep(R * HI, Rh, hiddenSize, direction, BRh);
     }
+    auto H = _Tanh(clipInput(candidate));
     H = H - Z *(H-HI);
     return H;
 }
@@ -122,8 +125,7 @@ public:
             // Gate: seqLength * batch, N * hiddenSize, 1, 1
             VARP FullGate = _makeConvForW(W_zrh, BW, inputs[0], inputSize, i);
             if (singleSeq) {
-                auto H =
-                    _computeRecMain(FullGate, O_InitGroup[i], R_zrh, BR, rnnGRUParam->linearBeforeReset, hiddenSize, i);
+                auto H = _computeRecMain(FullGate, O_InitGroup[i], R_zrh, BR, *rnnGRUParam, i);
                 Output.emplace_back(_Unsqueeze(H, {0}));
                 OLast.emplace_back(H);
                 continue;
@@ -153,7 +155,7 @@ public:
                 VARP R;
                 VARP HI = _Input({-1, hiddenSize, 1, 1}, NCHW);
                 HI->setName("H");
-                auto H = _computeRecMain(Gate, HI, R_zrh, BR, rnnGRUParam->linearBeforeReset, hiddenSize, i);
+                auto H = _computeRecMain(Gate, HI, R_zrh, BR, *rnnGRUParam, i);
                 H->setName("O_next");
                 auto cond = _Input({}, NCHW, halide_type_of<int>());
                 cond->setName("cond");
@@ -223,8 +225,13 @@ public:
                     rnnGRUParam->isBidirectionalRNN = attUnit->s()->str() == "bidirectional";
                 } else if (attUnit->key()->str() == "linear_before_reset") {
                     rnnGRUParam->linearBeforeReset = static_cast<bool>(attUnit->i());
+                } else if (attUnit->key()->str() == "clip") {
+                    rnnGRUParam->clip = attUnit->f();
+                    if (!(rnnGRUParam->clip >= 0.0f)) {
+                        MNN_ERROR("ONNX GRU clip must be non-negative\n");
+                        return nullptr;
+                    }
                 }
-
             }
         }
 

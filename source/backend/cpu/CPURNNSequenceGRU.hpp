@@ -24,6 +24,8 @@ public:
         MNNBinaryExecute mulFunction;
         MNNBinaryExecute addFunction;
         MNNBinaryExecute subFunction;
+        MNNBinaryExecute maxFunction;
+        MNNBinaryExecute minFunction;
         MNNUnaryExecute tanhFunction;
         MNNUnaryExecute sigmoidFunction;
         int bytes;
@@ -38,6 +40,8 @@ private:
     bool mIsBidirectionalRNN;
     bool mlinearBeforeReset;
     int mNumUnits;
+    float mClip;
+    alignas(float) uint8_t mClipBounds[2 * sizeof(float)];
 
     std::shared_ptr<Tensor> mHiddenState;
     std::shared_ptr<Tensor> mInputAndState;

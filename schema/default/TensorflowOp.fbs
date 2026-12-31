@@ -258,6 +258,9 @@ table RNNParam {
     bwCandidateWeight: Blob;
     bwCandidateBias: Blob;
     bwRecurrentBias: Blob;
+
+    // Negative disables pre-activation clipping. Zero is a valid threshold.
+    clip: float = -1.0;
 }
 
 table BatchMatMulParam {

@@ -27,6 +27,12 @@ void CPURNNSequenceGRU::runRNNStep(const uint8_t* input, const int inputLength, 
     MNNBinaryExecute subFunction = mRNNFunctions.subFunction;
     MNNUnaryExecute tanhFunction = mRNNFunctions.tanhFunction;
     MNNUnaryExecute sigmoidFunction = mRNNFunctions.sigmoidFunction;
+    auto clipInput = [this, bytes](uint8_t* data, int size) {
+        if (mClip >= 0.0f) {
+            mRNNFunctions.maxFunction(data, data, mClipBounds, size, 1);
+            mRNNFunctions.minFunction(data, data, mClipBounds + bytes, size, 1);
+        }
+    };
     auto inputAndStatePtr = inputAndState->host<uint8_t>();
     ::memcpy(inputAndStatePtr, input, inputLength * bytes);
     ::memcpy(inputAndStatePtr + inputLength * bytes, hiddenStateInput, numUnits * bytes);
@@ -39,6 +45,7 @@ void CPURNNSequenceGRU::runRNNStep(const uint8_t* input, const int inputLength, 
     addFunction(gate->host<float>(), gate->host<float>(), recurrentBias->host<float>(), 2*numUnits, -1);
     // (1, 2*numUnits)
     auto gatePtr       = gate->host<uint8_t>();
+    clipInput(gatePtr, 2 * numUnits);
     sigmoidFunction(gatePtr, gatePtr, 2 * numUnits);
     // reset gate, // r_t is the second segment
     auto rtPtr = gatePtr + numUnits * bytes;
@@ -69,6 +76,7 @@ void CPURNNSequenceGRU::runRNNStep(const uint8_t* input, const int inputLength, 
         // reuse r_t memory as h_t'
         addFunction(rtPtr, resetHt->host<float>(), recurrentBiasAddedPtr, numUnits, -1);
     }
+    clipInput(rtPtr, numUnits);
     // h = (1-g)*t+g*h = t + g*(h-t)
     tanhFunction(resetHt->host<float>(), rtPtr, numUnits);
     subFunction(hiddenStateOutput, hiddenStateInput, resetHt->host<float>(), numUnits, -1);
@@ -83,6 +91,7 @@ CPURNNSequenceGRU::CPURNNSequenceGRU(const Op* op, Backend* backend) : MNN::Exec
     mIsBidirectionalRNN = rnnParam->isBidirectionalRNN();
     mNumUnits           = rnnParam->numUnits();
     mlinearBeforeReset  = rnnParam->linearBeforeReset();
+    mClip = rnnParam->clip();
     mMatMulIU2U.reset(new CPUMatMul(backend, false, false, true, true));
     mMatMulU2U.reset(new CPUMatMul(backend, false, false, true, true));
     mMatMulI2U.reset(new CPUMatMul(backend, false, false, true, true));
@@ -145,6 +154,17 @@ ErrorCode CPURNNSequenceGRU::onResize(const std::vector<Tensor*>& inputs, const 
     mRNNFunctions.tanhFunction = bn->functions()->MNNSelectUnaryFunctionForFloat(UnaryOpOperation_TANH, bn->precisionMode());
     mRNNFunctions.bytes = bn->functions()->bytes;
     mRNNFunctions.sigmoidFunction = bn->functions()->MNNSelectUnaryFunctionForFloat(UnaryOpOperation_SIGMOID, bn->precisionMode());
+    if (mClip >= 0.0f) {
+        auto core = bn->functions();
+        mRNNFunctions.maxFunction = core->MNNSelectBinaryFunctionForFloat(BinaryOpOperation_MAXIMUM);
+        mRNNFunctions.minFunction = core->MNNSelectBinaryFunctionForFloat(BinaryOpOperation_MINIMUM);
+        const float bounds[] = {-mClip, mClip};
+        if (core->bytes == 2) {
+            core->MNNFp32ToLowp(bounds, reinterpret_cast<int16_t*>(mClipBounds), 2);
+        } else {
+            ::memcpy(mClipBounds, bounds, sizeof(bounds));
+        }
+    }
 
     return NO_ERROR;
 }

@@ -22,12 +22,14 @@ VARP _SliceConst(VARP x, const std::vector<int>& starts, const std::vector<int>&
     return _Slice(x, startVAR, sizeVAR);
 }
 
-VARP _SequenceGRU(const int hiddenSize, const int inputSize, const int direction, const int linearBeforeReset, VARP X, VARP W, VARP R, VARP B, VARP initial_h) {
+VARP _SequenceGRU(const int hiddenSize, const int inputSize, const int direction, const int linearBeforeReset, VARP X,
+                  VARP W, VARP R, VARP B, VARP initial_h, float clip = -1.0f) {
     auto rnnGRUParam = new MNN::RNNParamT;
     rnnGRUParam->numUnits = hiddenSize;
     rnnGRUParam->isBidirectionalRNN = direction;
     rnnGRUParam->linearBeforeReset = linearBeforeReset;
     rnnGRUParam->keepAllOutputs = true;
+    rnnGRUParam->clip = clip;
 
     std::unique_ptr<OpT> gru(new OpT);
     gru->name       = "testGRU";
@@ -65,7 +67,6 @@ VARP _SequenceGRU(const int hiddenSize, const int inputSize, const int direction
     gruInput.push_back(initial_h);
 
     return (Variable::create(Expr::create(gru.get(), gruInput, 2)));
-
 }
 
 class SequenceGRUTest : public MNNTestCase {
@@ -88,6 +89,12 @@ public:
           FUNC_PRINT(1);
           return false;
         }
+
+        // ONNX Runtime reference. Step 1 clips the update and candidate inputs. Step 2 exposes reset gate clipping.
+        inputVector = {-8.0f, -2.0f};
+        expectedOutput = {-0.08885164f, -0.01956843f};
+        MNNTEST_ASSERT(
+            runOneCase(2, 1, 1, 1, linear_before_reset, direction, inputVector, expectedOutput, precision, 0.2f));
 
         seq_length = 2;
         batch_size = 3;
@@ -240,8 +247,9 @@ public:
         return true;
     }
 
-    bool runOneCase(const int seq_length, const int batch_size, const int input_size, const int hidden_size, const int linear_before_reset,const int direction, std::vector<float>& inputVector, std::vector<float>& expectedOutput, int precision) {
-
+    bool runOneCase(const int seq_length, const int batch_size, const int input_size, const int hidden_size,
+                    const int linear_before_reset, const int direction, std::vector<float>& inputVector,
+                    std::vector<float>& expectedOutput, int precision, float clip = -1.0f) {
         // set input data
         auto input = _Input({seq_length, batch_size, input_size}, NCHW, halide_type_of<float>());
         ::memcpy(input->writeMap<float>(), inputVector.data(), inputVector.size() * sizeof(float));
@@ -272,7 +280,8 @@ public:
           initial_hPtr[i] = (float)i / 10;
         }
 
-        auto output = _SequenceGRU(hidden_size, input_size, direction, linear_before_reset, input, W, R, B, initial_h);
+        auto output =
+            _SequenceGRU(hidden_size, input_size, direction, linear_before_reset, input, W, R, B, initial_h, clip);
         auto gotOutput               = output->readMap<float>();
         auto gotDim = output->getInfo()->dim;
         std::vector<int> expectedDim = {seq_length, direction + 1, batch_size, hidden_size};
@@ -291,7 +300,6 @@ public:
             return false;
         }
         return true;
-
     }
 
     bool runOneWeightCase(const int seq_length, const int batch_size, const int input_size, const int hidden_size,
