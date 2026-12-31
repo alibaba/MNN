@@ -1382,6 +1382,8 @@ static void MNNFlashAttentionUpdateBlockOutput(float* dst, float* src, float* sc
 
     if (idx == kvBlocks - 1) {
         // Last block: fuse the softmax normalization into this pass (single read/write of dst).
+        // A visible maximum contributes exp(0) = 1. An all-masked row can
+        // instead have zero sum or tiny residuals from the vector exp approximation.
         // Per-row reciprocals are hoisted via a chunked buffer to keep inner sweeps contiguous.
         constexpr int kChunk = 256;
         float nsBuf[kChunk];
@@ -1389,7 +1391,7 @@ static void MNNFlashAttentionUpdateBlockOutput(float* dst, float* src, float* sc
             for (int ic = 0; ic < seqStart; ic += kChunk) {
                 int iEnd = ALIMIN(ic + kChunk, seqStart);
                 for (int i = ic; i < iEnd; ++i) {
-                    nsBuf[i - ic] = 1.0f / normalizeScale[i];
+                    nsBuf[i - ic] = normalizeScale[i] < 1e-20f ? 0.0f : 1.0f / normalizeScale[i];
                 }
                 for (int j = 0; j < depthQuad; ++j) {
                     for (int i = ic; i < iEnd; ++i) {
@@ -1403,7 +1405,7 @@ static void MNNFlashAttentionUpdateBlockOutput(float* dst, float* src, float* sc
         for (int ic = rowLo; ic < plane; ic += kChunk) {
             int iEnd = ALIMIN(ic + kChunk, plane);
             for (int i = ic; i < iEnd; ++i) {
-                nsBuf[i - ic] = 1.0f / normalizeScale[i];
+                nsBuf[i - ic] = normalizeScale[i] < 1e-20f ? 0.0f : 1.0f / normalizeScale[i];
             }
             if (idx > 0) {
                 for (int j = 0; j < depthQuad; ++j) {
