@@ -71,6 +71,7 @@ protected:
 
     MemChunk mQuantQK, mQKScale, mQKBias, mSumQK, mArray;
     AutoStorage<int8_t> mGemmBias, mGemmRelu;
+    AutoStorage<float> mTQWeights;
 
     std::function<void(const float*, int8_t*, size_t, const float*, ssize_t, ssize_t, const float*, ssize_t)> mQuantFunc;
     decltype(CoreInt8Functions::Int8GemmKernel) mInt8GemmKernel;

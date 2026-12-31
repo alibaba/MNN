@@ -218,12 +218,9 @@ ErrorCode CPUAttention::onResize(const std::vector<Tensor*>& inputs, const std::
         // Vec_dot fusion buffers (per thread, shared by TQ3/TQ4):
         // Q_rotated: seqLen * headDim floats (WHT_forward of scaled Q)
         // V_acc_rotated: headDim floats (accumulator in rotated domain)
-        // weights: blockKV floats (extracted softmax weights for one query)
-        int blockKV = mUseFlashAttention ? MNN_FLASH_ATTENTION_BLOCK_SIZE : (seqLen + 64);
         int qRotatedSize = seqLen * mHeadDim * sizeof(float);
         int vAccSize = mHeadDim * sizeof(float);
-        int weightsSize = blockKV * sizeof(float);
-        mTQ3DequantBuf.reset(Tensor::createDevice<int8_t>({mThreadNum, qRotatedSize + vAccSize + weightsSize}));
+        mTQ3DequantBuf.reset(Tensor::createDevice<int8_t>({mThreadNum, qRotatedSize + vAccSize}));
         backend()->onAcquireBuffer(mTQ3DequantBuf.get(), Backend::DYNAMIC);
     }
     // Flash attention with TurboQuant keys rotates Q directly into mTQ3DequantBuf.
@@ -522,6 +519,14 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
         return NO_ERROR;
     }
 #endif
+
+    if (mValueQuantMode == KVQuantMode::TQ3 || mValueQuantMode == KVQuantMode::TQ4) {
+        // Softmax weights of one query. Without flash attention a block is the whole KV cache.
+        mTQWeights.reset(mThreadNum * mKvBlockSize);
+        if (!mTQWeights.get()) {
+            return OUT_OF_MEMORY;
+        }
+    }
 
     // Temporary tensors for intermediate results. Decode (single inserted token on the
     // flash path) caches them in members across calls: the block cap bounds every shape
@@ -1128,7 +1133,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                     auto tq3Buf = mTQ3DequantBuf->host<int8_t>() + tId * mTQ3DequantBuf->stride(0);
                     auto vAccRotated = (float*)(tq3Buf + seqLen * mHeadDim * sizeof(float));
 
-                    auto weightsPtr = (float*)(tq3Buf + seqLen * mHeadDim * sizeof(float) + mHeadDim * sizeof(float));
+                    auto weightsPtr = mTQWeights.get() + tId * mKvBlockSize;
                     for (int q = rowStart; q < seqLen; q++) {
                         // Extract softmax weights for this query position (float)
                         float* weights = weightsPtr;
@@ -1175,7 +1180,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                     int numBlocks = mHeadDim / TQ4_BLOCK_SIZE;
                     auto tqBuf = mTQ3DequantBuf->host<int8_t>() + tId * mTQ3DequantBuf->stride(0);
                     auto vAccRotated = (float*)(tqBuf + seqLen * mHeadDim * sizeof(float));
-                    auto weightsPtr = (float*)(tqBuf + seqLen * mHeadDim * sizeof(float) + mHeadDim * sizeof(float));
+                    auto weightsPtr = mTQWeights.get() + tId * mKvBlockSize;
 
                     for (int q = rowStart; q < seqLen; q++) {
                         float* weights = weightsPtr;
