@@ -750,6 +750,158 @@ struct SliceExpr : Expr {
     }
 };
 
+struct SliceBounds {
+    int64_t start = 0;
+    int64_t step = 1;
+    size_t count = 0;
+};
+
+inline bool resolve_slice_bounds(const json& key_val, size_t size, SliceBounds& out) {
+    const json start_val = key_val["start"];
+    const json stop_val = key_val["stop"];
+    const json step_val = key_val["step"];
+
+    const bool has_start = !start_val.is_null();
+    const bool has_stop = !stop_val.is_null();
+    const bool has_step = !step_val.is_null();
+
+    if ((has_start && !start_val.is_number_integer()) || (has_stop && !stop_val.is_number_integer())
+        || (has_step && !step_val.is_number_integer())) {
+        return false;
+    }
+
+    int64_t step = has_step ? step_val.get<int64_t>() : 1;
+    if (step == 0) {
+        step = 1; // avoid infinite loop, consistent with existing engine behavior
+    }
+
+    const int64_t len = static_cast<int64_t>(size);
+    int64_t start = 0;
+    int64_t stop = 0;
+
+    if (step > 0) {
+        if (has_start) {
+            start = start_val.get<int64_t>();
+            if (start < 0) {
+                start += len;
+            }
+            if (start < 0) {
+                start = 0;
+            }
+            if (start > len) {
+                start = len;
+            }
+        } else {
+            start = 0;
+        }
+
+        if (has_stop) {
+            stop = stop_val.get<int64_t>();
+            if (stop < 0) {
+                stop += len;
+            }
+            if (stop < 0) {
+                stop = 0;
+            }
+            if (stop > len) {
+                stop = len;
+            }
+        } else {
+            stop = len;
+        }
+
+        out.start = start;
+        out.step = step;
+        if (start < stop) {
+            const uint64_t diff = static_cast<uint64_t>(stop - start - 1);
+            out.count = static_cast<size_t>(diff / static_cast<uint64_t>(step) + 1);
+        } else {
+            out.count = 0;
+        }
+    } else {
+        if (has_start) {
+            start = start_val.get<int64_t>();
+            if (start < 0) {
+                start += len;
+            }
+            if (start < 0) {
+                start = -1;
+            }
+            if (start >= len) {
+                start = len - 1;
+            }
+        } else {
+            start = len - 1;
+        }
+
+        if (has_stop) {
+            stop = stop_val.get<int64_t>();
+            if (stop < 0) {
+                stop += len;
+            }
+            if (stop < 0) {
+                stop = -1;
+            }
+            if (stop >= len) {
+                stop = len - 1;
+            }
+        } else {
+            stop = -1;
+        }
+
+        out.start = start;
+        out.step = step;
+        if (start > stop) {
+            const uint64_t diff = static_cast<uint64_t>(start - stop - 1);
+            const uint64_t ustep = static_cast<uint64_t>(-(step + 1)) + 1;
+            out.count = static_cast<size_t>(diff / ustep + 1);
+        } else {
+            out.count = 0;
+        }
+    }
+    return true;
+}
+
+// Compute byte offsets of each UTF-8 code point in `s`, plus trailing sentinel `s.size()`.
+// Invalid or truncated UTF-8 bytes are treated as single-byte units so indexing never reads out of bounds.
+inline std::vector<size_t> utf8_codepoint_offsets(const std::string& s) {
+    std::vector<size_t> offsets;
+    const size_t n = s.size();
+    offsets.reserve(n + 1);
+    size_t pos = 0;
+    while (pos < n) {
+        offsets.push_back(pos);
+        const unsigned char c0 = static_cast<unsigned char>(s[pos]);
+        size_t char_len = 1;
+        if (c0 < 0x80) {
+            char_len = 1;
+        } else if (c0 >= 0xC2 && c0 <= 0xDF && pos + 1 < n) {
+            const unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+            if ((c1 & 0xC0) == 0x80) {
+                char_len = 2;
+            }
+        } else if (c0 >= 0xE0 && c0 <= 0xEF && pos + 2 < n) {
+            const unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+            const unsigned char c2 = static_cast<unsigned char>(s[pos + 2]);
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80
+                && !(c0 == 0xE0 && c1 < 0xA0) && !(c0 == 0xED && c1 >= 0xA0)) {
+                char_len = 3;
+            }
+        } else if (c0 >= 0xF0 && c0 <= 0xF4 && pos + 3 < n) {
+            const unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+            const unsigned char c2 = static_cast<unsigned char>(s[pos + 2]);
+            const unsigned char c3 = static_cast<unsigned char>(s[pos + 3]);
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80
+                && !(c0 == 0xF0 && c1 < 0x90) && !(c0 == 0xF4 && c1 >= 0x90)) {
+                char_len = 4;
+            }
+        }
+        pos += char_len;
+    }
+    offsets.push_back(n);
+    return offsets;
+}
+
 struct GetItemExpr : Expr {
     std::unique_ptr<Expr> object;
     std::unique_ptr<Expr> key;
@@ -762,53 +914,72 @@ struct GetItemExpr : Expr {
 
         if (obj_val.is_array()) {
             if (key_val.is_object() && key_val.value("_type", "") == "slice") {
-                 // Implement slicing
-                 long len = static_cast<long>(obj_val.size());
-
-                 // Decode slice
-                 long start = 0, stop = len, step = 1;
-                 bool has_start = !key_val["start"].is_null();
-                 bool has_stop = !key_val["stop"].is_null();
-                 bool has_step = !key_val["step"].is_null();
-
-                 if (has_step) step = key_val["step"].get<long>();
-                 if (step == 0) step = 1; // avoid infinite loop
-
-                 if (has_start) {
-                     start = key_val["start"].get<long>();
-                     if (start < 0) start += len;
-                     if (start < 0) start = 0;
-                     if (start > len) start = len; // Clamping depends on step sign usually
-                 } else {
-                     start = (step > 0) ? 0 : len - 1;
-                 }
-
-                 if (has_stop) {
-                     stop = key_val["stop"].get<long>();
-                     if (stop < 0) stop += len;
-                 } else {
-                     stop = (step > 0) ? len : -1;
-                 }
-
-                 // Clamping for safety
-                 // Simple iteration
-                 json result = json::array();
-                 if (step > 0) {
-                     for (long i = start; i < stop && i < len; i += step) {
-                         result.push_back(obj_val[static_cast<size_t>(i)]);
-                     }
-                 } else {
-                     for (long i = start; i > stop && i >= 0 && i < len; i += step) {
-                         result.push_back(obj_val[static_cast<size_t>(i)]);
-                     }
-                 }
-                 return result;
+                SliceBounds bounds;
+                if (!resolve_slice_bounds(key_val, obj_val.size(), bounds)) {
+                    return undefined_init();
+                }
+                json result = json::array();
+                int64_t idx = bounds.start;
+                for (size_t k = 0; k < bounds.count; ++k) {
+                    result.push_back(obj_val[static_cast<size_t>(idx)]);
+                    if (k + 1 < bounds.count) {
+                        idx += bounds.step;
+                    }
+                }
+                return result;
             }
 
             if (key_val.is_number_integer()) {
-                long idx = key_val.get<long>();
-                if (idx < 0) idx += (long)obj_val.size();
-                if (idx >= 0 && idx < (long)obj_val.size()) return obj_val[static_cast<size_t>(idx)];
+                const int64_t len = static_cast<int64_t>(obj_val.size());
+                int64_t idx = key_val.get<int64_t>();
+                if (idx < 0) {
+                    idx += len;
+                }
+                if (idx >= 0 && idx < len) {
+                    return obj_val[static_cast<size_t>(idx)];
+                }
+            }
+        } else if (obj_val.is_string()) {
+            const std::string s = obj_val.get<std::string>();
+            if (key_val.is_object() && key_val.value("_type", "") == "slice") {
+                const std::vector<size_t> offsets = utf8_codepoint_offsets(s);
+                const size_t cp_len = offsets.size() - 1;
+                SliceBounds bounds;
+                if (!resolve_slice_bounds(key_val, cp_len, bounds)) {
+                    return undefined_init();
+                }
+                if (bounds.count == 0) {
+                    return std::string();
+                }
+                if (bounds.step == 1) {
+                    const size_t byte_start = offsets[static_cast<size_t>(bounds.start)];
+                    const size_t byte_end = offsets[static_cast<size_t>(bounds.start) + bounds.count];
+                    return s.substr(byte_start, byte_end - byte_start);
+                }
+                std::string result;
+                result.reserve(s.size());
+                int64_t idx = bounds.start;
+                for (size_t k = 0; k < bounds.count; ++k) {
+                    const size_t u = static_cast<size_t>(idx);
+                    result.append(s, offsets[u], offsets[u + 1] - offsets[u]);
+                    if (k + 1 < bounds.count) {
+                        idx += bounds.step;
+                    }
+                }
+                return result;
+            }
+
+            if (key_val.is_number_integer()) {
+                const std::vector<size_t> offsets = utf8_codepoint_offsets(s);
+                const int64_t cp_len = static_cast<int64_t>(offsets.size() - 1);
+                int64_t idx = key_val.get<int64_t>();
+                if (idx < 0) {
+                    idx += cp_len;
+                }
+                if (idx >= 0 && idx < cp_len) {
+                    const size_t u = static_cast<size_t>(idx);
+                    return s.substr(offsets[u], offsets[u + 1] - offsets[u]);
+                }
             }
         } else if (obj_val.is_object()) {
             if (key_val.is_string()) {

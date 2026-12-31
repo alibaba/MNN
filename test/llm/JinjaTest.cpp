@@ -177,3 +177,75 @@ class JinjaFirstLastTest : public MNNTestCase {
 };
 
 MNNTestSuiteRegister(JinjaFirstLastTest, "llm/jinja_first_last");
+
+class JinjaStringSubscriptTest : public MNNTestCase {
+    bool run(int precision) override {
+        auto context = jinja::json::parse(
+            "{\"s\":\"abc\",\"w\":\"abcde\",\"empty\":\"\",\"arr\":[0,1,2,3],"
+            "\"tool_call\":{\"id\":\"call_1\","
+            "\"function\":{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}}}");
+        // "hé世" and "😀a" using UTF-8 byte escapes for cross-compiler portability
+        context["u"] = std::string("h\xC3\xA9\xE4\xB8\x96");
+        context["e"] = std::string("\xF0\x9F\x98\x80" "a");
+        context["bad"] = std::string("\xE4\xB8" "a");
+
+        // Integer indexing (positive, negative, out-of-range, non-integer key)
+        MNNTEST_ASSERT(jinja::Template("{{ s[0] }}").render(context) == "a");
+        MNNTEST_ASSERT(jinja::Template("{{ s[-1] }}").render(context) == "c");
+        MNNTEST_ASSERT(jinja::Template("{{ s[3] }}").render(context).empty());
+        MNNTEST_ASSERT(jinja::Template("{{ s[-4] }}").render(context).empty());
+        MNNTEST_ASSERT(jinja::Template("{{ s[3] | default('fallback') }}").render(context) == "fallback");
+        MNNTEST_ASSERT(jinja::Template("{{ s['x'] }}").render(context).empty());
+
+        // Slicing: basic, stepped, negative step, step 0, and out-of-bounds clamping
+        MNNTEST_ASSERT(jinja::Template("{{ s[1:] }}").render(context) == "bc");
+        MNNTEST_ASSERT(jinja::Template("{{ s[:-1] }}").render(context) == "ab");
+        MNNTEST_ASSERT(jinja::Template("{{ s[::-1] }}").render(context) == "cba");
+        MNNTEST_ASSERT(jinja::Template("{{ w[::2] }}").render(context) == "ace");
+        MNNTEST_ASSERT(jinja::Template("{{ w[1:5:2] }}").render(context) == "bd");
+        MNNTEST_ASSERT(jinja::Template("{{ w[::-2] }}").render(context) == "eca");
+        MNNTEST_ASSERT(jinja::Template("{{ s[::0] }}").render(context) == "abc");
+        MNNTEST_ASSERT(jinja::Template("{{ s[-10:10] }}").render(context) == "abc");
+        MNNTEST_ASSERT(jinja::Template("{{ s[10:20] }}").render(context).empty());
+        MNNTEST_ASSERT(jinja::Template("{{ s[10::-1] }}").render(context) == "cba");
+        MNNTEST_ASSERT(jinja::Template("{{ s[-10::-1] }}").render(context).empty());
+        MNNTEST_ASSERT(jinja::Template("{{ s[10:0:-1] }}").render(context) == "cb");
+
+        // Multi-byte UTF-8 indexing/slicing/reversing and invalid UTF-8 safety
+        MNNTEST_ASSERT(jinja::Template("{{ u[0] }}").render(context) == "h");
+        MNNTEST_ASSERT(jinja::Template("{{ u[1] }}").render(context) == "\xC3\xA9");
+        MNNTEST_ASSERT(jinja::Template("{{ u[-1] }}").render(context) == "\xE4\xB8\x96");
+        MNNTEST_ASSERT(jinja::Template("{{ u[:-1] }}").render(context) == "h\xC3\xA9");
+        MNNTEST_ASSERT(jinja::Template("{{ u[1:] }}").render(context) == "\xC3\xA9\xE4\xB8\x96");
+        MNNTEST_ASSERT(jinja::Template("{{ u[::-1] }}").render(context) == "\xE4\xB8\x96\xC3\xA9" "h");
+        MNNTEST_ASSERT(jinja::Template("{{ e[0] }}").render(context) == "\xF0\x9F\x98\x80");
+        MNNTEST_ASSERT(jinja::Template("{{ e[::-1] }}").render(context) == "a\xF0\x9F\x98\x80");
+        MNNTEST_ASSERT(jinja::Template("{{ bad[-1] }}").render(context) == "a");
+        MNNTEST_ASSERT(jinja::Template("{{ bad[:-1] }}").render(context) == "\xE4\xB8");
+
+        // Empty string
+        MNNTEST_ASSERT(jinja::Template("{{ empty[0] }}").render(context).empty());
+        MNNTEST_ASSERT(jinja::Template("{{ empty[-1] }}").render(context).empty());
+        MNNTEST_ASSERT(jinja::Template("{{ empty[:] }}").render(context).empty());
+        MNNTEST_ASSERT(jinja::Template("{{ empty[:-1] }}").render(context).empty());
+        MNNTEST_ASSERT(jinja::Template("{{ empty[::-1] }}").render(context).empty());
+
+        // Array indexing/slicing regression checks (including negative-step clamping)
+        MNNTEST_ASSERT(jinja::Template("{{ arr[0] }}").render(context) == "0");
+        MNNTEST_ASSERT(jinja::Template("{{ arr[-1] }}").render(context) == "3");
+        MNNTEST_ASSERT(jinja::Template("{{ arr[5] }}").render(context).empty());
+        MNNTEST_ASSERT(jinja::Template("{{ arr[1:-1] | string }}").render(context) == "[1, 2]");
+        MNNTEST_ASSERT(jinja::Template("{{ arr[::-1] | string }}").render(context) == "[3, 2, 1, 0]");
+        MNNTEST_ASSERT(jinja::Template("{{ arr[10::-1] | string }}").render(context) == "[3, 2, 1, 0]");
+        MNNTEST_ASSERT(jinja::Template("{{ arr[-10::-1] | string }}").render(context) == "[]");
+
+        // Mistral/Ministral tool-call pattern
+        const char* mistral = "{%- set out = tool_call.function|tojson %}"
+                              "{{- out[:-1] }}, \"id\": \"{{ tool_call.id }}\"}";
+        MNNTEST_ASSERT(jinja::Template(mistral).render(context)
+                       == "{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}, \"id\": \"call_1\"}");
+        return true;
+    }
+};
+
+MNNTestSuiteRegister(JinjaStringSubscriptTest, "llm/jinja_string_subscript");
