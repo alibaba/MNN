@@ -32,6 +32,8 @@ public:
 private:
     ErrorCode _resize(const std::vector<Express::VARP>& inputs);
     ErrorCode _execute();
+    // Drops the pinned describes of the executions that were just set up again
+    void _releasePinnedDescribes();
 
     StaticModule() = default;
     void resetInputOutputs();
@@ -60,6 +62,8 @@ private:
     // forced when one of these actually changes
     std::vector<std::vector<uint8_t>> mContentCache;
     std::vector<Tensor*> mOutputTensors;
+    // Old describes of outputs, whose regions are still used by raster executions (see _resize)
+    std::vector<std::shared_ptr<Tensor::InsideDescribe::NativeInsideDescribe>> mPinnedOutputDescribes;
     std::shared_ptr<Resource> mResource;
     bool mShapeInferSeperate = false;
     std::vector<MNN::Express::VARP> mOutputVars;

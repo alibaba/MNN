@@ -1047,7 +1047,8 @@ void Pipeline::_planBufferViews() {
                         valid = valid && written != output && _storageRoot(written) != root;
                     }
                 }
-                if (valid && !consumers[output].empty()) {
+                // A module output is handed out with its describe, which must not point back into this pipeline.
+                if (valid && src->usage != TensorUsage::OUTPUT && !consumers[output].empty()) {
                     TensorUtils::setLinearLayout(output);
                     dst->storageRoot = root;
                     src->storageRoot = root;

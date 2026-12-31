@@ -245,3 +245,180 @@ public:
 };
 
 MNNTestSuiteRegister(StaticModuleOutputReuseTest, "expr/StaticModuleOutputReuseTest");
+
+class StaticModuleOutputStackTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        std::vector<int8_t> buffer;
+        {
+            auto x = _Input({1, 4}, NCHW, halide_type_of<float>());
+            x->setName("Input");
+            auto y = x * _Scalar<float>(2.0f);
+            y->setName("Output");
+            buffer = Variable::save({y});
+        }
+        std::shared_ptr<Module> module(
+            Module::load({"Input"}, {"Output"}, (const uint8_t*)buffer.data(), buffer.size()), Module::destroy);
+        if (nullptr == module) {
+            return false;
+        }
+        const int step = 3;
+        VARPS outputs;
+        std::vector<float> expected;
+        for (int i = 0; i < step; ++i) {
+            auto x = _Input({1, 4}, NCHW, halide_type_of<float>());
+            auto ptr = x->writeMap<float>();
+            for (int j = 0; j < 4; ++j) {
+                ptr[j] = (float)(i * 4 + j);
+                expected.emplace_back(ptr[j] * 2.0f);
+            }
+            auto result = module->onForward({x});
+            if (result.size() != 1) {
+                return false;
+            }
+            outputs.emplace_back(result[0]);
+        }
+        // Stack in a normal CPU executor, so every output has to be copied from the tested backend.
+        BackendConfig config;
+        ExecutorScope scope(Executor::newExecutor(MNN_FORWARD_CPU, config, 1));
+        auto stacked = _Stack(outputs);
+        auto ptr = stacked->readMap<float>();
+        return nullptr != ptr && checkVector(ptr, expected.data(), (int)expected.size(), 1e-3f);
+    }
+};
+
+MNNTestSuiteRegister(StaticModuleOutputStackTest, "expr/StaticModuleOutputStackTest");
+
+class StaticModuleOutputDropTest : public MNNTestCase {
+public:
+    bool testDrop(bool fix, bool resize) {
+        std::vector<int8_t> buffer;
+        {
+            auto x = _Input({64, 64}, NCHW, halide_type_of<float>());
+            x->setName("Input");
+            auto w = _Input({1, 8}, NCHW, halide_type_of<float>());
+            w->setName("Other");
+            auto y = _Concat({_Transpose(x, {1, 0}), x}, 0);
+            y->setName("Output");
+            auto z = w * _Scalar<float>(2.0f);
+            z->setName("OtherOutput");
+            buffer = Variable::save({y, z});
+        }
+        std::shared_ptr<Module> module(
+            Module::load({"Input", "Other"}, {"Output", "OtherOutput"}, (const uint8_t*)buffer.data(), buffer.size()),
+            Module::destroy);
+        if (nullptr == module) {
+            return false;
+        }
+        if (fix) {
+            module->traceOrOptimize(Interpreter::Session_Resize_Check);
+        }
+        VARP last;
+        std::vector<std::vector<int>> reuse;
+        for (int i = 0; i < 24; ++i) {
+            if (fix && i == 3) {
+                // Sets up the module again, and later resizes leave the fixed parts as they are.
+                module->traceOrOptimize(Interpreter::Session_Resize_Fix);
+            }
+            auto x = _Input({64, 64}, NCHW, halide_type_of<float>());
+            auto ptr = x->writeMap<float>();
+            for (int j = 0; j < 64 * 64; ++j) {
+                ptr[j] = (float)((i + j) % 1000);
+            }
+            if (!fix && i >= 5 && i < 10) {
+                // An input from another backend, the module is set up again without a resize.
+                x = _Add(x, _Scalar<float>(0.0f));
+            }
+            int size = resize && i / 2 % 2 ? 16 : 8;
+            auto w = _Input({1, size}, NCHW, halide_type_of<float>());
+            auto other = w->writeMap<float>();
+            for (int j = 0; j < size; ++j) {
+                other[j] = (float)(i + j);
+            }
+            if (resize && i % 2 == 0) {
+                last = nullptr;
+            }
+            auto result = module->onForward({x, w});
+            if (result.size() != 2) {
+                return false;
+            }
+            // Drops the output before, but not until this one was computed.
+            last = result[0];
+            // Overwrite what was released with it.
+            for (int j = 1; j <= 64; ++j) {
+                reuse.emplace_back(j * 4, 0x7fffffff);
+            }
+            auto out = last->readMap<float>();
+            if (nullptr == out) {
+                return false;
+            }
+            for (int u = 0; u < 64; ++u) {
+                for (int v = 0; v < 64; ++v) {
+                    if (out[u * 64 + v] != (float)((i + v * 64 + u) % 1000) ||
+                        out[(u + 64) * 64 + v] != (float)((i + u * 64 + v) % 1000)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    bool run(int precision) override {
+        return testDrop(false, false) && testDrop(false, true) && testDrop(true, false) && testDrop(true, true);
+    }
+};
+
+MNNTestSuiteRegister(StaticModuleOutputDropTest, "expr/StaticModuleOutputDropTest");
+
+class StaticModuleOutputViewTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        std::vector<int8_t> buffer;
+        {
+            auto x = _Input({4, 16}, NCHW, halide_type_of<float>());
+            x->setName("Input");
+            auto y = x * _Scalar<float>(2.0f);
+            y->setName("Output");
+            // The reshape can use the memory of the output above.
+            auto z = _Reshape(y, {16, 4}) + _Scalar<float>(1.0f);
+            z->setName("Reshaped");
+            buffer = Variable::save({y, z});
+        }
+        for (bool release : {false, true}) {
+            std::shared_ptr<Module> module(
+                Module::load({"Input"}, {"Output", "Reshaped"}, (const uint8_t*)buffer.data(), buffer.size()),
+                Module::destroy);
+            if (nullptr == module) {
+                return false;
+            }
+            VARPS outputs;
+            std::vector<float> expected;
+            for (int i = 0; i < 3; ++i) {
+                auto x = _Input({4, 16}, NCHW, halide_type_of<float>());
+                auto ptr = x->writeMap<float>();
+                for (int j = 0; j < 64; ++j) {
+                    ptr[j] = (float)(i * 64 + j);
+                    expected.emplace_back(ptr[j] * 2.0f);
+                }
+                auto result = module->onForward({x});
+                if (result.size() != 2) {
+                    return false;
+                }
+                outputs.emplace_back(result[0]);
+            }
+            if (release) {
+                module.reset();
+            }
+            BackendConfig config;
+            ExecutorScope scope(Executor::newExecutor(MNN_FORWARD_CPU, config, 1));
+            auto stacked = _Stack(outputs);
+            auto ptr = stacked->readMap<float>();
+            if (nullptr == ptr || !checkVector(ptr, expected.data(), (int)expected.size(), 1e-3f)) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+MNNTestSuiteRegister(StaticModuleOutputViewTest, "expr/StaticModuleOutputViewTest");

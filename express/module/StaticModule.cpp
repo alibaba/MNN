@@ -426,6 +426,7 @@ void StaticModule::resetInputOutputs() {
     }
     mOutputTensors.resize(mResource->mOutputFromTensor.size());
     mOutputHostTensors.clear();
+    mPinnedOutputDescribes.clear();
     for (int i = 0; i < mResource->mOutputFromTensor.size(); ++i) {
         mOutputTensors[i] = mSession->getTensor(mResource->mOutputs[mResource->mOutputFromTensor[i]]);
         auto des = TensorUtils::getDescribe(mOutputTensors[i]);
@@ -616,6 +617,18 @@ void StaticModule::onClearCache() {
         }
     }
 }
+void StaticModule::_releasePinnedDescribes() {
+    // Group 1 was fixed by Session_Resize_Fix and isn't set up again, so it still needs the old regions.
+    for (auto& info : mSession->getPipelineInfo(0).ops) {
+        for (auto& cmd : info.executeBuffer.command) {
+            for (int i = 0; i < mPinnedOutputDescribes.size(); ++i) {
+                if (0 == cmd->group && !cmd->outputs.empty() && cmd->outputs[0] == mOutputTensors[i]) {
+                    mPinnedOutputDescribes[i] = nullptr;
+                }
+            }
+        }
+    }
+}
 ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
     if (nullptr == mSession) {
         MNN_ERROR("StaticModule::_resize: session is null\n");
@@ -793,7 +806,8 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
         if (!needResize) {
             // Check if output is used by other vars. If used, must realloc output to avoid the content dirty for output
             // vars If resized, the output's memory will be all released in Session::resize, don't need clear here
-            for (auto& output : mOutputTensors) {
+            for (int i = 0; i < mOutputTensors.size(); ++i) {
+                auto output = mOutputTensors[i];
                 auto desOrigin = TensorUtils::getDescribeOrigin(output);
                 if ((!desOrigin->mContent->isMutable) || nullptr == desOrigin->mem.get()) {
                     continue;
@@ -804,6 +818,21 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
                 }
                 if (desOrigin->mContent.use_count() > 1 &&
                     desOrigin->mContent->usage != Tensor::InsideDescribe::CONSTANT) {
+                    // Outputs with their own memory need their own describe, because caches use it as the key.
+                    std::shared_ptr<Tensor::InsideDescribe::NativeInsideDescribe> content(
+                        new Tensor::InsideDescribe::NativeInsideDescribe);
+                    // Leave out useCount and storageRoot, they belong to the pipelines that use the tensor.
+                    static_cast<Tensor::InsideDescribe::NativeDescribeContent&>(*content) = *desOrigin->mContent;
+                    // Raster executions keep pointers to the regions they were set up with, so keep those alive.
+                    if (!content->regions.empty()) {
+                        mPinnedOutputDescribes.resize(mOutputTensors.size());
+                        auto& pinned = mPinnedOutputDescribes[i];
+                        if (nullptr == pinned) {
+                            pinned = desOrigin->mContent;
+                        }
+                    }
+                    desOrigin->mContent = content;
+                    output->buffer().dim = content->dims;
                     desOrigin->mem = nullptr;
                     auto res = bn->onAcquireBuffer(output, Backend::STATIC);
                     if (!res) {
@@ -815,6 +844,9 @@ ErrorCode StaticModule::_resize(const std::vector<Express::VARP>& inputs) {
         }
         mSession->getInfo(Interpreter::RESIZE_STATUS, &curStatus);
         code = mSession->resize();
+        if (NO_ERROR == code && (curStatus > 1 || (curStatus > 0 && pipelineInfo.backend.inputBackendChange))) {
+            _releasePinnedDescribes();
+        }
     } else {
         // Resize
         for (int i = 0; i < inputs.size(); ++i) {
@@ -1014,7 +1046,10 @@ int StaticModule::onOptimize(Interpreter::SessionMode stage) {
             mSession->openResizeCheck();
             break;
         case MNN::Interpreter::Session_Resize_Fix:
-            mSession->fixResizeCache();
+            if (NO_ERROR == mSession->fixResizeCache()) {
+                // This sets up every execution again.
+                mPinnedOutputDescribes.clear();
+            }
             break;
         case MNN::Interpreter::Module_Forward_Separate:
             if (mResource->mUseContentInputs || mResource->mModes.inputMode != Interpreter::Session_Input_User ||
