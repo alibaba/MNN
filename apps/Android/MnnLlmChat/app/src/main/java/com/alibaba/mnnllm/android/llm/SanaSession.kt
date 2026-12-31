@@ -32,12 +32,28 @@ class SanaSession(
             Log.w(TAG, "Failed to load ModelConfig for $modelId, using defaults: ${e.message}")
             null
         }
+        val hasCustomOverride = try {
+            java.io.File(ModelConfig.getExtraConfigFile(modelId)).exists()
+        } catch (_: Exception) {
+            false
+        }
+        val resolvedBackend = if (hasCustomOverride) {
+            config?.backendType ?: "opencl"
+        } else {
+            "opencl"
+        }
+        val cacheDirPath = try {
+            ApplicationProvider.get().cacheDir.absolutePath
+        } catch (_: Exception) {
+            ""
+        }
         val configMap = HashMap<String, Any>().apply {
-            put("diffusion_memory_mode", config?.diffusionMemoryMode ?: "0")
-            put("backend_type", config?.backendType ?: "opencl")
+            put("diffusion_memory_mode", config?.diffusionMemoryMode ?: "2")
+            put("backend_type", resolvedBackend)
             put("image_width", config?.imageWidth ?: 512)
             put("image_height", config?.imageHeight ?: 512)
             put("grid_size", config?.gridSize ?: 1)
+            put("cache_dir", cacheDirPath)
         }
         nativePtr = initNative(
             configPath,
