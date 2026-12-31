@@ -2214,6 +2214,28 @@ public:
         KvNumHead = 8;
         HeadDim = 128;
 
+        // A small but nonconstant V range has a nonzero scale even when
+        // range / 255 < 1e-6. The first causal row must reproduce V[0].
+        {
+            auto module = _makeAttentionModule(10, false, false, 1);
+            attentionSequence().currentLength = 0;
+            attentionSequence().clearErases();
+            attentionSequence().setAppend(2);
+            auto zero = _Const(0.0f, {1, 2, 1, 16}, NCHW);
+            auto v = _Input({1, 2, 1, 16}, NCHW);
+            auto data = v->writeMap<float>();
+            for (int i = 0; i < 32; ++i) {
+                data[i] = i < 16 ? -1e-4f : 1e-4f;
+            }
+            auto out = module->onForward({zero, zero, v, scalarMask()})[0];
+            float first = out->readMap<float>()[0];
+            attentionSequence().sync();
+            if (!(fabsf(first + 1e-4f) < 1e-6f)) {
+                MNN_ERROR("INT8 V: expected -1e-4, got %g\n", first);
+                return false;
+            }
+        }
+
         // Single thread: physical V chunk 2048, logical block ALIMIN(2048, kvLen).
         if (!runAgainstReference(8, 1, 250, 10, "t1 short kv"))
             return false;

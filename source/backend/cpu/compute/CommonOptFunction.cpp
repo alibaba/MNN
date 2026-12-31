@@ -1834,8 +1834,8 @@ void MNNQuantAttentionValue(int8_t* dst, const float* source, float* valueSum, i
         float* biasBase = scaleBase + hP;
         float* sumBase = valueSum + (d / hP) * hP + (d % hP);
 
-        float qscale = scaleBase[0] < 1e-6 ? 0 : 1.0f / scaleBase[0];
-        float qbias = scaleBase[0] < 1e-6 ? 0 : (-biasBase[0] / scaleBase[0]);
+        float qscale = scaleBase[0] == 0.0f ? 0 : 1.0f / scaleBase[0];
+        float qbias = scaleBase[0] == 0.0f ? 0 : (-biasBase[0] / scaleBase[0]);
         // quant
         for (int s = 0; s < seqLen; ++s) {
             int kvSeqIndx = s + pastLength;

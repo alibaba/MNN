@@ -3044,9 +3044,9 @@ static void MNNQuantAttentionValueFP16(int8_t* dst, const float* source, float* 
         deqScales[d] = s_val;
         deqBiases[d] = b_val;
 
-        bool is_small = s_val < 1e-6f;
-        qScales[d] = is_small ? 0.0f : (1.0f / s_val);
-        qBiases[d] = is_small ? 0.0f : (-b_val / s_val);
+        const bool isZero = s_val == 0.0f;
+        qScales[d] = isZero ? 0.0f : (1.0f / s_val);
+        qBiases[d] = isZero ? 0.0f : (-b_val / s_val);
     }
 
     const __fp16* srcBasePtr = sourceFp16 + kvHeadIdx * headDim;
@@ -3140,8 +3140,8 @@ static void MNNQuantAttentionValueFP16(int8_t* dst, const float* source, float* 
         float*   biasBase = scaleBase + hP;
         float*   sumBase = valueSum + (d / hP) * hP + (d % hP);
 
-        float qscale = scaleBase[0] < 1e-6 ? 0 : 1.0f / scaleBase[0];
-        float qbias = scaleBase[0] < 1e-6 ? 0 : (-biasBase[0] / scaleBase[0]);
+        float qscale = scaleBase[0] == 0.0f ? 0 : 1.0f / scaleBase[0];
+        float qbias = scaleBase[0] == 0.0f ? 0 : (-biasBase[0] / scaleBase[0]);
         // quant
         for (int s = 0; s < seqLen; ++s) {
             int kvSeqIndx = s + pastLength;

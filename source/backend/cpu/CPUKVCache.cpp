@@ -794,8 +794,8 @@ void CPUKVCache::ProcessValue(const Tensor* value, int seqLen, int kvHead) { // 
                 float* biasBase = scaleBase + hP8;
                 float* sumBase = valueSum + (d / hP8) * hP8 + (d % hP8);
 
-                float qscale = scaleBase[0] < 1e-6f ? 0.0f : 1.0f / scaleBase[0];
-                float qbias = scaleBase[0] < 1e-6f ? 0.0f : (-biasBase[0] / scaleBase[0]);
+                float qscale = scaleBase[0] == 0.0f ? 0.0f : 1.0f / scaleBase[0];
+                float qbias = scaleBase[0] == 0.0f ? 0.0f : (-biasBase[0] / scaleBase[0]);
                 for (int s = 0; s < seqLen; ++s) {
                     int kvSeqIndx = s + writeOffset;
                     int idxInner = (kvSeqIndx / (int32_t)mFlashAttentionUpperKv) * packedStride0 +
