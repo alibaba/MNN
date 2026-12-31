@@ -575,6 +575,7 @@ node llm_demo.js ~/qwen2.0_1.5b/config.json ~/qwen2.0_1.5b/prompt.txt
     - FlashAttention（attention_mode / 8）：
       - 0: 不使用FlashAttention
       - 1: 使用FlashAttention
+    - CPU Attention 使用 attention sinks 时不支持 KV Cache 量化，请使用模式 8（开启 FlashAttention）或 0（关闭 FlashAttention）。
     - 常用配置：
       - 8: FlashAttention，不量化（默认推荐）
       - 10: FlashAttention + KV-INT8（精度几乎无损）

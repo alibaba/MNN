@@ -60,7 +60,7 @@ static std::shared_ptr<Module> _makeAttentionModule(int attentionMode = 8, bool 
                                                     bool forceOpenCLBuffer = false, int numThread = -1,
                                                     const std::shared_ptr<MNN::ModuleContext>& context = attentionContext(),
                                                     const std::string& prefixCacheDir = std::string(),
-                                                    bool surroundAttention = false) {
+                                                    bool surroundAttention = false, bool withSinks = false) {
     auto Q = _Input();
     auto K = _Input();
     auto V = _Input();
@@ -71,9 +71,12 @@ static std::shared_ptr<Module> _makeAttentionModule(int attentionMode = 8, bool 
     attention->main.value = new MNN::AttentionParamT;
     attention->main.AsAttentionParam()->kv_cache = true;
     attention->main.AsAttentionParam()->output_c4 = outputC4;
-    auto o = Variable::create(Expr::create(
-        attention.get(), surroundAttention ? std::vector<VARP>{_Negative(Q), _Negative(K), _Negative(V), mask}
-                                           : std::vector<VARP>{Q, K, V, mask}));
+    std::vector<VARP> inputs = surroundAttention ? std::vector<VARP>{_Negative(Q), _Negative(K), _Negative(V), mask}
+                                                 : std::vector<VARP>{Q, K, V, mask};
+    if (withSinks) {
+        inputs.emplace_back(_Input());
+    }
+    auto o = Variable::create(Expr::create(attention.get(), inputs));
     if (surroundAttention) {
         o = _Negative(o);
     }
@@ -2262,6 +2265,36 @@ public:
     }
 };
 MNNTestSuiteRegister(AttentionKvBlockBoundaryTest, "op/attention_kvblock");
+
+class AttentionSinkQuantTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_CPU) {
+            return true;
+        }
+        for (int mode : {0, 8, 1, 9, 10, 12, 14}) {
+            auto context = MNN::makeSequenceContext();
+            context->get<MNN::SequenceStatePolicy>()->setAppend(2);
+            auto module = _makeAttentionModule(mode, false, false, 1, context, "", false, true);
+            auto qk = _Const(0.0f, {1, 2, 1, 64}, NCHW);
+            auto v = _Const(1.0f, {1, 2, 1, 64}, NCHW);
+            auto mask = _Const(0.0f, {1, 1, 2, 2}, NCHW);
+            auto sinks = _Const(0.0f, {1}, NCHW);
+            auto outputs = module->onForward({qk, qk, v, mask, sinks});
+            if (mode == 0 || mode == 8) {
+                // Two equal logits and a zero sink give each value weight 1/3.
+                if (outputs.empty() || !(fabsf(outputs[0]->readMap<float>()[0] - 2.0f / 3.0f) < 0.01f)) {
+                    return false;
+                }
+            } else if (!outputs.empty()) {
+                MNN_ERROR("Attention sinks silently disabled KV quantization for mode %d\n", mode);
+                return false;
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(AttentionSinkQuantTest, "op/attention_sink_quant");
 
 class AttentionC4Test : public AttentionTest {
 public:
