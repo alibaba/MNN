@@ -3540,4 +3540,252 @@ public:
 };
 MNNTestSuiteRegister(LinearAttentionPrefillThreadsTest, "op/linear_attention_prefill_threads");
 
+// Padded prefill (e.g. chunk_limits) records the valid prefix count in SequenceStatePolicy::appendLen.
+// CPULinearAttention must advance conv/recurrent state only over validLen tokens, zero-fill the padded
+// output suffix, and produce the exact same subsequent decode state as an unpadded control run.
+class LinearAttentionPaddedAppendTest : public MNNTestCase {
+    static bool runGdrCase(int validLen, int paddedLen, bool useC4) {
+        const int B = 1, numKHeads = 2, numVHeads = 2, dk = 4, dv = 4, K_conv = 4;
+        const int D = 2 * numKHeads * dk + numVHeads * dv;
+        const float tol = 1e-3f;
+
+        auto convW = _Input({D, 1, K_conv}, NCHW, halide_type_of<float>());
+        fillConvWeight(convW->writeMap<float>(), D * K_conv);
+
+        std::vector<float> prefillQkv(B * D * paddedLen, 0.0f);
+        std::vector<float> prefillGate(B * paddedLen * numVHeads, 0.0f);
+        std::vector<float> prefillBeta(B * paddedLen * numVHeads, 0.0f);
+        for (int b = 0; b < B; ++b) {
+            for (int d = 0; d < D; ++d) {
+                for (int l = 0; l < paddedLen; ++l) {
+                    prefillQkv[(b * D + d) * paddedLen + l] =
+                        l < validLen ? ((d * 7 + l * 3) % 13 - 6) * 0.1f : 0.75f;
+                }
+            }
+            for (int l = 0; l < paddedLen; ++l) {
+                for (int h = 0; h < numVHeads; ++h) {
+                    prefillGate[(b * paddedLen + l) * numVHeads + h] = l < validLen ? -0.1f * ((l + h) % 4 + 1) : -0.8f;
+                    prefillBeta[(b * paddedLen + l) * numVHeads + h] = l < validLen ? 0.2f + 0.1f * ((l + h) % 5) : 0.9f;
+                }
+            }
+        }
+
+        std::vector<float> ctrlQkv(B * D * validLen, 0.0f);
+        std::vector<float> ctrlGate(B * validLen * numVHeads, 0.0f);
+        std::vector<float> ctrlBeta(B * validLen * numVHeads, 0.0f);
+        for (int b = 0; b < B; ++b) {
+            for (int d = 0; d < D; ++d) {
+                for (int l = 0; l < validLen; ++l) {
+                    ctrlQkv[(b * D + d) * validLen + l] = prefillQkv[(b * D + d) * paddedLen + l];
+                }
+            }
+            for (int l = 0; l < validLen; ++l) {
+                for (int h = 0; h < numVHeads; ++h) {
+                    ctrlGate[(b * validLen + l) * numVHeads + h] = prefillGate[(b * paddedLen + l) * numVHeads + h];
+                    ctrlBeta[(b * validLen + l) * numVHeads + h] = prefillBeta[(b * paddedLen + l) * numVHeads + h];
+                }
+            }
+        }
+
+        auto runPrefillAndDecode = [&](const std::vector<float>& qkvData, const std::vector<float>& gateData,
+                                       const std::vector<float>& betaData, int len, int appendLen,
+                                       std::vector<float>& prefillOut, std::vector<float>& decodeOut) -> bool {
+            auto meta = MNN::makeSequenceContext();
+            auto& seq = *meta->get<MNN::SequenceStatePolicy>();
+            auto module = _makeLinearAttentionModuleWithMeta(numKHeads, numVHeads, dk, dv, true, meta);
+            if (!module) {
+                return false;
+            }
+            auto makeInputs = [&](const std::vector<float>& q, const std::vector<float>& g,
+                                  const std::vector<float>& b, int seqLen) {
+                if (useC4) {
+                    return std::vector<VARP>{
+                        makeC4TokenChannelInput(q, seqLen, D, true),
+                        makeC4TokenChannelInput(g, seqLen, numVHeads, false),
+                        makeC4TokenChannelInput(b, seqLen, numVHeads, false),
+                        convW,
+                    };
+                }
+                auto qVar = _Input({B, D, seqLen}, NCHW, halide_type_of<float>());
+                auto gVar = _Input({B, seqLen, numVHeads}, NCHW, halide_type_of<float>());
+                auto bVar = _Input({B, seqLen, numVHeads}, NCHW, halide_type_of<float>());
+                ::memcpy(qVar->writeMap<float>(), q.data(), q.size() * sizeof(float));
+                ::memcpy(gVar->writeMap<float>(), g.data(), g.size() * sizeof(float));
+                ::memcpy(bVar->writeMap<float>(), b.data(), b.size() * sizeof(float));
+                return std::vector<VARP>{qVar, gVar, bVar, convW};
+            };
+            auto readOutput = [&](VARP outVar, int seqLen) {
+                if (useC4) {
+                    const int tokenCount = seqLen * numVHeads;
+                    std::vector<float> unpacked(tokenCount * dv, 0.0f);
+                    const float* p = outVar->readMap<float>();
+                    for (int t = 0; t < tokenCount; ++t) {
+                        for (int c = 0; c < dv; ++c) {
+                            unpacked[t * dv + c] = p[((c / 4) * tokenCount + t) * 4 + c % 4];
+                        }
+                    }
+                    return unpacked;
+                }
+                const int n = B * seqLen * numVHeads * dv;
+                const float* p = outVar->readMap<float>();
+                return std::vector<float>(p, p + n);
+            };
+
+            seq.setAppend(appendLen);
+            auto out0 = module->onForward(makeInputs(qkvData, gateData, betaData, len));
+            if (out0.empty()) {
+                return false;
+            }
+            prefillOut = readOutput(out0[0], len);
+            seq.currentLength = appendLen;
+            seq.clearErases();
+            seq.setAppend(1);
+
+            std::vector<float> decQkv(B * D, 0.0f);
+            std::vector<float> decGate(B * numVHeads, -0.25f);
+            std::vector<float> decBeta(B * numVHeads, 0.5f);
+            fillDeterministic(decQkv.data(), B * D, 0.1f, 0.03f);
+            auto out1 = module->onForward(makeInputs(decQkv, decGate, decBeta, 1));
+            if (out1.empty()) {
+                return false;
+            }
+            decodeOut = readOutput(out1[0], 1);
+            return true;
+        };
+
+        std::vector<float> ctrlPrefill, ctrlDecode, trigPrefill, trigDecode;
+        if (!runPrefillAndDecode(ctrlQkv, ctrlGate, ctrlBeta, validLen, validLen, ctrlPrefill, ctrlDecode) ||
+            !runPrefillAndDecode(prefillQkv, prefillGate, prefillBeta, paddedLen, validLen, trigPrefill, trigDecode)) {
+            MNN_PRINT("PaddedAppendTest GDR(valid=%d, padded=%d, c4=%d): forward failed\n", validLen, paddedLen, (int)useC4);
+            return false;
+        }
+        const int validElems = B * validLen * numVHeads * dv;
+        for (int i = 0; i < validElems; ++i) {
+            if (!std::isfinite(trigPrefill[i]) || fabsf(trigPrefill[i] - ctrlPrefill[i]) > tol) {
+                MNN_PRINT("PaddedAppendTest GDR(valid=%d, padded=%d, c4=%d) prefill mismatch at %d: exp=%f got=%f\n",
+                          validLen, paddedLen, (int)useC4, i, ctrlPrefill[i], trigPrefill[i]);
+                return false;
+            }
+        }
+        for (size_t i = validElems; i < trigPrefill.size(); ++i) {
+            if (!std::isfinite(trigPrefill[i]) || fabsf(trigPrefill[i]) > tol) {
+                MNN_PRINT("PaddedAppendTest GDR(valid=%d, padded=%d, c4=%d) padded tail non-zero at %zu: got=%f\n",
+                          validLen, paddedLen, (int)useC4, i, trigPrefill[i]);
+                return false;
+            }
+        }
+        for (size_t i = 0; i < ctrlDecode.size(); ++i) {
+            if (!std::isfinite(trigDecode[i]) || fabsf(trigDecode[i] - ctrlDecode[i]) > tol) {
+                MNN_PRINT("PaddedAppendTest GDR(valid=%d, padded=%d, c4=%d) decode mismatch at %zu: exp=%f got=%f\n",
+                          validLen, paddedLen, (int)useC4, i, ctrlDecode[i], trigDecode[i]);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool runShortConvCase(int validLen, int paddedLen) {
+        const int B = 1, H = 8, D = 3 * H, K_conv = 4;
+        const float tol = 1e-3f;
+        auto convW = _Input({H, 1, K_conv}, NCHW, halide_type_of<float>());
+        fillConvWeight(convW->writeMap<float>(), H * K_conv);
+
+        std::vector<float> prefillQkv(B * D * paddedLen, 0.0f);
+        for (int d = 0; d < D; ++d) {
+            for (int l = 0; l < paddedLen; ++l) {
+                prefillQkv[d * paddedLen + l] = l < validLen ? ((d * 5 + l * 7) % 17 - 8) * 0.08f : 0.9f;
+            }
+        }
+        std::vector<float> ctrlQkv(B * D * validLen, 0.0f);
+        for (int d = 0; d < D; ++d) {
+            for (int l = 0; l < validLen; ++l) {
+                ctrlQkv[d * validLen + l] = prefillQkv[d * paddedLen + l];
+            }
+        }
+
+        auto runPrefillAndDecode = [&](const std::vector<float>& qkvData, int len, int appendLen,
+                                       std::vector<float>& prefillOut, std::vector<float>& decodeOut) -> bool {
+            auto meta = MNN::makeSequenceContext();
+            auto& seq = *meta->get<MNN::SequenceStatePolicy>();
+            auto module = _makeLinearAttentionModuleWithMeta(1, 1, H, H, false, meta, "short_conv");
+            if (!module) {
+                return false;
+            }
+            auto makeInputs = [&](const std::vector<float>& q, int seqLen) {
+                auto qVar = _Input({B, D, seqLen}, NCHW, halide_type_of<float>());
+                auto gVar = _Input({B, seqLen, 1}, NCHW, halide_type_of<float>());
+                auto bVar = _Input({B, seqLen, 1}, NCHW, halide_type_of<float>());
+                ::memcpy(qVar->writeMap<float>(), q.data(), q.size() * sizeof(float));
+                std::fill(gVar->writeMap<float>(), gVar->writeMap<float>() + B * seqLen, 0.0f);
+                std::fill(bVar->writeMap<float>(), bVar->writeMap<float>() + B * seqLen, 0.0f);
+                return std::vector<VARP>{qVar, gVar, bVar, convW};
+            };
+            seq.setAppend(appendLen);
+            auto out0 = module->onForward(makeInputs(qkvData, len));
+            if (out0.empty()) {
+                return false;
+            }
+            const float* p0 = out0[0]->readMap<float>();
+            prefillOut.assign(p0, p0 + B * len * H);
+
+            seq.currentLength = appendLen;
+            seq.clearErases();
+            seq.setAppend(1);
+            std::vector<float> decQkv(B * D, 0.0f);
+            fillDeterministic(decQkv.data(), B * D, 0.1f, 0.02f);
+            auto out1 = module->onForward(makeInputs(decQkv, 1));
+            if (out1.empty()) {
+                return false;
+            }
+            const float* p1 = out1[0]->readMap<float>();
+            decodeOut.assign(p1, p1 + B * H);
+            return true;
+        };
+
+        std::vector<float> ctrlPrefill, ctrlDecode, trigPrefill, trigDecode;
+        if (!runPrefillAndDecode(ctrlQkv, validLen, validLen, ctrlPrefill, ctrlDecode) ||
+            !runPrefillAndDecode(prefillQkv, paddedLen, validLen, trigPrefill, trigDecode)) {
+            MNN_PRINT("PaddedAppendTest short_conv(valid=%d, padded=%d): forward failed\n", validLen, paddedLen);
+            return false;
+        }
+        const int validElems = B * validLen * H;
+        for (int i = 0; i < validElems; ++i) {
+            if (!std::isfinite(trigPrefill[i]) || fabsf(trigPrefill[i] - ctrlPrefill[i]) > tol) {
+                MNN_PRINT("PaddedAppendTest short_conv prefill mismatch at %d: exp=%f got=%f\n",
+                          i, ctrlPrefill[i], trigPrefill[i]);
+                return false;
+            }
+        }
+        for (size_t i = validElems; i < trigPrefill.size(); ++i) {
+            if (!std::isfinite(trigPrefill[i]) || fabsf(trigPrefill[i]) > tol) {
+                MNN_PRINT("PaddedAppendTest short_conv padded tail non-zero at %zu: got=%f\n", i, trigPrefill[i]);
+                return false;
+            }
+        }
+        for (size_t i = 0; i < ctrlDecode.size(); ++i) {
+            if (!std::isfinite(trigDecode[i]) || fabsf(trigDecode[i] - ctrlDecode[i]) > tol) {
+                MNN_PRINT("PaddedAppendTest short_conv decode mismatch at %zu: exp=%f got=%f\n",
+                          i, ctrlDecode[i], trigDecode[i]);
+                return false;
+            }
+        }
+        return true;
+    }
+
+public:
+    virtual ~LinearAttentionPaddedAppendTest() = default;
+    virtual bool run(int precision) {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_CPU) {
+            return true;
+        }
+        if (!runGdrCase(4, 8, false) || !runGdrCase(1, 4, false) || !runGdrCase(4, 8, true) ||
+            !runShortConvCase(3, 6)) {
+            return false;
+        }
+        MNN_PRINT("LinearAttention padded appendLen test PASSED\n");
+        return true;
+    }
+};
+MNNTestSuiteRegister(LinearAttentionPaddedAppendTest, "op/linear_attention_padded_append");
+
 #endif // MNN_SUPPORT_TRANSFORMER_FUSE
