@@ -2507,12 +2507,8 @@ struct RNNParamT : public flatbuffers::NativeTable {
   std::unique_ptr<BlobT> bwCandidateWeight;
   std::unique_ptr<BlobT> bwCandidateBias;
   std::unique_ptr<BlobT> bwRecurrentBias;
-  RNNParamT()
-      : numUnits(0),
-        isBidirectionalRNN(false),
-        linearBeforeReset(false),
-        keepAllOutputs(false) {
-  }
+  float clip;
+  RNNParamT() : numUnits(0), isBidirectionalRNN(false), linearBeforeReset(false), keepAllOutputs(false), clip(-1.0f) {}
 };
 
 struct RNNParam FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
@@ -2562,33 +2558,18 @@ struct RNNParam FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
   const Blob *bwRecurrentBias() const {
     return GetPointer<const Blob *>(30);
   }
+  float clip() const { return GetField<float>(32, -1.0f); }
   bool Verify(flatbuffers::Verifier &verifier) const {
-    return VerifyTableStart(verifier) &&
-           VerifyField<int32_t>(verifier, 4) &&
-           VerifyField<uint8_t>(verifier, 6) &&
-           VerifyField<uint8_t>(verifier, 8) &&
-           VerifyField<uint8_t>(verifier, 10) &&
-           VerifyOffset(verifier, 12) &&
-           verifier.VerifyTable(fwGateWeight()) &&
-           VerifyOffset(verifier, 14) &&
-           verifier.VerifyTable(fwGateBias()) &&
-           VerifyOffset(verifier, 16) &&
-           verifier.VerifyTable(fwCandidateWeight()) &&
-           VerifyOffset(verifier, 18) &&
-           verifier.VerifyTable(fwCandidateBias()) &&
-           VerifyOffset(verifier, 20) &&
-           verifier.VerifyTable(fwRecurrentBias()) &&
-           VerifyOffset(verifier, 22) &&
-           verifier.VerifyTable(bwGateWeight()) &&
-           VerifyOffset(verifier, 24) &&
-           verifier.VerifyTable(bwGateBias()) &&
-           VerifyOffset(verifier, 26) &&
-           verifier.VerifyTable(bwCandidateWeight()) &&
-           VerifyOffset(verifier, 28) &&
-           verifier.VerifyTable(bwCandidateBias()) &&
-           VerifyOffset(verifier, 30) &&
-           verifier.VerifyTable(bwRecurrentBias()) &&
-           verifier.EndTable();
+      return VerifyTableStart(verifier) && VerifyField<int32_t>(verifier, 4) && VerifyField<uint8_t>(verifier, 6) &&
+             VerifyField<uint8_t>(verifier, 8) && VerifyField<uint8_t>(verifier, 10) && VerifyOffset(verifier, 12) &&
+             verifier.VerifyTable(fwGateWeight()) && VerifyOffset(verifier, 14) && verifier.VerifyTable(fwGateBias()) &&
+             VerifyOffset(verifier, 16) && verifier.VerifyTable(fwCandidateWeight()) && VerifyOffset(verifier, 18) &&
+             verifier.VerifyTable(fwCandidateBias()) && VerifyOffset(verifier, 20) &&
+             verifier.VerifyTable(fwRecurrentBias()) && VerifyOffset(verifier, 22) &&
+             verifier.VerifyTable(bwGateWeight()) && VerifyOffset(verifier, 24) && verifier.VerifyTable(bwGateBias()) &&
+             VerifyOffset(verifier, 26) && verifier.VerifyTable(bwCandidateWeight()) && VerifyOffset(verifier, 28) &&
+             verifier.VerifyTable(bwCandidateBias()) && VerifyOffset(verifier, 30) &&
+             verifier.VerifyTable(bwRecurrentBias()) && VerifyField<float>(verifier, 32) && verifier.EndTable();
   }
   RNNParamT *UnPack(const flatbuffers::resolver_function_t *_resolver = nullptr) const;
   void UnPackTo(RNNParamT *_o, const flatbuffers::resolver_function_t *_resolver = nullptr) const;
@@ -2640,6 +2621,7 @@ struct RNNParamBuilder {
   void add_bwRecurrentBias(flatbuffers::Offset<Blob> bwRecurrentBias) {
     fbb_.AddOffset(30, bwRecurrentBias);
   }
+  void add_clip(float clip) { fbb_.AddElement<float>(32, clip, -1.0f); }
   explicit RNNParamBuilder(flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
     start_ = fbb_.StartTable();
@@ -2652,38 +2634,31 @@ struct RNNParamBuilder {
   }
 };
 
-inline flatbuffers::Offset<RNNParam> CreateRNNParam(
-    flatbuffers::FlatBufferBuilder &_fbb,
-    int32_t numUnits = 0,
-    bool isBidirectionalRNN = false,
-    bool linearBeforeReset = false,
-    bool keepAllOutputs = false,
-    flatbuffers::Offset<Blob> fwGateWeight = 0,
-    flatbuffers::Offset<Blob> fwGateBias = 0,
-    flatbuffers::Offset<Blob> fwCandidateWeight = 0,
-    flatbuffers::Offset<Blob> fwCandidateBias = 0,
-    flatbuffers::Offset<Blob> fwRecurrentBias = 0,
-    flatbuffers::Offset<Blob> bwGateWeight = 0,
-    flatbuffers::Offset<Blob> bwGateBias = 0,
-    flatbuffers::Offset<Blob> bwCandidateWeight = 0,
-    flatbuffers::Offset<Blob> bwCandidateBias = 0,
-    flatbuffers::Offset<Blob> bwRecurrentBias = 0) {
-  RNNParamBuilder builder_(_fbb);
-  builder_.add_bwRecurrentBias(bwRecurrentBias);
-  builder_.add_bwCandidateBias(bwCandidateBias);
-  builder_.add_bwCandidateWeight(bwCandidateWeight);
-  builder_.add_bwGateBias(bwGateBias);
-  builder_.add_bwGateWeight(bwGateWeight);
-  builder_.add_fwRecurrentBias(fwRecurrentBias);
-  builder_.add_fwCandidateBias(fwCandidateBias);
-  builder_.add_fwCandidateWeight(fwCandidateWeight);
-  builder_.add_fwGateBias(fwGateBias);
-  builder_.add_fwGateWeight(fwGateWeight);
-  builder_.add_numUnits(numUnits);
-  builder_.add_keepAllOutputs(keepAllOutputs);
-  builder_.add_linearBeforeReset(linearBeforeReset);
-  builder_.add_isBidirectionalRNN(isBidirectionalRNN);
-  return builder_.Finish();
+inline flatbuffers::Offset<RNNParam>
+CreateRNNParam(flatbuffers::FlatBufferBuilder& _fbb, int32_t numUnits = 0, bool isBidirectionalRNN = false,
+               bool linearBeforeReset = false, bool keepAllOutputs = false, flatbuffers::Offset<Blob> fwGateWeight = 0,
+               flatbuffers::Offset<Blob> fwGateBias = 0, flatbuffers::Offset<Blob> fwCandidateWeight = 0,
+               flatbuffers::Offset<Blob> fwCandidateBias = 0, flatbuffers::Offset<Blob> fwRecurrentBias = 0,
+               flatbuffers::Offset<Blob> bwGateWeight = 0, flatbuffers::Offset<Blob> bwGateBias = 0,
+               flatbuffers::Offset<Blob> bwCandidateWeight = 0, flatbuffers::Offset<Blob> bwCandidateBias = 0,
+               flatbuffers::Offset<Blob> bwRecurrentBias = 0, float clip = -1.0f) {
+    RNNParamBuilder builder_(_fbb);
+    builder_.add_clip(clip);
+    builder_.add_bwRecurrentBias(bwRecurrentBias);
+    builder_.add_bwCandidateBias(bwCandidateBias);
+    builder_.add_bwCandidateWeight(bwCandidateWeight);
+    builder_.add_bwGateBias(bwGateBias);
+    builder_.add_bwGateWeight(bwGateWeight);
+    builder_.add_fwRecurrentBias(fwRecurrentBias);
+    builder_.add_fwCandidateBias(fwCandidateBias);
+    builder_.add_fwCandidateWeight(fwCandidateWeight);
+    builder_.add_fwGateBias(fwGateBias);
+    builder_.add_fwGateWeight(fwGateWeight);
+    builder_.add_numUnits(numUnits);
+    builder_.add_keepAllOutputs(keepAllOutputs);
+    builder_.add_linearBeforeReset(linearBeforeReset);
+    builder_.add_isBidirectionalRNN(isBidirectionalRNN);
+    return builder_.Finish();
 }
 
 flatbuffers::Offset<RNNParam> CreateRNNParam(flatbuffers::FlatBufferBuilder &_fbb, const RNNParamT *_o, const flatbuffers::rehasher_function_t *_rehasher = nullptr);
@@ -4512,6 +4487,10 @@ inline void RNNParam::UnPackTo(RNNParamT *_o, const flatbuffers::resolver_functi
   { auto _e = bwCandidateWeight(); if (_e) _o->bwCandidateWeight = std::unique_ptr<BlobT>(_e->UnPack(_resolver)); };
   { auto _e = bwCandidateBias(); if (_e) _o->bwCandidateBias = std::unique_ptr<BlobT>(_e->UnPack(_resolver)); };
   { auto _e = bwRecurrentBias(); if (_e) _o->bwRecurrentBias = std::unique_ptr<BlobT>(_e->UnPack(_resolver)); };
+  {
+      auto _e = clip();
+      _o->clip = _e;
+  };
 }
 
 inline flatbuffers::Offset<RNNParam> RNNParam::Pack(flatbuffers::FlatBufferBuilder &_fbb, const RNNParamT* _o, const flatbuffers::rehasher_function_t *_rehasher) {
@@ -4536,22 +4515,10 @@ inline flatbuffers::Offset<RNNParam> CreateRNNParam(flatbuffers::FlatBufferBuild
   auto _bwCandidateWeight = _o->bwCandidateWeight ? CreateBlob(_fbb, _o->bwCandidateWeight.get(), _rehasher) : 0;
   auto _bwCandidateBias = _o->bwCandidateBias ? CreateBlob(_fbb, _o->bwCandidateBias.get(), _rehasher) : 0;
   auto _bwRecurrentBias = _o->bwRecurrentBias ? CreateBlob(_fbb, _o->bwRecurrentBias.get(), _rehasher) : 0;
-  return MNN::CreateRNNParam(
-      _fbb,
-      _numUnits,
-      _isBidirectionalRNN,
-      _linearBeforeReset,
-      _keepAllOutputs,
-      _fwGateWeight,
-      _fwGateBias,
-      _fwCandidateWeight,
-      _fwCandidateBias,
-      _fwRecurrentBias,
-      _bwGateWeight,
-      _bwGateBias,
-      _bwCandidateWeight,
-      _bwCandidateBias,
-      _bwRecurrentBias);
+  auto _clip = _o->clip;
+  return MNN::CreateRNNParam(_fbb, _numUnits, _isBidirectionalRNN, _linearBeforeReset, _keepAllOutputs, _fwGateWeight,
+                             _fwGateBias, _fwCandidateWeight, _fwCandidateBias, _fwRecurrentBias, _bwGateWeight,
+                             _bwGateBias, _bwCandidateWeight, _bwCandidateBias, _bwRecurrentBias, _clip);
 }
 
 inline BatchMatMulParamT *BatchMatMulParam::UnPack(const flatbuffers::resolver_function_t *_resolver) const {
@@ -5675,45 +5642,19 @@ inline const flatbuffers::TypeTable *MomentsParamTypeTable() {
 }
 
 inline const flatbuffers::TypeTable *RNNParamTypeTable() {
-  static const flatbuffers::TypeCode type_codes[] = {
-    { flatbuffers::ET_INT, 0, -1 },
-    { flatbuffers::ET_BOOL, 0, -1 },
-    { flatbuffers::ET_BOOL, 0, -1 },
-    { flatbuffers::ET_BOOL, 0, -1 },
-    { flatbuffers::ET_SEQUENCE, 0, 0 },
-    { flatbuffers::ET_SEQUENCE, 0, 0 },
-    { flatbuffers::ET_SEQUENCE, 0, 0 },
-    { flatbuffers::ET_SEQUENCE, 0, 0 },
-    { flatbuffers::ET_SEQUENCE, 0, 0 },
-    { flatbuffers::ET_SEQUENCE, 0, 0 },
-    { flatbuffers::ET_SEQUENCE, 0, 0 },
-    { flatbuffers::ET_SEQUENCE, 0, 0 },
-    { flatbuffers::ET_SEQUENCE, 0, 0 },
-    { flatbuffers::ET_SEQUENCE, 0, 0 }
-  };
-  static const flatbuffers::TypeFunction type_refs[] = {
-    BlobTypeTable
-  };
-  static const char * const names[] = {
-    "numUnits",
-    "isBidirectionalRNN",
-    "linearBeforeReset",
-    "keepAllOutputs",
-    "fwGateWeight",
-    "fwGateBias",
-    "fwCandidateWeight",
-    "fwCandidateBias",
-    "fwRecurrentBias",
-    "bwGateWeight",
-    "bwGateBias",
-    "bwCandidateWeight",
-    "bwCandidateBias",
-    "bwRecurrentBias"
-  };
-  static const flatbuffers::TypeTable tt = {
-    flatbuffers::ST_TABLE, 14, type_codes, type_refs, nullptr, names
-  };
-  return &tt;
+    static const flatbuffers::TypeCode type_codes[] = {
+        {flatbuffers::ET_INT, 0, -1},     {flatbuffers::ET_BOOL, 0, -1},    {flatbuffers::ET_BOOL, 0, -1},
+        {flatbuffers::ET_BOOL, 0, -1},    {flatbuffers::ET_SEQUENCE, 0, 0}, {flatbuffers::ET_SEQUENCE, 0, 0},
+        {flatbuffers::ET_SEQUENCE, 0, 0}, {flatbuffers::ET_SEQUENCE, 0, 0}, {flatbuffers::ET_SEQUENCE, 0, 0},
+        {flatbuffers::ET_SEQUENCE, 0, 0}, {flatbuffers::ET_SEQUENCE, 0, 0}, {flatbuffers::ET_SEQUENCE, 0, 0},
+        {flatbuffers::ET_SEQUENCE, 0, 0}, {flatbuffers::ET_SEQUENCE, 0, 0}, {flatbuffers::ET_FLOAT, 0, -1}};
+    static const flatbuffers::TypeFunction type_refs[] = {BlobTypeTable};
+    static const char* const names[] = {
+        "numUnits",   "isBidirectionalRNN", "linearBeforeReset", "keepAllOutputs",  "fwGateWeight",
+        "fwGateBias", "fwCandidateWeight",  "fwCandidateBias",   "fwRecurrentBias", "bwGateWeight",
+        "bwGateBias", "bwCandidateWeight",  "bwCandidateBias",   "bwRecurrentBias", "clip"};
+    static const flatbuffers::TypeTable tt = {flatbuffers::ST_TABLE, 15, type_codes, type_refs, nullptr, names};
+    return &tt;
 }
 
 inline const flatbuffers::TypeTable *BatchMatMulParamTypeTable() {
