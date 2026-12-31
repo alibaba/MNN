@@ -406,26 +406,32 @@ __global__ void layernorm_c4(T* output, const T* input, const float* gamma, cons
     __shared__ float sMean;
     __shared__ float sVariance;
 
-    float localSum = 0.0f;
     float localSquareSum = 0.0f;
-    for (int i = tid; i < inside; i += blockDim.x) {
-        float value = (float)input[base + i];
-        if (!RMSNorm) {
-            localSum += value;
-        }
-        localSquareSum += value * value;
-    }
     if (!RMSNorm) {
+        float localSum = 0.0f;
+        for (int i = tid; i < inside; i += blockDim.x) {
+            localSum += (float)input[base + i];
+        }
         float sum = blockReduceSum<float>(localSum);
         if (tid == 0) {
             sMean = sum / inside;
         }
         __syncthreads();
+
+        // Sum squared deviations instead of subtracting two raw moments.
+        for (int i = tid; i < inside; i += blockDim.x) {
+            float value = (float)input[base + i] - sMean;
+            localSquareSum += value * value;
+        }
+    } else {
+        for (int i = tid; i < inside; i += blockDim.x) {
+            float value = (float)input[base + i];
+            localSquareSum += value * value;
+        }
     }
     float squareSum = blockReduceSum<float>(localSquareSum);
     if (tid == 0) {
-        float squareMean = squareSum / inside;
-        sVariance = (RMSNorm ? squareMean : fmaxf(squareMean - sMean * sMean, 0.0f)) + epsilon;
+        sVariance = squareSum / inside + epsilon;
     }
     __syncthreads();
 
