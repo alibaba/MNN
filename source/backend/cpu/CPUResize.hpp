@@ -26,9 +26,10 @@ void CPUBilinearSampleC4(const float* src, float* dst, const int32_t* position, 
 void CPUBilinearLineC4(float* dst, const float* A, const float* B, const float* t, int8_t* zeroPoint, size_t number);
 void MNNBilinearSampleC8(const int8_t* src, int16_t* dst, const int32_t* position, const float* factor, int8_t* zeroPoint, size_t number);
 void MNNBilinearLineC8(int8_t* dst, const int16_t* A, const int16_t* B, const float* t, int8_t* zeroPoint, size_t number);
-void MNNCubicSampleC4(const float* src, float* dst, int32_t* position, const float* factor, int8_t* zeroPoint, size_t number);
-void MNNCubicLineC4(float* dst, const float* A, const float* B, const float* C, const float* D, float* t, int8_t* zeroPoint,
-                    size_t number, ssize_t minValue, ssize_t maxValue);
+void MNNCubicSampleC4(const float* src, float* dst, int32_t* position, const float* factor, int8_t* zeroPoint,
+                      size_t number, float cubicCoeff);
+void MNNCubicLineC4(float* dst, const float* A, const float* B, const float* C, const float* D, float* t,
+                    int8_t* zeroPoint, size_t number, ssize_t minValue, ssize_t maxValue, float cubicCoeff);
 void MNNCubicSampleC16(const int8_t* src, float* dst, int32_t* position, const float* factor, int8_t* zeroPoint, size_t number);
 void MNNCubicLineC16(int8_t* dst, const float* A, const float* B, const float* C, const float* D, float* t, int8_t* zeroPoint,
                      size_t number, ssize_t minValue, ssize_t maxValue);
@@ -126,9 +127,11 @@ public:
         MNN_CONCURRENCY_END();
     }
 
-    template<typename T>
-    void CPUResizeCubicC4(void sampleFunction(const T*, float*, int32_t*, const float*, int8_t*, size_t), void lineFunction(T*, const float*, const float*, const float*, const float*, float*, int8_t*, size_t, ssize_t, ssize_t),
-                          const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, float xFactor, float yFactor, float wOffset, float hOffset, int8_t* inputQuantZero, int8_t* outputQuantZero, ssize_t minValue, ssize_t maxValue) {
+    template <typename T, typename SampleFunction, typename LineFunction>
+    void CPUResizeCubicC4(SampleFunction sampleFunction, LineFunction lineFunction, const std::vector<Tensor*>& inputs,
+                          const std::vector<Tensor*>& outputs, float xFactor, float yFactor, float wOffset,
+                          float hOffset, int8_t* inputQuantZero, int8_t* outputQuantZero, ssize_t minValue,
+                          ssize_t maxValue) {
         auto input = inputs[0];
         auto output = outputs[0];
         const int batches      = input->batch();

@@ -15,9 +15,8 @@ namespace MNN {
 
 class CPUInterp : public CPUResizeCommon {
 public:
-    CPUInterp(Backend *backend, int resizeType,
-              float widthScale = 0.f, float heightScale = 0.f,
-              float widthOffset = 0.f, float heightOffset = 0.f);
+    CPUInterp(Backend* backend, int resizeType, float widthScale = 0.f, float heightScale = 0.f,
+              float widthOffset = 0.f, float heightOffset = 0.f, float cubicCoeff = -0.75f);
     virtual ~CPUInterp();
     virtual ErrorCode onExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     virtual ErrorCode onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
@@ -32,6 +31,7 @@ private:
     float mHeightScale;
     float mWidthOffset;
     float mHeightOffset;
+    float mCubicCoeff;
     int mResizeType; // 1:near 2: bilinear 3: cubic 4: nearest_round
     bool mInit = false;
     std::shared_ptr<Tensor> mInputTemp;

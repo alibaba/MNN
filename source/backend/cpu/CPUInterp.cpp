@@ -15,14 +15,15 @@
 
 namespace MNN {
 
-CPUInterp::CPUInterp(Backend *backend, int resizeType,
-                     float widthScale, float heightScale, float widthOffset, float heightOffset)
+CPUInterp::CPUInterp(Backend* backend, int resizeType, float widthScale, float heightScale, float widthOffset,
+                     float heightOffset, float cubicCoeff)
     : CPUResizeCommon(backend),
       mResizeType(resizeType),
       mWidthScale(widthScale),
       mHeightScale(heightScale),
       mWidthOffset(widthOffset),
-      mHeightOffset(heightOffset) {
+      mHeightOffset(heightOffset),
+      mCubicCoeff(cubicCoeff) {
     // nothing to do
 }
 
@@ -57,9 +58,21 @@ ErrorCode CPUInterp::onExecute(const std::vector<Tensor *> &inputs, const std::v
                                                   mWidthFactor.host<float>(), mHeightPosition.host<int>(), mHeightFactor.host<float>(),
                                                   mLineBuffer.host<float>(), ((CPUBackend *)backend())->threadNumber(), &mInputQuantZero, &mOutputQuantZero);
                 break;
-            case 3:
-                CPUResizeCubicC4<float>(MNNCubicSampleC4, MNNCubicLineC4, inputs, outputs, mWidthScale, mHeightScale, mWidthOffset, mHeightOffset, &mInputQuantZero, &mOutputQuantZero, mOutputQuantMIn, mOutputQuantMax);
+            case 3: {
+                const float coeff = mCubicCoeff;
+                auto sample = [coeff](const float* src, float* dst, int32_t* position, const float* factor,
+                                      int8_t* zeroPoint, size_t number) {
+                    MNNCubicSampleC4(src, dst, position, factor, zeroPoint, number, coeff);
+                };
+                auto line = [coeff](float* dst, const float* A, const float* B, const float* C, const float* D,
+                                    float* t, int8_t* zeroPoint, size_t number, ssize_t minValue, ssize_t maxValue) {
+                    MNNCubicLineC4(dst, A, B, C, D, t, zeroPoint, number, minValue, maxValue, coeff);
+                };
+                CPUResizeCubicC4<float>(sample, line, inputs, outputs, mWidthScale, mHeightScale, mWidthOffset,
+                                        mHeightOffset, &mInputQuantZero, &mOutputQuantZero, mOutputQuantMIn,
+                                        mOutputQuantMax);
                 break;
+            }
             case 4:
                 CPUResizeNearestneighborRoundC4<float>(inputs, outputs, mWidthScale, mHeightScale, mWidthOffset, mHeightOffset);
                 break;
@@ -237,8 +250,8 @@ public:
     virtual Execution *onCreate(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs,
                                 const MNN::Op *op, Backend *backend) const {
         auto interp = op->main_as_Interp();
-        return new CPUInterp(backend, interp->resizeType(),
-                   interp->widthScale(), interp->heightScale(), interp->widthOffset(), interp->heightOffset());
+        return new CPUInterp(backend, interp->resizeType(), interp->widthScale(), interp->heightScale(),
+                             interp->widthOffset(), interp->heightOffset(), interp->cubicCoeffA());
     }
 };
 REGISTER_CPU_OP_CREATOR(CPUInterpCreator, OpType_Interp);
