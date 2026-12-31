@@ -2227,11 +2227,23 @@ public:
             for (int i = 0; i < 32; ++i) {
                 data[i] = i < 16 ? -1e-4f : 1e-4f;
             }
+            data[1] = data[17] = -1.0f;
             auto out = module->onForward({zero, zero, v, scalarMask()})[0];
             float first = out->readMap<float>()[0];
             attentionSequence().sync();
             if (!(fabsf(first + 1e-4f) < 1e-6f)) {
                 MNN_ERROR("INT8 V: expected -1e-4, got %g\n", first);
+                return false;
+            }
+            // Channel 1 was constant. With zero logits, [-1,-1,+1,+1]
+            // must average to zero after the next two tokens.
+            attentionSequence().setAppend(2);
+            auto next = _Const(1.0f, {1, 2, 1, 16}, NCHW);
+            auto appended = module->onForward({zero, zero, next, scalarMask()})[0];
+            float last = appended->readMap<float>()[17];
+            attentionSequence().sync();
+            if (!(fabsf(last) < 1e-5f)) {
+                MNN_ERROR("INT8 V after constant prefix: expected 0, got %g\n", last);
                 return false;
             }
         }

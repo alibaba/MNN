@@ -11,6 +11,7 @@
 #include "CPUKVCache.hpp"
 #include "core/Concurrency.h"
 #include "core/TensorUtils.hpp"
+#include <cmath>
 #include <memory>
 
 namespace MNN {
@@ -737,14 +738,37 @@ void CPUKVCache::ProcessValue(const Tensor* value, int seqLen, int kvHead) { // 
                             mMaxLength, lP8,
                             hP8,        writeOffset,
                             kvHead,     (int32_t)mFlashAttentionUpperKv};
+        const int weightStride2 = lP8 * hP8;
+        const int weightStride1 = UP_DIV((int)mFlashAttentionUpperKv, lP8) * weightStride2;
+        const int packedStride1 = weightStride1 + 2 * hP8 * sizeof(float);
+        const int packedStride0 = UP_DIV(mHeadDim, hP8) * packedStride1;
+
+        if (writeOffset > 0) {
+            // A constant prefix has only zero codes. Keep its bias so that
+            // giving later rows a scale preserves every cached value and sum.
+            for (int d = 0; d < mHeadDim; ++d) {
+                auto scale = (float*)(valueDst + (d / hP8) * packedStride1 + weightStride1) + d % hP8;
+                if (*scale != 0.0f) {
+                    continue;
+                }
+                const float bias = scale[hP8];
+                float radius = 0.0f;
+                for (int s = 0; s < seqLen; ++s) {
+                    radius = ALIMAX(radius, std::fabs((float)loadValue(s, channelBase + d) - bias));
+                }
+                if (radius < 1e-6f) {
+                    continue;
+                }
+                for (int b = 0; b < UP_DIV(mMaxLength, (int)mFlashAttentionUpperKv); ++b) {
+                    auto blockScale = (float*)((int8_t*)scale + b * packedStride0);
+                    blockScale[0] = radius / 127.0f;
+                    blockScale[hP8] = bias;
+                }
+            }
+        }
         if (!valueC4) {
             mQuantValueFunc(valueDst, value->host<float>(), valueSum, params);
         } else {
-            auto weightStride2 = lP8 * hP8;
-            auto weightStride1 = UP_DIV((int32_t)mFlashAttentionUpperKv, lP8) * weightStride2;
-            auto packedStride1 = (int)(weightStride1 + 2 * hP8 * sizeof(float));
-            auto packedStride0 = UP_DIV(mHeadDim, hP8) * packedStride1;
-
             if (writeOffset == 0) {
                 for (int d = 0; d < mHeadDim; ++d) {
                     float* scalePtr = (float*)(valueDst + (d / hP8) * packedStride1 + weightStride1) + (d % hP8);
