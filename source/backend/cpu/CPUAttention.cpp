@@ -164,15 +164,16 @@ ErrorCode CPUAttention::onResize(const std::vector<Tensor*>& inputs, const std::
     mPack = gcore->pack;
     mBytes = gcore->bytes;
     const auto& config = backend()->getRuntime()->hint().attention;
+    if (inputs.size() > 4 && config.quantizedKVCache()) {
+        MNN_ERROR("CPUAttention: quantized KV cache is not supported with attention sinks. "
+                  "Use attention_mode=8 (flash) or 0 (non-flash).\n");
+        return NOT_SUPPORT;
+    }
     mUseFlashAttention = config.useFlashAttention;
-    mKeyQuantMode = KVQuantMode::None;
-    mValueQuantMode = KVQuantMode::None;
-    if (inputs.size() < 5) {
-        mKeyQuantMode = config.keyCacheQuantMode;
-        mValueQuantMode = config.valueCacheQuantMode;
-        if (mValueQuantMode == KVQuantMode::Int8 && !mUseFlashAttention) {
-            mValueQuantMode = KVQuantMode::None;
-        }
+    mKeyQuantMode = config.keyCacheQuantMode;
+    mValueQuantMode = config.valueCacheQuantMode;
+    if (mValueQuantMode == KVQuantMode::Int8 && !mUseFlashAttention) {
+        mValueQuantMode = KVQuantMode::None;
     }
     static_cast<CPUBackend*>(backend())->int8Functions()->MNNGetGemmUnit(&hP8, &lP8, &eP8);
 
