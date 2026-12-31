@@ -212,6 +212,20 @@ void CANNRuntime::releaseIonBankLocked(CANNIonBank* bank) const {
         }
         mNumStagingSlots.store(0, std::memory_order_release);
     }
+    if (mStaticPhysBanks.empty() && mPagedBankOrder.empty()) {
+        for (CANNIonBank* b : mReservedStagingBanks) {
+            if (b) {
+                mFreeBanks.push_back(b);
+            }
+        }
+        mReservedStagingBanks.clear();
+        for (CANNIonBank* b : mReservedKvDynBanks) {
+            if (b) {
+                mFreeBanks.push_back(b);
+            }
+        }
+        mReservedKvDynBanks.clear();
+    }
     if (mStaticPhysBanks.size() < static_cast<size_t>(kVmBankSlots - 3) && mPagedBankOrder.empty()) {
         mPinnedStaticFull = false;
     }
@@ -233,18 +247,61 @@ void CANNRuntime::purgeFreeIonBanksLocked() const {
 
 CANNIonBank* CANNRuntime::acquireIonBank(IonPoolKind kind) const {
     std::lock_guard<std::mutex> lock(mBankMutex);
+    if (kind == IonPoolKind::Kv || kind == IonPoolKind::Dynamic) {
+        if (!mReservedKvDynBanks.empty()) {
+            CANNIonBank* bank = mReservedKvDynBanks.back();
+            mReservedKvDynBanks.pop_back();
+            ++mActiveKvDynBanks;
+            if (mSharedConstUsed > 0 && mSharedConstShadow.size() >= mSharedConstUsed) {
+                std::memcpy(bank->hostPtr, mSharedConstShadow.data(), mSharedConstUsed);
+            }
+            return bank;
+        }
+        CANNIonBank* bank = acquireIonBankLocked();
+        if (!bank && !mReservedStagingBanks.empty()) {
+            bank = mReservedStagingBanks.back();
+            mReservedStagingBanks.pop_back();
+            if (mSharedConstUsed > 0 && mSharedConstShadow.size() >= mSharedConstUsed) {
+                std::memcpy(bank->hostPtr, mSharedConstShadow.data(), mSharedConstUsed);
+            }
+        }
+        if (bank) {
+            ++mActiveKvDynBanks;
+        }
+        return bank;
+    }
+
     if (kind == IonPoolKind::Static) {
-        // Keep mStaticAllocator strictly capped at 7 permanently pinned physical ION banks (Banks #0..#6 = 1,004.5
-        // MiB). Once all 7 pinned banks fill, route subsequent static weights to mOverflowStaticBanks:
-        //   - Models with <= 9 static banks (0.6B, 0.8B, MoE, 2B) still receive physical zero-copy ION banks #7..#8!
-        //   - Models exceeding 9 static banks (4B) demote banks #7 & #8 into P0 & P1 and repurpose their 2 physical
-        //     ION tensors as Double-Buffered Async Staging Slots S0 & S1 (overlapping Prefill WC memcpy with RunSync
-        //     AND keeping P0 + P1 zero-copy resident on NPU across Decode = 9 physical weight banks on NPU!).
+        // Keep mStaticAllocator capped at 7 pinned physical ION banks (Banks #0..#6 = 1,008 MiB).
         static constexpr size_t kMaxPinnedStaticBanks = static_cast<size_t>(kVmBankSlots - 3); // 7
+        static constexpr size_t kStagingPreReserveThreshold = 3;
         if (mPinnedStaticFull || mNumStagingSlots.load(std::memory_order_relaxed) > 0 ||
             mStaticPhysBanks.size() >= kMaxPinnedStaticBanks) {
             mPinnedStaticFull = true;
             return nullptr;
+        }
+
+        // Reserve 2 physical ION banks for KV + Dynamic before Static weights grow, so Dynamic/KV
+        // allocations never OOM even when the OS ION quota is tighter than 11 banks.
+        while (mActiveKvDynBanks + static_cast<int>(mReservedKvDynBanks.size()) < 2) {
+            CANNIonBank* reserved = acquireIonBankLocked();
+            if (!reserved) {
+                break;
+            }
+            mReservedKvDynBanks.push_back(reserved);
+        }
+
+        // Before claiming the 4th static bank (>432 MiB models such as 1.5B/2B/4B), also pre-reserve
+        // up to 2 physical ION staging slots so large models always have double-buffered async paging
+        // available regardless of the runtime OS ION quota (e.g. 8, 10, or 11 banks).
+        if (mStaticPhysBanks.size() >= kStagingPreReserveThreshold) {
+            while (mReservedStagingBanks.size() < 2) {
+                CANNIonBank* stageRes = acquireIonBankLocked();
+                if (!stageRes) {
+                    break;
+                }
+                mReservedStagingBanks.push_back(stageRes);
+            }
         }
         CANNIonBank* bank = acquireIonBankLocked();
         if (bank) {
@@ -259,14 +316,21 @@ CANNIonBank* CANNRuntime::acquireIonBank(IonPoolKind kind) const {
     if (kind == IonPoolKind::PagedStatic) {
         // Never demote or mutate already-issued mStaticAllocator physical banks in-place, so every CANNIonBank's
         // hostPtr / tensor / isPagedHost stays immutable for its lifetime and early OS ION exhaustion falls back
-        // safely without touching existing static slices. Instead, acquire up to 2 dedicated physical ION staging
-        // slots (S0 & S1) directly and allocate overflow static banks as virtual paged host banks (P0, P1, ...).
+        // safely without touching existing static slices. Instead, claim up to 2 dedicated physical ION staging
+        // slots (S0 & S1, preferring pre-reserved staging banks) and allocate overflow static banks as virtual
+        // paged host banks (P0, P1, ...).
         int numStage = mNumStagingSlots.load(std::memory_order_relaxed);
         if (numStage == 0) {
             mPinnedStaticFull = true;
             int acquired = 0;
             for (int i = 0; i < 2; ++i) {
-                CANNIonBank* stage = acquireIonBankLocked();
+                CANNIonBank* stage = nullptr;
+                if (!mReservedStagingBanks.empty()) {
+                    stage = mReservedStagingBanks.back();
+                    mReservedStagingBanks.pop_back();
+                } else {
+                    stage = acquireIonBankLocked();
+                }
                 if (!stage) {
                     break;
                 }
@@ -303,11 +367,13 @@ CANNIonBank* CANNRuntime::acquireIonBank(IonPoolKind kind) const {
 }
 
 void CANNRuntime::releaseIonBank(CANNIonBank* bank, IonPoolKind kind) const {
-    (void)kind;
     if (!bank) {
         return;
     }
     std::lock_guard<std::mutex> lock(mBankMutex);
+    if ((kind == IonPoolKind::Kv || kind == IonPoolKind::Dynamic) && mActiveKvDynBanks > 0) {
+        --mActiveKvDynBanks;
+    }
     releaseIonBankLocked(bank);
 }
 

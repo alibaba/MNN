@@ -778,88 +778,66 @@ __simd_vf__ inline void RmsNormBatchOutVF(__ubuf__ half* dstH, __ubuf__ half* x0
     }
 }
 
-// OP 3b: Fused QK-Norm (exact FP32, D=128 or D=256) in-place before RoPE (100% VLOOPV2_V310, 1 LocalMemBar for all
-// heads!)
+// OP 3b: Generic Fused QK-Norm (exact FP32, any D % 64 == 0) in-place before RoPE (1 LocalMemBar for all heads!)
 __simd_vf__ inline void RoPeQkNormInPlaceVF(__ubuf__ half* xH, __ubuf__ half* gH, __ubuf__ float* scTmp,
                                             uint32_t nHeads, uint32_t D, float invD, float eps) {
     Reg::MaskReg allF = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
     Reg::MaskReg allH = Reg::CreateMask<half, Reg::MaskPattern::ALL>();
+    uint32_t cnt64 = 64U;
+    Reg::MaskReg m64 = Reg::UpdateMask<half>(cnt64);
     uint32_t cnt1 = 1U;
     Reg::MaskReg m1 = Reg::UpdateMask<float>(cnt1);
     static constexpr Reg::CastTrait toF0 = {Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT, Reg::MaskMergeMode::ZEROING,
                                             RoundMode::CAST_NONE};
-    static constexpr Reg::CastTrait toF1 = {Reg::RegLayout::ONE, Reg::SatMode::NO_SAT, Reg::MaskMergeMode::ZEROING,
-                                            RoundMode::CAST_NONE};
     static constexpr Reg::CastTrait toH0 = {Reg::RegLayout::ZERO, Reg::SatMode::SAT, Reg::MaskMergeMode::ZEROING,
                                             RoundMode::CAST_RINT};
-    static constexpr Reg::CastTrait toH1 = {Reg::RegLayout::ONE, Reg::SatMode::SAT, Reg::MaskMergeMode::ZEROING,
-                                            RoundMode::CAST_RINT};
 
-    Reg::RegTensor<float> vInvD, vEps, vOne, sumV, invV, f0, f1, t0, t1, g0, g1, g2, g3;
-    Reg::RegTensor<half> xh, gh, yh0, yh1, yh;
+    Reg::RegTensor<float> vInvD, vEps, vOne, sumV, sumAcc, invV, f0, g0;
+    Reg::RegTensor<half> xh, xEven, xTmp, gh, gEven, yh, yPack;
     Reg::Duplicate(vInvD, invD);
     Reg::Duplicate(vEps, eps);
     Reg::Duplicate(vOne, 1.0f);
-    Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(gh, gH);
-    Reg::Cast<float, half, toF0>(g0, gh, allH);
-    Reg::Cast<float, half, toF1>(g1, gh, allH);
-    if (D == 256U) {
-        Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(gh, gH + 128U);
-        Reg::Cast<float, half, toF0>(g2, gh, allH);
-        Reg::Cast<float, half, toF1>(g3, gh, allH);
-    }
 
-    for (uint32_t h = 0; h < nHeads; ++h) {
-        __ubuf__ half* xp = xH + h * D;
-        Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(xh, xp);
-        Reg::Cast<float, half, toF0>(f0, xh, allH);
-        Reg::Cast<float, half, toF1>(f1, xh, allH);
-        Reg::Mul(t0, f0, f0, allF);
-        Reg::Mul(t1, f1, f1, allF);
-        Reg::Add(t0, t0, t1, allF);
-        if (D == 256U) {
-            Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(xh, xp + 128U);
-            Reg::Cast<float, half, toF0>(f0, xh, allH);
-            Reg::Cast<float, half, toF1>(f1, xh, allH);
-            Reg::MulAddDst(t0, f0, f0, allF);
-            Reg::MulAddDst(t0, f1, f1, allF);
+    const uint32_t nChunks = D >> 6U;
+    for (uint32_t h0 = 0; h0 < nHeads; h0 += 128U) {
+        const uint32_t hCnt = ((h0 + 128U) <= nHeads) ? 128U : (nHeads - h0);
+        for (uint32_t hi = 0; hi < hCnt; ++hi) {
+            __ubuf__ half* xp = xH + (h0 + hi) * D;
+            Reg::Duplicate(sumAcc, 0.0f);
+            for (uint32_t c = 0; c < nChunks; ++c) {
+                Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(xh, xp + c * 64U);
+                Reg::Interleave(xEven, xTmp, xh, xh);
+                Reg::Cast<float, half, toF0>(f0, xEven, allH);
+                Reg::MulAddDst(sumAcc, f0, f0, allF);
+            }
+            Reg::ReduceSum(sumV, sumAcc, allF);
+            Reg::Mul(sumV, sumV, vInvD, m1);
+            Reg::Add(sumV, sumV, vEps, m1);
+            Reg::Sqrt(sumV, sumV, m1);
+            Reg::Div(sumV, vOne, sumV, m1);
+            Reg::StoreAlign(scTmp + hi * 8U, sumV, m1);
         }
-        Reg::ReduceSum(sumV, t0, allF);
-        Reg::Mul(sumV, sumV, vInvD, m1);
-        Reg::Add(sumV, sumV, vEps, m1);
-        Reg::Sqrt(sumV, sumV, m1);
-        Reg::Div(sumV, vOne, sumV, m1);
-        Reg::StoreAlign(scTmp + h * 8U, sumV, m1);
-    }
-    Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
-    for (uint32_t h = 0; h < nHeads; ++h) {
-        __ubuf__ half* xp = xH + h * D;
-        Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(invV, scTmp + h * 8U);
-        Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(xh, xp);
-        Reg::Cast<float, half, toF0>(f0, xh, allH);
-        Reg::Cast<float, half, toF1>(f1, xh, allH);
-        Reg::Mul(f0, f0, invV, allF);
-        Reg::Mul(f1, f1, invV, allF);
-        Reg::Mul(f0, f0, g0, allF);
-        Reg::Mul(f1, f1, g1, allF);
-        Reg::Cast<half, float, toH0>(yh0, f0, allH);
-        Reg::Cast<half, float, toH1>(yh1, f1, allH);
-        Reg::Or(reinterpret_cast<Reg::RegTensor<uint16_t>&>(yh), reinterpret_cast<Reg::RegTensor<uint16_t>&>(yh0),
-                reinterpret_cast<Reg::RegTensor<uint16_t>&>(yh1), allH);
-        Reg::StoreAlign(xp, yh, allH);
-        if (D == 256U) {
-            Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(xh, xp + 128U);
-            Reg::Cast<float, half, toF0>(f0, xh, allH);
-            Reg::Cast<float, half, toF1>(f1, xh, allH);
-            Reg::Mul(f0, f0, invV, allF);
-            Reg::Mul(f1, f1, invV, allF);
-            Reg::Mul(f0, f0, g2, allF);
-            Reg::Mul(f1, f1, g3, allF);
-            Reg::Cast<half, float, toH0>(yh0, f0, allH);
-            Reg::Cast<half, float, toH1>(yh1, f1, allH);
-            Reg::Or(reinterpret_cast<Reg::RegTensor<uint16_t>&>(yh), reinterpret_cast<Reg::RegTensor<uint16_t>&>(yh0),
-                    reinterpret_cast<Reg::RegTensor<uint16_t>&>(yh1), allH);
-            Reg::StoreAlign(xp + 128U, yh, allH);
+        Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
+        for (uint32_t hi = 0; hi < hCnt; ++hi) {
+            __ubuf__ half* xp = xH + (h0 + hi) * D;
+            Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(invV, scTmp + hi * 8U);
+            for (uint32_t c = 0; c < nChunks; ++c) {
+                __ubuf__ half* xcp = xp + c * 64U;
+                Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(xh, xcp);
+                Reg::Interleave(xEven, xTmp, xh, xh);
+                Reg::Cast<float, half, toF0>(f0, xEven, allH);
+                Reg::LoadAlign<half, Reg::LoadDist::DIST_NORM>(gh, gH + c * 64U);
+                Reg::Interleave(gEven, xTmp, gh, gh);
+                Reg::Cast<float, half, toF0>(g0, gEven, allH);
+                Reg::Mul(f0, f0, invV, allF);
+                Reg::Mul(f0, f0, g0, allF);
+                Reg::Cast<half, float, toH0>(yh, f0, allH);
+                Reg::DeInterleave(yPack, xTmp, yh, yh);
+                Reg::StoreAlign(xcp, yPack, m64);
+            }
+        }
+        if (h0 + 128U < nHeads) {
+            Reg::LocalMemBar<Reg::MemType::VEC_LOAD, Reg::MemType::VEC_STORE>();
         }
     }
 }

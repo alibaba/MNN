@@ -1571,8 +1571,8 @@ public:
         const bool normAfter = ((ropeDimArg >> 17U) & 1U) != 0U;
         const bool unitGamma = ((ropeDimArg >> 18U) & 1U) != 0U;
         const uint32_t rawRopeDim = ropeDimArg & 0xFFFFU;
-        const bool fuseQkNorm = (!normAfter) && (qgOffPlus1 > 0U) && (D == 128U || D == 256U);
-        const float invD = (D == 256U) ? (1.0f / 256.0f) : (1.0f / 128.0f);
+        const bool fuseQkNorm = (!normAfter) && (qgOffPlus1 > 0U) && (D >= 64U) && (D <= 256U) && ((D & 63U) == 0U);
+        const float invD = 1.0f / static_cast<float>(static_cast<int32_t>(D));
         const uint32_t ropeDim = (rawRopeDim > 0U && rawRopeDim <= D) ? rawRopeDim : D;
         const uint32_t halfR = ropeDim / 2U;
         const uint32_t qDim = nQ * D;
