@@ -16,8 +16,17 @@ constexpr int kMicroTile = 8;
 constexpr int kDepthBlocks = kHeadDim / kMicroTile;
 constexpr int kPanelElements = kMicroTile * kHeadDim;
 constexpr int kInputElements = kTokens * kHeadDim;
-constexpr int kMaxSequenceLength = 512;
+constexpr int kMaxSequenceLength = 4096;
 } // namespace
+
+extern "C" size_t MNNSpacemitIme2FlashAttentionFp32C4PairScratchBytes(int seqLen) {
+    if (seqLen < kTokens || seqLen > kMaxSequenceLength) {
+        return 0;
+    }
+    const size_t kvBlocks = (seqLen + kTokens - 1) / kTokens;
+    return (2 * kvBlocks + 2) * kInputElements * sizeof(uint16_t) +
+           (kTokens * kTokens + 2 * kInputElements) * sizeof(float);
+}
 
 #if defined(MNN_USE_SPACEMIT_IME2) && defined(__riscv_zvfh)
 #include "MNNSpacemitIme2GemmKernel.hpp"
@@ -358,8 +367,9 @@ void MNNIme2OnlineSoftmaxBlock(float* row, int valid, int length, float scale, f
     runningSum = runningSum * alpha + blkSum;
 }
 
-static inline void MNNRvvFlashPackQ(_Float16* dst, const float* src, int srcStride, int rows, int dim, float scale) {
-    for (int row = 0; row < rows; ++row) {
+static inline void MNNRvvFlashPackQ(_Float16* dst, const float* src, int srcStride, int rows, int dim,
+                                    float scale, int validRows = kTokens) {
+    for (int row = 0; row < validRows; ++row) {
         int offset = 0;
         while (offset < dim) {
             const size_t vl = __riscv_vsetvl_e32m4(dim - offset);
@@ -369,6 +379,9 @@ static inline void MNNRvvFlashPackQ(_Float16* dst, const float* src, int srcStri
             __riscv_vse16_v_f16m2(dst + row * dim + offset, half, vl);
             offset += vl;
         }
+    }
+    if (validRows < rows) {
+        std::fill(dst + validRows * dim, dst + rows * dim, static_cast<_Float16>(0));
     }
 }
 
@@ -393,17 +406,33 @@ static inline void MNNRvvFlashPackC4Groups(_Float16* dst, const float* src, int 
     }
 }
 
-static inline void MNNRvvFlashPackK(_Float16* dst, const float* src, int dim) {
+static inline void MNNRvvFlashPackK(_Float16* dst, const float* src, int dim, int validTokens = kTokens) {
     constexpr int kvTile = 64;
-    for (int group = 0; group < kvTile / 4; ++group) {
+    const int completeGroups = validTokens / 4;
+    if (validTokens < kvTile) {
+        std::fill(dst, dst + kvTile * dim, static_cast<_Float16>(0));
+    }
+    for (int group = 0; group < completeGroups; ++group) {
         MNNRvvFlashPackC4Groups(dst + group * 4, src + group * dim * 4, dim, kvTile);
+    }
+    const int tail = validTokens % 4;
+    for (int channel = 0; channel < dim && tail != 0; ++channel) {
+        for (int lane = 0; lane < tail; ++lane) {
+            dst[channel * kvTile + completeGroups * 4 + lane] =
+                static_cast<_Float16>(src[(completeGroups * dim + channel) * 4 + lane]);
+        }
     }
 }
 
-static inline void MNNRvvFlashPackV(_Float16* dst, const float* src, int dim) {
+static inline void MNNRvvFlashPackV(_Float16* dst, const float* src, int dim, size_t valueBlockSize, int tokenBase,
+                                    int validTokens = kTokens) {
     constexpr int kvTile = 64;
+    src += tokenBase / valueBlockSize * valueBlockSize * dim + tokenBase % valueBlockSize * 4;
+    if (validTokens < kvTile) {
+        std::fill(dst + validTokens * dim, dst + kvTile * dim, static_cast<_Float16>(0));
+    }
     for (int d = 0; d < dim; d += 4) {
-        MNNRvvFlashPackC4Groups(dst + d, src + d * kvTile, kvTile, dim);
+        MNNRvvFlashPackC4Groups(dst + d, src + d * valueBlockSize, validTokens, dim);
     }
 }
 
@@ -456,9 +485,8 @@ static inline void MNNRvvFlashPV4(float* dst0, float* dst1, float* dst2, float* 
 }
 
 static inline void MNNRvvFlashStoreC4(float* dst, const float* src, const float* reciprocal, int queryBase, int seqLen,
-                                      int dim) {
-    constexpr int queryTile = 64;
-    const size_t vl = __riscv_vsetvl_e32m2(queryTile);
+                                      int dim, int validRows = kTokens) {
+    const size_t vl = __riscv_vsetvl_e32m2(validRows);
     const ptrdiff_t srcStride = (ptrdiff_t)dim * sizeof(float);
     const vfloat32m2_t reciprocalValue = __riscv_vle32_v_f32m2(reciprocal, vl);
     for (int d = 0; d < dim; d += 4) {
@@ -520,7 +548,8 @@ static inline void MNNRvvFlashRunCausalBlock(const _Float16* query, const _Float
 }
 
 extern "C" int MNNSpacemitIme2FlashAttentionFp32C4(float* dst, const float* query, const float* key, const float* value,
-                                                   int seqLen, int numHeads, int headDim, float scale, void* qkvScratch,
+                                                   int seqLen, int numHeads, int headDim, size_t valueBlockSize,
+                                                   float scale, void* qkvScratch,
                                                    size_t qkvScratchBytes, float* scoreScratch, size_t scoreCount,
                                                    float* outputScratch, size_t outputCount) {
     constexpr int queryTile = 64;
@@ -533,7 +562,7 @@ extern "C" int MNNSpacemitIme2FlashAttentionFp32C4(float* dst, const float* quer
     if (__riscv_vlenb() != 128) {
         return -2;
     }
-    if (seqLen != 128 || headDim != 128) {
+    if (seqLen != 128 || headDim != 128 || valueBlockSize == 0 || valueBlockSize % kvTile != 0) {
         return -3;
     }
     if (qkvScratchBytes < 3 * packedTileBytes) {
@@ -566,7 +595,7 @@ extern "C" int MNNSpacemitIme2FlashAttentionFp32C4(float* dst, const float* quer
                 continue;
             }
             MNNRvvFlashPackK(key16, key + (kvBase / 4) * headDim * 4, headDim);
-            MNNRvvFlashPackV(value16, value + (kvBase / kvTile) * headDim * kvTile, headDim);
+            MNNRvvFlashPackV(value16, value, headDim, valueBlockSize, kvBase);
             MNNRvvFlashRunCausalBlock(query16, key16, value16, scoreScratch, outputScratch, maximum, sum, queryBase,
                                       kvBase, headDim);
         }
@@ -582,15 +611,13 @@ extern "C" int MNNSpacemitIme2FlashAttentionFp32C4(float* dst, const float* quer
 // Keep the K3 pair-head hot loop isolated and cache-line aligned to stabilize its instruction layout.
 static __attribute__((hot, noinline, aligned(64))) int
 MNNSpacemitIme2FlashAttentionFp32C4PairBaseline(float* dst, const float* query, const float* key, const float* value,
-                                                int seqLen, int numHeads, int headDim, float scale, void* scratch,
+                                                int seqLen, int numHeads, int headDim, size_t valueBlockSize,
+                                                float scale, void* scratch,
                                                 size_t scratchBytes) {
     constexpr int queryTile = kTokens;
     constexpr int kvTile = kTokens;
     constexpr int pairCount = 2;
-    const size_t halfTile = queryTile * headDim;
-    const size_t kvBlockNums = (seqLen + kvTile - 1) / kvTile;
-    const size_t requiredBytes = ((2 * kvBlockNums + pairCount) * halfTile) * sizeof(_Float16) +
-                                 (queryTile * kvTile + pairCount * queryTile * headDim) * sizeof(float);
+    const size_t requiredBytes = MNNSpacemitIme2FlashAttentionFp32C4PairScratchBytes(seqLen);
     if (dst == nullptr || query == nullptr || key == nullptr || value == nullptr || scratch == nullptr) {
         return -1;
     }
@@ -598,10 +625,12 @@ MNNSpacemitIme2FlashAttentionFp32C4PairBaseline(float* dst, const float* query, 
     if (__riscv_vlenb() != 128) {
         return -2;
     }
-    if (seqLen < queryTile || seqLen > kMaxSequenceLength || (seqLen % queryTile) != 0 || headDim != kHeadDim ||
-        scratchBytes < requiredBytes) {
+    if (requiredBytes == 0 || headDim != kHeadDim ||
+        valueBlockSize == 0 || valueBlockSize % kvTile != 0 || scratchBytes < requiredBytes) {
         return -3;
     }
+    const size_t halfTile = queryTile * headDim;
+    const size_t kvBlockNums = (seqLen + kvTile - 1) / kvTile;
 
     _Float16* key16 = reinterpret_cast<_Float16*>(scratch);
     _Float16* value16 = key16 + kvBlockNums * halfTile;
@@ -629,8 +658,9 @@ MNNSpacemitIme2FlashAttentionFp32C4PairBaseline(float* dst, const float* query, 
 
     for (int kvBase = 0; kvBase < seqLen; kvBase += kvTile) {
         const int block = kvBase / kvTile;
-        MNNRvvFlashPackK(key16 + block * halfTile, key + (kvBase / 4) * headDim * 4, headDim);
-        MNNRvvFlashPackV(value16 + block * halfTile, value + block * headDim * kvTile, headDim);
+        const int validTokens = std::min(kvTile, seqLen - kvBase);
+        MNNRvvFlashPackK(key16 + block * halfTile, key + (kvBase / 4) * headDim * 4, headDim, validTokens);
+        MNNRvvFlashPackV(value16 + block * halfTile, value, headDim, valueBlockSize, kvBase, validTokens);
 #if defined(MNN_USE_SPACEMIT_IME2)
         if (imeKey) {
             keyShift[block] = fp16InputShift(key16 + block * halfTile);
@@ -643,9 +673,10 @@ MNNSpacemitIme2FlashAttentionFp32C4PairBaseline(float* dst, const float* query, 
     }
 
     for (int queryBase = 0; queryBase < seqLen; queryBase += queryTile) {
+        const int validRows = std::min(queryTile, seqLen - queryBase);
         for (int head = 0; head < pairCount; ++head) {
             MNNRvvFlashPackQ(query16 + head * halfTile, query + head * headDim + queryBase * numHeads * headDim,
-                             numHeads * headDim, queryTile, headDim, scale);
+                             numHeads * headDim, queryTile, headDim, scale, validRows);
 #if defined(MNN_USE_SPACEMIT_IME2)
             if (imeQuery) {
                 queryShift[head] = fp16InputShift(query16 + head * halfTile);
@@ -689,7 +720,7 @@ MNNSpacemitIme2FlashAttentionFp32C4PairBaseline(float* dst, const float* query, 
                 sum[head][row] = sum[head][row] > 0.0f ? 1.0f / sum[head][row] : 0.0f;
             }
             MNNRvvFlashStoreC4(dst + head * seqLen * headDim, output + head * queryTile * headDim, sum[head], queryBase,
-                               seqLen, headDim);
+                               seqLen, headDim, validRows);
         }
     }
     return 1;
@@ -697,9 +728,10 @@ MNNSpacemitIme2FlashAttentionFp32C4PairBaseline(float* dst, const float* query, 
 
 extern "C" int MNNSpacemitIme2FlashAttentionFp32C4Pair(float* dst, const float* query, const float* key,
                                                        const float* value, int seqLen, int numHeads, int headDim,
-                                                       float scale, void* scratch, size_t scratchBytes) {
-    return MNNSpacemitIme2FlashAttentionFp32C4PairBaseline(dst, query, key, value, seqLen, numHeads, headDim, scale,
-                                                           scratch, scratchBytes);
+                                                       size_t valueBlockSize, float scale, void* scratch,
+                                                       size_t scratchBytes) {
+    return MNNSpacemitIme2FlashAttentionFp32C4PairBaseline(dst, query, key, value, seqLen, numHeads, headDim,
+                                                           valueBlockSize, scale, scratch, scratchBytes);
 }
 #else
 extern "C" int MNNSpacemitIme2FlashAttentionFp32C4Supported() {
@@ -707,12 +739,12 @@ extern "C" int MNNSpacemitIme2FlashAttentionFp32C4Supported() {
 }
 
 extern "C" int MNNSpacemitIme2FlashAttentionFp32C4(float*, const float*, const float*, const float*, int, int, int,
-                                                   float, void*, size_t, float*, size_t, float*, size_t) {
+                                                   size_t, float, void*, size_t, float*, size_t, float*, size_t) {
     return 0;
 }
 
 extern "C" int MNNSpacemitIme2FlashAttentionFp32C4Pair(float*, const float*, const float*, const float*, int, int, int,
-                                                       float, void*, size_t) {
+                                                       size_t, float, void*, size_t) {
     return 0;
 }
 #endif
