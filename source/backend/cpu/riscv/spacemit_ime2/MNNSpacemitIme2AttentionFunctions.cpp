@@ -8,7 +8,10 @@
 
 #include "MNNSpacemitIme2Attention.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <memory>
 
 #include "backend/cpu/CPUKVCache.hpp"
 #include "backend/cpu/CPUBackend.hpp"
@@ -16,13 +19,16 @@
 #ifdef MNN_SUPPORT_TRANSFORMER_FUSE
 
 extern "C" int MNNSpacemitIme2FlashAttentionFp32C4(float* dst, const float* query, const float* key, const float* value,
-                                                   int seqLen, int numHeads, int headDim, float scale, void* qkvScratch,
+                                                   int seqLen, int numHeads, int headDim, size_t valueBlockSize,
+                                                   float scale, void* qkvScratch,
                                                    size_t qkvScratchBytes, float* scoreScratch, size_t scoreCount,
                                                    float* outputScratch, size_t outputCount);
 extern "C" int MNNSpacemitIme2FlashAttentionFp32C4Pair(float* dst, const float* query, const float* key,
                                                        const float* value, int seqLen, int numHeads, int headDim,
-                                                       float scale, void* scratch, size_t scratchBytes);
+                                                       size_t valueBlockSize, float scale, void* scratch,
+                                                       size_t scratchBytes);
 extern "C" int MNNSpacemitIme2FlashAttentionFp32C4Supported();
+extern "C" size_t MNNSpacemitIme2FlashAttentionFp32C4PairScratchBytes(int seqLen);
 
 #include "MNNSpacemitIme2Half.hpp"
 
@@ -31,22 +37,24 @@ extern "C" size_t MNNSpacemitIme2RunTcmTasks(size_t taskCount, MNNRvvAttentionTa
 
 namespace MNN {
 
+constexpr size_t kFusedAttentionHeadPairs = 8;
+
 struct MNNSpacemitIme2FusedContext {
     CPUKVCache* kvCache = nullptr;
     const int8_t* query = nullptr;
     int8_t* output = nullptr;
     int seqLen = 0;
+    size_t taskCount = 0;
     float attentionScale = 0.0f;
     std::atomic<int> success{1};
 };
 
-static void MNNSpacemitIme2RunFusedAttentionTask(size_t taskIndex, void* taskScratch, size_t taskScratchBytes,
-                                                 void* context) {
+static void MNNSpacemitIme2RunFusedAttentionPair(size_t pairIndex, void* taskScratch, size_t taskScratchBytes,
+                                               MNNSpacemitIme2FusedContext* fusedContext) {
     constexpr int kNumHeads = 16;
     constexpr int kHeadDim = 128;
     constexpr int kBytes = 4;
-    auto fusedContext = static_cast<MNNSpacemitIme2FusedContext*>(context);
-    const int headIndex = static_cast<int>(taskIndex) * 2;
+    const int headIndex = static_cast<int>(pairIndex) * 2;
     const int kvHeadIndex = headIndex / 2;
     auto dst = reinterpret_cast<float*>(fusedContext->output +
                                         static_cast<size_t>(headIndex) * kHeadDim * fusedContext->seqLen * kBytes);
@@ -54,9 +62,10 @@ static void MNNSpacemitIme2RunFusedAttentionTask(size_t taskIndex, void* taskScr
         reinterpret_cast<const float*>(fusedContext->query + static_cast<size_t>(headIndex) * kHeadDim * kBytes);
     auto key = reinterpret_cast<const float*>(fusedContext->kvCache->addrOfKey(kvHeadIndex));
     auto value = reinterpret_cast<const float*>(fusedContext->kvCache->addrOfValue(kvHeadIndex));
-    int status =
-        MNNSpacemitIme2FlashAttentionFp32C4Pair(dst, query, key, value, fusedContext->seqLen, kNumHeads, kHeadDim,
-                                                fusedContext->attentionScale, taskScratch, taskScratchBytes);
+    const size_t valueBlockSize = fusedContext->kvCache->getFlashAttentionBlockKv();
+    int status = MNNSpacemitIme2FlashAttentionFp32C4Pair(
+        dst, query, key, value, fusedContext->seqLen, kNumHeads, kHeadDim, valueBlockSize,
+        fusedContext->attentionScale, taskScratch, taskScratchBytes);
     if (status > 0) {
         return;
     }
@@ -77,13 +86,30 @@ static void MNNSpacemitIme2RunFusedAttentionTask(size_t taskIndex, void* taskScr
         auto singleQuery =
             reinterpret_cast<const float*>(fusedContext->query + static_cast<size_t>(head) * kHeadDim * kBytes);
         status = MNNSpacemitIme2FlashAttentionFp32C4(
-            singleDst, singleQuery, key, value, fusedContext->seqLen, kNumHeads, kHeadDim, fusedContext->attentionScale,
-            taskScratch, kQkvScratchBytes, reinterpret_cast<float*>(scratch + kScoreScratchOffset), 4096,
+            singleDst, singleQuery, key, value, fusedContext->seqLen, kNumHeads, kHeadDim, valueBlockSize,
+            fusedContext->attentionScale, taskScratch, kQkvScratchBytes,
+            reinterpret_cast<float*>(scratch + kScoreScratchOffset), 4096,
             reinterpret_cast<float*>(scratch + kOutputScratchOffset), 8192);
         if (status <= 0) {
             fusedContext->success.store(0, std::memory_order_relaxed);
             return;
         }
+    }
+}
+
+static void MNNSpacemitIme2RunFusedAttentionTask(size_t taskIndex, void* taskScratch, size_t taskScratchBytes,
+                                               void* context) {
+    auto fusedContext = static_cast<MNNSpacemitIme2FusedContext*>(context);
+    const size_t requiredBytes = MNNSpacemitIme2FlashAttentionFp32C4PairScratchBytes(fusedContext->seqLen);
+    void* heapScratch = nullptr;
+    if ((taskScratch == nullptr || taskScratchBytes < requiredBytes) &&
+        posix_memalign(&heapScratch, 128, requiredBytes) == 0) {
+        taskScratch = heapScratch;
+        taskScratchBytes = requiredBytes;
+    }
+    std::unique_ptr<void, decltype(&std::free)> workspace(heapScratch, &std::free);
+    for (size_t pair = taskIndex; pair < kFusedAttentionHeadPairs; pair += fusedContext->taskCount) {
+        MNNSpacemitIme2RunFusedAttentionPair(pair, taskScratch, taskScratchBytes, fusedContext);
     }
 }
 
@@ -122,8 +148,9 @@ bool MNNSpacemitIme2Attention::tryExecuteFastPath(const int8_t* query, int8_t* o
 #endif
     if (MNNSpacemitIme2FlashAttentionFp32C4Supported() && mUseFlashAttention && mKeyQuantMode == KVQuantMode::None &&
         mValueQuantMode == KVQuantMode::None && mBytes == 4 && mPack == 4 && hP == 4 && lP == 1 && mQNumHead == 16 &&
-        mKvNumHead == 8 && mThreadNum == 8 && directC4Output && seqLen == kvSeqLen && seqLen >= 64 && seqLen <= 512 &&
-        seqLen % 64 == 0 && mKvBlockSize == 64 && mHeadDim == 128 && paddingLength == 0 && lowerTriangular && !hasSinks &&
+        mKvNumHead == 8 && mThreadNum > 0 && directC4Output && seqLen == kvSeqLen &&
+        MNNSpacemitIme2FlashAttentionFp32C4PairScratchBytes(seqLen) != 0 &&
+        mKvBlockSize == 64 && mHeadDim == 128 && paddingLength == 0 && lowerTriangular && !hasSinks &&
         qScale == 1.0f && query != nullptr && output != nullptr) {
         MNNSpacemitIme2FusedContext context;
         context.kvCache = mKVStorage.get();
@@ -131,8 +158,9 @@ bool MNNSpacemitIme2Attention::tryExecuteFastPath(const int8_t* query, int8_t* o
         context.output = output;
         context.seqLen = seqLen;
         context.attentionScale = attentionScale;
-        const size_t completed = MNNSpacemitIme2RunTcmTasks(mThreadNum, MNNSpacemitIme2RunFusedAttentionTask, &context);
-        if (completed == static_cast<size_t>(mThreadNum) && context.success.load(std::memory_order_relaxed) != 0) {
+        context.taskCount = std::min(static_cast<size_t>(mThreadNum), kFusedAttentionHeadPairs);
+        const size_t completed = MNNSpacemitIme2RunTcmTasks(context.taskCount, MNNSpacemitIme2RunFusedAttentionTask, &context);
+        if (completed == context.taskCount && context.success.load(std::memory_order_relaxed) != 0) {
             return true;
         }
     }
