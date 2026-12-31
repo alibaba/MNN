@@ -24,9 +24,9 @@ public:
 
     void build(HexagonBackend* backend, int opType, const void* param, int paramSize,
                const std::vector<std::pair<int, int>>& inputFdOffsets,
-               const std::vector<std::pair<int, int>>& outputFdOffsets,
-               const std::vector<Tensor*>& inputs = {},
-               const std::vector<Tensor*>& outputs = {});
+               const std::vector<std::pair<int, int>>& outputFdOffsets, const std::vector<Tensor*>& inputs = {},
+               const std::vector<Tensor*>& outputs = {}, const std::vector<int>& inputSizes = {},
+               const std::vector<int>& outputSizes = {});
 
     int execute(bool forceCopy = false);
 

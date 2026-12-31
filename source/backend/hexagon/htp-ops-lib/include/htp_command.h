@@ -147,6 +147,10 @@ enum DSPOpType {
   DSP_OP_ROPE_ILV_POSTNORM                    = 55,
   // Dense prefill fused gate/up Q4A16 block matmul with VTCM SwiGLU (up * silu(gate)).
   DSP_OP_MATMUL_Q4A16_BLOCK_GATEUP_FP16       = 56,
+  DSP_OP_QUANTIZE_I8                          = 57,
+  DSP_OP_DEQUANTIZE_I8                        = 58,
+  DSP_OP_REQUANTIZE_I8                        = 59,
+  DSP_OP_CONV2D_W8A8                          = 60,
   DSP_OP_COMMAND_GROUP                        = 99,
   DSP_OP_MAX                                  = 100
 };
@@ -174,6 +178,7 @@ enum DSPCapability {
   DSP_CAP_Q4_BLOCK_GATEUP     = 1u << 20,  // DSP_OP_MATMUL_Q4A16_BLOCK_GATEUP_FP16
   DSP_CAP_ATTN_KV_QUANT       = 1u << 21,  // Paged FlashAttn INT8 K / K+V + hybrid kv_quant_start_page
   DSP_CAP_TOPKV2_ARGMAX       = 1u << 22,  // DSP_OP_TOPKV2_K1_FP16 allowing null values output (ArgMax)
+  DSP_CAP_CONV1X1_W8A8        = 1u << 23,  // W8A8 Conv1x1 and INT8 quantize/dequantize/requantize ops
 };
 
 enum { DSP_TOPKV2_SMALL_MAX_K = 16 };
@@ -198,4 +203,9 @@ static_assert(DSP_OP_TOPKV2_SMALL_FP16 == 53, "DSP_OP_TOPKV2_SMALL_FP16 must sta
 static_assert(DSP_OP_INDEXED_LINEAR_FP16 == 54, "DSP_OP_INDEXED_LINEAR_FP16 must stay 54");
 static_assert(DSP_OP_ROPE_ILV_POSTNORM == 55, "DSP_OP_ROPE_ILV_POSTNORM must stay 55");
 static_assert(DSP_OP_MATMUL_Q4A16_BLOCK_GATEUP_FP16 == 56, "DSP_OP_MATMUL_Q4A16_BLOCK_GATEUP_FP16 must stay 56");
+static_assert(DSP_OP_QUANTIZE_I8 == 57, "DSP_OP_QUANTIZE_I8 must stay 57");
+static_assert(DSP_OP_DEQUANTIZE_I8 == 58, "DSP_OP_DEQUANTIZE_I8 must stay 58");
+static_assert(DSP_OP_REQUANTIZE_I8 == 59, "DSP_OP_REQUANTIZE_I8 must stay 59");
+static_assert(DSP_OP_CONV2D_W8A8 == 60, "DSP_OP_CONV2D_W8A8 must stay 60");
+static_assert(DSP_CAP_CONV1X1_W8A8 == (1u << 23), "DSP_CAP_CONV1X1_W8A8 must stay bit 23");
 #endif

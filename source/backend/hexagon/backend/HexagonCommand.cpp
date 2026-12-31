@@ -61,10 +61,10 @@ HexagonCommand::~HexagonCommand() {
 }
 
 void HexagonCommand::build(HexagonBackend* backend, int opType, const void* param, int paramSize,
-            const std::vector<std::pair<int, int>>& inputFdOffsets,
-            const std::vector<std::pair<int, int>>& outputFdOffsets,
-            const std::vector<Tensor*>& inputs,
-            const std::vector<Tensor*>& outputs) {
+                           const std::vector<std::pair<int, int>>& inputFdOffsets,
+                           const std::vector<std::pair<int, int>>& outputFdOffsets, const std::vector<Tensor*>& inputs,
+                           const std::vector<Tensor*>& outputs, const std::vector<int>& inputSizes,
+                           const std::vector<int>& outputSizes) {
     mInputTensorIndexes.clear();
     mOutputTensorIndexes.clear();
     mInputDevicePtrs.clear();
@@ -91,7 +91,13 @@ void HexagonCommand::build(HexagonBackend* backend, int opType, const void* para
     mInputFdOffsets = inputFdOffsets;
     mOutputFdOffsets = outputFdOffsets;
     mInputFdSizes.assign(inputFdOffsets.size(), 0);
+    for (size_t i = 0; i < inputFdOffsets.size() && i < inputSizes.size(); ++i) {
+        mInputFdSizes[i] = inputSizes[i];
+    }
     mOutputFdSizes.assign(outputFdOffsets.size(), 0);
+    for (size_t i = 0; i < outputFdOffsets.size() && i < outputSizes.size(); ++i) {
+        mOutputFdSizes[i] = outputSizes[i];
+    }
 
     std::vector<uint8_t> usedInputs(inputFdOffsets.size(), 0);
     for (size_t i = 0; i < inputs.size(); ++i) {
