@@ -441,6 +441,80 @@ public:
 };
 
 MNNTestSuiteRegister(LayerNormC4Test, "op/layernorm/c4");
+// LayerNorm must remain accurate when a small spread is shifted by a large mean.
+class LayerNormC4ShiftedTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_CUDA) {
+            MNNTestSuite::get()->skipped++;
+            return true;
+        }
+
+        const int batch = 3;
+        const int channel = 127;
+        const float epsilon = 1e-5f;
+        std::vector<float> logical(batch * channel);
+        std::vector<float> gamma(channel);
+        std::vector<float> beta(channel);
+        for (int c = 0; c < channel; ++c) {
+            gamma[c] = 0.75f + (c % 5) * 0.125f;
+            beta[c] = -0.125f + (c % 3) * 0.125f;
+        }
+        for (int i = 0; i < batch * channel; ++i) {
+            // Exactly representable in both float and half.
+            logical[i] = 8.0f + ((i * 13) % 7 - 3) / 128.0f;
+        }
+        auto input = makeNC4HW4Input(logical, batch, channel);
+        std::unique_ptr<OpT> op(new OpT);
+        op->main.type = OpParameter_LayerNorm;
+        op->type = OpType_LayerNorm;
+        op->defaultDimentionFormat = MNN_DATA_FORMAT_NC4HW4;
+        op->main.value = new LayerNormT;
+        auto norm = op->main.AsLayerNorm();
+        norm->gamma = gamma;
+        norm->beta = beta;
+        norm->epsilon = epsilon;
+        norm->axis = {1};
+        auto output = Variable::create(Expr::create(std::move(op), {input}));
+        if (!output->readMap<float>()) {
+            return false;
+        }
+        auto backend = TensorUtils::getDescribeOrigin(output->getTensor())->getBackend();
+        if (!backend || backend->type() != MNN_FORWARD_CUDA) {
+            MNN_ERROR("LayerNormC4ShiftedTest did not run on CUDA\n");
+            return false;
+        }
+        auto logicalOutput = _Convert(output, NCHW);
+        auto got = logicalOutput->readMap<float>();
+        if (!got) {
+            return false;
+        }
+        const double tolerance = precision == BackendConfig::Precision_High ? 0.001 : 0.005;
+        for (int n = 0; n < batch; ++n) {
+            double mean = 0.0, variance = 0.0;
+            for (int c = 0; c < channel; ++c) {
+                mean += logical[n * channel + c];
+            }
+            mean /= channel;
+            for (int c = 0; c < channel; ++c) {
+                const double delta = logical[n * channel + c] - mean;
+                variance += delta * delta;
+            }
+            const double denominator = std::sqrt(variance / channel + epsilon);
+            for (int c = 0; c < channel; ++c) {
+                const int i = n * channel + c;
+                const double expected = (logical[i] - mean) / denominator * gamma[c] + beta[c];
+                if (!std::isfinite(got[i]) || std::abs(got[i] - expected) > tolerance) {
+                    MNN_ERROR("LayerNormC4ShiftedTest failed at %d: %f vs %f\n", i, got[i], expected);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(LayerNormC4ShiftedTest, "op/layernorm/c4_cuda_shifted");
+
 MNNTestSuiteRegister(BinaryLayerNormC4Test, "op/layernorm/c4_binary");
 
 // The fused residual output must follow the same finite-range conversion as
