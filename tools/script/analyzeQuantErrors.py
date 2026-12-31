@@ -155,7 +155,7 @@ class Analyzer(object):
                 for i in range(row):
                     parts = []
                     for j in range(col):
-                        parts.append(('%f' % dequant_tensor[col*i+j]).rstrip('0').rstrip('.'))
+                        parts.append(format(dequant_tensor[col*i+j], '.17g'))
                     lines.append('\t'.join(parts))
 
                 dequant_tensor_file = os.path.join(dequant_output, file_name)
