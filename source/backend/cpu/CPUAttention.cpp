@@ -648,12 +648,13 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
 
         int outterSeqLen = UP_DIV(seqLen, eP8);
         int outterHeadDim = UP_DIV(mHeadDim, lP8);
-        size_t outputOffset = 0;
 
         const int8_t* src_base_ptr = (const int8_t*)mQuantQuery.ptr();
         int8_t* dst_base_ptr = mPackQ->host<int8_t>();
 
         for (int h = 0; h < mQNumHead; ++h) {
+            // Pack only valid rows, but keep the allocated head stride used by QK.
+            size_t outputOffset = (size_t)h * mPackQ->stride(0);
             for (int seqBlock = 0; seqBlock < outterSeqLen; ++seqBlock) {
                 int seqBase = seqBlock * eP8;
                 int eunit = std::min(eP8, seqLen - seqBase);
