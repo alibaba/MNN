@@ -19,7 +19,7 @@
             app:subtitleTextAppearance="?textAppearanceBodyMedium"
             app:titleTextAppearance="?textAppearanceTitleMedium" />
     </com.google.android.material.appbar.AppBarLayout>
-    <FrameLayout
+    <ScrollView
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:padding="16dp">
@@ -30,5 +30,5 @@
             android:layout_height="wrap_content"
             android:textSize="16sp"
             android:textIsSelectable="true"/>
-    </FrameLayout>
+    </ScrollView>
 </LinearLayout>
