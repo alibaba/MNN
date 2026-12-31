@@ -2031,8 +2031,32 @@ private:
         return t;
     }
 
+    // Quantized values are too coarse for an element-wise check. Compare the RMS error of each
+    // 16 head dimensions instead: a part of the head that is not computed gives an error of 1.
+    bool compareRms(float maxRelativeRms) {
+        const float* resultPtr = Output->readMap<float>();
+        for (int h = 0; h < NumHead; ++h) {
+            for (int begin = 0; begin < HeadDim; begin += 16) {
+                float error = 0.0f, norm = 0.0f;
+                for (int d = begin; d < std::min(begin + 16, HeadDim); ++d) {
+                    const float expected = expected_result[0][h][d];
+                    const float diff = resultPtr[h * HeadDim + d] - expected;
+                    error += diff * diff;
+                    norm += expected * expected;
+                }
+                if (!(error <= maxRelativeRms * maxRelativeRms * norm)) {
+                    MNN_PRINT("Relative RMS error %f at head %d, dimension %d\n", sqrtf(error / norm), h, begin);
+                    return false;
+                }
+            }
+        }
+        Output->unMap();
+        return true;
+    }
+
     // float-KV configs: compare every decode step against the scalar fp32 reference.
-    bool runAgainstReference(int hint, int numThread, int prefill, int steps, const char* tag) {
+    bool runAgainstReference(int hint, int numThread, int prefill, int steps, const char* tag,
+                             float maxRelativeRms = 0.0f) {
         const int total = prefill + steps;
         auto key = genKeyRows(total);
         auto value = genValueRows(total);
@@ -2065,7 +2089,7 @@ private:
             attentionSequence().setAppend(1);
             Output = module->onForward({vector_to_var(q1), vector_to_var(k1), vector_to_var(v1), scalarMask()})[0];
             attentionSequence().sync();
-            if (!compareResult(1)) {
+            if (!(maxRelativeRms > 0.0f ? compareRms(maxRelativeRms) : compareResult(1))) {
                 MNN_PRINT("Error: %s failed at decode step %d (kvLen=%d, probe=%d)\n", tag, s, kvLen,
                           probeTarget(s, kvLen));
                 return false;
@@ -2240,6 +2264,11 @@ public:
         // Keep V unquantized and the history short to isolate the QK scale.
         if (!runAgainstReference(11, 1, 2, 1, "TQ3 key scale") ||
             !runAgainstReference(13, 1, 2, 1, "TQ4 key scale")) {
+            return false;
+        }
+        // Without flash attention one block holds the whole cache, also when it is much longer than the query.
+        if (!runAgainstReference(4, 4, 512, 10, "TQ3 without flash attention", 0.5f) ||
+            !runAgainstReference(6, 4, 512, 10, "TQ4 without flash attention", 0.5f)) {
             return false;
         }
 
