@@ -2254,6 +2254,26 @@ public:
             return false;
         }
 
+        // Reciprocal Q/K scaling preserves the logit gap. Both centered
+        // key rows span 2^-21 and must remain distinguishable in INT8.
+        if (precision == 1) {
+            auto module = _makeAttentionModule(9, false, false, 1);
+            attentionSequence().currentLength = 0;
+            attentionSequence().clearErases();
+            attentionSequence().setAppend(2);
+            float q[32] = {}, k[32] = {}, v[32] = {};
+            q[16] = 8388608.0f;
+            k[1] = k[16] = 1.0f / 2097152.0f;
+            v[16] = 1.0f;
+            auto input = [](float* data) { return _Const(data, {1, 2, 1, 16}, NCHW); };
+            auto out = module->onForward({input(q), input(k), input(v), scalarMask()})[0];
+            float got = out->readMap<float>()[16];
+            attentionSequence().sync();
+            if (!(fabsf(got - 1.0f / (1.0f + expf(-1.0f))) < 0.001f)) {
+                MNN_ERROR("Small INT8 key range: expected 0.731059, got %g\n", got);
+                return false;
+            }
+        }
         if (!checkInt8KeyChunks(2) || !checkInt8KeyChunks(1)) {
             return false;
         }
