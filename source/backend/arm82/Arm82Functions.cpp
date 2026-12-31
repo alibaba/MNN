@@ -1101,8 +1101,12 @@ extern "C" void findTopKFP16(int32_t rowSize, int32_t numRows, const FLOAT16* da
         int index;
     };
     std::vector<DataType> cacheData(rowSize);
-    auto compareL = [](const DataType& A, const DataType& B) { return A.value > B.value; };
-    auto compareM = [](const DataType& A, const DataType& B) { return A.value < B.value; };
+    auto compareL = [](const DataType& A, const DataType& B) {
+        return A.value == B.value ? A.index < B.index : A.value > B.value;
+    };
+    auto compareM = [](const DataType& A, const DataType& B) {
+        return A.value == B.value ? A.index < B.index : A.value < B.value;
+    };
     for (int row = 0; row < numRows; row++) {
         const FLOAT16* valuesRow = data + row * rowSize;
         int32_t* indexesRow = outputIndexes + row * k;

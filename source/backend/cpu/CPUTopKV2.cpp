@@ -33,10 +33,10 @@ void findTopK(int32_t rowSize, int32_t numRows, const T* data, int32_t k, int32_
     };
     std::vector<DataType> cacheData(rowSize);
     auto compareL = [](const DataType& A, const DataType& B) {
-        return A.value > B.value;
+        return A.value == B.value ? A.index < B.index : A.value > B.value;
     };
     auto compareM = [](const DataType& A, const DataType& B) {
-        return A.value < B.value;
+        return A.value == B.value ? A.index < B.index : A.value < B.value;
     };
     for (int row = 0; row < numRows; row++) {
         const T* valuesRow = data + row * rowSize;

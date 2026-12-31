@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -290,6 +291,7 @@ public:
 
     template <typename T>
     bool runSmallRows() {
+        const bool checkTies = getCurrentType() == MNN_FORWARD_CPU;
         for (int width : {1, 3, 31, 32, 60, 64, 65, 127, 128, 129}) {
             for (int rows : {1, 3}) {
                 for (int k : {1, std::min(width, 4), std::min(width, 16)}) {
@@ -307,18 +309,21 @@ public:
                             return false;
                         }
                         for (int row = 0; row < rows; ++row) {
-                            std::vector<T> expected(data.begin() + row * width, data.begin() + (row + 1) * width);
-                            std::sort(expected.begin(), expected.end());
-                            if (largest) {
-                                std::reverse(expected.begin(), expected.end());
-                            }
+                            // ONNX TopK breaks ties by the lower index, including ties at the cutoff.
+                            const T* rowData = data.data() + row * width;
+                            std::vector<int> expected(width);
+                            std::iota(expected.begin(), expected.end(), 0);
+                            std::stable_sort(expected.begin(), expected.end(), [rowData, largest](int a, int b) {
+                                return largest ? rowData[a] > rowData[b] : rowData[a] < rowData[b];
+                            });
                             std::vector<bool> seen(width, false);
                             for (int j = 0; j < k; ++j) {
                                 int index = indices[row * k + j];
-                                if (index < 0 || index >= width || seen[index] || values[row * k + j] != expected[j] ||
-                                    values[row * k + j] != data[row * width + index]) {
-                                    MNN_ERROR("TopKV2 small row failed: width=%d rows=%d k=%d largest=%d\n", width,
-                                              rows, k, largest);
+                                if (index < 0 || index >= width || seen[index] || (checkTies && index != expected[j]) ||
+                                    values[row * k + j] != rowData[expected[j]] ||
+                                    values[row * k + j] != rowData[index]) {
+                                    MNN_ERROR("TopKV2 failed: width=%d row=%d k=%d largest=%d rank=%d index=%d\n",
+                                              width, row, k, largest, j, index);
                                     return false;
                                 }
                                 seen[index] = true;
@@ -458,8 +463,6 @@ class TopKV2WideTest : public MNNTestCase {
 public:
     virtual ~TopKV2WideTest() = default;
     virtual bool run(int precision) {
-        // The exact ascending-index tie-break asserted below is a Metal kernel contract; CPU sorts by
-        // value only, meaning std::partial_sort leaves the order of equal values unspecified.
         if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_METAL) {
             MNNTestSuite::get()->skipped++;
             return true;
