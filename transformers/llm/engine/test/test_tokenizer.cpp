@@ -145,6 +145,51 @@ static bool testPostProcessorMropePositions() {
            checkPositions(wrapped.mW, {0, 1, 3, 6, 7}, "W") && checkPositions(wrapped.mX, {0, 1, 3, 6, 7}, "X");
 }
 
+class SentencepieceTestTokenizer : public Sentencepiece {
+public:
+    using Tokenizer::decode;
+    bool loadVocab(const std::string& content) {
+        std::istringstream iss(content);
+        return load_vocab(iss);
+    }
+};
+
+static bool testSentencepieceDecode() {
+    SentencepieceTestTokenizer tokenizer;
+    // Pieces: 0="x", 1="▁▁", 2="a▁b", 3="▁hello", 4="a▁b▁c"
+    const std::string vocab =
+        "5\n"
+        "eA== 0.0 1\n"
+        "4paB4paB 0.0 1\n"
+        "YeKWgWI= 0.0 1\n"
+        "4paBaGVsbG8= 0.0 1\n"
+        "YeKWgWLiloFj 0.0 1\n";
+    if (!tokenizer.loadVocab(vocab)) {
+        std::cerr << "Sentencepiece load_vocab regression" << std::endl;
+        return false;
+    }
+    const std::vector<std::pair<int, std::string>> cases = {
+        {0, "x"},
+        {1, "  "},
+        {2, "a b"},
+        {3, " hello"},
+        {4, "a b c"},
+    };
+    for (const auto& c : cases) {
+        const std::string actual = tokenizer.decode(c.first);
+        if (actual != c.second) {
+            std::cerr << "Sentencepiece::decode(" << c.first << ") regression: expected \""
+                      << c.second << "\", got \"" << actual << "\"" << std::endl;
+            return false;
+        }
+    }
+    if (!tokenizer.decode(-1).empty() || !tokenizer.decode(5).empty()) {
+        std::cerr << "Sentencepiece::decode out-of-range regression" << std::endl;
+        return false;
+    }
+    return true;
+}
+
 // ANSI colors
 static const char* RED    = "\033[31m";
 static const char* GREEN  = "\033[32m";
@@ -376,6 +421,9 @@ static TestResult test_model(const std::string& models_path, const std::string& 
 
 int main(int argc, char* argv[]) {
     if (!testPostProcessorMropePositions()) {
+        return 1;
+    }
+    if (!testSentencepieceDecode()) {
         return 1;
     }
     std::string models_path = "./models";
