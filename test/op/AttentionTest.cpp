@@ -800,6 +800,46 @@ public:
 
 MNNTestSuiteRegister(AttentionTest, "op/attention");
 
+class AttentionIntMaskTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_CPU) {
+            return true;
+        }
+        // Zero logits average the visible values [1, 3, 5, 7].
+        const int mask[] = {1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 0, 1};
+        auto context = MNN::makeSequenceContext();
+        auto sequence = context->get<MNN::SequenceStatePolicy>();
+        auto module = _makeAttentionModule(8, false, false, 1, context);
+        auto qk = _Const(0.0f, {1, 2, 1, 16}, NCHW);
+        for (int step = 0; step < 2; ++step) {
+            sequence->setAppend(2);
+            auto v = _Input({1, 2, 1, 16}, NCHW);
+            auto data = v->writeMap<float>();
+            for (int i = 0; i < 32; ++i) {
+                data[i] = 4 * step + 2 * (i / 16) + 1;
+            }
+            auto visible = _Const(mask + 4 * step, {1, 1, 2, 2 + 2 * step}, NCHW, halide_type_of<int>());
+            auto outputs = module->onForward({qk, qk, v, visible});
+            if (outputs.empty()) {
+                return false;
+            }
+            auto result = outputs[0]->readMap<float>();
+            for (int row = 0; row < 2; ++row) {
+                float expected = 2 * step + row + 1;
+                if (!(fabsf(result[row * 16] - expected) < 0.01f)) {
+                    MNN_ERROR("INT32 mask step %d row %d: expected %g, got %g\n",
+                              step, row, expected, result[row * 16]);
+                    return false;
+                }
+            }
+            sequence->sync();
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(AttentionIntMaskTest, "op/attention_int_mask");
+
 namespace {
 const char* kAttentionPrefixCacheDir = "prefixcache";
 

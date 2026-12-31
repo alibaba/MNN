@@ -118,7 +118,9 @@ static void _maskQK(float* qkPacked, const float* scale, size_t seqLen, size_t p
     int gapLen = (mask->elementSize() == (seqLen + padKvSeqLen) * (kvSeqLen + padKvSeqLen))
                      ? 0
                      : static_cast<int>(kvSeqLen - seqLen);
-    auto maskPtr = mask->host<T>();
+    // Match CPUSparseMask and fillCausalInt: nonzero INT32 entries are visible.
+    const int* visible = mask->getType() == halide_type_of<int>() ? mask->host<int>() : nullptr;
+    const T* additive = visible ? nullptr : mask->host<T>();
     auto maskCols = (mask->elementSize() == (seqLen + padKvSeqLen) * (kvSeqLen + padKvSeqLen)) ? kvSeqLen + padKvSeqLen
                                                                                                : seqLen + padKvSeqLen;
     for (int i = 0; i < processedKvSeqDivPack; ++i) {
@@ -126,7 +128,7 @@ static void _maskQK(float* qkPacked, const float* scale, size_t seqLen, size_t p
 
         for (int j = 0; j < seqLen; ++j) {
             T* dataPtr = blockDataPtr + (j * pack);
-            const T* currentMaskRow = maskPtr + j * maskCols;
+            const size_t rowOffset = (size_t)j * maskCols;
 
             for (int k = 0; k < pack; ++k) {
                 float val = (float)dataPtr[k];
@@ -143,7 +145,8 @@ static void _maskQK(float* qkPacked, const float* scale, size_t seqLen, size_t p
                     break;
                 }
 
-                val += (float)currentMaskRow[currentKvSeqIndx - gapLen];
+                const size_t index = rowOffset + (currentKvSeqIndx - gapLen);
+                val += visible ? (visible[index] ? 0.0f : NEG_INF) : (float)additive[index];
                 dataPtr[k] = (T)val;
             }
         }
@@ -483,6 +486,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
     // A one-element mask is causal only when kv_cache=true.
     const bool isLowerTriangular = IsAttentionMaskCausal(hasMask, maskDims, mKVCache);
     const bool noElementMask = scalarCausalSentinel || isBidirectional;
+    const bool intMask = !noElementMask && mask->getType() == halide_type_of<int>();
     bool useMaskInSoftmax = (isLowerTriangular && sinksPtr == nullptr);
     const bool directC4Output = outputC4 && mHeadDim % mPack == 0;
     // Decode GQA batch: QK/QKV tile rows become the group's query heads (seqLen == 1, causal),
@@ -1097,7 +1101,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                     bool scaleApplied =
                         (mKeyQuantMode == KVQuantMode::Int8 || mKeyQuantMode == KVQuantMode::None);
                     if (!scaleApplied || noElementMask == false || sinksPtr != nullptr) {
-                        if (mBytes == 4 && gcore->MNNAttentionMaskQK != nullptr) {
+                        if (!intMask && mBytes == 4 && gcore->MNNAttentionMaskQK != nullptr) {
                             const float* maskPtr = mask == nullptr ? nullptr : mask->host<float>();
                             const size_t maskSize = mask == nullptr ? 0 : mask->elementSize();
                             gcore->MNNAttentionMaskQK((float*)qkPacked, &mScale, qRows, curKvBlockSize, mPack,
