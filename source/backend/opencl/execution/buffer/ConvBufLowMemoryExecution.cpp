@@ -800,14 +800,15 @@ static const char* configureConv3x3Window(std::set<std::string>& options, const 
         resource.mDilations[0] != 1 || resource.mDilations[1] != 1) {
         return "";
     }
-    // Normal stores half values but computes in float. On Adreno 740 the
-    // window also regressed at widths 8 and 16 with 8x8 work groups.
-    const bool adreno = backend->getOpenCLRuntime()->getGpuType() == GpuType::ADRENO;
-    if (adreno && (backend->getPrecision() != BackendConfig::Precision_Low || outputWidth < 32)) {
+    // The window was benchmarked only on Adreno 740 with FP16 arithmetic.
+    // For Adreno, the runtime caches the last 14 characters of CL_DEVICE_VERSION.
+    auto* runtime = backend->getOpenCLRuntime();
+    if (runtime->getGpuType() != GpuType::ADRENO || runtime->getDeviceInfo() != "Adreno(TM) 740" ||
+        backend->getPrecision() != BackendConfig::Precision_Low || outputWidth < 32) {
         return "";
     }
     options.emplace("-DCONV_3X3_S1");
-    if (adreno && resource.mBlockSize == 1) {
+    if (resource.mBlockSize == 1) {
         options.emplace("-DSINGLE_QUANT_BLOCK");
         return "_window_single";
     }
