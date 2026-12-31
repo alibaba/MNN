@@ -1727,14 +1727,15 @@ void MNNQuantAttentionKey(int8_t* dst, const float* source, float* sumKeyPtr, fl
                 int i = d / lP;
                 int j = d % lP;
 
+                // A single-token prefix can center to an all-zero row.
+                // Match RVV's -128 code without dividing by a zero range.
+                float normalized = maxKey == minKey ? 0.0f :
+                    (keySrc[d + k * blockL] - maxKeyPtr[d + k * blockL] - minKey) / (maxKey - minKey);
 #if defined(__riscv)
                 // Match RVV at quantization ties independently of -ffp-contract.
-                float normalized = (keySrc[d + k * blockL] - maxKeyPtr[d + k * blockL] - minKey) / (maxKey - minKey);
                 int int8v = (int)roundf(fmaf(normalized, 255.0f, -128.0f));
 #else
-                int int8v = (int)(roundf((keySrc[d + k * blockL] - maxKeyPtr[d + k * blockL] - minKey) /
-                                             (maxKey - minKey) * 255.0f -
-                                         128.0f));
+                int int8v = (int)roundf(normalized * 255.0f - 128.0f);
 #endif
                 weightDst[i * weightStride2 + inIndex * lP + j] = int8v;
 #if defined(__riscv)
