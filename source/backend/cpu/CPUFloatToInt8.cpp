@@ -22,7 +22,11 @@ CPUFloatToInt8::CPUFloatToInt8(Backend* backend, const MNN::Op* param) : Executi
     mClipBits = scale->nbits();
     auto pack = static_cast<CPUBackend*>(backend)->functions()->pack;
     mScales.reset(Tensor::createDevice<float>({UP_DIV(scaleLen, pack) * pack}));
-    mValid = backend->onAcquireBuffer(mScales.get(), Backend::STATIC);
+    // Keep one zero point per channel, as CPUInt8ToFloat does; a scalar would
+    // apply channel 0's zero point to every channel.
+    mZeroPoint.reset(Tensor::createDevice<float>({UP_DIV(scaleLen, pack) * pack}));
+    mValid = backend->onAcquireBuffer(mScales.get(), Backend::STATIC) &&
+             backend->onAcquireBuffer(mZeroPoint.get(), Backend::STATIC);
     if (!mValid) {
         return;
     }
@@ -30,21 +34,30 @@ CPUFloatToInt8::CPUFloatToInt8(Backend* backend, const MNN::Op* param) : Executi
         mSingle = true;
         for (int i = 0; i < pack; ++i) {
             mScales->host<float>()[i] = scale->tensorScale()->data()[0];
+            if (scale->floatzeros()) {
+                mZeroPoint->host<float>()[i] = scale->floatzeros()->data()[0];
+            }
         }
     } else {
         memset(mScales->host<float>(), 0, UP_DIV(scaleLen, pack) * pack * sizeof(float));
         memcpy(mScales->host<float>(), scale->tensorScale()->data(), scaleLen * sizeof(float));
+        memset(mZeroPoint->host<float>(), 0, UP_DIV(scaleLen, pack) * pack * sizeof(float));
+        if (scale->floatzeros()) {
+            memcpy(mZeroPoint->host<float>(), scale->floatzeros()->data(),
+                   scale->floatzeros()->size() * sizeof(float));
+        }
     }
-    if (scale->floatzeros()) {
-        mZeroPoint = scale->floatzeros()->data()[0];
-    } else {
-        mZeroPoint = static_cast<float>(scale->zeroPoint());
+    if (!scale->floatzeros()) {
+        for (int i = 0; i < UP_DIV(scaleLen, pack) * pack; ++i) {
+            mZeroPoint->host<float>()[i] = static_cast<float>(scale->zeroPoint());
+        }
     }
     mClampMin = scale->clampMin();
     mClampMax = scale->clampMax();
 }
 CPUFloatToInt8::~CPUFloatToInt8() {
     backend()->onReleaseBuffer(mScales.get(), Backend::STATIC);
+    backend()->onReleaseBuffer(mZeroPoint.get(), Backend::STATIC);
 }
 
 ErrorCode CPUFloatToInt8::onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) {
@@ -60,6 +73,7 @@ ErrorCode CPUFloatToInt8::onExecute(const std::vector<Tensor*>& inputs, const st
     const auto inputDataPtr = input->host<float>();
     auto outputDataPtr      = output->host<int8_t>();
     const auto scaleDataPtr = mScales->host<float>();
+    const auto zeroDataPtr  = mZeroPoint->host<float>();
     const int channels      = input->channel();
     int icDiv4        = UP_DIV(channels, pack);
     const int batch         = input->batch();
@@ -80,8 +94,9 @@ ErrorCode CPUFloatToInt8::onExecute(const std::vector<Tensor*>& inputs, const st
         int z = tId % icDiv4;
         const auto srcChannelPtr   = inputDataPtr + tId * oc4Stride * pack;
         const auto scaleChannelPtr = scaleDataPtr + z * pack;
+        const auto zeroChannelPtr  = zeroDataPtr + z * pack;
         auto dstChannlePtr         = outputDataPtr + tId * oc4Stride * pack;
-        int8F->MNNFloat2Int8(srcChannelPtr, dstChannlePtr, oc4Stride, scaleChannelPtr, mClampMin, mClampMax, &mZeroPoint, 1);
+        int8F->MNNFloat2Int8(srcChannelPtr, dstChannlePtr, oc4Stride, scaleChannelPtr, mClampMin, mClampMax, zeroChannelPtr, 3);
     }
     MNN_CONCURRENCY_END();
     return NO_ERROR;

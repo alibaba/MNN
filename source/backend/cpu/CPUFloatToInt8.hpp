@@ -10,6 +10,7 @@
 #define CPUFloatToInt8_hpp
 
 #include "core/Execution.hpp"
+#include <MNN/Tensor.hpp>
 
 namespace MNN {
 
@@ -22,7 +23,7 @@ public:
 
 private:
     std::shared_ptr<Tensor> mScales;
-    float mZeroPoint;
+    std::shared_ptr<Tensor> mZeroPoint;
     int8_t mClampMin;
     int8_t mClampMax;
     int mClipBits;
