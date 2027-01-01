@@ -24,7 +24,8 @@ private:
     bool has_sinks;
 };
 
-static EXPRP is_gqa(EXPRP& x) {
+static EXPRP is_gqa(const VARP& result) {
+    auto x = result->expr().first;
     if (!helpers::IsReshape(x)) {
         return x;
     }
@@ -32,6 +33,7 @@ static EXPRP is_gqa(EXPRP& x) {
     if (!helpers::IsBroadcastTo(y)) {
         return x;
     }
+    auto expand = y;
     y = y->inputs().at(0)->expr().first;
     if (!helpers::IsUnsqueeze(y)) {
         return x;
@@ -59,7 +61,48 @@ static EXPRP is_gqa(EXPRP& x) {
     if (!axis || (*axis != 2 && *axis != -3)) {
         return x;
     }
-    return y->inputs().at(0)->expr().first;
+    // Folding the repeat may only change the head axis. A reshape can
+    // instead distribute the copies across sequence or feature dimensions.
+    auto source = y->inputs().at(0);
+    auto before = source->getInfo();
+    auto after = result->getInfo();
+    if (before && after) {
+        if (before->dim.size() != 4 || after->dim.size() != 4) {
+            return x;
+        }
+        for (int i : {0, 2, 3}) {
+            if (before->dim[i] > 0 && after->dim[i] > 0 && before->dim[i] != after->dim[i]) {
+                return x;
+            }
+        }
+    }
+    // With symbolic sequence lengths the tensor shapes may be unavailable,
+    // but constant shape operands still specify the repeat and head counts.
+    auto shapeData = [](const EXPRP& op, int rank) -> const int* {
+        if (op->inputs().size() != 2 || !helpers::IsConstant(op->inputs()[1]->expr().first)) {
+            return nullptr;
+        }
+        auto shape = op->inputs()[1];
+        auto info = shape->getInfo();
+        return info && info->size == rank && info->type == halide_type_of<int>() ? shape->readMap<int>() : nullptr;
+    };
+    auto expanded = shapeData(expand, 5);
+    auto target = shapeData(x, 4);
+    if (expanded && target && expanded[2] > 0 && target[1] > 0) {
+        // A singleton Expand dimension may broadcast to the original KV head count.
+        int heads = expanded[1];
+        auto transpose = source->expr().first;
+        if (heads == 1 && helpers::IsTranspose(transpose)) {
+            auto input = transpose->inputs()[0]->getInfo();
+            if (input && input->dim.size() == 4) {
+                heads = input->dim[2];
+            }
+        }
+        if (target[1] % expanded[2] != 0 || (heads > 0 && target[1] / expanded[2] != heads)) {
+            return x;
+        }
+    }
+    return source->expr().first;
 }
 
 // Attention takes [batch, sequence, heads, head_dim]. Q and V move heads
@@ -119,8 +162,7 @@ FuseAttention::FuseAttention() {
         if (!context || context->transposeA()) {
             return false;
         }
-        y = matmul->inputs().at(1)->expr().first;
-        y = is_gqa(y);
+        y = is_gqa(matmul->inputs().at(1));
         // transpose
         if (!isAttentionTranspose(y, context->transposeB())) {
             return false;
@@ -203,9 +245,7 @@ FuseAttention::FuseAttention() {
         // query
         query = z->inputs().at(0);
 
-        y = x->inputs().at(1)->expr().first;
-        // transpose
-        y = is_gqa(y);
+        y = is_gqa(x->inputs().at(1));
         if (!isAttentionTranspose(y, !scores->transposeB())) {
             return false;
         }

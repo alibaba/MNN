@@ -15,18 +15,27 @@ BUILD = Path(os.environ.get('MNN_CONVERTER_TEST_BUILD', ROOT / 'build')).resolve
 
 
 class AttentionKVHeadsTest(unittest.TestCase):
-    def check_heads(self, kh, vh, value_dim=4, split=1):
+    def check_heads(self, kh, vh, value_dim=4, split=1, repeat_seq=1, dynamic=False):
         def tensor(name, shape):
             return h.make_tensor_value_info(name, TensorProto.FLOAT, shape)
 
-        inputs = [tensor('Q', [1, 'S', 4, 4]), tensor('K', [1, 5, kh, 4 * split]),
-                  tensor('V', [1, 5, vh, value_dim * split]), tensor('mask', [1, 1, 'S', 5])]
+        length = 'Klen' if dynamic else 5
+        mask_length = 'T' if dynamic else 5 * repeat_seq
+        inputs = [tensor('Q', [1, 'S', 4, 4]), tensor('K', [1, length, kh, 4 * split]),
+                  tensor('V', [1, length, vh, value_dim * split]), tensor('mask', [1, 1, 'S', mask_length])]
         nodes = [h.make_node('Transpose', ['Q'], ['qt'], perm=[0, 2, 1, 3])]
         constants = [h.make_tensor('axis', TensorProto.INT64, [1], [2])]
         for name, heads, perm, tail in [('k', kh, [0, 2, 3, 1], [4, 5]), ('v', vh, [0, 2, 1, 3], [5, value_dim])]:
             # split=2 moves part of the input width into the head axis.
-            expanded = [1, heads, 4 // (heads * split)] + tail
+            expanded = [1, heads, 4 * repeat_seq // (heads * split)] + tail
             expanded[3 if name == 'k' else 4] *= split
+            seq_axis = 1 if name == 'k' else 0
+            if dynamic:
+                expanded[1] = 1  # inherit KV heads through broadcasting
+                expanded[3 + seq_axis] = 1
+                tail[seq_axis] = -1
+            else:
+                tail[seq_axis] *= repeat_seq
             constants.extend([
                 h.make_tensor(name + 'expand', TensorProto.INT64, [5], expanded),
                 h.make_tensor(name + 'shape', TensorProto.INT64, [4], [1, 4] + tail),
@@ -58,7 +67,13 @@ class AttentionKVHeadsTest(unittest.TestCase):
                             '--MNNModel', 'test.mnn', '--transformerFuse'], cwd=path, check=True)
             subprocess.run([BUILD / 'MNNDump2Json', 'test.mnn', 'ops.json'], cwd=path, check=True)
             ops = [op['type'] for op in json.loads((path / 'ops.json').read_text())['oplists']]
-            self.assertEqual(ops.count('Attention'), int(kh == vh and value_dim == 4 and split == 1), ops)
+            can_fuse = kh == vh and value_dim == 4 and split == 1 and repeat_seq == 1
+            self.assertEqual(ops.count('Attention'), int(can_fuse), ops)
+
+    def test_repeat_sequence(self):
+        self.check_heads(2, 2, repeat_seq=2)
+        self.check_heads(2, 2, dynamic=True)
+        self.check_heads(2, 2, repeat_seq=2, dynamic=True)
 
     def test_split_heads(self):
         self.check_heads(1, 1, split=2)
