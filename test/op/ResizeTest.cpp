@@ -9,6 +9,7 @@
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 #include "MNNTestSuite.h"
+#include "MNN_generated.h"
 #include "TestUtils.h"
 using namespace MNN::Express;
 class ResizeTest : public MNNTestCase {
@@ -78,6 +79,30 @@ public:
             auto gotDim                        = output->getInfo()->dim;
             if (!checkVector<int>(gotDim.data(), expectedDim.data(), 2, 0)) {
                 MNN_ERROR("Interp2D Type:1 test failed!\n");
+                return false;
+            }
+        }
+
+        // Interp3D with PytorchHalfPixels: source depth is floor(z * 2 + 0.5) = {0, 2}
+        {
+            auto x = _Input({1, 1, 4, 1, 1}, NCHW);
+            const float xData[] = {1.0f, 2.0f, 3.0f, 4.0f};
+            memcpy(x->writeMap<float>(), xData, sizeof(xData));
+            x->unMap();
+            const int sizes[] = {1, 1, 2, 1, 1};
+            std::unique_ptr<MNN::OpT> op(new MNN::OpT);
+            op->type = MNN::OpType_Interp;
+            op->main.type = MNN::OpParameter_Interp;
+            auto param = new MNN::InterpT;
+            param->resizeType = 1;
+            param->ctm = MNN::CoordinateTransformationMode_PytorchHalfPixels;
+            op->main.value = param;
+            auto y = Variable::create(Expr::create(op.get(), {x, _Const(sizes, {5}, NCHW, halide_type_of<int>())}));
+            const float expected[] = {1.0f, 3.0f};
+            auto info = y->getInfo();
+            auto got = y->readMap<float>();
+            if (nullptr == info || nullptr == got || info->size != 2 || !checkVector<float>(got, expected, 2, 0.01)) {
+                MNN_ERROR("Interp3D PytorchHalfPixels test failed!\n");
                 return false;
             }
         }

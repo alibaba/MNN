@@ -128,7 +128,7 @@ static void _ConverterInterp(const Interp* resize, InterpInfo* dstInfo, int inW,
                 if (computeScale) {
                     dstInfo->depthScale = (float)inD / (float)outD;
                 }
-                dstInfo->depthScale = 0.5f * dstInfo->depthScale - 0.5f;
+                dstInfo->depthOffset = 0.5f * dstInfo->depthScale - 0.5f;
             } else {
                 if (computeScale) {
                     dstInfo->depthScale = 0.0f;
