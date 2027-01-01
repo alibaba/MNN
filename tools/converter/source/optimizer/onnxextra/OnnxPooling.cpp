@@ -21,6 +21,8 @@ public:
             pool->type = MNN::PoolType_MAXPOOL;
         } else if (type == "AveragePool") {
             pool->type = MNN::PoolType_AVEPOOL;
+            // count_include_pad defaults to 0 in the ONNX spec.
+            pool->countType = MNN::AvgPoolCountType_EXCLUDE_PADDING;
         } else if (type == "GlobalMaxPool") {
             pool->type = MNN::PoolType_MAXPOOL;
             pool->isGlobal = true;
@@ -37,6 +39,14 @@ public:
             for (int i = 0; i < info->attr()->size(); ++i) {
                 const auto attr          = info->attr()->GetAs<Attribute>(i);
                 const auto attributeName = attr->key()->str();
+                if (attributeName == "ceil_mode") {
+                    pool->ceilModel = static_cast<bool>(attr->i());
+                    continue;
+                }
+                if (attributeName == "count_include_pad" && attr->i() != 0) {
+                    pool->countType = MNN::AvgPoolCountType_INCLUDE_PADDING;
+                    continue;
+                }
                 auto list                = attr->list();
                 if (nullptr == list || nullptr == list->i()) {
                     continue;

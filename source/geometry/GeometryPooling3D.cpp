@@ -26,6 +26,7 @@ public:
         auto padSize = op->main_as_Pool3D()->pads();
         auto poolType = op->main_as_Pool3D()->type();
         auto padType = op->main_as_Pool3D()->padType();
+        auto countType = op->main_as_Pool3D()->countType();
 
         const int inputDepth = input->length(2), inputHeight = input->length(3), inputWidth = input->length(4);
         const int outputDepth = output->length(2), outputHeight = output->length(3), outputWidth = output->length(4);
@@ -82,7 +83,9 @@ public:
             auto outputDes = TensorUtils::getDescribe(pool2dTmp1.get());
             outputDes->dimensionFormat = MNN_DATA_FORMAT_NC4HW4;
             flatbuffers::FlatBufferBuilder builder;
-            builder.Finish(GeometryComputerUtils::makePool(builder, std::make_pair(kernelWidth, kernelHeight), std::make_pair(strideWidth, strideHeight), poolType, padType, std::make_pair(padWidth, padHeight), isGlobal));
+            builder.Finish(GeometryComputerUtils::makePool(builder, std::make_pair(kernelWidth, kernelHeight),
+                                                           std::make_pair(strideWidth, strideHeight), poolType, padType,
+                                                           std::make_pair(padWidth, padHeight), isGlobal, countType));
             auto cmd = GeometryComputerUtils::makeCommand(builder, {transposeInput.get()}, {pool2dTmp1.get()});
             res.extras.emplace_back(pool2dTmp1);
             res.command.emplace_back(std::move(cmd));
@@ -119,8 +122,7 @@ public:
         {
             pool2dTmp2.reset(Tensor::createDevice<float>({batch, channel, outputDepth, outputHeight*outputWidth}));
             TensorUtils::getDescribe(pool2dTmp2.get())->dimensionFormat = MNN_DATA_FORMAT_NC4HW4;
-            auto countType = AvgPoolCountType_DEFAULT;
-            if (poolType == PoolType_AVEPOOL) {
+            if (poolType == PoolType_AVEPOOL && countType == AvgPoolCountType_DEFAULT) {
                 countType = AvgPoolCountType_EXCLUDE_PADDING;
             }
             flatbuffers::FlatBufferBuilder builder;
