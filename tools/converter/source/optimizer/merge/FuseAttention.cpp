@@ -71,6 +71,16 @@ static bool isAttentionTranspose(const EXPRP& expr, bool swapMatrixAxes = false)
            order[2] == (swapMatrixAxes ? 3 : 1) && order[3] == (swapMatrixAxes ? 1 : 3);
 }
 
+// Before the transpose K and V are [B, S, H, D]. Only a sequence
+// concat can represent [past, current]; keep other concats as data.
+static bool isSequenceConcat(const EXPRP& expr) {
+    if (!helpers::IsConcat(expr)) {
+        return false;
+    }
+    auto axis = expr->get()->main_as_Axis();
+    return axis && (axis->axis() == 1 || axis->axis() == -3);
+}
+
 FuseAttention::FuseAttention() {
     auto match = [this](EXPRP expr) -> bool {
         auto config = Global<modelConfig>::Get();
@@ -103,15 +113,7 @@ FuseAttention::FuseAttention() {
         if (!isAttentionTranspose(y, context->transposeB())) {
             return false;
         }
-        // concat
-        z = y->inputs().at(0)->expr().first;
-        if (helpers::IsConcat(z)) {
-            kvcache = true;
-            value = z->inputs().at(1);
-        } else {
-            kvcache = false;
-            value = y->inputs().at(0);
-        }
+        value = y->inputs().at(0);
 
         x = matmul->inputs().at(0)->expr().first;
         // sinks post
@@ -187,17 +189,34 @@ FuseAttention::FuseAttention() {
         if (!isAttentionTranspose(y, !scores->transposeB())) {
             return false;
         }
-        if (!kvcache) {
-            key = y->inputs().at(0);
-            return true;
-        }
-        // concat
-        y = y->inputs().at(0)->expr().first;
-        if (!helpers::IsConcat(y)) {
+        key = y->inputs().at(0);
+        auto k = key->expr().first;
+        auto v = value->expr().first;
+        kvcache = isSequenceConcat(k);
+        if (kvcache != isSequenceConcat(v)) {
             return false;
         }
-        // key
-        key = y->inputs().at(1);
+        if (kvcache) {
+            if (k->inputs().size() != 2 || v->inputs().size() != 2) {
+                return false;
+            }
+            // A fixed prefix or suffix is model data. Dropping the first
+            // operand for a fixed suffix would discard the live K/V inputs.
+            auto hasConstant = [](const EXPRP& concat) {
+                return helpers::IsConstant(concat->inputs()[0]->expr().first) ||
+                       helpers::IsConstant(concat->inputs()[1]->expr().first);
+            };
+            const bool fixedKey = hasConstant(k);
+            const bool fixedValue = hasConstant(v);
+            if (fixedKey != fixedValue) {
+                return false;
+            }
+            kvcache = !fixedKey;
+            if (kvcache) {
+                key = k->inputs()[1];
+                value = v->inputs()[1];
+            }
+        }
         return true;
     };
 
