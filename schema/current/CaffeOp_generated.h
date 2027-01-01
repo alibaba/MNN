@@ -451,11 +451,12 @@ enum CoordinateTransformationMode {
   CoordinateTransformationMode_Asymmetric = 4,
   CoordinateTransformationMode_TensorflowHalfPixels = 5,
   CoordinateTransformationMode_TensorflowCropAndResize = 6,
+  CoordinateTransformationMode_HalfPixelSymmetric = 7,
   CoordinateTransformationMode_MIN = CoordinateTransformationMode_NotSet,
-  CoordinateTransformationMode_MAX = CoordinateTransformationMode_TensorflowCropAndResize
+  CoordinateTransformationMode_MAX = CoordinateTransformationMode_HalfPixelSymmetric
 };
 
-inline const CoordinateTransformationMode (&EnumValuesCoordinateTransformationMode())[7] {
+inline const CoordinateTransformationMode (&EnumValuesCoordinateTransformationMode())[8] {
   static const CoordinateTransformationMode values[] = {
     CoordinateTransformationMode_NotSet,
     CoordinateTransformationMode_AlignCorners,
@@ -463,7 +464,8 @@ inline const CoordinateTransformationMode (&EnumValuesCoordinateTransformationMo
     CoordinateTransformationMode_PytorchHalfPixels,
     CoordinateTransformationMode_Asymmetric,
     CoordinateTransformationMode_TensorflowHalfPixels,
-    CoordinateTransformationMode_TensorflowCropAndResize
+    CoordinateTransformationMode_TensorflowCropAndResize,
+    CoordinateTransformationMode_HalfPixelSymmetric
   };
   return values;
 }
@@ -477,13 +479,14 @@ inline const char * const *EnumNamesCoordinateTransformationMode() {
     "Asymmetric",
     "TensorflowHalfPixels",
     "TensorflowCropAndResize",
+    "HalfPixelSymmetric",
     nullptr
   };
   return names;
 }
 
 inline const char *EnumNameCoordinateTransformationMode(CoordinateTransformationMode e) {
-  if (e < CoordinateTransformationMode_NotSet || e > CoordinateTransformationMode_TensorflowCropAndResize) return "";
+  if (e < CoordinateTransformationMode_NotSet || e > CoordinateTransformationMode_HalfPixelSymmetric) return "";
   const size_t index = static_cast<int>(e);
   return EnumNamesCoordinateTransformationMode()[index];
 }
@@ -5917,6 +5920,7 @@ inline const flatbuffers::TypeTable *CoordinateTransformationModeTypeTable() {
     { flatbuffers::ET_CHAR, 0, 0 },
     { flatbuffers::ET_CHAR, 0, 0 },
     { flatbuffers::ET_CHAR, 0, 0 },
+    { flatbuffers::ET_CHAR, 0, 0 },
     { flatbuffers::ET_CHAR, 0, 0 }
   };
   static const flatbuffers::TypeFunction type_refs[] = {
@@ -5929,10 +5933,11 @@ inline const flatbuffers::TypeTable *CoordinateTransformationModeTypeTable() {
     "PytorchHalfPixels",
     "Asymmetric",
     "TensorflowHalfPixels",
-    "TensorflowCropAndResize"
+    "TensorflowCropAndResize",
+    "HalfPixelSymmetric"
   };
   static const flatbuffers::TypeTable tt = {
-    flatbuffers::ST_ENUM, 7, type_codes, type_refs, nullptr, names
+    flatbuffers::ST_ENUM, 8, type_codes, type_refs, nullptr, names
   };
   return &tt;
 }

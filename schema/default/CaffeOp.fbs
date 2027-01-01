@@ -330,6 +330,7 @@ enum CoordinateTransformationMode : byte{
     Asymmetric = 4,
     TensorflowHalfPixels = 5,
     TensorflowCropAndResize = 6,
+    HalfPixelSymmetric = 7,
 }
 
 table Interp {
