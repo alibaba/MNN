@@ -200,8 +200,17 @@ FuseAttention::FuseAttention() {
             if (k->inputs().size() != 2 || v->inputs().size() != 2) {
                 return false;
             }
-            key = k->inputs()[1];
-            value = v->inputs()[1];
+            // A constant prefix is model data, not state from an earlier invocation.
+            const bool fixedKey = helpers::IsConstant(k->inputs()[0]->expr().first);
+            const bool fixedValue = helpers::IsConstant(v->inputs()[0]->expr().first);
+            if (fixedKey != fixedValue) {
+                return false;
+            }
+            kvcache = !fixedKey;
+            if (kvcache) {
+                key = k->inputs()[1];
+                value = v->inputs()[1];
+            }
         }
         return true;
     };
