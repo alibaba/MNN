@@ -70,11 +70,11 @@ ErrorCode CPUInterp3D::onExecute(const std::vector<Tensor *> &inputs, const std:
         }
         
     } else if (mResizeType == 2) {
-        // bilinear
-        //CPUResizeBilinearC4(input, output, mWidthPosition.host<int>(), mWidthFactor.host<float>(),
-        //                    mHeightPosition.host<int>(), mHeightFactor.host<float>(), mLineBuffer.host<float>(),
-        //                    ((CPUBackend *)backend())->threadNumber());
-        MNN_ERROR("Bilinear interpolation is not implemented in interp3D. Do nothing...");
+        // trilinear
+        CPUResizeTrilinearC4(inputs[0], outputs[0], mWidthPosition.host<int>(), mWidthFactor.host<float>(),
+                             mHeightPosition.host<int>(), mHeightFactor.host<float>(), mDepthPosition.host<int>(),
+                             mDepthFactor.host<float>(), mLineBuffer.host<float>(),
+                             ((CPUBackend*)backend())->threadNumber());
     } else if (mResizeType == 3) {
         // cubic
         //CPUResizeCubicC4(input, output, mWidthScale, mHeightScale, mWidthOffset, mHeightOffset);
@@ -111,6 +111,11 @@ ErrorCode CPUInterp3D::onResize(const std::vector<Tensor *> &inputs, const std::
     const int outW = outputs[0]->buffer().dim[4].extent;
     const int outH = outputs[0]->buffer().dim[3].extent;
     const int outD = outputs[0]->buffer().dim[2].extent;
+    if (mResizeType == 2 &&
+        (CPUBackend::getDataType(inputs[0]) == DataType_DT_INT8 || inputs[0]->getType().bytes() == 1)) {
+        MNN_ERROR("Linear interpolation of int8 is not implemented in interp3D\n");
+        return NOT_SUPPORT;
+    }
     const float xScaling = mWidthScale;
     const float yScaling = mHeightScale;
     const float zScaling = mDepthScale;
@@ -204,8 +209,8 @@ ErrorCode CPUInterp3D::onResize(const std::vector<Tensor *> &inputs, const std::
     }
 
     int threadNumber = ((CPUBackend *)backend())->threadNumber();
-    //TODO line buffer??
-    mLineBuffer.buffer().dim[0].extent = 2 * 4 * outW * threadNumber;
+    // Two lines and two slices for each thread
+    mLineBuffer.buffer().dim[0].extent = 2 * 4 * outW * (1 + outH) * threadNumber;
     mLineBuffer.buffer().dimensions    = 1;
     mLineBuffer.setType(DataType_DT_FLOAT);
     res = backend()->onAcquireBuffer(&mLineBuffer, Backend::DYNAMIC);
@@ -213,6 +218,8 @@ ErrorCode CPUInterp3D::onResize(const std::vector<Tensor *> &inputs, const std::
         return OUT_OF_MEMORY;
     }
     backend()->onReleaseBuffer(&mLineBuffer, Backend::DYNAMIC);
+    backend()->onReleaseBuffer(mInputTemp.get(), Backend::DYNAMIC);
+    backend()->onReleaseBuffer(mOutputTemp.get(), Backend::DYNAMIC);
 
     return NO_ERROR;
 }

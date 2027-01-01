@@ -9,7 +9,9 @@
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 #include "MNNTestSuite.h"
+#include "MNN_generated.h"
 #include "TestUtils.h"
+#include <algorithm>
 using namespace MNN::Express;
 class ResizeTest : public MNNTestCase {
 public:
@@ -170,6 +172,73 @@ public:
     }
 };
 
+class Interp3DLinearTest : public MNNTestCase {
+public:
+    virtual ~Interp3DLinearTest() = default;
+    virtual bool run(int precision) {
+        // Upsample, downsample and keep size in turn on each axis
+        return check({2, 5, 3, 4, 5}, {7, 2, 5}) && check({1, 3, 5, 2, 3}, {2, 2, 8}) && check({1, 4, 1, 3, 6}, {3, 7, 1});
+    }
+
+private:
+    bool check(const std::vector<int>& inDim, const std::vector<int>& outSize) {
+        const int plane = inDim[2] * inDim[3] * inDim[4];
+        const int count = inDim[0] * inDim[1];
+        std::vector<float> src(count * plane);
+        for (int i = 0; i < (int)src.size(); ++i) {
+            src[i] = (float)((i * 37) % 101) / 25.0f - 2.0f;
+        }
+        std::vector<float> expected;
+        for (int n = 0; n < count; ++n) {
+            for (int i = 0; i < outSize[0] * outSize[1] * outSize[2]; ++i) {
+                const int dst[3] = {i / (outSize[1] * outSize[2]), i / outSize[2] % outSize[1], i % outSize[2]};
+                int low[3], high[3];
+                float weight[3];
+                for (int a = 0; a < 3; ++a) {
+                    const int size = inDim[2 + a];
+                    float pos = (dst[a] + 0.5f) * size / outSize[a] - 0.5f;
+                    pos = std::min(std::max(pos, 0.0f), (float)(size - 1));
+                    low[a] = (int)pos;
+                    high[a] = std::min(low[a] + 1, size - 1);
+                    weight[a] = pos - low[a];
+                }
+                float sum = 0.0f;
+                for (int corner = 0; corner < 8; ++corner) {
+                    float w = 1.0f;
+                    int index = 0;
+                    for (int a = 0; a < 3; ++a) {
+                        const bool useHigh = (corner >> a) & 1;
+                        w *= useHigh ? weight[a] : 1.0f - weight[a];
+                        index = index * inDim[2 + a] + (useHigh ? high[a] : low[a]);
+                    }
+                    sum += w * src[n * plane + index];
+                }
+                expected.emplace_back(sum);
+            }
+        }
+        std::unique_ptr<MNN::OpT> op(new MNN::OpT);
+        op->type = MNN::OpType_Interp;
+        op->main.type = MNN::OpParameter_Interp;
+        auto param = new MNN::InterpT;
+        param->resizeType = 2;
+        param->ctm = MNN::CoordinateTransformationMode_HalfPixels;
+        op->main.value = param;
+        const int sizes[] = {inDim[0], inDim[1], outSize[0], outSize[1], outSize[2]};
+        auto x = _Input(inDim, NCHW);
+        memcpy(x->writeMap<float>(), src.data(), src.size() * sizeof(float));
+        x->unMap();
+        auto y = Variable::create(Expr::create(op.get(), {x, _Const(sizes, {5}, NCHW, halide_type_of<int>())}));
+        auto info = y->getInfo();
+        auto got = y->readMap<float>();
+        if (nullptr == info || nullptr == got || info->size != (int)expected.size() ||
+            !checkVector<float>(got, expected.data(), (int)expected.size(), 0.01)) {
+            MNN_ERROR("Interp3DLinear test failed!\n");
+            return false;
+        }
+        return true;
+    }
+};
+
 class InterpInt8Test : public MNNTestCase {
 public:
     virtual ~InterpInt8Test() = default;
@@ -272,6 +341,7 @@ public:
 };
 
 MNNTestSuiteRegister(ResizeTest, "op/resize");
+MNNTestSuiteRegister(Interp3DLinearTest, "op/Interp3DLinear");
 MNNTestSuiteRegister(InterpTest, "op/Interp");
 MNNTestSuiteRegister(Interp2DTest, "op/Interp2D");
 MNNTestSuiteRegister(InterpInt8Test, "op/InterpInt8");
