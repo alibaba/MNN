@@ -17,6 +17,7 @@
 #include "math/Vec.hpp"
 #include "core/Macro.h"
 #include <math.h>
+#include <utility>
 
 using Vec4 = MNN::Math::Vec<float, 4>;
 #ifdef __cplusplus
@@ -437,6 +438,83 @@ public:
         }
     }
 
+    // Trilinear resize for NC4HW4 float: interpolate width and height inside a depth slice, then blend two slices.
+    // Source positions never decrease, so the last two lines and slices are cached and reused.
+    void CPUResizeTrilinearC4(const Tensor* input, const Tensor* output, const int* widthPosition,
+                              const float* widthFactor, const int* heightPosition, const float* heightFactor,
+                              const int* depthPosition, const float* depthFactor, float* cacheBuffer,
+                              int threadNumber) {
+        const int pack = 4;
+        const int inD = input->length(2);
+        const int inLine = input->length(4) * pack;
+        const int inSlice = input->length(3) * inLine;
+        const int outD = output->length(2);
+        const int outH = output->length(3);
+        const int outW = output->length(4);
+        const int outLine = outW * pack;
+        const int outSlice = outH * outLine;
+        const int count = UP_DIV(input->length(1), pack) * input->length(0);
+        int8_t* unusedZeroPoint = nullptr;
+
+        MNN_CONCURRENCY_BEGIN(tId, threadNumber) {
+            float* lineStorage = cacheBuffer + (int)tId * 2 * (outLine + outSlice);
+            float* sliceStorage = lineStorage + 2 * outLine;
+            for (int n = (int)tId; n < count; n += threadNumber) {
+                const float* src = input->host<float>() + (size_t)n * inD * inSlice;
+                float* dst = output->host<float>() + (size_t)n * outD * outSlice;
+
+                auto resizeSlice = [&](int z, float* dstSlice) {
+                    const float* srcSlice = src + (size_t)z * inSlice;
+                    float* lines[2] = {lineStorage, lineStorage + outLine};
+                    int cached[2] = {-1, -1};
+                    for (int y = 0; y < outH; ++y) {
+                        const float* source[2];
+                        fetchPair(heightPosition + 2 * y, cached, lines, source, [&](int line, float* dstLine) {
+                            CPUBilinearSampleC4(srcSlice + (size_t)line * inLine, dstLine, widthPosition, widthFactor,
+                                                unusedZeroPoint, outW);
+                        });
+                        CPUBilinearLineC4(dstSlice + (size_t)y * outLine, source[0], source[1], heightFactor + y,
+                                          unusedZeroPoint, outW);
+                    }
+                };
+
+                float* slices[2] = {sliceStorage, sliceStorage + outSlice};
+                int cached[2] = {-1, -1};
+                for (int z = 0; z < outD; ++z) {
+                    const float* source[2];
+                    fetchPair(depthPosition + 2 * z, cached, slices, source, resizeSlice);
+                    CPUBilinearLineC4(dst + (size_t)z * outSlice, source[0], source[1], depthFactor + z,
+                                      unusedZeroPoint, (size_t)outH * outW);
+                }
+            }
+        }
+        MNN_CONCURRENCY_END();
+    }
+
+private:
+    // Make source[i] point to the data of position[i], calling compute only for data that is not cached.
+    template <typename Compute>
+    static void fetchPair(const int* position, int* cached, float** storage, const float** source,
+                          const Compute& compute) {
+        if (cached[0] != position[0] && cached[1] == position[0]) {
+            std::swap(cached[0], cached[1]);
+            std::swap(storage[0], storage[1]);
+        }
+        if (cached[0] != position[0]) {
+            compute(position[0], storage[0]);
+            cached[0] = position[0];
+        }
+        source[0] = storage[0];
+        if (position[1] == position[0]) {
+            source[1] = storage[0];
+            return;
+        }
+        if (cached[1] != position[1]) {
+            compute(position[1], storage[1]);
+            cached[1] = position[1];
+        }
+        source[1] = storage[1];
+    }
 };
 } // namespace MNN
 
