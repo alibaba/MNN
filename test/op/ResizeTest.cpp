@@ -9,6 +9,7 @@
 #include <MNN/expr/Expr.hpp>
 #include <MNN/expr/ExprCreator.hpp>
 #include "MNNTestSuite.h"
+#include "MNN_generated.h"
 #include "TestUtils.h"
 using namespace MNN::Express;
 class ResizeTest : public MNNTestCase {
@@ -163,6 +164,30 @@ public:
             auto gotDim                        = output->getInfo()->dim;
             if (!checkVector<int>(gotDim.data(), expectedDim.data(), 4, 0)) {
                 MNN_ERROR("InterpType:3 test failed!\n");
+                return false;
+            }
+        }
+
+        // HalfPixelSymmetric with fractional output size: floor(5 * 0.5) = 2
+        {
+            auto x = _Input({1, 1, 1, 5}, NCHW);
+            const float xData[] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f};
+            memcpy(x->writeMap<float>(), xData, sizeof(xData));
+            x->unMap();
+            const float symmetricScales[] = {1.0f, 1.0f, 1.0f, 0.5f};
+            std::unique_ptr<MNN::OpT> op(new MNN::OpT);
+            op->type = MNN::OpType_Interp;
+            op->main.type = MNN::OpParameter_Interp;
+            auto param = new MNN::InterpT;
+            param->resizeType = 2;
+            param->ctm = MNN::CoordinateTransformationMode_HalfPixelSymmetric;
+            op->main.value = param;
+            auto y = Variable::create(Expr::create(op.get(), {x, _Const(symmetricScales, {4}, NCHW)}));
+            const float expected[] = {2.0f, 4.0f};
+            auto info = y->getInfo();
+            auto got = y->readMap<float>();
+            if (nullptr == info || nullptr == got || info->size != 2 || !checkVector<float>(got, expected, 2, 0.01)) {
+                MNN_ERROR("Interp HalfPixelSymmetric test failed!\n");
                 return false;
             }
         }

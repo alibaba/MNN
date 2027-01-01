@@ -59,6 +59,7 @@ void ResizeOnnx::run(MNN::OpT* dstOp, const onnx::NodeProto* onnxNode, OnnxScope
     resizeParam->ctm = MNN::CoordinateTransformationMode_##c
     SET_MODE("align_corners", AlignCorners);
     SET_MODE("half_pixel", HalfPixels);
+    SET_MODE("half_pixel_symmetric", HalfPixelSymmetric);
     SET_MODE("pytorch_half_pixel", PytorchHalfPixels);
     SET_MODE("tf_half_pixel_for_nn", TensorflowHalfPixels);
     SET_MODE("tf_crop_and_resize", TensorflowCropAndResize);

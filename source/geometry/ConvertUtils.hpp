@@ -23,6 +23,9 @@ public:
  if coordinate_transformation_mode is "half_pixel",
  x_original = (x_resized + 0.5) / scale - 0.5,
 
+ if coordinate_transformation_mode is "half_pixel_symmetric",
+ x_original = length_original / 2 * (1 - length_resized / (scale * length_original)) + (x_resized + 0.5) / scale - 0.5,
+
  if coordinate_transformation_mode is "pytorch_half_pixel",
  x_original = length_resized > 1 ? (x_resized + 0.5) / scale - 0.5 : 0,
 
@@ -120,6 +123,20 @@ static void _ConverterInterp(const Interp* resize, InterpInfo* dstInfo, int inW,
             dstInfo->widthOffset = 0.5f * dstInfo->widthScale - 0.5f;
             dstInfo->heightOffset = 0.5f * dstInfo->heightScale - 0.5f;
             dstInfo->depthOffset = 0.5f * dstInfo->depthScale - 0.5f;
+            break;
+        }
+        case CoordinateTransformationMode_HalfPixelSymmetric:
+        {
+            if (computeScale) {
+                dstInfo->depthScale = (float)(inD) / (float)(outD);
+                dstInfo->heightScale = (float)(inH) / (float)(outH);
+                dstInfo->widthScale  = (float)(inW) / (float)(outW);
+            }
+            // Align the centers of input and output. This differs from HalfPixels when the given scale
+            // makes the output size fractional and it is rounded down.
+            dstInfo->widthOffset = 0.5f * ((float)(inW - 1) - dstInfo->widthScale * (float)(outW - 1));
+            dstInfo->heightOffset = 0.5f * ((float)(inH - 1) - dstInfo->heightScale * (float)(outH - 1));
+            dstInfo->depthOffset = 0.5f * ((float)(inD - 1) - dstInfo->depthScale * (float)(outD - 1));
             break;
         }
         case CoordinateTransformationMode_PytorchHalfPixels:
