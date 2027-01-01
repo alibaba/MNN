@@ -45,24 +45,27 @@ ErrorCode CPUInterp3D::onExecute(const std::vector<Tensor *> &inputs, const std:
     auto channel_input = inputs[0]->channel();
     int inD = inputs[0]->buffer().dim[2].extent;
     int outD = outputs[0]->buffer().dim[2].extent;
-    auto plane_in = inD * inputs[0]->width() * inputs[0]->height() * inputs[0]->batch();
-    auto plane_out = outD * outputs[0]->width() * outputs[0]->height() * outputs[0]->batch();
+    auto plane_in = inD * inputs[0]->length(3) * inputs[0]->length(4) * inputs[0]->batch();
+    auto plane_out = outD * outputs[0]->length(3) * outputs[0]->length(4) * outputs[0]->batch();
     auto depth = UP_DIV(channel_input, core->pack);
     if (mResizeType == 1) {
         // Nearstneighbor
         if (CPUBackend::getDataType(inputs[0]) == DataType_DT_INT8 || inputs[0]->getType().bytes() == 1) { // int8_t
             if (core->pack == 8) {
                 MNNPackC2Origin(mInputTemp.get()->host<double>(), inputs[0]->host<double>(), plane_in, depth, plane_in);
-                CPUResizeNearestneighborC4<int8_t>({mInputTemp.get()}, {mOutputTemp.get()}, mWidthScale, mHeightScale, mWidthOffset, mHeightOffset);
+                CPUResizeNearestneighbor3DC4<int8_t>({mInputTemp.get()}, {mOutputTemp.get()}, mWidthScale, mHeightScale,
+                                                     mDepthScale, mWidthOffset, mHeightOffset, mDepthOffset);
                 MNNUnpackC2Origin(outputs[0]->host<double>(), mOutputTemp.get()->host<double>(), plane_out, depth, plane_out);
             }
             else if (core->pack == 4) {
                 MNNPackC4Origin(mInputTemp.get()->host<float>(), inputs[0]->host<float>(), plane_in, depth, plane_in);
-                CPUResizeNearestneighborC4<int8_t>({mInputTemp.get()}, {mOutputTemp.get()}, mWidthScale, mHeightScale, mWidthOffset, mHeightOffset);
+                CPUResizeNearestneighbor3DC4<int8_t>({mInputTemp.get()}, {mOutputTemp.get()}, mWidthScale, mHeightScale,
+                                                     mDepthScale, mWidthOffset, mHeightOffset, mDepthOffset);
                 MNNUnpackC4Origin(outputs[0]->host<float>(), mOutputTemp.get()->host<float>(), plane_out, depth, plane_out);
             }
             else if (core->pack == 16) {
-                CPUResizeNearestneighborC4<int8_t>(inputs, outputs, mWidthScale, mHeightScale, mWidthOffset, mHeightOffset);
+                CPUResizeNearestneighbor3DC4<int8_t>(inputs, outputs, mWidthScale, mHeightScale, mDepthScale,
+                                                     mWidthOffset, mHeightOffset, mDepthOffset);
             }
         } else {
             CPUResizeNearestneighbor3DC4<float>(inputs, outputs, mWidthScale, mHeightScale, mDepthScale,

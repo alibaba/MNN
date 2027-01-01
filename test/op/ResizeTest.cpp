@@ -41,6 +41,39 @@ public:
         return true;
     }
 };
+class Interp3DInt8Test : public MNNTestCase {
+public:
+    virtual ~Interp3DInt8Test() = default;
+    virtual bool run(int precision) {
+        // Depth, height and width are all different, so mixing them up gives wrong values.
+        const int channel = 5, depth = 2, height = 3, width = 5;
+        std::vector<uint8_t> inputData(channel * depth * height * width);
+        for (int i = 0; i < inputData.size(); ++i) {
+            inputData[i] = (uint8_t)i;
+        }
+        std::vector<uint8_t> expectedOutput;
+        for (int c = 0; c < channel; ++c) {
+            for (int d = 0; d < depth * 2; ++d) {
+                auto begin = inputData.begin() + (c * depth + d / 2) * height * width;
+                expectedOutput.insert(expectedOutput.end(), begin, begin + height * width);
+            }
+        }
+        const float scales[] = {1.0, 1.0, 2.0, 1.0, 1.0};
+        auto input = _Const(inputData.data(), {1, channel, depth, height, width}, NCHW, halide_type_of<uint8_t>());
+        auto scaleVar = _Const(scales, {5}, NCHW);
+        for (int type : {1, 4}) {
+            auto output = _Interp({_Convert(input, NC4HW4), scaleVar}, 1.0f, 1.0f, width, height, type, false);
+            output = _Convert(output, NCHW);
+            auto gotOutput = output->readMap<uint8_t>();
+            if (!checkVector<uint8_t>(gotOutput, expectedOutput.data(), (int)expectedOutput.size(), 0)) {
+                MNN_ERROR("Interp3DInt8 Type:%d test failed!\n", type);
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
 class Interp2DTest : public MNNTestCase {
 public:
     virtual ~Interp2DTest() = default;
@@ -272,6 +305,7 @@ public:
 };
 
 MNNTestSuiteRegister(ResizeTest, "op/resize");
+MNNTestSuiteRegister(Interp3DInt8Test, "op/Interp3DInt8");
 MNNTestSuiteRegister(InterpTest, "op/Interp");
 MNNTestSuiteRegister(Interp2DTest, "op/Interp2D");
 MNNTestSuiteRegister(InterpInt8Test, "op/InterpInt8");
