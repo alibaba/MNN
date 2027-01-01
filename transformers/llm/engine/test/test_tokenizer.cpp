@@ -53,6 +53,29 @@ protected:
     void encode(const std::string&, std::vector<int>&) override {}
 };
 
+static bool testWordPieceSpecialToken() {
+    // Only the .mtok header marks [CLS] as special, so added tokens cannot mask a cache miss.
+    const char mtok[] =
+        "430 4\n1 0 0\n0\n"
+        "\x00\x05\x01"                    // No normalizer, BERT pre-tokenizer, WordPiece model
+        "\x03\0\0\0\x05\0[UNK]\x02\0##"  // Vocabulary size, unknown token, continuation prefix
+        "\x64\0\0\0"                      // Maximum characters per word
+        "\x05\0[CLS]\0\0\0\0"
+        "\x05\0[UNK]\x02\0\0\0"
+        "\x05\0hello\x01\0\0\0"
+        "\x03\x02\0##\x01"                // WordPiece decoder
+        "\0\0\0\0";                       // No added tokens
+    LlmResources::Resource resource;
+    resource.data = reinterpret_cast<const uint8_t*>(mtok);
+    resource.size = sizeof(mtok) - 1;
+    std::unique_ptr<Tokenizer> tokenizer(Tokenizer::createTokenizer(resource));
+    if (!tokenizer || tokenizer->encode("[CLS] hello") != std::vector<int>{0, 1}) {
+        std::cerr << "WordPiece failed to match a leading [CLS] token" << std::endl;
+        return false;
+    }
+    return true;
+}
+
 static bool checkPositions(const std::vector<int>& actual, const std::vector<int>& expected, const char* axis) {
     if (actual == expected) {
         return true;
@@ -375,7 +398,7 @@ static TestResult test_model(const std::string& models_path, const std::string& 
 }
 
 int main(int argc, char* argv[]) {
-    if (!testPostProcessorMropePositions()) {
+    if (!testPostProcessorMropePositions() || !testWordPieceSpecialToken()) {
         return 1;
     }
     std::string models_path = "./models";

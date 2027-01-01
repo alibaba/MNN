@@ -218,7 +218,7 @@ bool Tokenizer::load_special(std::istream& file) {
 void Tokenizer::cache_special_tokens() {
     special_tokens_cache_.clear();
     for (int id : special_tokens_) {
-        std::string token_str = decode(id);
+        std::string token_str = special_token_text(id);
         if (!token_str.empty()) {
             special_tokens_cache_.emplace_back(token_str, id);
         }
@@ -2014,6 +2014,18 @@ public:
 
 PipelineTokenizer::PipelineTokenizer() = default;
 PipelineTokenizer::~PipelineTokenizer() = default;
+
+std::string PipelineTokenizer::special_token_text(int id) {
+    // Streaming WordPiece decoding adds a space or strips the continuation prefix.
+    // The encoder must match the literal spelling stored in the vocabulary.
+    if (wordpiece_decode_) {
+        auto token = model_->id_to_token(id);
+        if (!token.empty()) {
+            return token;
+        }
+    }
+    return decode(id);
+}
 
 void PipelineTokenizer::encode(const std::string& str, std::vector<int>& ids) {
     if (str.empty()) return;

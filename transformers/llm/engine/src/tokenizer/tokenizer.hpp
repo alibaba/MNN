@@ -172,6 +172,7 @@ protected:
         int token_id = -1;
     };
     void cache_special_tokens();
+    virtual std::string special_token_text(int id) { return decode(id); }
     PostProcessorInfo apply_post_processor(std::vector<int>& ids) const;
     static Tokenizer* createTokenizer(std::istream& file);
     virtual bool load_special(std::istream& file);
@@ -327,6 +328,7 @@ public:
     virtual std::string decode(const std::vector<int>& ids) override;
 
 protected:
+    std::string special_token_text(int id) override;
     virtual bool load_vocab(std::istream& file) override;
     virtual void encode(const std::string& str, std::vector<int>& ids) override;
 private:
