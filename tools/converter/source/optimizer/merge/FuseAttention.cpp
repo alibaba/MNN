@@ -200,9 +200,14 @@ FuseAttention::FuseAttention() {
             if (k->inputs().size() != 2 || v->inputs().size() != 2) {
                 return false;
             }
-            // A constant prefix is model data, not state from an earlier invocation.
-            const bool fixedKey = helpers::IsConstant(k->inputs()[0]->expr().first);
-            const bool fixedValue = helpers::IsConstant(v->inputs()[0]->expr().first);
+            // A fixed prefix or suffix is model data. Dropping the first
+            // operand for a fixed suffix would discard the live K/V inputs.
+            auto hasConstant = [](const EXPRP& concat) {
+                return helpers::IsConstant(concat->inputs()[0]->expr().first) ||
+                       helpers::IsConstant(concat->inputs()[1]->expr().first);
+            };
+            const bool fixedKey = hasConstant(k);
+            const bool fixedValue = hasConstant(v);
             if (fixedKey != fixedValue) {
                 return false;
             }

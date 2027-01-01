@@ -15,7 +15,7 @@ BUILD = Path(os.environ.get('MNN_CONVERTER_TEST_BUILD', ROOT / 'build')).resolve
 
 
 class AttentionCacheConcatTest(unittest.TestCase):
-    def check_prefix(self, fixed, axis):
+    def check_concat(self, fixed, axis, suffix=False):
         def tensor(name, shape):
             return h.make_tensor_value_info(name, TensorProto.FLOAT, shape)
 
@@ -29,7 +29,8 @@ class AttentionCacheConcatTest(unittest.TestCase):
                 constants.append(h.make_tensor(prefix, TensorProto.FLOAT, [1, 2, 4, 4], list(range(32))))
             else:
                 inputs.append(tensor(prefix, [1, 'P', 4, 4]))
-            nodes.append(h.make_node('Concat', [prefix, name], [name + '_all'], axis=axis))
+            parts = [name, prefix] if suffix else [prefix, name]
+            nodes.append(h.make_node('Concat', parts, [name + '_all'], axis=axis))
             perm = [0, 2, 3, 1] if name == 'k' else [0, 2, 1, 3]
             nodes.append(h.make_node('Transpose', [name + '_all'], [name + 't'], perm=perm))
         nodes.extend([
@@ -61,13 +62,16 @@ class AttentionCacheConcatTest(unittest.TestCase):
             self.assertEqual(sum(op['type'] == 'Concat' for op in ops), 2 if fixed else 0)
 
     def test_constant_prefix(self):
-        self.check_prefix('kv', 1)
+        self.check_concat('kv', 1)
+
+    def test_constant_suffix(self):
+        self.check_concat('kv', -3, suffix=True)
 
     def test_mixed_prefix(self):
-        self.check_prefix('k', 1)
+        self.check_concat('k', 1)
 
     def test_past_inputs(self):
-        self.check_prefix('', -3)
+        self.check_concat('', -3)
 
 
 if __name__ == '__main__':
