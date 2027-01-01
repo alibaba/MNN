@@ -17,13 +17,16 @@ using namespace MNN;
 using namespace MNN::Express;
 
 // PoolType_MAXPOOL or PoolType_AVEPOOL
-static VARP _Pool3D(VARP x, INTS kernels, INTS strides, PoolType type, PoolPadType padType, INTS pads) {
+static VARP _Pool3D(VARP x, INTS kernels, INTS strides, PoolType type, PoolPadType padType, INTS pads,
+                    bool ceilModel = false, AvgPoolCountType countType = AvgPoolCountType_DEFAULT) {
     std::unique_ptr<Pool3DT> pool3d(new Pool3DT);
     pool3d->strides = strides;
     pool3d->kernels = kernels;
     pool3d->pads    = pads;
     pool3d->type    = type;
     pool3d->padType = padType;
+    pool3d->ceilModel = ceilModel;
+    pool3d->countType = countType;
 
     std::unique_ptr<OpT> op(new OpT);
     op->type       = OpType_Pooling3D;
@@ -150,5 +153,49 @@ public:
     }
 };
 
+class Pool3DCeilCountTest : public MNNTestCase {
+public:
+    virtual ~Pool3DCeilCountTest() = default;
+    virtual bool run(int precision) {
+        // x = 1..16 over D = H = 4, W = 1
+        const std::vector<int> ceilShape = {1, 1, 2, 2, 1};
+        // The second case has room for a third window, but it would start in the trailing padding.
+        return check({3, 3, 1}, {2, 2, 1}, {0, 0, 0}, PoolType_MAXPOOL, AvgPoolCountType_DEFAULT, ceilShape,
+                     {11.0f, 12.0f, 15.0f, 16.0f}, precision) &&
+               check({2, 2, 1}, {3, 3, 1}, {1, 1, 0}, PoolType_MAXPOOL, AvgPoolCountType_DEFAULT, ceilShape,
+                     {1.0f, 4.0f, 13.0f, 16.0f}, precision) &&
+               check({3, 3, 1}, {2, 2, 1}, {1, 1, 0}, PoolType_AVEPOOL, AvgPoolCountType_EXCLUDE_PADDING,
+                     {1, 1, 3, 3, 1}, {3.5f, 5.0f, 6.0f, 9.5f, 11.0f, 12.0f, 13.5f, 15.0f, 16.0f}, precision) &&
+               check({3, 3, 1}, {2, 2, 1}, {1, 1, 0}, PoolType_AVEPOOL, AvgPoolCountType_INCLUDE_PADDING,
+                     {1, 1, 3, 3, 1}, {14.0f / 9, 10.0f / 3, 2.0f, 19.0f / 3, 11.0f, 6.0f, 4.5f, 7.5f, 4.0f},
+                     precision);
+    }
+
+private:
+    static bool check(INTS kernels, INTS strides, INTS pads, PoolType type, AvgPoolCountType countType,
+                      const std::vector<int>& shape, const std::vector<float>& expected, int precision) {
+        auto input = _Input({1, 1, 4, 4, 1}, NCHW, halide_type_of<float>());
+        auto ptr = input->writeMap<float>();
+        for (int i = 0; i < 16; ++i) {
+            ptr[i] = (float)(i + 1);
+        }
+        auto output = _Convert(
+            _Pool3D(_Convert(input, NC4HW4), kernels, strides, type, PoolPadType_CAFFE, pads, true, countType), NCHW);
+        auto info = output->getInfo();
+        if (nullptr == info || info->dim != shape) {
+            MNN_ERROR("Pool3DCeilCount shape test failed!\n");
+            return false;
+        }
+        float errorScale = precision <= MNN::BackendConfig::Precision_High ? 1 : 20;
+        if (!checkVectorByRelativeError<float>(output->readMap<float>(), expected.data(), expected.size(),
+                                               0.001 * errorScale)) {
+            MNN_ERROR("Pool3DCeilCount test failed!\n");
+            return false;
+        }
+        return true;
+    }
+};
+
 MNNTestSuiteRegister(MaxPool3DTestOnCPU, "op/MaxPool3d");
 MNNTestSuiteRegister(AvePool3DTestOnCPU, "op/AvePool3d");
+MNNTestSuiteRegister(Pool3DCeilCountTest, "op/Pool3dCeilCount");
