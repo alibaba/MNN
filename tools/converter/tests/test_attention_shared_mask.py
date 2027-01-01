@@ -15,12 +15,12 @@ BUILD = Path(os.environ.get('MNN_CONVERTER_TEST_BUILD', ROOT / 'build')).resolve
 
 
 class AttentionSharedMaskTest(unittest.TestCase):
-    def check_batch(self, batch):
+    def check_batch(self, batch, rows='S', cols='S'):
         def tensor(name, shape):
             return h.make_tensor_value_info(name, TensorProto.FLOAT, shape)
 
         inputs = [tensor(name, [batch, 'S', 4, 4]) for name in ('Q', 'K', 'V')]
-        inputs.append(tensor('mask', [1, 1, 'S', 'S']))
+        inputs.append(tensor('mask', [1, 1, rows, cols]))
         nodes = [
             h.make_node('Transpose', ['Q'], ['qt'], perm=[0, 2, 1, 3]),
             h.make_node('Transpose', ['K'], ['kt'], perm=[0, 2, 3, 1]),
@@ -46,7 +46,11 @@ class AttentionSharedMaskTest(unittest.TestCase):
                             '--MNNModel', 'test.mnn', '--transformerFuse', *options], cwd=path, check=True)
             subprocess.run([BUILD / 'MNNDump2Json', 'test.mnn', 'ops.json'], cwd=path, check=True)
             ops = [op['type'] for op in json.loads((path / 'ops.json').read_text())['oplists']]
-            self.assertEqual(ops.count('Attention'), int(batch == 1), ops)
+            self.assertEqual(ops.count('Attention'), int(batch == 1 and rows != 1 and cols != 1), ops)
+
+    def test_broadcast_mask(self):
+        self.check_batch(1, 'S', 1)
+        self.check_batch(1, 1, 'S')
 
     def test_shared_mask(self):
         for batch in (1, 2, 'B'):

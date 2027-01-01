@@ -223,8 +223,8 @@ FuseAttention::FuseAttention() {
         if (!scores) {
             return false;
         }
-        // Dense Attention masks are shared across heads. A single
-        // key row also needs broadcasting over queries before it can be used.
+        // Dense Attention reads a shared Q x K matrix. A singleton row
+        // or column needs broadcasting before it can be used.
         // A comparison with a scalar preserves the other operand's shape
         // even when dynamic dimensions prevent shape inference.
         auto producer = maskSource->expr().first;
@@ -243,7 +243,7 @@ FuseAttention::FuseAttention() {
         if (auto info = maskSource->getInfo()) {
             const auto& dims = info->dim;
             if (!isSharedMask(dims) || dims.size() == 1 ||
-                (dims.size() >= 2 && dims[dims.size() - 2] == 1)) {
+                (dims.size() >= 2 && (dims[dims.size() - 2] == 1 || dims.back() == 1))) {
                 return false;
             }
         }
