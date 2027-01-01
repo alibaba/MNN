@@ -6,6 +6,7 @@
 //  Copyright © 2018, Alibaba Group Holding Limited
 //
 #include <unordered_map>
+#include <limits>
 
 #include "../TemplateMerge.hpp"
 #include "MNN/expr/ExprCreator.hpp"
@@ -14,6 +15,16 @@
 
 namespace MNN {
 namespace Express {
+
+// Dense attention uses one mask matrix shared by all heads.
+static bool isSharedMask(const std::vector<int>& dims) {
+    for (size_t i = 0; i + 2 < dims.size(); ++i) {
+        if (dims[i] != 1) {
+            return false;
+        }
+    }
+    return dims.size() <= 4;
+}
 
 class FuseAttention {
 public:
@@ -45,6 +56,13 @@ static EXPRP is_gqa(EXPRP& x) {
 static bool isAttentionTranspose(const EXPRP& expr, bool swapMatrixAxes = false) {
     if (!helpers::IsTranspose(expr)) {
         return false;
+    }
+    // The dense CPU kernel processes one batch. A shared mask alone
+    // does not guarantee that Q, K and V have a singleton batch.
+    if (auto info = expr->inputs().at(0)->getInfo()) {
+        if (info->dim.size() != 4 || info->dim[0] != 1) {
+            return false;
+        }
     }
     const int* order = nullptr;
     if (expr->get()->type() == OpType_Permute) {
@@ -128,11 +146,29 @@ FuseAttention::FuseAttention() {
         if (!helpers::IsSoftmax(x)) {
             return false;
         }
+        // Fused attention normalizes [B, H, Q, K] over keys only.
+        auto axis = x->get()->main_as_Axis();
+        if (!axis || (axis->axis() != -1 && axis->axis() != 3)) {
+            return false;
+        }
         x = x->inputs().at(0)->expr().first;
+        has_sinks = false;
+        VARP penalty;
         // sinks pre
         if (helpers::IsBinarySub(x)) {
-            x = x->inputs().at(0)->expr().first;
-            if (helpers::IsConcat(x)) {
+            auto shift = x->inputs()[1];
+            x = x->inputs()[0]->expr().first;
+            // Subtracting the row maximum cancels in Softmax. A key-dependent
+            // penalty must instead be included in the additive mask.
+            auto rhs = shift->expr().first;
+            auto reduce = rhs->get() ? rhs->get()->main_as_ReductionParam() : nullptr;
+            auto axes = reduce ? reduce->dim() : nullptr;
+            const bool rowMax = reduce && reduce->operation() == ReductionType_MAXIMUM && reduce->keepDims() &&
+                                rhs->inputs().size() == 1 && rhs->inputs()[0]->expr().first == x &&
+                                axes && axes->size() == 1 && (axes->Get(0) == -1 || axes->Get(0) == 3);
+            if (!rowMax) {
+                penalty = shift;
+            } else if (helpers::IsConcat(x)) {
                 y = x->inputs().at(1)->expr().first;
                 x = x->inputs().at(0)->expr().first;
                 if (helpers::IsCast(y)) {
@@ -143,15 +179,29 @@ FuseAttention::FuseAttention() {
                     sinks = y->inputs().at(0);
                 }
             }
-        } else {
-            has_sinks = false;
         }
         // mask
+        VARP maskSource;
         if (helpers::IsSelect(x)) {
-            mask = x->inputs().at(0);
+            // Only a hard exclusion can be expressed as a score-independent additive mask.
+            auto fill = x->inputs().at(2);
+            if (!helpers::IsConstant(fill->expr().first)) {
+                return false;
+            }
+            auto info = fill->getInfo();
+            if (!info || info->type != halide_type_of<float>() || info->size != 1 || info->dim.size() > 4) {
+                return false;
+            }
+            const float* value = fill->readMap<float>();
+            if (!value || *value != -std::numeric_limits<float>::infinity()) {
+                return false;
+            }
+            maskSource = x->inputs().at(0);
+            mask = _Select(maskSource, _Scalar<float>(0.0f), fill);
             x = x->inputs().at(1)->expr().first;
         } else if (helpers::IsBinaryAdd(x)) {
             mask = x->inputs().at(1);
+            maskSource = mask;
             x = x->inputs().at(0)->expr().first;
         } else {
             return false;
@@ -173,6 +223,39 @@ FuseAttention::FuseAttention() {
         if (!scores) {
             return false;
         }
+        // Dense Attention reads a shared Q x K matrix. A singleton row
+        // or column needs broadcasting before it can be used.
+        // A comparison with a scalar preserves the other operand's shape
+        // even when dynamic dimensions prevent shape inference.
+        auto producer = maskSource->expr().first;
+        if (helpers::IsBinaryOp(producer)) {
+            for (int i = 0; i < 2; ++i) {
+                auto operand = producer->inputs()[i];
+                if (helpers::IsConstant(operand->expr().first)) {
+                    auto info = operand->getInfo();
+                    if (info && info->dim.empty()) {
+                        maskSource = producer->inputs()[1 - i];
+                        break;
+                    }
+                }
+            }
+        }
+        if (auto info = maskSource->getInfo()) {
+            const auto& dims = info->dim;
+            if (!isSharedMask(dims) || dims.size() == 1 ||
+                (dims.size() >= 2 && (dims[dims.size() - 2] == 1 || dims.back() == 1))) {
+                return false;
+            }
+        }
+
+        if (penalty.get()) {
+            auto info = penalty->getInfo();
+            if (!info || info->type != halide_type_of<float>() || !isSharedMask(info->dim)) {
+                return false;
+            }
+            mask = mask - penalty;
+        }
+
         // Account for transposes already represented by MatMul flags.
         z = x->inputs().at(0)->expr().first;
         if (!isAttentionTranspose(z, scores->transposeA())) {
