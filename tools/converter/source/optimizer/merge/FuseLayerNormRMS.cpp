@@ -17,8 +17,8 @@
 namespace MNN {
 namespace Express {
 
-// True when var is a single-element float constant equal to expect.
-static bool isConstantScalar(VARP var, float expect) {
+// True when var is a single-element float constant within tolerance of expect.
+static bool isConstantScalar(VARP var, float expect, float tolerance = 1e-6f) {
     if (nullptr == var || !helpers::IsConstant(var->expr().first)) {
         return false;
     }
@@ -27,7 +27,7 @@ static bool isConstantScalar(VARP var, float expect) {
         return false;
     }
     auto value = var->readMap<float>();
-    return nullptr != value && fabsf(value[0] - expect) < 1e-6f;
+    return nullptr != value && (value[0] == expect || fabsf(value[0] - expect) < tolerance);
 }
 
 static bool loadAxisFromReduction(EXPRP mean_3, std::vector<int>& axis_var_) {
@@ -72,9 +72,18 @@ FuseLayerNormRMS::FuseLayerNormRMS() {
         }
         EXPRP rsqrt = expr->inputs().at(1)->expr().first;
         if (helpers::IsBinaryRealDiv(rsqrt)) {
+            auto numerator = rsqrt->inputs().at(0);
             rsqrt = rsqrt->inputs().at(1)->expr().first;
-            if (!helpers::IsUnarySqrt(rsqrt)) {
+            if (!helpers::IsUnarySqrt(rsqrt) || !isConstantScalar(numerator, 1.0f, 0.0f)) {
                 return false;
+            }
+            // A scalar or [1] needs no shape inference. Higher ranks can add leading dimensions.
+            auto rank = numerator->getInfo()->dim.size();
+            if (rank > 1) {
+                auto xInfo = expr->inputs().at(0)->getInfo();
+                if (nullptr == xInfo || rank > xInfo->dim.size()) {
+                    return false;
+                }
             }
         } else if (helpers::IsBinaryPow(rsqrt)) {
             // pow(y, -0.5) is rsqrt(y) for the strictly positive y this pattern feeds it.
