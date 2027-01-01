@@ -354,8 +354,8 @@ public:
             MNN_CONCURRENCY_BEGIN(n, depthQuad) {
                 auto srcData = reinterpret_cast<const T*>(input->host<uint8_t>())
                         + b * inputBatchSize + static_cast<int>(n) * pack * inW * inH * inD;
-                auto dstData = reinterpret_cast<T*>(output->host<uint8_t>())
-                        + b * outputBatchSize + static_cast<int>(n) * pack * outW * outH * inD;
+                auto dstData = reinterpret_cast<T*>(output->host<uint8_t>()) + b * outputBatchSize +
+                               static_cast<int>(n) * pack * outW * outH * outD;
                 for (int dz = 0; dz < outD; ++dz) {
                     float srcZ       = dz * zScaling + dOffset;
                     const int z_     = CLAMP(static_cast<int>(floorf(srcZ + 0.499f)), 0, inD - 1);

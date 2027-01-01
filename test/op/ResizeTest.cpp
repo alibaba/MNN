@@ -85,6 +85,38 @@ public:
     }
 };
 
+class Interp3DTest : public MNNTestCase {
+public:
+    virtual ~Interp3DTest() = default;
+    virtual bool run(int precision) {
+        // More than 4 channels and a new depth, so the second channel block starts at a different place in the output.
+        const int channel = 8;
+        std::vector<float> inputData(channel * 2);
+        for (int i = 0; i < inputData.size(); ++i) {
+            inputData[i] = (float)i;
+        }
+        const float scales[] = {1.0, 1.0, 2.0, 1.0, 1.0};
+        auto input = _Convert(_Const(inputData.data(), {1, channel, 2, 1, 1}, NCHW), NC4HW4);
+        auto scaleVar = _Const(scales, {5}, NCHW);
+
+        // Interp Type:4
+        const int depthIndex[] = {0, 0, 1, 1};
+        std::vector<float> expectedOutput;
+        for (int c = 0; c < channel; ++c) {
+            for (int d : depthIndex) {
+                expectedOutput.push_back(inputData[c * 2 + d]);
+            }
+        }
+        auto output = _Convert(_Interp({input, scaleVar}, 1.0f, 1.0f, 1, 1, 4, false), NCHW);
+        auto gotOutput = output->readMap<float>();
+        if (!checkVector<float>(gotOutput, expectedOutput.data(), (int)expectedOutput.size(), 0.01)) {
+            MNN_ERROR("Interp3D Type:4 test failed!\n");
+            return false;
+        }
+        return true;
+    }
+};
+
 class InterpTest : public MNNTestCase {
 public:
     virtual ~InterpTest() = default;
@@ -274,4 +306,5 @@ public:
 MNNTestSuiteRegister(ResizeTest, "op/resize");
 MNNTestSuiteRegister(InterpTest, "op/Interp");
 MNNTestSuiteRegister(Interp2DTest, "op/Interp2D");
+MNNTestSuiteRegister(Interp3DTest, "op/Interp3D");
 MNNTestSuiteRegister(InterpInt8Test, "op/InterpInt8");
