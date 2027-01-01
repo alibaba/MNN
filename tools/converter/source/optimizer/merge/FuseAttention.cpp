@@ -230,6 +230,14 @@ FuseAttention::FuseAttention() {
             // For target version < 2.8 , don't support fmha_v2
             return false;
         }
+        // K and V can expand independently in ONNX. Fused Attention uses
+        // one KV head count and therefore one group mapping for both.
+        auto kInfo = key->getInfo();
+        auto vInfo = value->getInfo();
+        if (kInfo && vInfo && kInfo->dim.size() == 4 && vInfo->dim.size() == 4 &&
+            kInfo->dim[2] != vInfo->dim[2]) {
+            return false;
+        }
         if (expr->name().size() > 0) {
             MNN_PRINT("Fuse Attention as %s [kvcache: %d, has_sinks: %d]\n", expr->name().c_str(), kvcache, has_sinks);
         }
