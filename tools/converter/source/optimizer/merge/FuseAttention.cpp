@@ -16,6 +16,16 @@
 namespace MNN {
 namespace Express {
 
+// Dense attention uses one mask matrix shared by all heads.
+static bool isSharedMask(const std::vector<int>& dims) {
+    for (size_t i = 0; i + 2 < dims.size(); ++i) {
+        if (dims[i] != 1) {
+            return false;
+        }
+    }
+    return dims.size() <= 4;
+}
+
 class FuseAttention {
 public:
     FuseAttention();
@@ -47,6 +57,13 @@ static bool isAttentionTranspose(const EXPRP& expr, bool swapMatrixAxes = false)
     if (!helpers::IsTranspose(expr)) {
         return false;
     }
+    // The dense CPU kernel processes one batch. A shared mask alone
+    // does not guarantee that Q, K and V have a singleton batch.
+    if (auto info = expr->inputs().at(0)->getInfo()) {
+        if (info->dim.size() != 4 || info->dim[0] != 1) {
+            return false;
+        }
+    }
     const int* order = nullptr;
     if (expr->get()->type() == OpType_Permute) {
         auto param = expr->get()->main_as_Permute();
@@ -70,16 +87,6 @@ static bool isAttentionTranspose(const EXPRP& expr, bool swapMatrixAxes = false)
     }
     return order && order[0] == 0 && order[1] == 2 &&
            order[2] == (swapMatrixAxes ? 3 : 1) && order[3] == (swapMatrixAxes ? 1 : 3);
-}
-
-// Dense attention uses a single mask matrix for all batches and heads.
-static bool isSharedMask(const std::vector<int>& dims) {
-    for (size_t i = 0; i + 2 < dims.size(); ++i) {
-        if (dims[i] != 1) {
-            return false;
-        }
-    }
-    return dims.size() <= 4;
 }
 
 FuseAttention::FuseAttention() {
@@ -200,7 +207,23 @@ FuseAttention::FuseAttention() {
             return false;
         }
 
-        // Dense Attention masks are shared across batches and heads. A single
+        // div
+        if (helpers::IsCast(x)) {
+            x = x->inputs().at(0)->expr().first;
+        }
+        if (!helpers::IsBinaryOp(x)) {
+            return false;
+        }
+        // q @ k
+        x = x->inputs().at(0)->expr().first;
+        if (!helpers::IsMatMul(x)) {
+            return false;
+        }
+        auto scores = x->get()->main_as_MatMul();
+        if (!scores) {
+            return false;
+        }
+        // Dense Attention masks are shared across heads. A single
         // key row also needs broadcasting over queries before it can be used.
         // A comparison with a scalar preserves the other operand's shape
         // even when dynamic dimensions prevent shape inference.
@@ -233,22 +256,6 @@ FuseAttention::FuseAttention() {
             mask = mask - penalty;
         }
 
-        // div
-        if (helpers::IsCast(x)) {
-            x = x->inputs().at(0)->expr().first;
-        }
-        if (!helpers::IsBinaryOp(x)) {
-            return false;
-        }
-        // q @ k
-        x = x->inputs().at(0)->expr().first;
-        if (!helpers::IsMatMul(x)) {
-            return false;
-        }
-        auto scores = x->get()->main_as_MatMul();
-        if (!scores) {
-            return false;
-        }
         // Account for transposes already represented by MatMul flags.
         z = x->inputs().at(0)->expr().first;
         if (!isAttentionTranspose(z, scores->transposeA())) {
