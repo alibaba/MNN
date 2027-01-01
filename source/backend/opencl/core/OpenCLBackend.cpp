@@ -744,27 +744,24 @@ Execution* OpenCLBackend::onCreate(const std::vector<Tensor*>& inputs, const std
 
     if (mMemType == IMAGE) {
         auto maxImageSize = mOpenCLRuntime->getMaxImage2DSize();
-        bool valid = true;
-        for (auto t : inputs) {
-            auto tensorShape = OpenCL::tensorShapeFormat(t);
-            int imageHeight = tensorShape[0] * tensorShape[1];
-            int imageWidth = tensorShape[2] * UP_DIV(tensorShape[3], 4);
-            if (imageHeight > maxImageSize.at(0) || imageWidth > maxImageSize.at(1)) {
-                valid = false;
-                break;
+        auto fitsImage = [&](const std::vector<Tensor*>& tensors) {
+            for (auto t : tensors) {
+                auto tensorShape = OpenCL::tensorShapeFormat(t);
+                int imageHeight = tensorShape[0] * tensorShape[1];
+                int imageWidth = tensorShape[2] * UP_DIV(tensorShape[3], 4);
+                if (imageHeight > maxImageSize.at(0) || imageWidth > maxImageSize.at(1)) {
+                    auto name = op->name();
+                    MNN_ERROR("OpenCL op %s requires a %d x %d image, exceeding the device limit of %zu x %zu. "
+                              "Falling back to CPU. Consider using MNN_GPU_MEMORY_BUFFER.\n",
+                              name && name->size() ? name->c_str() : EnumNameOpType(op->type()),
+                              imageWidth, imageHeight, maxImageSize.at(1), maxImageSize.at(0));
+                    return false;
+                }
             }
-        }
-        for (auto t : outputs) {
-            auto tensorShape = OpenCL::tensorShapeFormat(t);
-            int imageHeight = tensorShape[0] * tensorShape[1];
-            int imageWidth = tensorShape[2] * UP_DIV(tensorShape[3], 4);
-            if (imageHeight > maxImageSize.at(0) || imageWidth > maxImageSize.at(1)) {
-                valid = false;
-                break;
-            }
-        }
+            return true;
+        };
 
-        if (!valid) {
+        if (!fitsImage(inputs) || !fitsImage(outputs)) {
             mDivideOpRecord = true;
 #ifdef OPENCL_FALLBACK_LOG
             for (auto t : inputs) {
@@ -777,7 +774,6 @@ Execution* OpenCLBackend::onCreate(const std::vector<Tensor*>& inputs, const std
                 MNN_PRINT("output n:%d, h:%d, w:%d, c:%d\n", tensorShape[0], tensorShape[1], tensorShape[2],
                           tensorShape[3]);
             }
-            MNN_PRINT("beyond cl_image creat size! fallback to cpu backend\n");
 #endif
             for (int i = 0; i < inputs.size(); ++i) {
                 TensorUtils::setTensorSupportPack(inputs[i], false);
