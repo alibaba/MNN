@@ -224,11 +224,16 @@ private:
     int mAudioPad = 151646;
 
     std::vector<VARP> mExtraArgs, mVisionEmbeddings, mAudioEmbeddings, mDeepStackEmbeddings;
+    // Chunked prefill consumes encoder features across several calls of embedding().
+    size_t mVisionEmbedIndex = 0, mVisionTokenOffset = 0;
+    size_t mAudioEmbedIndex = 0, mAudioTokenOffset = 0;
     MropeInfo mPositionIds;
     std::shared_ptr<Talker> mTalker;
     std::unique_ptr<Lfm3Speech> mLfm3Speech;
     int64_t mThinkerElapsedUs = 0;
     bool mIsEmbedding = false;
+
+    friend struct OmniChunkPrefillTestAccess;
 };
 } // namespace Transformer
 } // namespace MNN

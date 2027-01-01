@@ -2613,6 +2613,10 @@ std::vector<int> Omni::tokenizer_encode(const MultimodalPrompt& multimodal_input
     mVisionEmbeddings.clear();
     mAudioEmbeddings.clear();
     mDeepStackEmbeddings.clear();
+    mVisionEmbedIndex = 0;
+    mVisionTokenOffset = 0;
+    mAudioEmbedIndex = 0;
+    mAudioTokenOffset = 0;
     mVisionNum = 0;
     if (mVisionProcessor) {
         mVisionProcessor->reset();
@@ -2715,6 +2719,14 @@ VARP Omni::embedding(const std::vector<int>& input_ids) {
         }
         return Llm::embedding(input_ids);
     }
+    if (mVisionEmbedIndex > mVisionEmbeddings.size()) {
+        mVisionEmbedIndex = 0;
+        mVisionTokenOffset = 0;
+    }
+    if (mAudioEmbedIndex > mAudioEmbeddings.size()) {
+        mAudioEmbedIndex = 0;
+        mAudioTokenOffset = 0;
+    }
     // PLE for the full input_ids (gemma4); applied after the text segments below, whose
     // Llm::embedding calls overwrite mPleInput. HF looks up multimodal pads as pad_token_id(0).
     VARP fullPle;
@@ -2765,12 +2777,30 @@ VARP Omni::embedding(const std::vector<int>& input_ids) {
         appendZeros(end - begin);
         return true;
     };
-    int visionIndex = 0, audioIndex = 0, textBegin = 0;
+    // A feature may span several chunks, so encoder features are consumed incrementally:
+    // these cursors resume at the first placeholder that was not covered by earlier chunks.
+    size_t visionIndex = mVisionEmbedIndex, visionOffset = mVisionTokenOffset;
+    size_t audioIndex = mAudioEmbedIndex, audioOffset = mAudioTokenOffset;
+    auto sliceRows = [](const VARP& feature, int axis, int offset, int length) {
+        auto dims = feature->getInfo()->dim;
+        std::vector<int> begin(dims.size(), 0);
+        std::vector<int> size(dims.size(), -1);
+        begin[axis] = offset;
+        size[axis] = length;
+        return _Slice(feature, _var<int>(begin, {static_cast<int>(begin.size())}),
+                      _var<int>(size, {static_cast<int>(size.size())}));
+    };
+    int textBegin = 0;
     const int count = static_cast<int>(input_ids.size());
     for (int i = 0; i < count;) {
         const int id = input_ids[i];
         bool audio = id == mAudioPad;
         bool vision = id == mVisionPad || (mVideoPad >= 0 && id == mVideoPad);
+        if ((visionOffset != 0 && !vision) || (audioOffset != 0 && !audio)) {
+            MNN_ERROR("Multimodal feature placeholders are interrupted at token %d\n", i);
+            mContext->status = LlmStatus::INTERNAL_ERROR;
+            return nullptr;
+        }
         if (!audio && !vision) {
             ++i;
             continue;
@@ -2778,40 +2808,73 @@ VARP Omni::embedding(const std::vector<int>& input_ids) {
         if (!appendText(textBegin, i)) {
             return nullptr;
         }
-        auto& features = audio ? mAudioEmbeddings : mVisionEmbeddings;
-        int& index = audio ? audioIndex : visionIndex;
-        if (index >= features.size() || features[index].get() == nullptr || features[index]->getInfo() == nullptr) {
-            MNN_ERROR("Multimodal placeholder has no encoder feature at token %d\n", i);
-            mContext->status = LlmStatus::INTERNAL_ERROR;
-            return nullptr;
+        int runEnd = i + 1;
+        while (runEnd < count && input_ids[runEnd] == id) {
+            ++runEnd;
         }
-        auto feature = features[index];
-        int length = feature->getInfo()->dim[0];
-        if (length <= 0 || i + length > count ||
-            !std::all_of(input_ids.begin() + i, input_ids.begin() + i + length, [id](int token) { return token == id; })) {
-            MNN_ERROR("Multimodal feature length does not match its placeholders at token %d\n", i);
-            mContext->status = LlmStatus::INTERNAL_ERROR;
-            return nullptr;
-        }
-        embeddings.push_back(feature);
-        if (hasDeepStack) {
-            if (audio) {
-                appendZeros(length);
-            } else {
-                if (index >= mDeepStackEmbeddings.size()) {
-                    mContext->status = LlmStatus::INTERNAL_ERROR;
-                    return nullptr;
-                }
-                deepstacks.push_back(mDeepStackEmbeddings[index]);
+        const int runLength = runEnd - i;
+        int consumed = 0;
+        while (consumed < runLength) {
+            auto& features = audio ? mAudioEmbeddings : mVisionEmbeddings;
+            size_t& index = audio ? audioIndex : visionIndex;
+            size_t& offset = audio ? audioOffset : visionOffset;
+            if (index >= features.size() || features[index].get() == nullptr || features[index]->getInfo() == nullptr) {
+                MNN_ERROR("Multimodal placeholder has no encoder feature at token %d\n", i + consumed);
+                mContext->status = LlmStatus::INTERNAL_ERROR;
+                return nullptr;
             }
+            auto feature = features[index];
+            int rows = feature->getInfo()->dim.empty() ? 0 : feature->getInfo()->dim[0];
+            if (rows <= 0 || offset >= static_cast<size_t>(rows)) {
+                MNN_ERROR("Multimodal feature length does not match its placeholders at token %d\n", i + consumed);
+                mContext->status = LlmStatus::INTERNAL_ERROR;
+                return nullptr;
+            }
+            int remaining = rows - static_cast<int>(offset);
+            int take = remaining < runLength - consumed ? remaining : runLength - consumed;
+            const bool wholeFeature = offset == 0 && take == remaining;
+            embeddings.push_back(wholeFeature ? feature : sliceRows(feature, 0, static_cast<int>(offset), take));
+            if (hasDeepStack) {
+                if (audio) {
+                    appendZeros(take);
+                } else {
+                    if (index >= mDeepStackEmbeddings.size() || mDeepStackEmbeddings[index].get() == nullptr ||
+                        mDeepStackEmbeddings[index]->getInfo() == nullptr) {
+                        mContext->status = LlmStatus::INTERNAL_ERROR;
+                        return nullptr;
+                    }
+                    deepstacks.push_back(
+                        wholeFeature ? mDeepStackEmbeddings[index]
+                                     : sliceRows(mDeepStackEmbeddings[index], 1, static_cast<int>(offset), take));
+                }
+            }
+            offset += static_cast<size_t>(take);
+            if (offset == static_cast<size_t>(rows)) {
+                ++index;
+                offset = 0;
+            }
+            consumed += take;
         }
-        ++index;
-        i += length;
+        i = runEnd;
         textBegin = i;
     }
-    if (!appendText(textBegin, count) || visionIndex != mVisionEmbeddings.size() || audioIndex != mAudioEmbeddings.size()) {
+    if (!appendText(textBegin, count)) {
         mContext->status = LlmStatus::INTERNAL_ERROR;
         return nullptr;
+    }
+    mVisionEmbedIndex = visionIndex;
+    mVisionTokenOffset = visionOffset;
+    mAudioEmbedIndex = audioIndex;
+    mAudioTokenOffset = audioOffset;
+    // Features are only released once every placeholder of the (possibly still streaming) prompt is consumed.
+    if (mVisionEmbedIndex == mVisionEmbeddings.size() && mAudioEmbedIndex == mAudioEmbeddings.size()) {
+        mVisionEmbeddings.clear();
+        mAudioEmbeddings.clear();
+        mDeepStackEmbeddings.clear();
+        mVisionEmbedIndex = 0;
+        mVisionTokenOffset = 0;
+        mAudioEmbedIndex = 0;
+        mAudioTokenOffset = 0;
     }
     auto mergedEmbed = Express::_Concat(embeddings, 0);
     if (mergedEmbed == nullptr || mergedEmbed->getInfo() == nullptr) {
@@ -2835,9 +2898,6 @@ VARP Omni::embedding(const std::vector<int>& input_ids) {
         ::memcpy(freshEmbed->writeMap<float>(), cPtr, cInfo->size * sizeof(float));
         mergedEmbed = freshEmbed;
     }
-    mVisionEmbeddings.clear();
-    mAudioEmbeddings.clear();
-    mDeepStackEmbeddings.clear();
     if (fullPle.get()) {
         mPleInput = fullPle;
     }
@@ -2954,8 +3014,9 @@ VARP Omni::gen_position_ids(int seq_len) {
             }
         }
     } else {
-        bool relativeSpatial = mVisionProcessor && mVisionProcessor->relativeSpatialPositions();
-        auto axisValue = [this](int axis, int i) {
+        // mPositionIds holds absolute coordinates of the whole prompt, indexed from the first token of this chunk.
+        const int chunkStart = mContext->all_seq_len;
+        auto axisValue = [this, chunkStart](int axis, int i) {
             const std::vector<int>* values = nullptr;
             if (axis == 0) {
                 values = &mPositionIds.mT;
@@ -2966,15 +3027,15 @@ VARP Omni::gen_position_ids(int seq_len) {
             } else if (axis == 3) {
                 values = &mPositionIds.mX;
             }
-            if (values != nullptr && i < static_cast<int>(values->size())) {
-                return (*values)[i];
+            const int position = chunkStart + i;
+            if (values != nullptr && position >= 0 && static_cast<size_t>(position) < values->size()) {
+                return (*values)[position];
             }
-            return i;
+            return position;
         };
         for (int i = 0; i < seq_len; i++) {
             for (int axis = 0; axis < axes; axis++) {
-                int offset = (relativeSpatial && axis > 0) ? 0 : mContext->all_seq_len;
-                ptr[i + seq_len * axis] = axisValue(axis, i) + offset;
+                ptr[i + seq_len * axis] = axisValue(axis, i);
             }
         }
         if (mTalker) {
