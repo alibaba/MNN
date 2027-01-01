@@ -15,17 +15,20 @@ BUILD = Path(os.environ.get('MNN_CONVERTER_TEST_BUILD', ROOT / 'build')).resolve
 
 
 class AttentionKVHeadsTest(unittest.TestCase):
-    def check_heads(self, kh, vh):
+    def check_heads(self, kh, vh, value_dim=4, split=1):
         def tensor(name, shape):
             return h.make_tensor_value_info(name, TensorProto.FLOAT, shape)
 
-        inputs = [tensor('Q', [1, 'S', 4, 4]), tensor('K', [1, 5, kh, 4]),
-                  tensor('V', [1, 5, vh, 4]), tensor('mask', [1, 1, 'S', 5])]
+        inputs = [tensor('Q', [1, 'S', 4, 4]), tensor('K', [1, 5, kh, 4 * split]),
+                  tensor('V', [1, 5, vh, value_dim * split]), tensor('mask', [1, 1, 'S', 5])]
         nodes = [h.make_node('Transpose', ['Q'], ['qt'], perm=[0, 2, 1, 3])]
         constants = [h.make_tensor('axis', TensorProto.INT64, [1], [2])]
-        for name, heads, perm, tail in [('k', kh, [0, 2, 3, 1], [4, 5]), ('v', vh, [0, 2, 1, 3], [5, 4])]:
+        for name, heads, perm, tail in [('k', kh, [0, 2, 3, 1], [4, 5]), ('v', vh, [0, 2, 1, 3], [5, value_dim])]:
+            # split=2 moves part of the input width into the head axis.
+            expanded = [1, heads, 4 // (heads * split)] + tail
+            expanded[3 if name == 'k' else 4] *= split
             constants.extend([
-                h.make_tensor(name + 'expand', TensorProto.INT64, [5], [1, heads, 4 // heads] + tail),
+                h.make_tensor(name + 'expand', TensorProto.INT64, [5], expanded),
                 h.make_tensor(name + 'shape', TensorProto.INT64, [4], [1, 4] + tail),
             ])
             nodes.extend([
@@ -44,8 +47,8 @@ class AttentionKVHeadsTest(unittest.TestCase):
             h.make_node('Reshape', ['out', 'shape'], ['Y']),
         ])
         constants.extend([h.make_tensor('scale', TensorProto.FLOAT, [], [0.5]),
-                          h.make_tensor('shape', TensorProto.INT64, [3], [1, -1, 16])])
-        graph = h.make_graph(nodes, 'gqa', inputs, [tensor('Y', [1, 'S', 16])], constants)
+                          h.make_tensor('shape', TensorProto.INT64, [3], [1, 0, -1])])
+        graph = h.make_graph(nodes, 'gqa', inputs, [tensor('Y', [1, 'S', 4 * value_dim])], constants)
         model = h.make_model(graph, opset_imports=[h.make_opsetid('', 13)], ir_version=8)
         onnx.checker.check_model(model, full_check=True)
         with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
@@ -55,7 +58,15 @@ class AttentionKVHeadsTest(unittest.TestCase):
                             '--MNNModel', 'test.mnn', '--transformerFuse'], cwd=path, check=True)
             subprocess.run([BUILD / 'MNNDump2Json', 'test.mnn', 'ops.json'], cwd=path, check=True)
             ops = [op['type'] for op in json.loads((path / 'ops.json').read_text())['oplists']]
-            self.assertEqual(ops.count('Attention'), int(kh == vh), ops)
+            self.assertEqual(ops.count('Attention'), int(kh == vh and value_dim == 4 and split == 1), ops)
+
+    def test_split_heads(self):
+        self.check_heads(1, 1, split=2)
+
+    def test_value_width(self):
+        for width in (2, 8):
+            with self.subTest(width=width):
+                self.check_heads(2, 2, width)
 
     def test_head_mapping(self):
         for kh, vh in [(1, 1), (2, 2), (1, 2), (2, 1)]:

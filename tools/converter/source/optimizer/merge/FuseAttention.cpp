@@ -230,12 +230,18 @@ FuseAttention::FuseAttention() {
             // For target version < 2.8 , don't support fmha_v2
             return false;
         }
-        // K and V can expand independently in ONNX. Fused Attention uses
-        // one KV head count and therefore one group mapping for both.
+        // ONNX can repeat K and V independently and use a different width
+        // for V. Fused Attention shares the KV head mapping and uses the
+        // Q/K head width for its output.
+        auto qInfo = query->getInfo();
         auto kInfo = key->getInfo();
         auto vInfo = value->getInfo();
         if (kInfo && vInfo && kInfo->dim.size() == 4 && vInfo->dim.size() == 4 &&
-            kInfo->dim[2] != vInfo->dim[2]) {
+            (kInfo->dim[2] != vInfo->dim[2] || kInfo->dim[3] != vInfo->dim[3])) {
+            return false;
+        }
+        // A Reshape after expansion can also split the original width into heads.
+        if (qInfo && kInfo && qInfo->dim.size() == 4 && kInfo->dim.size() == 4 && qInfo->dim[3] != kInfo->dim[3]) {
             return false;
         }
         if (expr->name().size() > 0) {
