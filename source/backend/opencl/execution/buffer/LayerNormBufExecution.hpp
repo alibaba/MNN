@@ -20,7 +20,7 @@ struct LayernormResource {
     std::shared_ptr<cl::Buffer> mBetaBuffer;
     bool has_gamma_beta_ = false;
     uint32_t mMaxWorkGroupSize;
-    int axis_size ;
+    int axis_size = 0;
     int group_ ;
     float epsilon_;
     bool RMSNorm;

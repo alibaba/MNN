@@ -280,6 +280,14 @@ public:
                 return false;
             }
         }
+        {
+            // Normalizing both rows together requires a reduction across the batch.
+            const float scale = 1.0f / std::sqrt(5.0f + eps);
+            if (!testKernel({1, 3, 5, 7}, {-3 * scale, -scale, scale, 3 * scale}, {2, 2}, {0, 1}, eps,
+                            {1, 1, 1, 1}, {0, 0, 0, 0}, {}, {}, "LayerNorm across batch", precision)) {
+                return false;
+            }
+        }
         { // Group Norm without axis 
             std::vector<int> dims = {2, 4, 2, 2};
             auto input = _Input(dims, NCHW);
