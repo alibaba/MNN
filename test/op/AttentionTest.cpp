@@ -808,64 +808,105 @@ public:
             return true;
         }
 
-        constexpr int heads = 2;
-        constexpr int dim = 64;
-        const int modes[] = {1, 2, 10, 0};
-        bool passed = true;
-        for (const int length : {8, 81}) {
-            auto q = _Input({1, length, heads, dim}, NCHW);
-            auto k = _Input({1, length, heads, dim}, NCHW);
-            auto v = _Input({1, length, heads, dim}, NCHW);
-            auto mask = _Input({1, 1, length, length}, NCHW);
-            auto qData = q->writeMap<float>();
-            auto kData = k->writeMap<float>();
-            auto vData = v->writeMap<float>();
-            auto maskData = mask->writeMap<float>();
-            for (int i = 0; i < length * heads * dim; ++i) {
-                qData[i] = ((i * 11 % 101) - 50) / 50.0f;
-                kData[i] = ((i * 13 % 97) - 48) / 48.0f;
-                vData[i] = ((i * 17 % 119) - 59) / 59.0f;
-            }
-            std::vector<float> ref(length * heads * dim, 0.0f);
-            for (int i = 0; i < length; ++i) {
-                for (int j = 0; j < length; ++j) {
-                    maskData[i * length + j] = j <= i ? 0.0f : kMaskNegative;
-                }
-                for (int h = 0; h < heads; ++h) {
-                    const int outOffset = (i * heads + h) * dim;
-                    float divisor = 0.0f;
-                    for (int j = 0; j <= i; ++j) {
-                        const int kvOffset = (j * heads + h) * dim;
-                        float dot = 0.0f;
-                        for (int d = 0; d < dim; ++d) {
-                            dot += qData[outOffset + d] * kData[kvOffset + d];
-                        }
-                        const float weight = std::exp(dot / std::sqrt(float(dim)));
-                        divisor += weight;
-                        for (int d = 0; d < dim; ++d) {
-                            ref[outOffset + d] += weight * vData[kvOffset + d];
-                        }
-                    }
-                    for (int d = 0; d < dim; ++d) {
-                        ref[outOffset + d] /= divisor;
-                    }
-                }
-            }
-            q->unMap();
-            k->unMap();
-            v->unMap();
-            mask->unMap();
+        bool passed = runCase(2, 2, {8}, {1, 2, 10, 0});
+        passed &= runCase(2, 2, {81}, {1, 2, 10, 0});
 
-            std::vector<float> control;
-            for (const int mode : modes) {
-                auto context = MNN::makeSequenceContext();
-                context->get<MNN::SequenceStatePolicy>()->setAppend(length);
-                auto module = _makeAttentionModule(mode, false, false, 1, context);
-                if (!module) {
-                    return false;
+        // The CPU cache initially allocates 8 + 64 rows. Keep one session alive
+        // through length 73 to grow it, then keep appending with the new stride.
+        std::vector<int> decodeSteps{8};
+        decodeSteps.insert(decodeSteps.end(), 65, 1);
+        decodeSteps.insert(decodeSteps.end(), {2, 1, 5});
+        passed &= runCase(4, 2, decodeSteps, {1, 2});
+        return passed;
+    }
+
+private:
+    enum { HeadDim = 64 };
+
+    static VARP makeInput(const std::vector<float>& data, int offset, int rows, int heads) {
+        auto input = _Input({1, rows, heads, HeadDim}, NCHW);
+        auto dst = input->writeMap<float>();
+        const int stride = heads * HeadDim;
+        std::copy_n(data.data() + offset * stride, rows * stride, dst);
+        input->unMap();
+        return input;
+    }
+
+    static bool runCase(int qHeads, int kvHeads, const std::vector<int>& steps, const std::vector<int>& modes) {
+        int length = 0;
+        for (int rows : steps) {
+            length += rows;
+        }
+        const int qStride = qHeads * HeadDim;
+        const int kvStride = kvHeads * HeadDim;
+        std::vector<float> q(length * qStride);
+        std::vector<float> k(length * kvStride);
+        std::vector<float> v(length * kvStride);
+        for (size_t i = 0; i < q.size(); ++i) {
+            q[i] = (int(i * 11 % 101) - 50) / 50.0f;
+        }
+        for (size_t i = 0; i < k.size(); ++i) {
+            k[i] = (int(i * 13 % 97) - 48) / 48.0f;
+            // On append, INT8 V reuses the prefill scale. Signal must vary, but stay in that range.
+            const size_t valueIndex = steps.size() == 1 ? i : i % (steps.front() * kvStride);
+            v[i] = (int(valueIndex * 17 % 119) - 59) / 59.0f;
+        }
+
+        std::vector<float> ref(length * qStride, 0.0f);
+        for (int row = 0; row < length; ++row) {
+            for (int h = 0; h < qHeads; ++h) {
+                const int out = row * qStride + h * HeadDim;
+                const int kvHead = h / (qHeads / kvHeads);
+                float divisor = 0.0f;
+                for (int col = 0; col <= row; ++col) {
+                    const int kv = col * kvStride + kvHead * HeadDim;
+                    float dot = 0.0f;
+                    for (int d = 0; d < HeadDim; ++d) {
+                        dot += q[out + d] * k[kv + d];
+                    }
+                    const float weight = std::exp(dot / std::sqrt(float(HeadDim)));
+                    divisor += weight;
+                    for (int d = 0; d < HeadDim; ++d) {
+                        ref[out + d] += weight * v[kv + d];
+                    }
                 }
-                auto outputs = module->onForward({q, k, v, mask});
-                if (outputs.empty()) {
+                for (int d = 0; d < HeadDim; ++d) {
+                    ref[out + d] /= divisor;
+                }
+            }
+        }
+
+        std::vector<float> control(ref.size());
+        bool passed = true;
+        const int threads = std::max(1, MNNTestSuite::get()->pStaus.thread);
+        for (const int mode : modes) {
+            auto context = MNN::makeSequenceContext();
+            auto sequence = context->get<MNN::SequenceStatePolicy>();
+            auto module = _makeAttentionModule(mode, false, false, threads, context);
+            if (!module) {
+                return false;
+            }
+
+            int offset = 0;
+            float maxError = 0.0f;
+            float maxDelta = 0.0f;
+            uint64_t checksum = 14695981039346656037ull;
+            for (int rows : steps) {
+                const int history = offset + rows;
+                auto mask = _Input({1, 1, rows, history}, NCHW);
+                auto maskData = mask->writeMap<float>();
+                for (int i = 0; i < rows; ++i) {
+                    for (int j = 0; j < history; ++j) {
+                        maskData[i * history + j] = j <= offset + i ? 0.0f : kMaskNegative;
+                    }
+                }
+                mask->unMap();
+
+                sequence->setAppend(rows);
+                auto outputs =
+                    module->onForward({makeInput(q, offset, rows, qHeads), makeInput(k, offset, rows, kvHeads),
+                                       makeInput(v, offset, rows, kvHeads), mask});
+                if (outputs.empty() || !outputs[0]->getInfo() || outputs[0]->getInfo()->size != rows * qStride) {
                     return false;
                 }
                 const auto output = outputs[0]->readMap<float>();
@@ -874,29 +915,48 @@ public:
                 }
                 float error = 0.0f;
                 float delta = 0.0f;
-                for (size_t i = 0; i < ref.size(); ++i) {
+                for (int i = 0; i < rows * qStride; ++i) {
+                    const int index = offset * qStride + i;
                     if (!std::isfinite(output[i])) {
+                        outputs[0]->unMap();
                         return false;
                     }
-                    error = std::max(error, std::abs(output[i] - ref[i]));
-                    if (!control.empty()) {
-                        delta = std::max(delta, std::abs(output[i] - control[i]));
+                    uint32_t bits;
+                    ::memcpy(&bits, output + i, sizeof(bits));
+                    checksum = (checksum ^ bits) * 1099511628211ull;
+                    error = std::max(error, std::abs(output[i] - ref[index]));
+                    if (mode == 1) {
+                        control[index] = output[i];
+                    } else {
+                        delta = std::max(delta, std::abs(output[i] - control[index]));
                     }
                 }
-                MNN_PRINT("nonflash_int8_value length=%d mode=%d reference_max_abs=%g control_max_abs=%g\n", length, mode,
-                          error, delta);
-                if (control.empty()) {
-                    control.assign(output, output + ref.size());
-                }
-                passed &= error < (mode == 0 ? 1e-5f : 0.06f) && (mode != 2 || delta > 1e-4f);
                 outputs[0]->unMap();
+                sequence->sync();
+                if (sequence->currentLength != history) {
+                    return false;
+                }
+                offset = history;
+                maxError = std::max(maxError, error);
+                maxDelta = std::max(maxDelta, delta);
+                if (steps.size() > 1 && (history == 72 || history == 73 || history == length)) {
+                    MNN_PRINT("nonflash_int8_value kv=%d mode=%d reference_max_abs=%g control_max_abs=%g\n", history,
+                              mode, error, delta);
+                }
+                // Mode 2 quantizes global softmax probabilities. Flash mode 10 quantizes
+                // around online block rescaling, so its error can be smaller on long inputs.
+                passed &= error < (mode == 0 ? 1e-5f : 0.03f) && (mode != 2 || delta > 1e-4f);
             }
+            MNN_PRINT(
+                "nonflash_int8_value qHeads=%d kvHeads=%d length=%d calls=%zu threads=%d mode=%d "
+                "reference_max_abs=%g control_max_abs=%g checksum=%016llx\n",
+                qHeads, kvHeads, length, steps.size(), threads, mode, maxError, maxDelta,
+                static_cast<unsigned long long>(checksum));
         }
         return passed;
     }
 };
 MNNTestSuiteRegister(AttentionNonFlashInt8ValueTest, "op/attention_nonflash_int8_value");
-
 
 namespace {
 const char* kAttentionPrefixCacheDir = "prefixcache";

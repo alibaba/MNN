@@ -288,7 +288,8 @@ ErrorCode CPUAttention::onResize(const std::vector<Tensor*>& inputs, const std::
             mQKBias = bufferAlloc->alloc(eP8 * QUANT_INFO_BYTES);
             mSumQK = bufferAlloc->alloc(mThreadNum * eP8 * QUANT_INFO_BYTES);
 
-            if ((mUseFlashAttention && mQuantQK.invalid()) || mQKScale.invalid() || mQKBias.invalid() || mSumQK.invalid()) {
+            if ((mUseFlashAttention && mQuantQK.invalid()) || mQKScale.invalid() || mQKBias.invalid() ||
+                mSumQK.invalid()) {
                 return OUT_OF_MEMORY;
             }
         }
@@ -549,7 +550,8 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
         holder.reset(Tensor::createDevice(shape, type));
     };
     ensureScratch(softmMaxQ, {mThreadNum, qRows, ROUND_UP(scratchKvBlock, mPack)}, halide_type_of<int32_t>());
-    // Plain attention has one V block with a stride determined by the current cache capacity.
+    // Plain attention has one V block. Its packed and quantized probability panels
+    // both grow linearly with the physical cache capacity.
     const int valueBlockSize = mKVStorage->getFlashAttentionBlockKv();
     const int int8ValueUnits = UP_DIV(valueBlockSize, lP8);
     const int packedInt8QKBytes = eP8 * int8ValueUnits * lP8;
@@ -557,8 +559,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
     if (mValueQuantMode != KVQuantMode::Int8) {
         ensureScratch(newPackQK, {mThreadNum, eP * ROUND_UP(scratchKvBlock, lP) * mBytes}, halide_type_of<int8_t>());
     } else {
-        ensureScratch(newPackQK,
-                      {mThreadNum, packedInt8QKBytes + (mUseFlashAttention ? 0 : quantInt8QKBytes)},
+        ensureScratch(newPackQK, {mThreadNum, packedInt8QKBytes + (mUseFlashAttention ? 0 : quantInt8QKBytes)},
                       halide_type_of<int8_t>());
     }
     ensureScratch(mTempQKBlock, {mThreadNum, UP_DIV(scratchKvBlock, mPack), qRows, mPack * mBytes},
@@ -1335,7 +1336,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                     sumParams4QKxV.LU = UP_DIV(curKvBlockSize, lP8);
 
                     auto dstInt8Ptr = mUseFlashAttention ? (int8_t*)mQuantQK.ptr() + tId * quantInt8QKBytes
-                                                       : qkReordered + packedInt8QKBytes;
+                                                         : qkReordered + packedInt8QKBytes;
                     srcPtr[0] = (const float*)(dstInt8Ptr);
 
                     while (eRemain > 0) {
@@ -1355,8 +1356,8 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                         // mSumQK
                         gcore->MNNSumByAxisLForMatmul_A(gemmParam4QKxV.srcKernelSum, qkReordered,
                                                          (float*)mQKScale.ptr(), eSize, sumParams4QKxV);
-                        mInt8GemmKernel(qkvFloat, qkReordered, valuePtr, int8ValueUnits,
-                                        dstStep, UP_DIV(mHeadDim, mPack), &gemmParam4QKxV, eSize);
+                        mInt8GemmKernel(qkvFloat, qkReordered, valuePtr, int8ValueUnits, dstStep,
+                                        UP_DIV(mHeadDim, mPack), &gemmParam4QKxV, eSize);
 
                         eRemain -= eSize;
                         qkPtr += (eSize * mPack * mBytes);
