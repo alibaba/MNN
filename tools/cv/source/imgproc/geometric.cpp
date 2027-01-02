@@ -62,18 +62,19 @@ VARP remap(VARP src, VARP map1, VARP map2, int interpolation, int borderMode, in
     if (nullptr == src.get() || nullptr == src->getInfo() || nullptr == map1.get() || nullptr == map1->getInfo() || nullptr == map2.get() || nullptr == map2->getInfo()) {
         return nullptr;
     }
-    int oh = 0, ow = 0, oc = 0;
+    int ih = 0, iw = 0, ic = 0, oh = 0, ow = 0, oc = 0;
+    getVARPSize(src, &ih, &iw, &ic);
     getVARPSize(map1, &oh, &ow, &oc);
-    if (oh <= 0 || ow <= 0) {
+    if (ih <= 0 || iw <= 0 || oh <= 0 || ow <= 0) {
         return nullptr;
     }
     // src need float, NC4HW4, dims = 4
     auto original_type = src->getInfo()->type;
     src = _Convert(_Unsqueeze(src, {0}), NC4HW4);
     src = _Cast(src, halide_type_of<float>());
-    // change remap matrix to gridsmaple matrix: y = (2 * x + 1) / num - 1
-    map1 = (map1 * _Scalar<float>(2) + _Scalar<float>(1)) / _Scalar<float>(ow) - _Scalar<float>(1);
-    map2 = (map2 * _Scalar<float>(2) + _Scalar<float>(1)) / _Scalar<float>(oh) - _Scalar<float>(1);
+    // change remap matrix to gridsmaple matrix: y = (2 * x + 1) / num - 1, num is the size of src
+    map1 = (map1 * _Scalar<float>(2) + _Scalar<float>(1)) / _Scalar<float>(iw) - _Scalar<float>(1);
+    map2 = (map2 * _Scalar<float>(2) + _Scalar<float>(1)) / _Scalar<float>(ih) - _Scalar<float>(1);
     // grid need shape = {n, h, w, 2}
     auto m1info = map1->getInfo();
     auto grid = _Stack({map1, map2}, -1);
