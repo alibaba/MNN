@@ -800,6 +800,164 @@ public:
 
 MNNTestSuiteRegister(AttentionTest, "op/attention");
 
+class AttentionNonFlashInt8ValueTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_CPU ||
+            precision == MNN::BackendConfig::Precision_Low) {
+            return true;
+        }
+
+        bool passed = runCase(2, 2, {8}, {1, 2, 10, 0});
+        passed &= runCase(2, 2, {81}, {1, 2, 10, 0});
+
+        // The CPU cache initially allocates 8 + 64 rows. Keep one session alive
+        // through length 73 to grow it, then keep appending with the new stride.
+        std::vector<int> decodeSteps{8};
+        decodeSteps.insert(decodeSteps.end(), 65, 1);
+        decodeSteps.insert(decodeSteps.end(), {2, 1, 5});
+        passed &= runCase(4, 2, decodeSteps, {1, 2});
+        return passed;
+    }
+
+private:
+    enum { HeadDim = 64 };
+
+    static VARP makeInput(const std::vector<float>& data, int offset, int rows, int heads) {
+        auto input = _Input({1, rows, heads, HeadDim}, NCHW);
+        auto dst = input->writeMap<float>();
+        const int stride = heads * HeadDim;
+        std::copy_n(data.data() + offset * stride, rows * stride, dst);
+        input->unMap();
+        return input;
+    }
+
+    static bool runCase(int qHeads, int kvHeads, const std::vector<int>& steps, const std::vector<int>& modes) {
+        int length = 0;
+        for (int rows : steps) {
+            length += rows;
+        }
+        const int qStride = qHeads * HeadDim;
+        const int kvStride = kvHeads * HeadDim;
+        std::vector<float> q(length * qStride);
+        std::vector<float> k(length * kvStride);
+        std::vector<float> v(length * kvStride);
+        for (size_t i = 0; i < q.size(); ++i) {
+            q[i] = (int(i * 11 % 101) - 50) / 50.0f;
+        }
+        for (size_t i = 0; i < k.size(); ++i) {
+            k[i] = (int(i * 13 % 97) - 48) / 48.0f;
+            // On append, INT8 V reuses the prefill scale. Signal must vary, but stay in that range.
+            const size_t valueIndex = steps.size() == 1 ? i : i % (steps.front() * kvStride);
+            v[i] = (int(valueIndex * 17 % 119) - 59) / 59.0f;
+        }
+
+        std::vector<float> ref(length * qStride, 0.0f);
+        for (int row = 0; row < length; ++row) {
+            for (int h = 0; h < qHeads; ++h) {
+                const int out = row * qStride + h * HeadDim;
+                const int kvHead = h / (qHeads / kvHeads);
+                float divisor = 0.0f;
+                for (int col = 0; col <= row; ++col) {
+                    const int kv = col * kvStride + kvHead * HeadDim;
+                    float dot = 0.0f;
+                    for (int d = 0; d < HeadDim; ++d) {
+                        dot += q[out + d] * k[kv + d];
+                    }
+                    const float weight = std::exp(dot / std::sqrt(float(HeadDim)));
+                    divisor += weight;
+                    for (int d = 0; d < HeadDim; ++d) {
+                        ref[out + d] += weight * v[kv + d];
+                    }
+                }
+                for (int d = 0; d < HeadDim; ++d) {
+                    ref[out + d] /= divisor;
+                }
+            }
+        }
+
+        std::vector<float> control(ref.size());
+        bool passed = true;
+        const int threads = std::max(1, MNNTestSuite::get()->pStaus.thread);
+        for (const int mode : modes) {
+            auto context = MNN::makeSequenceContext();
+            auto sequence = context->get<MNN::SequenceStatePolicy>();
+            auto module = _makeAttentionModule(mode, false, false, threads, context);
+            if (!module) {
+                return false;
+            }
+
+            int offset = 0;
+            float maxError = 0.0f;
+            float maxDelta = 0.0f;
+            uint64_t checksum = 14695981039346656037ull;
+            for (int rows : steps) {
+                const int history = offset + rows;
+                auto mask = _Input({1, 1, rows, history}, NCHW);
+                auto maskData = mask->writeMap<float>();
+                for (int i = 0; i < rows; ++i) {
+                    for (int j = 0; j < history; ++j) {
+                        maskData[i * history + j] = j <= offset + i ? 0.0f : kMaskNegative;
+                    }
+                }
+                mask->unMap();
+
+                sequence->setAppend(rows);
+                auto outputs =
+                    module->onForward({makeInput(q, offset, rows, qHeads), makeInput(k, offset, rows, kvHeads),
+                                       makeInput(v, offset, rows, kvHeads), mask});
+                if (outputs.empty() || !outputs[0]->getInfo() || outputs[0]->getInfo()->size != rows * qStride) {
+                    return false;
+                }
+                const auto output = outputs[0]->readMap<float>();
+                if (!output) {
+                    return false;
+                }
+                float error = 0.0f;
+                float delta = 0.0f;
+                for (int i = 0; i < rows * qStride; ++i) {
+                    const int index = offset * qStride + i;
+                    if (!std::isfinite(output[i])) {
+                        outputs[0]->unMap();
+                        return false;
+                    }
+                    uint32_t bits;
+                    ::memcpy(&bits, output + i, sizeof(bits));
+                    checksum = (checksum ^ bits) * 1099511628211ull;
+                    error = std::max(error, std::abs(output[i] - ref[index]));
+                    if (mode == 1) {
+                        control[index] = output[i];
+                    } else {
+                        delta = std::max(delta, std::abs(output[i] - control[index]));
+                    }
+                }
+                outputs[0]->unMap();
+                sequence->sync();
+                if (sequence->currentLength != history) {
+                    return false;
+                }
+                offset = history;
+                maxError = std::max(maxError, error);
+                maxDelta = std::max(maxDelta, delta);
+                if (steps.size() > 1 && (history == 72 || history == 73 || history == length)) {
+                    MNN_PRINT("nonflash_int8_value kv=%d mode=%d reference_max_abs=%g control_max_abs=%g\n", history,
+                              mode, error, delta);
+                }
+                // Mode 2 quantizes global softmax probabilities. Flash mode 10 quantizes
+                // around online block rescaling, so its error can be smaller on long inputs.
+                passed &= error < (mode == 0 ? 1e-5f : 0.03f) && (mode != 2 || delta > 1e-4f);
+            }
+            MNN_PRINT(
+                "nonflash_int8_value qHeads=%d kvHeads=%d length=%d calls=%zu threads=%d mode=%d "
+                "reference_max_abs=%g control_max_abs=%g checksum=%016llx\n",
+                qHeads, kvHeads, length, steps.size(), threads, mode, maxError, maxDelta,
+                static_cast<unsigned long long>(checksum));
+        }
+        return passed;
+    }
+};
+MNNTestSuiteRegister(AttentionNonFlashInt8ValueTest, "op/attention_nonflash_int8_value");
+
 namespace {
 const char* kAttentionPrefixCacheDir = "prefixcache";
 
@@ -2076,8 +2234,8 @@ private:
 
     // quant-KV configs: the scalar fp32 reference cannot model int8 KV error tightly, so compare
     // flash ON (wide block + chunked V) against flash OFF (single block) of the SAME quant mode.
-    // Sound for quantMode 0/1 only -- quantMode 2 downgrades V to float when flash is off
-    // (CPUAttention.cpp:188-190), which is a genuinely different numeric path.
+    // Run this direct flash-on/off comparison for float V. INT8 V can quantize
+    // probabilities at different points relative to the online softmax rescaling.
     bool runFlashOnOffDiff(int quantMode, int numThread, int prefill, int steps, const char* tag) {
         const int total = prefill + steps;
         auto key = genKeyRows(total);

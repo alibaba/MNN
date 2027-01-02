@@ -170,9 +170,6 @@ ErrorCode CPUAttention::onResize(const std::vector<Tensor*>& inputs, const std::
     if (inputs.size() < 5) {
         mKeyQuantMode = config.keyCacheQuantMode;
         mValueQuantMode = config.valueCacheQuantMode;
-        if (mValueQuantMode == KVQuantMode::Int8 && !mUseFlashAttention) {
-            mValueQuantMode = KVQuantMode::None;
-        }
     }
     static_cast<CPUBackend*>(backend())->int8Functions()->MNNGetGemmUnit(&hP8, &lP8, &eP8);
 
@@ -284,12 +281,15 @@ ErrorCode CPUAttention::onResize(const std::vector<Tensor*>& inputs, const std::
         }
 
         if (mValueQuantMode == KVQuantMode::Int8) {
-            mQuantQK = bufferAlloc->alloc(mThreadNum * eP8 * ROUND_UP(MNN_FLASH_ATTENTION_BLOCK_SIZE, mPack));
+            if (mUseFlashAttention) {
+                mQuantQK = bufferAlloc->alloc(mThreadNum * eP8 * ROUND_UP(MNN_FLASH_ATTENTION_BLOCK_SIZE, mPack));
+            }
             mQKScale = bufferAlloc->alloc(eP8 * QUANT_INFO_BYTES);
             mQKBias = bufferAlloc->alloc(eP8 * QUANT_INFO_BYTES);
             mSumQK = bufferAlloc->alloc(mThreadNum * eP8 * QUANT_INFO_BYTES);
 
-            if (mQuantQK.invalid() || mQKScale.invalid() || mQKBias.invalid() || mSumQK.invalid()) {
+            if ((mUseFlashAttention && mQuantQK.invalid()) || mQKScale.invalid() || mQKBias.invalid() ||
+                mSumQK.invalid()) {
                 return OUT_OF_MEMORY;
             }
         }
@@ -330,7 +330,9 @@ ErrorCode CPUAttention::onResize(const std::vector<Tensor*>& inputs, const std::
             bufferAlloc->free(mAccumBuffer);
         }
         if (mValueQuantMode == KVQuantMode::Int8) {
-            bufferAlloc->free(mQuantQK);
+            if (mUseFlashAttention) {
+                bufferAlloc->free(mQuantQK);
+            }
             bufferAlloc->free(mQKScale);
             bufferAlloc->free(mQKBias);
             bufferAlloc->free(mSumQK);
@@ -548,11 +550,17 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
         holder.reset(Tensor::createDevice(shape, type));
     };
     ensureScratch(softmMaxQ, {mThreadNum, qRows, ROUND_UP(scratchKvBlock, mPack)}, halide_type_of<int32_t>());
+    // Plain attention has one V block. Its packed and quantized probability panels
+    // both grow linearly with the physical cache capacity.
+    const int valueBlockSize = mKVStorage->getFlashAttentionBlockKv();
+    const int int8ValueUnits = UP_DIV(valueBlockSize, lP8);
+    const int packedInt8QKBytes = eP8 * int8ValueUnits * lP8;
+    const int quantInt8QKBytes = eP8 * ROUND_UP(valueBlockSize, mPack);
     if (mValueQuantMode != KVQuantMode::Int8) {
         ensureScratch(newPackQK, {mThreadNum, eP * ROUND_UP(scratchKvBlock, lP) * mBytes}, halide_type_of<int8_t>());
     } else {
-        ensureScratch(newPackQK,
-                      {mThreadNum, eP8 * ROUND_UP(MNN_FLASH_ATTENTION_BLOCK_SIZE, lP8)}, halide_type_of<int8_t>());
+        ensureScratch(newPackQK, {mThreadNum, packedInt8QKBytes + (mUseFlashAttention ? 0 : quantInt8QKBytes)},
+                      halide_type_of<int8_t>());
     }
     ensureScratch(mTempQKBlock, {mThreadNum, UP_DIV(scratchKvBlock, mPack), qRows, mPack * mBytes},
                   halide_type_of<int8_t>());
@@ -849,8 +857,8 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                 sumParams4QKxV.DST_XUNIT = eP8;
                 sumParams4QKxV.inputBlock = 0;
                 sumParams4QKxV.kernelxy = 1;
-                sumParams4QKxV.unitColBufferSize = ROUND_UP(MNN_FLASH_ATTENTION_BLOCK_SIZE, lP8) * eP8;
-                sumParams4QKxV.kernelCountUnitDouble = UP_DIV(MNN_FLASH_ATTENTION_BLOCK_SIZE, lP8);
+                sumParams4QKxV.unitColBufferSize = packedInt8QKBytes;
+                sumParams4QKxV.kernelCountUnitDouble = int8ValueUnits;
             }
         }
 
@@ -869,7 +877,7 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
         infoInt8V[0] = 1; // number
         infoInt8V[2] = static_cast<int32_t>(sumParams4QKxV.unitColBufferSize);
         infoInt8V[3] = 1; // stride
-        int32_t elInt8V[4] = {eP8, ROUND_UP(MNN_FLASH_ATTENTION_BLOCK_SIZE, lP8), 0, 0};
+        int32_t elInt8V[4] = {eP8, int8ValueUnits * lP8, 0, 0};
 
         // only used for float V
         int32_t infoFloatV[4];
@@ -1327,14 +1335,14 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                     sumParams4QKxV.valid = curKvBlockSize % lP8;
                     sumParams4QKxV.LU = UP_DIV(curKvBlockSize, lP8);
 
-                    auto dstInt8Ptr =
-                        (int8_t*)mQuantQK.ptr() + tId * eP8 * ROUND_UP(MNN_FLASH_ATTENTION_BLOCK_SIZE, mPack);
+                    auto dstInt8Ptr = mUseFlashAttention ? (int8_t*)mQuantQK.ptr() + tId * quantInt8QKBytes
+                                                         : qkReordered + packedInt8QKBytes;
                     srcPtr[0] = (const float*)(dstInt8Ptr);
 
                     while (eRemain > 0) {
                         auto eSize = ALIMIN(eRemain, eP8);
 
-                        memset(dstInt8Ptr, 0, eP8 * ROUND_UP(MNN_FLASH_ATTENTION_BLOCK_SIZE, mPack));
+                        memset(dstInt8Ptr, 0, quantInt8QKBytes);
 
                         infoInt8V[1] = eSize; // eReal
                         infoInt8V[4] = eSize; // e to process
@@ -1348,8 +1356,8 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
                         // mSumQK
                         gcore->MNNSumByAxisLForMatmul_A(gemmParam4QKxV.srcKernelSum, qkReordered,
                                                          (float*)mQKScale.ptr(), eSize, sumParams4QKxV);
-                        mInt8GemmKernel(qkvFloat, qkReordered, valuePtr, UP_DIV(MNN_FLASH_ATTENTION_BLOCK_SIZE, lP8),
-                                        dstStep, UP_DIV(mHeadDim, mPack), &gemmParam4QKxV, eSize);
+                        mInt8GemmKernel(qkvFloat, qkReordered, valuePtr, int8ValueUnits, dstStep,
+                                        UP_DIV(mHeadDim, mPack), &gemmParam4QKxV, eSize);
 
                         eRemain -= eSize;
                         qkPtr += (eSize * mPack * mBytes);
