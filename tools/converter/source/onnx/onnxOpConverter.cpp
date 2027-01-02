@@ -104,6 +104,9 @@ std::vector<int> OnnxScope::topoSort(const onnx::GraphProto& onnxGraph) {
     return idxMap;
 }
 
+static MNN::BlobT* convertTensorToBlobImpl(const onnx::TensorProto* tensor, const std::string& modelDir, MNN::OpT* op,
+                                           bool keepInt64);
+
 class DefaultonnxOpConverter : public onnxOpConverter {
 public:
     virtual void run(MNN::OpT* dstOp, const onnx::NodeProto* onnxNode,
@@ -132,7 +135,7 @@ public:
                     }
                     break;
                 case onnx::AttributeProto_AttributeType_TENSOR:
-                    attr->tensor.reset(convertTensorToBlob(&srcAttr.t(), scope->mModelDir, dstOp));
+                    attr->tensor.reset(convertTensorToBlobImpl(&srcAttr.t(), scope->mModelDir, dstOp, true));
                     break;
                 case onnx::AttributeProto_AttributeType_STRINGS:
                     attr->list.reset(new ListValueT);
@@ -257,9 +260,13 @@ static bool _needConvert(int onnxDataType) {
     }
     return true;
 }
-MNN::BlobT* onnxOpConverter::convertTensorToBlob(const onnx::TensorProto* constantTp, const std::string& modelDir, MNN::OpT* op) {
+static MNN::BlobT* convertTensorToBlobImpl(const onnx::TensorProto* constantTp, const std::string& modelDir,
+                                           MNN::OpT* op, bool keepInt64) {
     auto constantParam = new MNN::BlobT;
-    auto dataType      = convertDataType(constantTp->data_type());
+    auto dataType = onnxOpConverter::convertDataType(constantTp->data_type());
+    if (keepInt64 && constantTp->data_type() == onnx::TensorProto_DataType_INT64) {
+        dataType = MNN::DataType_DT_INT64;
+    }
     // printf("origindataType = %d, dataType = %s\n", constantTp->data_type(), MNN::EnumNameDataType(dataType));
 
     constantParam->dataType   = dataType;
@@ -373,11 +380,17 @@ MNN::BlobT* onnxOpConverter::convertTensorToBlob(const onnx::TensorProto* consta
             break;
         }
         case onnx::TensorProto_DataType_INT64: {
-            constantParam->int32s.resize(dataSize);
             auto source = (int64_t*)tensor_content;
-
-            for (int i = 0; i < dataSize; ++i) {
-                constantParam->int32s[i] = _limit(source[i]);
+            if (keepInt64) {
+                constantParam->int64s.resize(dataSize);
+                for (int i = 0; i < dataSize; ++i) {
+                    constantParam->int64s[i] = source[i];
+                }
+            } else {
+                constantParam->int32s.resize(dataSize);
+                for (int i = 0; i < dataSize; ++i) {
+                    constantParam->int32s[i] = _limit(source[i]);
+                }
             }
             break;
         }
@@ -476,6 +489,11 @@ MNN::BlobT* onnxOpConverter::convertTensorToBlob(const onnx::TensorProto* consta
         }
     }
     return constantParam;
+}
+
+MNN::BlobT* onnxOpConverter::convertTensorToBlob(const onnx::TensorProto* constantTp, const std::string& modelDir,
+                                                 MNN::OpT* op) {
+    return convertTensorToBlobImpl(constantTp, modelDir, op, false);
 }
 
 void OnnxScope::onnxInit() {

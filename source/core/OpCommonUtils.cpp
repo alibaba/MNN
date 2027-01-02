@@ -232,6 +232,12 @@ bool OpCommonUtils::loadBlobData(FileLoader* loader, const Op* op, char* ptr, in
                 availableBytes = static_cast<size_t>(b->int32s()->size()) * sizeof(int32_t);
             }
             break;
+        case DataType_DT_INT64:
+            if (nullptr != b->int64s()) {
+                result = b->int64s()->Data();
+                availableBytes = static_cast<size_t>(b->int64s()->size()) * sizeof(int64_t);
+            }
+            break;
         case DataType_DT_QUINT8:
         case DataType_DT_UINT8:
             if (nullptr != b->uint8s()) {

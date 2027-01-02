@@ -333,14 +333,13 @@ static bool _reduceblit(const Tensor::InsideDescribe::Region& slice, int bytes, 
 }
 
 static void _blit(const Tensor::InsideDescribe::Region& slice, int bytes, const uint8_t* srcPtr, uint8_t* dstPtr, bool hasReduce, FP16ToFP32 funcFp16ToFp32 = nullptr, FP32ToFP16 funcFp32ToFp16 = nullptr) {
-    auto proc = _selectUnitProc(bytes, slice.src.stride[2], slice.dst.stride[2]);
-    if (hasReduce) {
+    if (hasReduce && (bytes == 2 || bytes == 4)) {
         if (_reduceblit(slice, bytes, srcPtr, dstPtr, funcFp16ToFp32, funcFp32ToFp16)) {
             return;
         }
     }
     if (slice.src.stride[1] == slice.size[2] && slice.dst.stride[1] == slice.size[2] && slice.src.stride[2] == 1) {
-        for (int z=0; z<slice.size[0]; ++z) {
+        for (int z = 0; z < slice.size[0]; ++z) {
             auto srcZ = srcPtr + z * slice.src.stride[0] * bytes;
             auto dstZ = dstPtr + z * slice.dst.stride[0] * bytes;
 #ifdef DEBUG
@@ -352,15 +351,15 @@ static void _blit(const Tensor::InsideDescribe::Region& slice, int bytes, const 
     }
     int srcOne, dstOne;
     if (OpCommonUtils::isTranspose(slice, srcOne, dstOne) && (4 == bytes || 2 == bytes)) {
-    // if (OpCommonUtils::isTranspose(slice, srcOne, dstOne) && 4 == bytes) {
+        // if (OpCommonUtils::isTranspose(slice, srcOne, dstOne) && 4 == bytes) {
         _transpose((int32_t*)dstPtr, (const int32_t*)srcPtr, slice, bytes);
         return;
     }
     if (1 == slice.src.stride[2] && 1 == slice.dst.stride[2]) {
-        for (int z=0; z<slice.size[0]; ++z) {
+        for (int z = 0; z < slice.size[0]; ++z) {
             auto srcZ = srcPtr + z * slice.src.stride[0] * bytes;
             auto dstZ = dstPtr + z * slice.dst.stride[0] * bytes;
-            for (int y=0; y<slice.size[1]; ++y) {
+            for (int y = 0; y < slice.size[1]; ++y) {
                 auto srcY = srcZ + y * slice.src.stride[1] * bytes;
                 auto dstY = dstZ + y * slice.dst.stride[1] * bytes;
 #ifdef DEBUG
@@ -371,16 +370,32 @@ static void _blit(const Tensor::InsideDescribe::Region& slice, int bytes, const 
         }
         return;
     }
-    for (int z=0; z<slice.size[0]; ++z) {
+    if (bytes != 1 && bytes != 2 && bytes != 4) {
+        for (int z = 0; z < slice.size[0]; ++z) {
+            auto srcZ = srcPtr + z * slice.src.stride[0] * bytes;
+            auto dstZ = dstPtr + z * slice.dst.stride[0] * bytes;
+            for (int y = 0; y < slice.size[1]; ++y) {
+                auto srcY = srcZ + y * slice.src.stride[1] * bytes;
+                auto dstY = dstZ + y * slice.dst.stride[1] * bytes;
+                for (int x = 0; x < slice.size[2]; ++x) {
+                    ::memcpy(dstY + x * slice.dst.stride[2] * bytes, srcY + x * slice.src.stride[2] * bytes, bytes);
+                }
+            }
+        }
+        return;
+    }
+    auto proc = _selectUnitProc(bytes, slice.src.stride[2], slice.dst.stride[2]);
+    for (int z = 0; z < slice.size[0]; ++z) {
         auto srcZ = srcPtr + z * slice.src.stride[0] * bytes;
         auto dstZ = dstPtr + z * slice.dst.stride[0] * bytes;
-        for (int y=0; y<slice.size[1]; ++y) {
+        for (int y = 0; y < slice.size[1]; ++y) {
             auto srcY = srcZ + y * slice.src.stride[1] * bytes;
             auto dstY = dstZ + y * slice.dst.stride[1] * bytes;
             proc(dstY, srcY, slice.size[2], slice.src.stride[2], slice.dst.stride[2]);
         }
     }
 }
+
 void CPURaster::tensorConvert(Tensor* input, Tensor* output, int bytes) {
     std::pair<std::function<void(int)>, int> task;
     auto core = static_cast<CPUBackend*>(backend())->functions();
