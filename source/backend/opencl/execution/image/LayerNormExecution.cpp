@@ -233,6 +233,23 @@ public:
         if(group > 1){
 			return nullptr;
         }
+        // Image kernels reduce W, HW or CHW within one batch element.
+        const auto* input = inputs[0];
+        const int rank = input->dimensions();
+        const auto* axes = layer_norm_param->axis();
+        if (!axes || axes->size() == 0 || axes->size() > rank) {
+            return nullptr;
+        }
+        const auto shape = tensorShapeFormat(input);
+        int64_t inner = 1;
+        for (int i = rank - static_cast<int>(axes->size()); i < rank; ++i) {
+            inner *= input->length(i);
+        }
+        const int64_t width = shape[2];
+        const int64_t area = width * shape[1];
+        if (inner != width && inner != area && inner != area * shape[3]) {
+            return nullptr;
+        }
         OPENCL_CREATOR_CHECK(new LayerNormExecution(inputs, op, backend));
     }
 };
