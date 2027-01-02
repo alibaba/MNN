@@ -561,6 +561,7 @@ if(SHERPA_MNN_ENABLE_TESTS)
     packed-sequence-test.cc
     pad-sequence-test.cc
     regex-lang-test.cc
+    resample-test.cc
     slice-test.cc
     stack-test.cc
     text-utils-test.cc
