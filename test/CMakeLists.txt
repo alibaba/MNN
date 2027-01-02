@@ -20,6 +20,10 @@ if(NOT MNN_BUILD_TRAIN)
   list(REMOVE_ITEM Files ${GradTestFiles} ${NNTestFiles})
 endif()
 
+if(NOT MNN_BUILD_LLM)
+  list(REMOVE_ITEM Files ${CMAKE_CURRENT_LIST_DIR}/llm/ConfigPathTest.cpp)
+endif()
+
 if(NOT (APPLE AND MNN_METAL AND MNN_METAL_FP8))
   list(REMOVE_ITEM Files
     ${CMAKE_CURRENT_LIST_DIR}/op/MetalFp8Test.cpp

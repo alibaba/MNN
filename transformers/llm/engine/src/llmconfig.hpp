@@ -103,8 +103,10 @@ public:
         result.path = path;
         return result;
     }
-    // Path of a model file named in the config, like embedding_file() but for names only known at runtime.
-    std::string modelFile(const std::string& name) const { return base_dir_ + name; }
+    // Resolve host filesystem paths without changing package-relative resource lookup.
+    std::string modelFile(const std::string& name) const {
+        return resources_ ? base_dir_ + name : joinBaseDir(name);
+    }
 
 #if defined(__GNUC__)
     __attribute__((visibility("hidden")))
@@ -252,7 +254,7 @@ public:
     }
 
     std::string llm_config() const {
-        return base_dir_ + config_.value("llm_config", "llm_config.json");
+        return modelFile(config_.value("llm_config", "llm_config.json"));
     }
 
     std::string llm_model() const {
@@ -260,43 +262,43 @@ public:
     }
 
     std::string llm_weight() const {
-        return base_dir_ + config_.value("llm_weight", "llm.mnn.weight");
+        return modelFile(config_.value("llm_weight", "llm.mnn.weight"));
     }
 
     std::string block_model(int index) const {
-        return base_dir_ + config_.value("block_model", "block_") + std::to_string(index) + ".mnn";
+        return modelFile(config_.value("block_model", "block_")) + std::to_string(index) + ".mnn";
     }
 
     std::string lm_model() const {
-        return base_dir_ + config_.value("lm_model", "lm.mnn");
+        return modelFile(config_.value("lm_model", "lm.mnn"));
     }
 
     std::string embedding_model() const {
-        return base_dir_ + config_.value("embedding_model", "embedding.mnn");
+        return modelFile(config_.value("embedding_model", "embedding.mnn"));
     }
 
     std::string embedding_file() const {
-        return base_dir_ + config_.value("embedding_file", "embeddings_bf16.bin");
+        return modelFile(config_.value("embedding_file", "embeddings_bf16.bin"));
     }
 
     std::string tokenizer_file() const {
-        return base_dir_ + config_.value("tokenizer_file", "tokenizer.txt");
+        return modelFile(config_.value("tokenizer_file", "tokenizer.txt"));
     }
 
     std::string visual_model() const {
-        return base_dir_ + config_.value("visual_model", "visual.mnn");
+        return modelFile(config_.value("visual_model", "visual.mnn"));
     }
 
     std::string npu_model_dir() const {
-        return base_dir_ + config_.value("npu_model_dir", "");
+        return modelFile(config_.value("npu_model_dir", ""));
     }
 
     std::string audio_model() const {
-        return base_dir_ + config_.value("audio_model", "audio.mnn");
+        return modelFile(config_.value("audio_model", "audio.mnn"));
     }
 
     std::string context_file() const {
-        return base_dir_ + config_.value("context_file", "context.json");
+        return modelFile(config_.value("context_file", "context.json"));
     }
     // model file config end >
 
@@ -383,19 +385,19 @@ public:
 
     // talker config start
     std::string talker_model() const {
-        return base_dir_ + config_.value("talker_model", "talker.mnn");
+        return modelFile(config_.value("talker_model", "talker.mnn"));
     }
 
     std::string talker_weight() const {
-        return base_dir_ + config_.value("talker_weight", "talker.mnn.weight");
+        return modelFile(config_.value("talker_weight", "talker.mnn.weight"));
     }
 
     std::string talker_embedding_file() const {
-        return base_dir_ + config_.value("talker_embedding_file", "talker_embeddings_bf16.bin");
+        return modelFile(config_.value("talker_embedding_file", "talker_embeddings_bf16.bin"));
     }
 
     std::string talker_text_embedding_file() const {
-        return base_dir_ + config_.value("talker_text_embedding_file", "talker_text_embeddings_bf16.bin");
+        return modelFile(config_.value("talker_text_embedding_file", "talker_text_embeddings_bf16.bin"));
     }
 
     int talker_text_hidden_size() const { return config_.value("talker_text_hidden_size", 2048); }
@@ -409,15 +411,15 @@ public:
     std::string talker_type() const { return config_.value("talker_type", ""); }
 
     std::string audio_code_predictor_model() const {
-        return base_dir_ + config_.value("code_predictor_model", "code_predictor.mnn");
+        return modelFile(config_.value("code_predictor_model", "code_predictor.mnn"));
     }
 
     std::string audio_code_predictor_weight() const {
-        return base_dir_ + config_.value("code_predictor_weight", "code_predictor.mnn.weight");
+        return modelFile(config_.value("code_predictor_weight", "code_predictor.mnn.weight"));
     }
 
     std::string audio_code_predictor_embedding_file() const {
-        return base_dir_ + config_.value("code_predictor_embedding_file", "code_predictor_embeddings_bf16.bin");
+        return modelFile(config_.value("code_predictor_embedding_file", "code_predictor_embeddings_bf16.bin"));
     }
 
     int audio_code_predictor_vocab_size() const { return config_.value("code_predictor_vocab_size", 2048); }
@@ -427,55 +429,55 @@ public:
     bool audio_code_predictor_incremental() const { return config_.value("code_predictor_incremental", false); }
 
     std::string speech_decoder_model() const {
-        return base_dir_ + config_.value("speech_decoder_model", "speech_decoder.mnn");
+        return modelFile(config_.value("speech_decoder_model", "speech_decoder.mnn"));
     }
 
     std::string speech_decoder_weight() const {
-        return base_dir_ + config_.value("speech_decoder_weight", "speech_decoder.mnn.weight");
+        return modelFile(config_.value("speech_decoder_weight", "speech_decoder.mnn.weight"));
     }
 
     int speech_decoder_upsample_rate() const { return config_.value("speech_decoder_upsample_rate", 1920); }
 
     std::string speaker_encoder_model() const {
-        return base_dir_ + config_.value("speaker_encoder_model", "speaker_encoder.mnn");
+        return modelFile(config_.value("speaker_encoder_model", "speaker_encoder.mnn"));
     }
 
     std::string speaker_encoder_weight() const {
-        return base_dir_ + config_.value("speaker_encoder_weight", "speaker_encoder.mnn.weight");
+        return modelFile(config_.value("speaker_encoder_weight", "speaker_encoder.mnn.weight"));
     }
 
     int speaker_encoder_sample_rate() const { return config_.value("speaker_encoder_sample_rate", 24000); }
 
     std::string prompt_embedder_model() const {
-        return base_dir_ + config_.value("prompt_embedder_model", "prompt_embedder.mnn");
+        return modelFile(config_.value("prompt_embedder_model", "prompt_embedder.mnn"));
     }
 
     std::string prompt_embedder_weight() const {
-        return base_dir_ + config_.value("prompt_embedder_weight", "prompt_embedder.mnn.weight");
+        return modelFile(config_.value("prompt_embedder_weight", "prompt_embedder.mnn.weight"));
     }
 
     std::string codec_embedder_model() const {
-        return base_dir_ + config_.value("codec_embedder_model", "codec_embedder.mnn");
+        return modelFile(config_.value("codec_embedder_model", "codec_embedder.mnn"));
     }
 
     std::string codec_embedder_weight() const {
-        return base_dir_ + config_.value("codec_embedder_weight", "codec_embedder.mnn.weight");
+        return modelFile(config_.value("codec_embedder_weight", "codec_embedder.mnn.weight"));
     }
 
     std::string predit_model() const {
-        return base_dir_ + config_.value("predit_model", "predit.mnn");
+        return modelFile(config_.value("predit_model", "predit.mnn"));
     }
 
     std::string dit_model() const {
-        return base_dir_ + config_.value("dit_model", "dit.mnn");
+        return modelFile(config_.value("dit_model", "dit.mnn"));
     }
 
     std::string bigvgan_model() const {
-        return base_dir_ + config_.value("bigvgan_model", "bigvgan.mnn");
+        return modelFile(config_.value("bigvgan_model", "bigvgan.mnn"));
     }
 
     std::string spk_dict() const {
-        return base_dir_ + config_.value("spk_dict", "spk_dict.mnn");
+        return modelFile(config_.value("spk_dict", "spk_dict.mnn"));
     }
 
     int talker_max_new_tokens() const {
@@ -539,7 +541,7 @@ public:
     }
 
     std::string ple_embed_file() const {
-        return base_dir_ + config_.value("ple_embed_file", "");
+        return modelFile(config_.value("ple_embed_file", ""));
     }
 
     float ple_embed_scale() const {
@@ -822,7 +824,7 @@ public:
      if user have prior knowledge base file, please set path
      */
     std::string lookup_file() const {
-        return base_dir_ + config_.value("lookup_file", "lookup_file.txt");
+        return modelFile(config_.value("lookup_file", "lookup_file.txt"));
     }
     /**
      if speculative_type is set "lookahead",
@@ -837,19 +839,19 @@ public:
      if speculative_type is set "draftmodel", please set draft model path
      */
     std::string draft_model() const {
-        return base_dir_ + config_.value("draft_model", "");
+        return modelFile(config_.value("draft_model", ""));
     }
     std::string mtp_model() const {
-        return base_dir_ + config_.value("mtp_model", "mtp.mnn");
+        return modelFile(config_.value("mtp_model", "mtp.mnn"));
     }
     std::string eagle_model() const {
-        return base_dir_ + config_.value("eagle_model", "eagle.mnn");
+        return modelFile(config_.value("eagle_model", "eagle.mnn"));
     }
     std::string eagle_fc() const {
-        return base_dir_ + config_.value("eagle_fc", "eagle_fc.mnn");
+        return modelFile(config_.value("eagle_fc", "eagle_fc.mnn"));
     }
     std::string eagle_d2t() const {
-        return base_dir_ + config_.value("eagle_d2t", "eagle_d2t.mnn");
+        return modelFile(config_.value("eagle_d2t", "eagle_d2t.mnn"));
     }
     int eagle_depth() const {
         return config_.value("eagle_depth", 3);
@@ -859,14 +861,14 @@ public:
     }
     // ========= dflash config start ===============
     std::string dflash_model() const {
-        return base_dir_ + config_.value("dflash_model", "dflash.mnn");
+        return modelFile(config_.value("dflash_model", "dflash.mnn"));
     }
     std::string dflash_fc() const {
-        return base_dir_ + config_.value("dflash_fc", "dflash_fc.mnn");
+        return modelFile(config_.value("dflash_fc", "dflash_fc.mnn"));
     }
     // Mandatory: the draft attention consumes per-layer kv_k_i/kv_v_i, not raw context rows.
     std::string dflash_kvmat() const {
-        return base_dir_ + config_.value("dflash_kvmat", "dflash_kvmat.mnn");
+        return modelFile(config_.value("dflash_kvmat", "dflash_kvmat.mnn"));
     }
     // Must equal the block size baked into dflash.mnn.
     int dflash_block_size() const {
