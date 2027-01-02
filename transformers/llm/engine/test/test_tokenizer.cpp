@@ -145,6 +145,39 @@ static bool testPostProcessorMropePositions() {
            checkPositions(wrapped.mW, {0, 1, 3, 6, 7}, "W") && checkPositions(wrapped.mX, {0, 1, 3, 6, 7}, "X");
 }
 
+static bool testUnigramByteFallback() {
+    struct TestTokenizer : PipelineTokenizer {
+        using PipelineTokenizer::load_vocab;
+        using Tokenizer::encode;
+    } tokenizer;
+
+    // Minimal .mtok body. The two byte pieces cover è (C3 A8) but not é (C3 A9).
+    std::stringstream data;
+    auto writeU32 = [&](uint32_t value) { data.write(reinterpret_cast<const char*>(&value), sizeof(value)); };
+    const std::vector<std::string> pieces = {"<0xA8>", "<0xC3>", "<unk>", "A", "中"};
+    const uint32_t unk = 2;
+    data.put(0).put(0).put(2); // No normalizer or pre-tokenizer, Unigram model.
+    writeU32(static_cast<uint32_t>(pieces.size()));
+    writeU32(unk);
+    data.put(1); // Byte fallback.
+    for (uint32_t id = 0; id < pieces.size(); ++id) {
+        const uint16_t len = static_cast<uint16_t>(pieces[id].size());
+        const double score = id == unk ? 0.0 : -1.0;
+        data.write(reinterpret_cast<const char*>(&len), sizeof(len));
+        data.write(pieces[id].data(), len);
+        writeU32(id);
+        data.write(reinterpret_cast<const char*>(&score), sizeof(score));
+    }
+    data.put(1); // Byte fallback decoder.
+    writeU32(0); // No added tokens.
+    if (!tokenizer.load_vocab(data) || tokenizer.encode("AéAèA中") != std::vector<int>({3, 2, 3, 1, 0, 3, 4}) ||
+        tokenizer.encode("èé") != std::vector<int>({2}) || tokenizer.encode("éè") != std::vector<int>({2})) {
+        std::cerr << "Unigram byte fallback mismatch" << std::endl;
+        return false;
+    }
+    return true;
+}
+
 // ANSI colors
 static const char* RED    = "\033[31m";
 static const char* GREEN  = "\033[32m";
@@ -375,7 +408,7 @@ static TestResult test_model(const std::string& models_path, const std::string& 
 }
 
 int main(int argc, char* argv[]) {
-    if (!testPostProcessorMropePositions()) {
+    if (!testPostProcessorMropePositions() || !testUnigramByteFallback()) {
         return 1;
     }
     std::string models_path = "./models";

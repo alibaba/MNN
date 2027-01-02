@@ -1740,6 +1740,7 @@ class UnigramModel : public TokenizerModel {
     std::vector<double> scores_;
     bool byte_fallback_;
     size_t max_token_len_;
+    double missing_byte_score_ = -10.0;
 
 public:
     UnigramModel(int unk_id = 0, bool byte_fallback = false)
@@ -1752,6 +1753,10 @@ public:
         sorted_vocab_ = std::move(sorted_vocab);
         int n = (int)id_to_token_.size();
         max_token_len_ = 0;
+        // A missing byte must not beat a real piece, even when <unk> has score zero.
+        if (byte_fallback_ && !scores_.empty()) {
+            missing_byte_score_ = *std::min_element(scores_.begin(), scores_.end()) - 10.0;
+        }
         for (int i = 0; i < n; i++) {
             if (id_to_token_[i].len > max_token_len_) max_token_len_ = id_to_token_[i].len;
             if (i == unk_token_id_) unk_token_ = id_to_token_[i].str();
@@ -1779,7 +1784,9 @@ public:
 
         best_scores[0] = 0.0;
 
+        size_t fallback_start = 0;
         for (size_t i = 1; i <= n; ++i) {
+            bool used_byte = false;
             size_t start_len = (i > max_token_len_) ? (i - max_token_len_) : 0;
             for (size_t j = i - 1; j != (size_t)-1 && j >= start_len; --j) {
                 if (best_scores[j] <= -1e17) continue;
@@ -1790,7 +1797,8 @@ public:
                 int token_id = -1;
                 double score = -1e18;
 
-                if (found_id != -1 && found_id != unk_token_id_) {
+                const bool matched = found_id != -1 && found_id != unk_token_id_;
+                if (matched) {
                     token_id = found_id;
                     score = scores_[token_id];
                 } else if (byte_fallback_ && (i - j) == 1) {
@@ -1798,12 +1806,12 @@ public:
                     char buf[16];
                     snprintf(buf, sizeof(buf), "<0x%02X>", b);
                     int bf_id = token_to_id(buf);
-                    if (bf_id != unk_token_id_) {
+                    if (bf_id != -1 && bf_id != unk_token_id_) {
                         token_id = bf_id;
                         score = scores_[token_id];
                     } else {
                         token_id = unk_token_id_;
-                        score = (unk_token_id_ < (int)scores_.size()) ? scores_[unk_token_id_] : -10.0;
+                        score = missing_byte_score_;
                     }
                 } else {
                     continue;
@@ -1814,7 +1822,16 @@ public:
                     best_scores[i] = new_score;
                     best_prev_pos[i] = j;
                     best_ids[i] = token_id;
+                    used_byte = !matched;
                 }
+            }
+
+            // Unigram falls back for a whole unknown span. A partial byte sequence cannot be decoded.
+            if (!used_byte) {
+                fallback_start = i;
+            } else if (best_ids[i] == unk_token_id_ || best_ids[i - 1] == unk_token_id_) {
+                best_prev_pos[i] = fallback_start;
+                best_ids[i] = unk_token_id_;
             }
 
             if (best_scores[i] <= -1e17) {
