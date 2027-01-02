@@ -800,6 +800,104 @@ public:
 
 MNNTestSuiteRegister(AttentionTest, "op/attention");
 
+class AttentionNonFlashInt8ValueTest : public MNNTestCase {
+public:
+    bool run(int precision) override {
+        if (MNNTestSuite::get()->pStaus.forwardType != MNN_FORWARD_CPU ||
+            precision == MNN::BackendConfig::Precision_Low) {
+            return true;
+        }
+
+        constexpr int heads = 2;
+        constexpr int dim = 64;
+        const int modes[] = {1, 2, 10, 0};
+        bool passed = true;
+        for (const int length : {8, 81}) {
+            auto q = _Input({1, length, heads, dim}, NCHW);
+            auto k = _Input({1, length, heads, dim}, NCHW);
+            auto v = _Input({1, length, heads, dim}, NCHW);
+            auto mask = _Input({1, 1, length, length}, NCHW);
+            auto qData = q->writeMap<float>();
+            auto kData = k->writeMap<float>();
+            auto vData = v->writeMap<float>();
+            auto maskData = mask->writeMap<float>();
+            for (int i = 0; i < length * heads * dim; ++i) {
+                qData[i] = ((i * 11 % 101) - 50) / 50.0f;
+                kData[i] = ((i * 13 % 97) - 48) / 48.0f;
+                vData[i] = ((i * 17 % 119) - 59) / 59.0f;
+            }
+            std::vector<float> ref(length * heads * dim, 0.0f);
+            for (int i = 0; i < length; ++i) {
+                for (int j = 0; j < length; ++j) {
+                    maskData[i * length + j] = j <= i ? 0.0f : kMaskNegative;
+                }
+                for (int h = 0; h < heads; ++h) {
+                    const int outOffset = (i * heads + h) * dim;
+                    float divisor = 0.0f;
+                    for (int j = 0; j <= i; ++j) {
+                        const int kvOffset = (j * heads + h) * dim;
+                        float dot = 0.0f;
+                        for (int d = 0; d < dim; ++d) {
+                            dot += qData[outOffset + d] * kData[kvOffset + d];
+                        }
+                        const float weight = std::exp(dot / std::sqrt(float(dim)));
+                        divisor += weight;
+                        for (int d = 0; d < dim; ++d) {
+                            ref[outOffset + d] += weight * vData[kvOffset + d];
+                        }
+                    }
+                    for (int d = 0; d < dim; ++d) {
+                        ref[outOffset + d] /= divisor;
+                    }
+                }
+            }
+            q->unMap();
+            k->unMap();
+            v->unMap();
+            mask->unMap();
+
+            std::vector<float> control;
+            for (const int mode : modes) {
+                auto context = MNN::makeSequenceContext();
+                context->get<MNN::SequenceStatePolicy>()->setAppend(length);
+                auto module = _makeAttentionModule(mode, false, false, 1, context);
+                if (!module) {
+                    return false;
+                }
+                auto outputs = module->onForward({q, k, v, mask});
+                if (outputs.empty()) {
+                    return false;
+                }
+                const auto output = outputs[0]->readMap<float>();
+                if (!output) {
+                    return false;
+                }
+                float error = 0.0f;
+                float delta = 0.0f;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    if (!std::isfinite(output[i])) {
+                        return false;
+                    }
+                    error = std::max(error, std::abs(output[i] - ref[i]));
+                    if (!control.empty()) {
+                        delta = std::max(delta, std::abs(output[i] - control[i]));
+                    }
+                }
+                MNN_PRINT("nonflash_int8_value length=%d mode=%d reference_max_abs=%g control_max_abs=%g\n", length, mode,
+                          error, delta);
+                if (control.empty()) {
+                    control.assign(output, output + ref.size());
+                }
+                passed &= error < (mode == 0 ? 1e-5f : 0.06f) && (mode != 2 || delta > 1e-4f);
+                outputs[0]->unMap();
+            }
+        }
+        return passed;
+    }
+};
+MNNTestSuiteRegister(AttentionNonFlashInt8ValueTest, "op/attention_nonflash_int8_value");
+
+
 namespace {
 const char* kAttentionPrefixCacheDir = "prefixcache";
 
@@ -2076,8 +2174,8 @@ private:
 
     // quant-KV configs: the scalar fp32 reference cannot model int8 KV error tightly, so compare
     // flash ON (wide block + chunked V) against flash OFF (single block) of the SAME quant mode.
-    // Sound for quantMode 0/1 only -- quantMode 2 downgrades V to float when flash is off
-    // (CPUAttention.cpp:188-190), which is a genuinely different numeric path.
+    // Run this direct flash-on/off comparison for float V. INT8 V can quantize
+    // probabilities at different points relative to the online softmax rescaling.
     bool runFlashOnOffDiff(int quantMode, int numThread, int prefill, int steps, const char* tag) {
         const int total = prefill + steps;
         auto key = genKeyRows(total);
