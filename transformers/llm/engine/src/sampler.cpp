@@ -335,8 +335,9 @@ void Sampler::SamplerConfig::configMixed(std::shared_ptr<LlmConfig> llmConfig) {
         newSamplers.insert(newSamplers.begin(), "penalty");
     }
     mixedSamplers = std::move(newSamplers);
-    // set select type from last sampler
-    if (!mixedSamplers.empty() && mixedSamplers.back() == "greedy") {
+    // A trailing penalty uses the selector loaded by configPenalty.
+    if (!mixedSamplers.empty() &&
+        (mixedSamplers.back() == "greedy" || (mixedSamplers.back() == "penalty" && sampler == "greedy"))) {
         select_type = "greedy";
     } else {
         select_type = "temperature";

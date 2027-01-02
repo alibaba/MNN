@@ -144,6 +144,60 @@ class SamplerMixedPenaltyAutoEnableTest : public MNNTestCase {
 };
 MNNTestSuiteRegister(SamplerMixedPenaltyAutoEnableTest, "llm/sampler_mixed_penalty_auto_enable");
 
+class SamplerMixedPenaltySelectorTest : public MNNTestCase {
+    bool run(int /* precision */) override {
+        const struct {
+            const char* name;
+            const char* json;
+            const char* expectedSelector;
+            int expectedCandidates;
+        } cases[] = {
+            {"explicit greedy", R"({"sampler_type":"mixed","mixed_samplers":["penalty"],"penalty_sampler":"greedy"})",
+             "greedy", 1},
+            {"default greedy", R"({"sampler_type":"mixed","mixed_samplers":["penalty"]})", "greedy", 1},
+            {"trailing greedy", R"({"sampler_type":"mixed","mixed_samplers":["penalty","greedy"]})", "greedy", 1},
+            {"explicit temperature",
+             R"({"sampler_type":"mixed","mixed_samplers":["penalty"],"penalty_sampler":"temperature"})", "temperature",
+             3},
+            {"trailing topK",
+             R"({"sampler_type":"mixed","mixed_samplers":["penalty","topK"],"penalty_sampler":"greedy","top_k":2})",
+             "temperature", 2},
+        };
+
+        auto ctx = std::make_shared<LlmContext>();
+        ctx->history_tokens = {0};
+        // The repetition penalty takes token 0 from 1.2 to 1.0. Token 1 wins
+        // argmax, and the three post-penalty logits are close for temperature sampling.
+        auto logits = makeLogits({1.2f, 1.15f, 1.1f});
+        constexpr int draws = 200;
+        bool passed = true;
+        for (const auto& test : cases) {
+            auto cfg = makeConfig(test.json);
+            cfg->config_["repetition_penalty"] = 1.2;
+            Sampler::SamplerConfig config;
+            config.configSampler(cfg->sampler_type(), cfg);
+            Sampler sampler(ctx, cfg);
+            int counts[3] = {};
+            for (int i = 0; i < draws; ++i) {
+                const int token = sampler.sample(logits);
+                if (token >= 0 && token < 3) {
+                    ++counts[token];
+                }
+            }
+            const bool expectedDraws = counts[0] + counts[1] + counts[2] == draws && counts[1] > 0 &&
+                                       (counts[0] > 0) == (test.expectedCandidates == 3) &&
+                                       (counts[2] > 0) == (test.expectedCandidates >= 2);
+            const bool ok = config.select_type == test.expectedSelector && expectedDraws;
+            MNN_PRINT("mixed penalty selector [%s]: select_type=%s (expected %s), draws=[%d,%d,%d] %s\n", test.name,
+                      config.select_type.c_str(), test.expectedSelector, counts[0], counts[1], counts[2],
+                      ok ? "PASS" : "FAIL");
+            passed = passed && ok;
+        }
+        return passed;
+    }
+};
+MNNTestSuiteRegister(SamplerMixedPenaltySelectorTest, "llm/sampler_mixed_penalty_selector");
+
 // --------------------------------------------------------------------------
 // Presence and frequency penalty also auto-enable the penalty step.
 // --------------------------------------------------------------------------
