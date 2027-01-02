@@ -10,6 +10,7 @@
 
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -22,6 +23,30 @@
 #include "ujson.hpp"
 
 using namespace MNN::Transformer;
+
+static bool testWordPieceCharacterLimit() {
+    // A WordPiece .mtok with a two-code-point limit and a sorted vocabulary.
+    const char mtok[] =
+        "430 4\n0 0 0\n\n"
+        "\0\0\x01\x03\0\0\0"              // WordPiece, three entries
+        "\x05\0[UNK]\x02\0##\x02\0\0\0"   // Unknown token, continuation prefix, limit
+        "\x05\0##\xe4\xb8\xad\x02\0\0\0"  // ##中 -> 2
+        "\x05\0[UNK]\0\0\0\0"             // [UNK] -> 0
+        "\x03\0\xe4\xb8\xad\x01\0\0\0"    // 中 -> 1
+        "\x03\x02\0##\x01\0\0\0\0";       // WordPiece decoder, zero added tokens
+    LlmResources::Resource resource;
+    resource.data = reinterpret_cast<const uint8_t*>(mtok);
+    resource.size = sizeof(mtok) - 1;
+    std::unique_ptr<Tokenizer> tokenizer(Tokenizer::createTokenizer(resource));
+    const std::string ch = "\xe4\xb8\xad";
+    if (!tokenizer || tokenizer->encode(ch, false) != std::vector<int>{1} ||
+        tokenizer->encode(ch + ch, false) != std::vector<int>{1, 2} ||
+        tokenizer->encode(ch + ch + ch, false) != std::vector<int>{0}) {
+        std::cerr << "WordPiece character limit regression" << std::endl;
+        return false;
+    }
+    return true;
+}
 
 class PostProcessorTestTokenizer : public Tokenizer {
 public:
@@ -384,6 +409,9 @@ int main(int argc, char* argv[]) {
     if (argc > 1) models_path = argv[1];
     if (argc > 2) filter = argv[2];
 
+    if (!testWordPieceCharacterLimit()) {
+        return 1;
+    }
     auto models = list_dirs(models_path);
     if (models.empty()) {
         std::cerr << "No model directories found in: " << models_path << std::endl;

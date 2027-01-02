@@ -1696,15 +1696,27 @@ public:
 
     std::vector<int> tokenize(const std::string& text) const override {
         if (text.empty()) return {};
-        if ((int)text.length() > max_input_chars_per_word_) {
-            return unk_token_id_ != -1 ? std::vector<int>{unk_token_id_} : std::vector<int>{};
+        // UTF-8 byte length is an upper bound on the number of code points.
+        const size_t maxChars = std::max(0, max_input_chars_per_word_);
+        if (text.size() > maxChars) {
+            const auto* bytes = reinterpret_cast<const uint8_t*>(text.data());
+            size_t offset = 0;
+            for (size_t i = 0; i < maxChars && offset < text.size(); ++i) {
+                int32_t cp;
+                offset += Unicode::utf8_decode(bytes + offset, text.size() - offset, &cp);
+            }
+            if (offset < text.size()) {
+                return unk_token_id_ != -1 ? std::vector<int>{unk_token_id_} : std::vector<int>{};
+            }
         }
         std::vector<int> out;
         size_t start = 0;
         bool is_bad = false;
 
         while (start < text.length()) {
-            size_t end = text.length();
+            // An .mtok entry stores its byte length, including the continuation prefix, in 16 bits.
+            const size_t prefixBytes = start > 0 ? continuing_subword_prefix_.size() : 0;
+            size_t end = start + std::min(text.size() - start, UINT16_MAX - prefixBytes);
             int cur_id = -1;
 
             while (end > start) {
