@@ -2682,6 +2682,54 @@ namespace MNN {
 
 static CoreInt8Functions* gCoreFunc = nullptr;
 
+template <typename Sum, typename Real>
+static void avgPoolInt8PaddedRow(int8_t* dst, const int8_t* src, int outputWidth, int inputWidth, int width, int height,
+                                 int strideX, Sum count, int zero, int offset) {
+    constexpr int pack = 16;
+    const Sum padding = (count - static_cast<Sum>(width) * height) * zero;
+    auto output = reinterpret_cast<uint8_t*>(dst);
+    for (int ox = 0; ox < outputWidth; ++ox) {
+        Sum sums[pack] = {};
+        for (int y = 0; y < height; ++y) {
+            auto row = src + (static_cast<size_t>(y) * inputWidth + ox * strideX) * pack;
+            for (int x = 0; x < width; ++x) {
+                auto pixel = row + x * pack;
+                for (int c = 0; c < pack; ++c) {
+                    sums[c] += offset ? static_cast<uint8_t>(pixel[c]) : pixel[c];
+                }
+            }
+        }
+        for (int c = 0; c < pack; ++c) {
+            const Real mean = static_cast<Real>(sums[c] + padding) / count;
+            const int value = static_cast<int>(std::floor(mean));
+            output[ox * pack + c] = static_cast<uint8_t>(value);
+        }
+    }
+}
+
+static void MNNAvgPoolInt8WithPadding(int8_t* dst, const int8_t* src, int outputWidth, int inputWidth, int width,
+                                      int height, int strideX, int64_t count, const int* zeroPoint) {
+    constexpr int pack = 16;
+    // Raw int8 inputs are signed. Quantized tensors on x86 use offset binary.
+    int offset = 0;
+#ifdef MNN_USE_SSE
+    offset = zeroPoint ? 128 : 0;
+#endif
+    const int zero = (zeroPoint ? *zeroPoint : 0) + offset;
+    if (width <= 0 || height <= 0) {
+        memset(dst, zero, outputWidth * pack);
+        return;
+    }
+    // Up to 65536 bytes per channel, even 255 * count fits exactly in a float.
+    if (count <= (1 << 16)) {
+        avgPoolInt8PaddedRow<int32_t, float>(dst, src, outputWidth, inputWidth, width, height, strideX, count, zero,
+                                             offset);
+    } else {
+        avgPoolInt8PaddedRow<int64_t, double>(dst, src, outputWidth, inputWidth, width, height, strideX, count, zero,
+                                              offset);
+    }
+}
+
 void MNNCoreInt8FunctionInit() {
     /* CoreInt8Functions without sdot */
     gCoreFunc = new CoreInt8Functions;
@@ -2715,6 +2763,7 @@ void MNNCoreInt8FunctionInit() {
 
     // pooling
     gCoreFunc->MNNAvgPoolInt8 = MNNAvgPoolInt8;
+    gCoreFunc->MNNAvgPoolInt8WithPadding = MNNAvgPoolInt8WithPadding;
     gCoreFunc->MNNMaxPoolInt8 = MNNMaxPoolInt8;
 
 #ifdef MNN_SUPPORT_QUANT_EXTEND

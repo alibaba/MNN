@@ -371,6 +371,44 @@ public:
 MNNTestSuiteRegister(MaxPoolOnnxIndicesTest, "op/MaxPoolOnnxIndices");
 
 class AvgPoolAccumulationTest : public MNNTestCase {
+    bool runInt8Case(AvgPoolCountType countType, bool explicitPads, int8_t left, int8_t right) {
+        auto input = _Input({1, 1, 2, 4}, NCHW, halide_type_of<int8_t>());
+        std::fill_n(input->writeMap<int8_t>(), 8, 90);
+        input->unMap();
+
+        std::unique_ptr<OpT> op(new OpT);
+        op->type = OpType_Pooling;
+        op->main.type = OpParameter_Pool;
+        op->main.value = new PoolT;
+        auto pool = op->main.AsPool();
+        pool->type = PoolType_AVEPOOL;
+        pool->dataType = DataType_DT_INT8;
+        pool->kernelX = pool->kernelY = 2;
+        pool->strideX = pool->strideY = 2;
+        pool->padType = PoolPadType_CAFFE;
+        pool->countType = countType;
+        pool->ceilModel = true;
+        if (explicitPads) {
+            // The last column hangs over the input due to ceil mode, not right padding.
+            pool->pads = {0, 1, 0, 0};
+        } else {
+            pool->padX = 1;
+        }
+        auto output = _Convert(Variable::create(Expr::create(op.get(), {_Convert(input, NC4HW4)})), NCHW);
+        auto info = output->getInfo();
+        auto actual = output->readMap<int8_t>();
+        if (info == nullptr || info->dim != std::vector<int>({1, 1, 1, 3}) || actual == nullptr) {
+            MNN_ERROR("AvgPool int8: invalid output shape\n");
+            return false;
+        }
+        if (actual[0] != left || actual[1] != 90 || actual[2] != right) {
+            MNN_ERROR("AvgPool int8: countType=%d explicitPads=%d got [%d, %d, %d], expected [%d, 90, %d]\n", countType,
+                      explicitPads, actual[0], actual[1], actual[2], left, right);
+            return false;
+        }
+        return true;
+    }
+
     bool runCase(int size, int kernel, int pad, AvgPoolCountType countType) {
         const int batch = 2, channels = 13;
         const float values[] = {1.0f, -0.5f, 2.0f, 8192.0f, 0.25f};
@@ -429,6 +467,11 @@ public:
         valid = runCase(112, 112, 1, AvgPoolCountType_EXCLUDE_PADDING) && valid;
         valid = runCase(112, 112, 1, AvgPoolCountType_INCLUDE_PADDING) && valid;
         valid = runCase(7, 3, 1, AvgPoolCountType_EXCLUDE_PADDING) && valid;
+        valid = runInt8Case(AvgPoolCountType_INCLUDE_PADDING, true, 45, 90) && valid;
+        valid = runInt8Case(AvgPoolCountType_EXCLUDE_PADDING, true, 90, 90) && valid;
+        valid = runInt8Case(AvgPoolCountType_DEFAULT, true, 90, 90) && valid;
+        valid = runInt8Case(AvgPoolCountType_DEFAULT, false, 45, 45) && valid;
+        valid = runInt8Case(AvgPoolCountType_EXCLUDE_PADDING, false, 90, 90) && valid;
         return valid;
     }
 };
