@@ -160,6 +160,26 @@ TEST(remap, scale) {
     testEnv.mnnDst = remap(testEnv.mnnSrc, mapX, mapY, INTER_LINEAR);
     EXPECT_TRUE(testEnv.equal());
 }
+
+TEST(remap, different_size) {
+    const int sh = testEnv.cvSrc.rows;
+    const int sw = testEnv.cvSrc.cols;
+    const int h = sh / 2;
+    const int w = sw * 2;
+    cv::Mat mapx(h, w, CV_32FC1), mapy(h, w, CV_32FC1);
+    for (int j = 0; j < h; j++) {
+        for (int i = 0; i < w; i++) {
+            mapx.at<float>(j, i) = i / 2;
+            mapy.at<float>(j, i) = j * 2;
+        }
+    }
+    VARP mapX = _Const(mapx.ptr(), {h, w}, NHWC, halide_type_of<float>());
+    VARP mapY = _Const(mapy.ptr(), {h, w}, NHWC, halide_type_of<float>());
+    cv::remap(testEnv.cvSrc, testEnv.cvDst, mapx, mapy, INTER_LINEAR);
+    testEnv.mnnDst = remap(testEnv.mnnSrc, mapX, mapY, INTER_LINEAR);
+    EXPECT_TRUE(testEnv.equal());
+}
+
 // resize
 TEST(resize, x3_x0_5) {
     cv::resize(testEnv.cvSrc, testEnv.cvDst, cv::Size(), 3, 0.5);
