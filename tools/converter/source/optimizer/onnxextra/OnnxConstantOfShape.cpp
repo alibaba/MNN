@@ -8,6 +8,7 @@
 
 #include "MNN_generated.h"
 #include "OnnxExtraManager.hpp"
+#include "half.hpp"
 
 namespace MNN {
 namespace Express {
@@ -49,20 +50,52 @@ public:
                 const auto &key = attr->key()->str();
                 if (key == "value") {
                     auto blob = attr->tensor();
+                    if (blob == nullptr) {
+                        MNN_ERROR("ConstantOfShape value tensor is missing.");
+                        return nullptr;
+                    }
                     // Process tensor shape.
-                    tensor_shape.resize(blob->dims()->size());
-                    for (int j = 0; j < tensor_shape.size(); ++j) {
-                        tensor_shape[j] = blob->dims()->Get(j);
+                    if (blob->dims() != nullptr) {
+                        tensor_shape.resize(blob->dims()->size());
+                        for (int j = 0; j < tensor_shape.size(); ++j) {
+                            tensor_shape[j] = blob->dims()->Get(j);
+                        }
                     }
 
-                    if (blob->dataType() == DataType_DT_INT32) {
+                    if (blob->dataType() == DataType_DT_INT32 && blob->int32s() != nullptr) {
                         data_type = halide_type_of<int32_t>();
-                        ResizeAndCopyData<int>(&tensor_data, blob->int32s()->data(), tensor_shape);
-                    } else if (blob->dataType() == DataType_DT_FLOAT) {
+                        ResizeAndCopyData<int32_t>(&tensor_data, blob->int32s()->data(), tensor_shape);
+                    } else if (blob->dataType() == DataType_DT_INT64 && blob->int64s() != nullptr) {
+                        data_type = halide_type_of<int64_t>();
+                        ResizeAndCopyData<int64_t>(&tensor_data, blob->int64s()->data(), tensor_shape);
+                    } else if (blob->dataType() == DataType_DT_FLOAT && blob->float32s() != nullptr) {
                         data_type = halide_type_of<float>();
                         ResizeAndCopyData<float>(&tensor_data, blob->float32s()->data(), tensor_shape);
+                    } else if (blob->dataType() == DataType_DT_INT8 && blob->int8s() != nullptr) {
+                        data_type = halide_type_of<int8_t>();
+                        ResizeAndCopyData<int8_t>(&tensor_data, blob->int8s()->data(), tensor_shape);
+                    } else if (blob->dataType() == DataType_DT_UINT8 && blob->uint8s() != nullptr) {
+                        data_type = halide_type_of<uint8_t>();
+                        ResizeAndCopyData<uint8_t>(&tensor_data, blob->uint8s()->data(), tensor_shape);
+                    } else if (blob->dataType() == DataType_DT_BFLOAT16 && blob->uint8s() != nullptr) {
+                        data_type = halide_type_t(halide_type_bfloat, 16);
+                        ResizeAndCopyData<uint16_t>(
+                            &tensor_data, reinterpret_cast<const uint16_t*>(blob->uint8s()->data()), tensor_shape);
+                    } else if (blob->dataType() == DataType_DT_HALF && blob->uint8s() != nullptr) {
+                        int64_t count = 1;
+                        for (const auto& d : tensor_shape) {
+                            count *= d;
+                        }
+                        data_type = halide_type_of<float>();
+                        tensor_data.resize(count * sizeof(float));
+                        auto dst = reinterpret_cast<float*>(tensor_data.data());
+                        auto src = reinterpret_cast<const half_float::half*>(blob->uint8s()->data());
+                        for (int64_t j = 0; j < count; ++j) {
+                            dst[j] = static_cast<float>(src[j]);
+                        }
                     } else {
-                        MNN_ERROR("Not support data type.");
+                        MNN_ERROR("ConstantOfShape: unsupported value data type %d.", (int)blob->dataType());
+                        return nullptr;
                     }
                     const_shape = _Const(static_cast<const void *>(tensor_data.data()), tensor_shape, NCHW, data_type);
                     break; // Break out of the loop if value has been processed.

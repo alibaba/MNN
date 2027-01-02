@@ -76,6 +76,9 @@ static void dumpTensor2File(const Tensor* tensor, const char* file, std::ofstrea
     if (dataType == halide_type_int && dataBytes == 4) {
         DUMP_NUM_DATA(int32_t);
     }
+    if (dataType == halide_type_int && dataBytes == 8) {
+        DUMP_NUM_DATA(int64_t);
+    }
     if (dataType == halide_type_uint && dataBytes == 1) {
         DUMP_CHAR_DATA(uint8_t);
     }

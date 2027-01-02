@@ -42,7 +42,9 @@ bool computeShapeForBlob(const Blob* parameter, Tensor* output) {
     } else {
         output->buffer().dimensions = 0;
     }
-    if (parameter->dataType() == DataType_DT_HALF) {
+    if (parameter->dataType() == DataType_DT_INT64) {
+        output->buffer().type = halide_type_of<int64_t>();
+    } else if (parameter->dataType() == DataType_DT_HALF) {
         output->setType(DataType_DT_FLOAT);
     } else {
         output->setType(parameter->dataType());

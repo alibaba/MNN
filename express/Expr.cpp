@@ -260,6 +260,9 @@ EXPRP Expr::create(const OpT* op, std::vector<VARP> inputs, int outputSize) {
         info.order = Utils::revertFormat(op->main.AsBlob()->dataFormat);
         void* ptr = nullptr;
         info.type = Utils::revertDataType(op->main.AsBlob()->dataType);
+        if (op->main.AsBlob()->dataType == DataType_DT_INT64) {
+            info.type = halide_type_of<int64_t>();
+        }
         info.syncSize();
         switch (op->main.AsBlob()->dataType) {
             case DataType_DT_INT8:
@@ -267,6 +270,9 @@ EXPRP Expr::create(const OpT* op, std::vector<VARP> inputs, int outputSize) {
                 break;
             case DataType_DT_INT32:
                 ptr = (void*)op->main.AsBlob()->int32s.data();
+                break;
+            case DataType_DT_INT64:
+                ptr = (void*)op->main.AsBlob()->int64s.data();
                 break;
             case DataType_DT_UINT8:
                 ptr = (void*)op->main.AsBlob()->uint8s.data();
@@ -1232,6 +1238,10 @@ void Variable::save(const std::vector<VARP>& vars, NetT* dest) {
                     blob->dataType = DataType_DT_INT32;
                     blob->int32s.resize(info.size);
                     ::memcpy(blob->int32s.data(), ptr, info.size * sizeof(int));
+                } else if (info.type.code == halide_type_int && info.type.bits == 64) {
+                    blob->dataType = DataType_DT_INT64;
+                    blob->int64s.resize(info.size);
+                    ::memcpy(blob->int64s.data(), ptr, info.size * sizeof(int64_t));
                 } else if (info.type.code == halide_type_int && info.type.bits == 8) {
                     blob->dataType = DataType_DT_INT8;
                     blob->int8s.resize(info.size);
