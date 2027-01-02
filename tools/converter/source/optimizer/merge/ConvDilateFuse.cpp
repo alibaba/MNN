@@ -81,6 +81,12 @@ static auto gRegister = []() {
                 return false;
             }
         }
+        // A strided convolution on a blocked axis does not preserve the batch-to-space interleaving.
+        const auto convCommon = convExpr->get()->main_as_Convolution2D()->common();
+        if ((!inputBlockShape.empty() && inputBlockShape[0] > 1 && convCommon->strideY() != 1) ||
+            (inputBlockShape.size() > 1 && inputBlockShape[1] > 1 && convCommon->strideX() != 1)) {
+            return false;
+        }
         if (inputPaddings.size() != outputPaddings.size()) {
             return false;
         }
